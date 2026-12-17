@@ -260,16 +260,30 @@ impl Core {
             }
             5 => {
                 let plans = plans(blob(&mut read)?)?;
-                let mut policies = frame_policies(blob(&mut read)?)?;
+                let mut identifiers = Reader::payload(blob(&mut read)?);
+                let bindings = if identifiers.remaining().starts_with(&MIXED_FRAME) {
+                    identifiers.take(4)?;
+                    table(&mut identifiers, ROW_BINDING_BYTES, |r| {
+                        Ok((RowBinding::read(r)?.0, ()))
+                    })?
+                } else {
+                    PlanTable::new()
+                };
+                let mut policies = frame_policies(identifiers.rest())?;
+                if bindings.keys().any(|id| policies.contains_key(id)) {
+                    return Err(Error::Encoding);
+                }
                 let label_bytes = blob(&mut read)?;
                 let mut projected = Vec::new();
-                let deltas = list(&mut read, |read| {
+                let mut deltas = list(&mut read, |read| {
                     let subscription = read.u32()?;
                     let request = read.u32()?;
                     let (space_position, user_position) = positions(read)?;
                     let bytes = blob(read)?;
                     let mut window = None;
-                    let edits = if bytes.is_empty() {
+                    // The host reads exported projections separately. Only
+                    // browser subscriptions have a snapshot in this core.
+                    let edits = if bytes.is_empty() || bindings.contains_key(&subscription) {
                         Vec::new()
                     } else {
                         let mut data = Reader::payload(bytes);
@@ -321,6 +335,7 @@ impl Core {
                 })?;
                 // A recovery fragment carries the original frame's complete dictionaries.
                 unique_keys(deltas.iter().map(|delta| delta.subscription))?;
+                deltas.retain(|delta| !bindings.contains_key(&delta.subscription));
                 let projected = unique(projected)?;
                 let settlements = list(&mut read, |read| {
                     let id = identifier(read)?.to_vec();
@@ -471,6 +486,10 @@ fn frame_policies(table: &[u8]) -> Result<PlanTable<u32, Option<BrowserPolicy>>>
     if table.is_empty() {
         return Ok(PlanTable::new());
     }
+    unique(policy_entries(table)?)
+}
+
+fn policy_entries(table: &[u8]) -> Result<Vec<(u32, Option<BrowserPolicy>)>> {
     let mut read = Reader::payload(table);
     let mut entries = list(&mut read, |r| Ok((r.u32()?, Some(read_policy(r)?))))?;
     // Extension tables follow the subscription order on the wire. Attach
@@ -486,7 +505,7 @@ fn frame_policies(table: &[u8]) -> Result<PlanTable<u32, Option<BrowserPolicy>>>
         }
     }
     read.finish()?;
-    unique(entries)
+    Ok(entries)
 }
 
 fn read_slots(extra: &mut Reader, policy: &mut BrowserPolicy) -> Result<()> {

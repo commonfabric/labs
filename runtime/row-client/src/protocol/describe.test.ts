@@ -14,6 +14,7 @@ import {
   decodeServerMessage,
   encodeDescription,
   encodeMessage,
+  FrameWriter,
 } from "./mod.ts";
 
 function roundTrip(hex: string) {
@@ -109,6 +110,72 @@ describe("describe", () => {
 
 describe("row deliveries from the signed socket", () => {
   const packets = vectors.reads.delivery;
+
+  /** Returns a flat frame and the interface for its integer column. */
+  function exportedFrame() {
+    const description = decodeDescription(
+      Uint8Array.fromHex(packets.interface),
+    );
+    const frame = decodeServerMessage(Uint8Array.fromHex(packets.frame));
+    if (description.kind !== "described" || frame.kind !== "frame") {
+      throw new TypeError("Unexpected delivery");
+    }
+    return { description, frame };
+  }
+
+  it("decodes only exported rows in a frame shared with a browser", () => {
+    const { description, frame } = exportedFrame();
+    const identifiers = new FrameWriter("payload");
+    identifiers.u32(0xffff_ffff);
+    identifiers.u32(1);
+    identifiers.bytes(frame.identifiers);
+    // Browser policy bytes are opaque to the row client.
+    identifiers.u32(1);
+    identifiers.u32(2);
+    const browser = { ...frame.deltas[0], subId: 2, delta: Uint8Array.of(42) };
+    const mixed = {
+      ...frame,
+      identifiers: identifiers.finish(),
+      deltas: [browser, ...frame.deltas],
+    };
+    expect(decodeRows(mixed, 1, description)).toEqual(
+      decodeRows(frame, 1, description),
+    );
+    expect(() => decodeRows(mixed, 2, description)).toThrow(
+      "Missing interface",
+    );
+    expect(() =>
+      decodeRows(mixed, 1, { ...description, planHash: "00".repeat(32) })
+    ).toThrow("Missing interface");
+    const invalid = { ...mixed, identifiers: mixed.identifiers.slice() };
+    invalid.identifiers[4] = 3;
+    expect(() => decodeRows(invalid, 1, description)).toThrow(
+      "Invalid row binding count",
+    );
+    const truncated = {
+      ...mixed,
+      identifiers: mixed.identifiers.slice(0, 8 + frame.identifiers.length - 1),
+    };
+    expect(() => decodeRows(truncated, 1, description)).toThrow();
+    const reordered = { ...mixed, deltas: [...mixed.deltas].reverse() };
+    expect(() => decodeRows(reordered, 1, description)).toThrow(
+      "Invalid subscription order",
+    );
+  });
+
+  it("accepts the maximum subscription ID in a flat frame", () => {
+    const { description, frame } = exportedFrame();
+    const subId = 0xffff_ffff;
+    const flat = {
+      ...frame,
+      identifiers: frame.identifiers.slice().fill(0xff, 0, 4),
+      deltas: [{ ...frame.deltas[0], subId }],
+    };
+    expect(decodeRows(flat, subId, description)).toEqual(
+      decodeRows(frame, 1, description),
+    );
+  });
+
   for (const kind of ["first", "frame"] as const) {
     it("checks and decodes a plan-free " + kind, () => {
       const description = decodeDescription(

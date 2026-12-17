@@ -62,6 +62,14 @@ struct Output {
 }
 
 impl Output {
+    fn sent(&mut self, positions: impl IntoIterator<Item = (u32, Positions)>) {
+        for (id, position) in positions {
+            if let Some(sub) = self.subscriptions.get_mut(&id) {
+                sub.sent = Some(position);
+            }
+        }
+    }
+
     fn fits(&self, size: usize) -> bool {
         self.pending.len() - self.clearing < self.max_messages
             && size <= self.max_bytes - self.bytes
@@ -518,6 +526,15 @@ impl Session {
         output.push(bytes, kind, positions);
     }
 
+    /// A directory publication advances the same resync cursors as a
+    /// packet handed to the socket by this session.
+    pub(crate) fn published(&self, frame: &FrameMessage) {
+        self.output
+            .lock()
+            .expect("session output lock")
+            .sent(frame.deltas.iter().map(|d| (d.sub_id, d.positions)));
+    }
+
     /// Assigns the ordinal only when the socket owns the packet. A dropped
     /// delta therefore consumes no ordinal, even before a queued source reply.
     pub fn next_write(&self, wake: Option<Outbound>) -> Option<Vec<u8>> {
@@ -532,11 +549,7 @@ impl Session {
             }
             packet
         };
-        for (id, position) in packet.positions {
-            if let Some(sub) = output.subscriptions.get_mut(&id) {
-                sub.sent = Some(position);
-            }
-        }
+        output.sent(packet.positions);
         if !output.pending.is_empty() {
             output.notify();
         }

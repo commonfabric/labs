@@ -328,6 +328,78 @@ pub fn encode_frame_for(
     frame(message, labels, delivery.views(), expose).ok()
 }
 
+fn extensions(table: &mut Writer, policies: &[(u32, &BrowserPolicy)]) -> Result<()> {
+    if policies
+        .iter()
+        .any(|(_, p)| !p.children.is_empty() || !p.members.is_empty() || !p.targets.is_empty())
+    {
+        for &(_, p) in policies {
+            slots(table, p)?;
+        }
+        if policies.iter().any(|(_, p)| !p.targets.is_empty()) {
+            for &(_, p) in policies {
+                targets(table, p)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Appends checked directory policies to a browser frame. Slot and target
+/// tables follow all base policies and have one entry per subscription.
+#[cfg(feature = "tooling")]
+pub fn join_frame_policies(
+    first: &[u8],
+    second: &[u8],
+) -> Option<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
+    join_frame_identifiers(&[first, second], &[])
+}
+
+/// Combines browser dictionaries and preserves each fixed-width row binding.
+/// Returned byte ranges cover only the base policies, in browser delta order.
+#[cfg(feature = "tooling")]
+pub fn join_frame_identifiers(
+    tables: &[&[u8]],
+    bindings: &[u8],
+) -> Option<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
+    let mut entries = Vec::new();
+    for table in tables {
+        entries.extend(super::policy_entries(table).ok()?);
+    }
+    let policies = entries
+        .iter()
+        .map(|(id, p)| Some((*id, p.as_ref()?)))
+        .collect::<Option<Vec<_>>>()?;
+    let mut table = Writer::payload();
+    let mut start = 4;
+    if !bindings.is_empty() {
+        if !bindings.len().is_multiple_of(super::ROW_BINDING_BYTES) {
+            return None;
+        }
+        table.bytes(&super::MIXED_FRAME).ok()?;
+        count(&mut table, bindings.len() / super::ROW_BINDING_BYTES).ok()?;
+        table.bytes(bindings).ok()?;
+        start += 8 + bindings.len();
+    }
+    count(&mut table, policies.len()).ok()?;
+    let mut ranges = Vec::with_capacity(policies.len());
+    let mut seen = BTreeSet::new();
+    for &(id, p) in &policies {
+        if !seen.insert(id) {
+            return None;
+        }
+        let mut entry = Writer::payload();
+        entry.u32(id).ok()?;
+        policy(&mut entry, p, &Label::clone).ok()?;
+        let bytes = entry.finish();
+        table.bytes(&bytes).ok()?;
+        ranges.push(start..start + bytes.len());
+        start += bytes.len();
+    }
+    extensions(&mut table, &policies).ok()?;
+    Some((table.finish(), ranges))
+}
+
 fn frame(
     message: &Frame,
     labels: &[(u32, Label)],
@@ -351,19 +423,7 @@ fn frame(
             table.u32(id)?;
             policy(&mut table, p, expose)?;
         }
-        if policies
-            .iter()
-            .any(|(_, p)| !p.children.is_empty() || !p.members.is_empty() || !p.targets.is_empty())
-        {
-            for &(_, p) in &policies {
-                slots(&mut table, p)?;
-            }
-            if policies.iter().any(|(_, p)| !p.targets.is_empty()) {
-                for (_, p) in policies {
-                    targets(&mut table, p)?;
-                }
-            }
-        }
+        extensions(&mut table, &policies)?;
     }
     tables(&mut write, &message.plans, &table.finish(), labels, expose)?;
     count(&mut write, message.deltas.len())?;
@@ -577,35 +637,57 @@ mod tests {
         use commonfabric_core_ir::plan::PlanHash;
 
         let hash = PlanHash([5; 32]);
-        let mut message = Frame {
-            sequence: 1,
-            plans: vec![],
-            deltas: vec![],
-            settlements: vec![],
-        };
-        for subscription in [9, 2, 7] {
-            let mut policy = BrowserPolicy::default();
-            if subscription != 2 {
-                policy
-                    .targets
-                    .insert(hash, id_from_bytes(&[subscription as u8; 32]));
+        let build = |subscriptions: &[u32]| {
+            let mut message = Frame {
+                sequence: 1,
+                plans: vec![],
+                deltas: vec![],
+                settlements: vec![],
+            };
+            for &subscription in subscriptions {
+                let mut policy = BrowserPolicy::default();
+                if subscription != 2 {
+                    policy
+                        .targets
+                        .insert(hash, id_from_bytes(&[subscription as u8; 32]));
+                }
+                message.deltas.push(ConfirmedDelta {
+                    subscription,
+                    policy: Some(policy),
+                    request_id: None,
+                    space_position: 1,
+                    user_position: None,
+                    edits: vec![],
+                    window: None,
+                });
             }
-            message.deltas.push(ConfirmedDelta {
-                subscription,
-                policy: Some(policy),
-                request_id: None,
-                space_position: 1,
-                user_position: None,
-                edits: vec![],
-                window: None,
-            });
+            message
+        };
+        let encode = |message: &Frame| {
+            let bytes = frame(message, &[], &Default::default(), &Clone::clone).unwrap();
+            let (_, mut read) = Reader::message(&bytes).unwrap();
+            read.u64().unwrap();
+            blob(&mut read).unwrap();
+            blob(&mut read).unwrap().to_vec()
+        };
+        let message = build(&[9, 2, 7]);
+        let table = encode(&message);
+        let policies = frame_policies(&table).unwrap();
+        #[cfg(feature = "tooling")]
+        {
+            let first = encode(&build(&[9]));
+            let second = encode(&build(&[2, 7]));
+            let (joined, ranges) = join_frame_policies(&first, &second).unwrap();
+            assert_eq!(joined, table);
+            assert_eq!(ranges.len(), message.deltas.len());
+            for (range, delta) in ranges.into_iter().zip(&message.deltas) {
+                let mut entry = Reader::payload(&joined[range]);
+                assert_eq!(entry.u32().unwrap(), delta.subscription);
+                super::super::read_policy(&mut entry).unwrap();
+                entry.finish().unwrap();
+            }
+            assert!(join_frame_policies(&first, &first).is_none());
         }
-        let bytes = frame(&message, &[], &Default::default(), &Clone::clone).unwrap();
-        let (_, mut read) = Reader::message(&bytes).unwrap();
-        read.u64().unwrap();
-        blob(&mut read).unwrap();
-        let table = blob(&mut read).unwrap();
-        let policies = frame_policies(table).unwrap();
         for delta in message.deltas {
             let decoded = policies.get(&delta.subscription).unwrap().as_ref().unwrap();
             assert_eq!(decoded.targets, delta.policy.unwrap().targets);

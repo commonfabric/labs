@@ -1095,7 +1095,7 @@ impl Browser {
             else {
                 return None;
             };
-            append_delta(tables, frame.dictionaries)?;
+            *tables = frame.dictionaries;
             *recipient = checked.into_recipient();
             frame.deltas.pop()?.delta
         } else {
@@ -1331,18 +1331,68 @@ pub(super) fn view_image(
     }
 }
 
+fn count(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(*bytes.first_chunk()?))
+}
+
 /// The directory publishes every changed subscription in one frame. Each
 /// checked root contributes one policy and may reuse the same label classes.
 /// New provider plans can enter several mounted windows in the same frame.
-fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
+pub(in crate::directory) fn append_delta(
+    tables: &mut Dictionaries,
+    next: Dictionaries,
+) -> Option<()> {
     if tables.identifiers.is_empty() {
         *tables = next;
         return Some(());
     }
-    fn count(bytes: &[u8]) -> Option<u32> {
-        Some(u32::from_le_bytes(*bytes.first_chunk()?))
-    }
     let policies = count(&tables.identifiers)?.checked_add(count(&next.identifiers)?)?;
+    merge_classes(tables, &next)?;
+    tables.identifiers[..4].copy_from_slice(&policies.to_le_bytes());
+    tables.identifiers.extend(&next.identifiers[4..]);
+    Some(())
+}
+
+/// Keeps the row bindings together and the mount ranges aligned with
+/// their browser deltas when one commit reaches both kinds of subscription.
+pub(in crate::directory) fn combine_deliveries(
+    batch: &mut crate::protocol::FrameMessage,
+    engine: Option<crate::queue::FrameDelivery>,
+    mut rows: crate::queue::FrameDelivery,
+    policies: &mut Vec<std::ops::Range<usize>>,
+) -> Option<()> {
+    let mut engine_policies = None;
+    if let Some(delivery) = engine {
+        if batch.deltas.is_empty() {
+            batch.dictionaries = delivery.dictionaries;
+        } else {
+            merge_classes(&mut batch.dictionaries, &delivery.dictionaries)?;
+            engine_policies = Some(delivery.dictionaries.identifiers);
+        }
+        batch.deltas.extend(delivery.deltas);
+    }
+    let bindings = rows.dictionaries.identifiers;
+    if batch.deltas.is_empty() {
+        batch.dictionaries.identifiers = bindings;
+    } else if engine_policies.is_some() || !bindings.is_empty() {
+        let directory = batch.dictionaries.identifiers.as_slice();
+        let tables = match engine_policies.as_deref() {
+            Some(engine) => &[directory, engine][..],
+            None => &[directory][..],
+        };
+        let (identifiers, ranges) =
+            commonfabric_core_abi::join_frame_identifiers(tables, &bindings)?;
+        batch.dictionaries.identifiers = identifiers;
+        *policies = ranges;
+    }
+    if !rows.deltas.is_empty() {
+        batch.deltas.append(&mut rows.deltas);
+        policies.resize(batch.deltas.len(), 0..0);
+    }
+    Some(())
+}
+
+fn merge_classes(tables: &mut Dictionaries, next: &Dictionaries) -> Option<()> {
     fn merge(left: &mut Vec<u8>, right: &[u8], width: usize) -> Option<()> {
         if left == right {
             return Some(());
@@ -1375,8 +1425,6 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
     }
     merge(&mut tables.labels, &next.labels, 4)?;
     merge(&mut tables.plans, &next.plans, 32)?;
-    tables.identifiers[..4].copy_from_slice(&policies.to_le_bytes());
-    tables.identifiers.extend(&next.identifiers[4..]);
     Some(())
 }
 

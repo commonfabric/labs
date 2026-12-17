@@ -10,11 +10,11 @@ use crate::{
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
     http::PlanAssets,
     protocol::{ClientMessage, ServerMessage, with_generation},
-    queue::{EventBatch, Limits, Paused, Queue, Running, SpaceConfig},
+    queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, Scope, TemplateNode};
+use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, Scope, TemplateNode, VerbId};
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use std::{
     collections::BTreeMap,
@@ -255,6 +255,16 @@ impl Engine {
         self.core
             .borrow()
             .delivered_file(self.clients.get(&peer.id)?.session.acting.id, at)
+    }
+
+    pub(super) fn published(&self, peer: &Peer, frame: &crate::protocol::FrameMessage) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            client.session.published(frame);
+        }
+    }
+
+    fn has_client(&self, peer: &Peer) -> bool {
+        self.clients.contains_key(&peer.id)
     }
 
     pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
@@ -575,6 +585,14 @@ pub(super) fn handles(
         || !plan.plan.interface.opened_handlers.is_empty()
         || accepts_files(&plan.plan)
         || linked_child(live,&plan)
+        // The directory authorizes exported verbs. Plan delivery breaks a
+        // tie only when the same number also names an Engine handler.
+        || matches!(message, ClientMessage::Event(m)
+            if m.plan.is_some()
+                && !crate::exec_core::is_refresh(m)
+                && plan.plan.interface.verbs.contains_key(&VerbId(m.handler))
+                && !(plan.plan.handlers.contains_key(&HandlerId(m.handler))
+                    && live.engine.as_ref().is_some_and(|e| e.delivered(peer, plan.hash.0))))
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
         // An indexed page of plain scalar rows carries confirmed storage
         // keys for prediction and the directory's scan-limit disclosure.
@@ -624,10 +642,9 @@ pub(super) fn handles(
     match message {
         ClientMessage::Subscribe(m) => m.instance != live.instance,
         ClientMessage::Event(m) => m.instance != live.instance,
-        ClientMessage::Unsubscribe(_) | ClientMessage::Window(_) => live
-            .engine
-            .as_ref()
-            .is_some_and(|e| e.clients.contains_key(&peer.id)),
+        ClientMessage::Unsubscribe(_) | ClientMessage::Window(_) => {
+            live.engine.as_ref().is_some_and(|e| e.has_client(peer))
+        }
         ClientMessage::DesignateRoot { .. } => false,
     }
 }
@@ -1026,10 +1043,12 @@ impl Engine {
         mut store: Store,
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
         report: commonfabric_core_store::sequencer::BatchReport,
+        author: Option<SpaceId>,
     ) -> HostResult<(
         Self,
         Store,
         Option<commonfabric_core_store::sequencer::SequencerState>,
+        Option<FrameDelivery>,
     )> {
         use commonfabric_core_store::{
             labels::LabelStore,
@@ -1064,7 +1083,8 @@ impl Engine {
                 run()?
             };
             self.paused().replace_labels(labels);
-            for client in self.clients.values() {
+            let mut author_frame = None;
+            for (&peer, client) in &self.clients {
                 let id = client.session.acting.id;
                 if delivery.disconnect.contains(&id) {
                     if let Some(peer) = client.peer.upgrade() {
@@ -1078,7 +1098,11 @@ impl Engine {
                     .filter_map(|(session, first)| (*session == id).then_some(first))
                     .collect::<Vec<_>>();
                 let frame = delivery.frames.remove(&id);
-                if frame.is_some() || !ended.is_empty() {
+                // CLIENT-16 gives the directory the author's checked deltas
+                // for the same release as its own projections and the reply.
+                if author == Some(peer) && frame.is_some() {
+                    author_frame = frame;
+                } else if frame.is_some() || !ended.is_empty() {
                     let frame = frame.unwrap_or_default();
                     client.session.enqueue(
                         ServerMessage::Frame(crate::protocol::FrameMessage {
@@ -1106,7 +1130,7 @@ impl Engine {
                 }
             }
             let store = self.drain(store, worlds, report.durable.generation, interrupted)?;
-            Ok((self, store, state))
+            Ok((self, store, state, author_frame))
         })
     }
 

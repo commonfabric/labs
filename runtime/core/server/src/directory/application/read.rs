@@ -297,6 +297,10 @@ impl Read {
         })
     }
 
+    pub(in crate::directory) fn is_browser(&self) -> bool {
+        self.browser.is_some()
+    }
+
     pub(in crate::directory) fn paint(&mut self) -> Option<Vec<u8>> {
         self.browser.as_mut()?.paint.take()
     }

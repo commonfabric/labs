@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use commonfabric_core_ir::identity::{self, SiteId, SpaceIdentity};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
@@ -314,7 +315,7 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
                 let prior: Option<(Role, [u8; 16])> = entries.remove(&subject);
                 let entry_id = match prior {
                     Some((_, id)) => id,
-                    None => mint(db)?,
+                    None => mint(db, position)?,
                 };
                 if let Some(role) = after {
                     entries.insert(subject, (role, entry_id));
@@ -343,8 +344,18 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
     )
 }
 
-fn mint(db: &Database) -> Result<[u8; 16]> {
-    Ok(db.query("SELECT randomblob(16)", [], |r| r.get(0))?[0])
+/// The first position of a continuous grant identifies it even when a
+/// subject leaves and rejoins. The store key scopes that position to one space.
+fn mint(db: &Database, position: u64) -> Result<[u8; 16]> {
+    let id = identity::mint(
+        &SpaceIdentity::new(&db.identity()?.instance_id),
+        &identity::Cause::Created {
+            ingress: position,
+            site: SiteId(*b"cf-row/member                   "),
+            ordinal: 0,
+        },
+    );
+    Ok(id.as_bytes()[..16].try_into().unwrap())
 }
 
 fn log(db: &Database, position: u64, change: Option<Change>) -> Result<()> {
@@ -395,7 +406,7 @@ impl Writer<'_> {
             };
             let entry_id = match prior {
                 Some((_, id)) => id,
-                None => mint(db)?,
+                None => mint(db, position)?,
             };
             let change = Change {
                 position,

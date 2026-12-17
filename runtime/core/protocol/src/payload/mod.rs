@@ -14,6 +14,34 @@ pub mod source;
 
 pub const MAX_ITEMS: usize = 65_536;
 
+/// A count outside the policy limit introduces row bindings before browser policies.
+pub const MIXED_FRAME: [u8; 4] = u32::MAX.to_le_bytes();
+pub const ROW_BINDING_BYTES: usize = 4 + 32 + 32 + 4 + 1;
+
+/// The public interface and window bound to one exported projection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RowBinding {
+    pub instance: [u8; 32],
+    pub plan_hash: PlanHash,
+    pub view: u32,
+    pub has_more: bool,
+}
+
+impl RowBinding {
+    /// Reads one fixed-width record from a flat or counted binding block.
+    pub fn read(read: &mut Reader<'_>) -> Result<(u32, Self)> {
+        Ok((
+            read.u32()?,
+            Self {
+                instance: read.fixed()?,
+                plan_hash: PlanHash(read.fixed()?),
+                view: read.u32()?,
+                has_more: boolean(read)?,
+            },
+        ))
+    }
+}
+
 pub fn count(write: &mut Writer, n: usize) -> Result<()> {
     if n > MAX_ITEMS {
         return Err(Error::Limit);

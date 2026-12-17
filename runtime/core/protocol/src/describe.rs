@@ -485,6 +485,108 @@ impl Described {
     }
 }
 
+/// Splits the binding block from any trailing browser policies.
+fn row_bindings(
+    identifiers: &[u8],
+    total: usize,
+    first: Option<u32>,
+) -> Result<(&[u8], Option<&[u8]>)> {
+    use crate::payload::{MAX_ITEMS, MIXED_FRAME, ROW_BINDING_BYTES};
+
+    // A flat subscription ID can itself be u32::MAX.
+    let flat_size = total.checked_mul(ROW_BINDING_BYTES) == Some(identifiers.len());
+    if identifiers.starts_with(&MIXED_FRAME) && !(flat_size && first == Some(u32::MAX)) {
+        let mut read = Reader::payload(identifiers);
+        read.u32()?;
+        let count = read.count(MAX_ITEMS, ROW_BINDING_BYTES)?;
+        if count == 0 || count > total {
+            return Err(Error::Encoding);
+        }
+        Ok((read.take(count * ROW_BINDING_BYTES)?, Some(read.rest())))
+    } else if flat_size {
+        Ok((identifiers, None))
+    } else {
+        Err(Error::Encoding)
+    }
+}
+
+/// A seal replaces both the exported delta and its binding on the wire.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn remove_sealed_rows(
+    frame: &mut crate::protocol::FrameMessage,
+    sealed: &BTreeSet<u32>,
+) -> Result<()> {
+    use crate::payload::{MIXED_FRAME, ROW_BINDING_BYTES, RowBinding, count};
+
+    let total = frame.deltas.len();
+    let (bindings, policies) = row_bindings(
+        &frame.dictionaries.identifiers,
+        total,
+        frame.deltas.first().map(|d| d.sub_id),
+    )?;
+    let rows = bindings.len() / ROW_BINDING_BYTES;
+    let remaining = rows.checked_sub(sealed.len()).ok_or(Error::Encoding)?;
+    let mut table = Writer::payload();
+    if policies.is_some() && remaining != 0 {
+        table.bytes(&MIXED_FRAME)?;
+        count(&mut table, remaining)?;
+    }
+    let mut kept = 0;
+    for (delta, record) in frame.deltas[total - rows..]
+        .iter()
+        .zip(bindings.chunks_exact(ROW_BINDING_BYTES))
+    {
+        let (sub, _) = RowBinding::read(&mut Reader::payload(record))?;
+        if sub != delta.sub_id {
+            return Err(Error::Encoding);
+        }
+        if !sealed.contains(&sub) {
+            table.bytes(record)?;
+            kept += 1;
+        }
+    }
+    if kept != remaining {
+        return Err(Error::Encoding);
+    }
+    if let Some(policies) = policies {
+        table.bytes(policies)?;
+    }
+    frame.dictionaries.identifiers = table.finish();
+    frame.deltas.retain(|d| !sealed.contains(&d.sub_id));
+    Ok(())
+}
+
+/// Resolves a row binding in delivery order. A mixed frame places its
+/// exported deltas last and its counted binding block before browser policies.
+pub fn row_binding(
+    identifiers: &[u8],
+    subscriptions: impl ExactSizeIterator<Item = u32>,
+    sub_id: u32,
+) -> Result<Option<crate::payload::RowBinding>> {
+    use crate::payload::{ROW_BINDING_BYTES, RowBinding};
+
+    if identifiers.is_empty() {
+        return Ok(None);
+    }
+    let total = subscriptions.len();
+    let mut subscriptions = subscriptions.peekable();
+    let (bindings, _) = row_bindings(identifiers, total, subscriptions.peek().copied())?;
+    let skip = total - bindings.len() / ROW_BINDING_BYTES;
+    let mut read = Reader::payload(bindings);
+    let mut selected = None;
+    for sub in subscriptions.skip(skip) {
+        let (id, binding) = RowBinding::read(&mut read)?;
+        if id != sub {
+            return Err(Error::Encoding);
+        }
+        if id == sub_id {
+            selected = Some(binding);
+        }
+    }
+    read.finish()?;
+    selected.ok_or(Error::Encoding).map(Some)
+}
+
 /// Verifies the producer's identity and schema before replacing the browser
 /// metadata with the row client's smaller interface binding.
 pub fn matches_first(

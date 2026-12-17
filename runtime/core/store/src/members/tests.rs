@@ -40,6 +40,7 @@ fn migration_assigns_one_id_per_continuous_grant() {
     ] {
         store.set_member(member, role).unwrap();
     }
+    let original = store.member_changes().unwrap();
     store.park().unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()
@@ -48,6 +49,10 @@ fn migration_assigns_one_id_per_continuous_grant() {
     let store = Store::open(&path).unwrap();
     let changes = store.member_changes().unwrap();
     assert_eq!(changes.len(), 5);
+    assert_eq!(changes.len(), original.len());
+    for (reconstructed, prior) in changes.iter().zip(original) {
+        assert_eq!(reconstructed.entry_id, prior.entry_id);
+    }
     assert_eq!(changes[1].entry_id, changes[2].entry_id);
     assert_eq!(changes[2].entry_id, changes[3].entry_id);
     assert_ne!(changes[3].entry_id, changes[4].entry_id);

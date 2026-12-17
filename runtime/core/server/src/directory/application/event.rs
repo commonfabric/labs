@@ -7,11 +7,11 @@ use crate::{
     auth::did,
     connectors::{OutboxDispatcher, Registry},
     describe::verb_role,
-    directory::{CreationPolicy, routing::Publication, views::InstancePlan},
+    directory::{CreationPolicy, SpaceId, routing::Publication, views::InstancePlan},
     exec_core::ExecSpaceCore,
     lifecycle::now,
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, call},
-    queue::rejected,
+    queue::{FrameDelivery, rejected},
 };
 use commonfabric_core_exec::{
     Datum, Value,
@@ -64,6 +64,27 @@ pub(super) enum Input<'a> {
 }
 
 pub(in crate::directory) type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
+
+impl super::Worker {
+    fn filter_receipt(
+        &self,
+        store: &Store,
+        peer: &Peer,
+        m: &EventMessage,
+        outcome: &mut Outcome,
+    ) -> HostResult<()> {
+        if let Outcome::Receipt(receipt) = outcome {
+            self.receipts.deliver_in(
+                store,
+                &peer.verified,
+                m.instance.as_slice().try_into()?,
+                m.outcome_target().ok_or("Invalid invocation site")?,
+                receipt,
+            )?;
+        }
+        Ok(())
+    }
+}
 
 impl Live {
     fn local_setter_rows(
@@ -225,6 +246,16 @@ impl Live {
         store: Store,
         report: &BatchReport,
     ) -> HostResult<Store> {
+        Self::install_batch_for(engine, application, store, report, None).map(|(store, _)| store)
+    }
+
+    fn install_batch_for(
+        engine: &mut Option<super::super::engine::Engine>,
+        application: &mut super::Worker,
+        store: Store,
+        report: &BatchReport,
+        author: Option<SpaceId>,
+    ) -> HostResult<(Store, Option<FrameDelivery>)> {
         super::reads::SharedPage::advance(application.page.get_mut(), report);
         application.changed = Some((
             report.durable.batch,
@@ -237,18 +268,18 @@ impl Live {
                 .as_mut()
                 .ok_or("Missing space engine")?
                 .directory_committed(&store, report)?;
-            return Ok(store);
+            return Ok((store, None));
         };
         let delta = BatchReport {
             durable: report.durable.clone(),
             changed: report.changed.clone(),
             ..Default::default()
         };
-        let (queue, store, state) =
-            queue.committed(store, application.sequencing.state.take(), delta)?;
+        let (queue, store, state, frame) =
+            queue.committed(store, application.sequencing.state.take(), delta, author)?;
         application.sequencing.state = state;
         *engine = Some(queue);
-        Ok(store)
+        Ok((store, frame))
     }
 
     /// Batch plain local row verbs. A retry, a guard, a derived read or
@@ -509,11 +540,13 @@ impl Live {
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
         for ((peer, message), reply) in calls.iter().zip(&mut replies) {
-            self.filter_receipt(peer, message, reply)?;
+            self.application
+                .filter_receipt(self.core.store(), peer, message, reply)?;
         }
         Ok((self, replies, changed))
     }
 
+    /// Returns any publication still due after releasing the author's batch.
     pub(in crate::directory) fn application_event(
         mut self,
         peer: &Peer,
@@ -521,12 +554,12 @@ impl Live {
         settings: &CreationPolicy,
         registry: &Registry,
         branch: Option<u64>,
-    ) -> HostResult<(Self, Outcome, Option<Publication>)> {
+    ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
         let actor = peer.session.principal;
         let Some((instance, mut installed, handler, required)) =
             self.authorize(peer, message, branch)
         else {
-            return Ok((self, rejected(ReasonClass::NotFound), None));
+            return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
         };
         if peer.access(&self).is_none_or(|r| r < required)
             || !self.core.admits_verb(actor, Some(required))
@@ -537,7 +570,7 @@ impl Live {
                 } else {
                     ReasonClass::NotFound
                 };
-            return Ok((self, rejected(class), None));
+            return Ok((self, Some(rejected(class)), None));
         }
         let mut staged_issues = false;
         let opened = peer.engine && installed.plan.interface.opened_handlers.contains(&handler);
@@ -557,7 +590,7 @@ impl Live {
                     || !q.workers.contains(&peer.session.session_signing_key)
             })
         {
-            return Ok((self, rejected(ReasonClass::Policy), None));
+            return Ok((self, Some(rejected(ReasonClass::Policy)), None));
         }
         let ui = installed.ui.as_ref();
         if ui.is_none()
@@ -568,7 +601,7 @@ impl Live {
             || !message.dependencies.is_empty()
             || message.client_event_id.len() < 16
         {
-            return Ok((self, rejected(ReasonClass::Invalid), None));
+            return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
         }
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
@@ -579,12 +612,12 @@ impl Live {
         });
         if crate::exec_core::is_refresh(message) && ui.is_some() {
             let Some(controls) = controls else {
-                return Ok((self, rejected(ReasonClass::NotFound), None));
+                return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
             };
             let Some((edits, position)) =
                 self.refresh_controls(peer, message, instance, &installed, branch)
             else {
-                return Ok((self, rejected(ReasonClass::Invalid), None));
+                return Ok((self, Some(rejected(ReasonClass::Invalid)), None));
             };
             controls.lock().expect("branch controls").extend(edits);
             let outcome = Outcome::Receipt(Box::new(call::Outcome {
@@ -601,7 +634,7 @@ impl Live {
                     minted: vec![],
                 },
             }));
-            return Ok((self, outcome, Some(Publication::Session(instance))));
+            return Ok((self, Some(outcome), Some(Publication::Session(instance))));
         }
         let target = EventTarget {
             instance,
@@ -617,12 +650,13 @@ impl Live {
             && let Some(receipt) = lookup(&self, id)?
         {
             let mut outcome = Outcome::Receipt(receipt);
-            self.filter_receipt(peer, message, &mut outcome)?;
-            return Ok((self, outcome, None));
+            self.application
+                .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
+            return Ok((self, Some(outcome), None));
         }
         let time = (now() / 1000 * 1000) as i64;
         if peer.verified.live(now()).is_err() || !peer.active() {
-            return Ok((self, rejected(ReasonClass::Policy), None));
+            return Ok((self, Some(rejected(ReasonClass::Policy)), None));
         }
         // Intern public and actor-private certification shapes. The executor alone
         // attaches witnesses after checking the actual writer and review.
@@ -747,7 +781,9 @@ impl Live {
         };
         let mut changed = false;
         let mut session_changed = false;
-        let outcome = match decision {
+        let mut author_frame = None;
+        let mut destination = None;
+        let mut outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
                 let EventOutcome::Invocation { receipt, .. } = EventOutcome::decode(&outcome)?
                 else {
@@ -755,7 +791,7 @@ impl Live {
                 };
                 Outcome::Receipt(receipt)
             }
-            Admission::Refused(_) => return Ok((self, rejected(ReasonClass::Expired), None)),
+            Admission::Refused(_) => return Ok((self, Some(rejected(ReasonClass::Expired)), None)),
             Admission::InFlight { .. } => return Err("Unexpected concurrent admission".into()),
             Admission::New(entry) => {
                 let mut seed = [0; 32];
@@ -785,7 +821,7 @@ impl Live {
                     Ok(message) => message,
                     Err(class) => {
                         self.application.reserved()?.release(&entry);
-                        return Ok((self, rejected(*class), None));
+                        return Ok((self, Some(rejected(*class)), None));
                     }
                 };
                 if proposals
@@ -797,7 +833,7 @@ impl Live {
                         ))
                 {
                     self.application.reserved()?.release(&entry);
-                    return Ok((self, rejected(ReasonClass::Policy), None));
+                    return Ok((self, Some(rejected(ReasonClass::Policy)), None));
                 }
                 let mut execution = self.execution();
                 if queue.is_some() {
@@ -811,7 +847,7 @@ impl Live {
                     )?;
                     if execution.request.is_none() {
                         self.application.reserved()?.release(&entry);
-                        return Ok((self, rejected(ReasonClass::Policy), None));
+                        return Ok((self, Some(rejected(ReasonClass::Policy)), None));
                     }
                 }
                 let notice = execution.request.as_ref().map(|q| *q.row.id.as_bytes());
@@ -824,7 +860,7 @@ impl Live {
                 if let Some(ui) = ui {
                     let Some(label) = ui.supplied(self.core.store(), actor) else {
                         self.application.reserved()?.release(&entry);
-                        return Ok((self, rejected(ReasonClass::Policy), None));
+                        return Ok((self, Some(rejected(ReasonClass::Policy)), None));
                     };
                     // RULING-PENDING(LABEL-92) The same authenticated session
                     // supplies the arguments and session inputs (CLIENT-53).
@@ -853,7 +889,7 @@ impl Live {
                         limit: call::Limit::EventBytes,
                         value: limits.max_bytes as u64,
                     });
-                    return Ok((self, Outcome::Rejected { reason }, None));
+                    return Ok((self, Some(Outcome::Rejected { reason }), None));
                 }
                 let queued = entry.queue(
                     installed.hash.0,
@@ -908,7 +944,7 @@ impl Live {
                     .as_mut()
                     .ok()
                     .map(|(_, _, effects)| std::mem::take(&mut effects.session_columns));
-                let mut destination = prepared
+                destination = prepared
                     .as_ref()
                     .ok()
                     .and_then(|(_, _, effects)| effects.destination.as_ref().map(|(id, _)| *id));
@@ -916,11 +952,13 @@ impl Live {
                     matches!(disposition, Disposition::Committed { .. })
                         || branch.is_some() && matches!(disposition, Disposition::Undisclosed)
                 };
-                let (mut store, outcome) = match (prepared, installed.branch.take()) {
-                    (Err(class), _) => (self.core.into_store()?, rejected(class)),
-                    (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
-                        (self.core.into_store()?, rejected(ReasonClass::Policy))
-                    }
+                let (mut store, outcome, applied) = match (prepared, installed.branch.take()) {
+                    (Err(class), _) => (self.core.into_store()?, rejected(class), false),
+                    (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => (
+                        self.core.into_store()?,
+                        rejected(ReasonClass::Policy),
+                        false,
+                    ),
                     (Ok((mut overlay, _, _)), Some((view, _))) => {
                         let id = view.branch_id;
                         // Contextual rows move into the branch log below. Session
@@ -956,8 +994,9 @@ impl Live {
                             .map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
                         let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
-                        changed = writes_rows && applied(&receipt.disposition);
-                        (self.core.into_store()?, Outcome::Receipt(receipt))
+                        let applied = applied(&receipt.disposition);
+                        changed = writes_rows && applied;
+                        (self.core.into_store()?, Outcome::Receipt(receipt), applied)
                     }
                     (Ok(mut overlay), None) => {
                         if self.core.role(actor) == Some(Role::Sender) {
@@ -1015,7 +1054,7 @@ impl Live {
                         // (LABEL-34). A caller who may not learn whether the
                         // event committed does not learn why it did not.
                         let mut decision = overlay.0.commit_decision.clone();
-                        let report = match commit(
+                        let mut report = match commit(
                             &mut store,
                             &mut self.application.sequencing,
                             registry,
@@ -1041,27 +1080,30 @@ impl Live {
                             }
                             report => report?,
                         };
-                        let store = Self::install_batch(
-                            &mut self.engine,
-                            &mut self.application,
-                            store,
-                            &report,
-                        )?;
                         let Some((_, EventOutcome::Invocation { receipt, .. })) =
-                            report.outcomes.into_iter().next()
+                            std::mem::take(&mut report.outcomes).into_iter().next()
                         else {
                             return Err("Missing application receipt".into());
                         };
                         self.application.pending |= !report.outbox.is_empty();
                         changed = !report.changed.is_empty();
                         self.application.pending |= changed && queue.is_some();
-                        (store, Outcome::Receipt(receipt))
+                        let applied = applied(&receipt.disposition);
+                        let (store, frame) = Self::install_batch_for(
+                            &mut self.engine,
+                            &mut self.application,
+                            store,
+                            &report,
+                            Some(peer.id),
+                        )?;
+                        author_frame = frame;
+                        (store, Outcome::Receipt(receipt), applied)
                     }
                 };
                 self.application.replenish(&mut store)?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
-                if matches!(&outcome, Outcome::Receipt(r) if applied(&r.disposition)) {
+                if applied {
                     if let (Some(ui), Some(controls)) = (ui, controls) {
                         let edits = ui.edits.take();
                         session_changed = !edits.is_empty();
@@ -1075,41 +1117,65 @@ impl Live {
                         session_changed = true;
                     }
                 }
-                if changed && let Some(target) = destination {
-                    self.publish_response(target)?;
-                }
                 outcome
             }
         };
-        let mut outcome = outcome;
-        if staged_issues {
+        if staged_issues && author_frame.is_none() {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             changed |= issued;
         }
-        self.filter_receipt(peer, message, &mut outcome)?;
-        if opened
-            && let Outcome::Receipt(receipt) = &mut outcome
+        self.application
+            .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
+        if opened {
+            self.open_reply(peer, &mut outcome);
+        }
+        let publication = if changed {
+            Some(Publication::Application(instance, destination))
+        } else if session_changed {
+            Some(Publication::Session(instance))
+        } else {
+            None
+        };
+        // CLIENT-16 keeps the author's reply with this batch even when
+        // follow-up issues advance the same Engine subscription again.
+        let Some(frame) = author_frame else {
+            return Ok((self, Some(outcome), publication));
+        };
+        let event = crate::protocol::EventOutcome {
+            client_event_id: message.client_event_id.clone(),
+            kind: outcome,
+        };
+        self.release_frames(
+            [(peer, event, Some(frame))],
+            publication.is_some(),
+            branch,
+            publication.unwrap_or(Publication::Private),
+        )?;
+        if staged_issues {
+            let issued;
+            (self, issued) = self.drain_issues(Some(peer), settings)?;
+            if issued {
+                return Ok((self, None, Some(Publication::Application(instance, None))));
+            }
+        }
+        Ok((self, None, None))
+    }
+
+    fn open_reply(&self, peer: &Peer, outcome: &mut Outcome) {
+        if let Outcome::Receipt(receipt) = outcome
             && let Disposition::Committed {
                 result: call::Shown::Value(call::Value::Ref(id)),
                 ..
             } = &receipt.disposition
         {
             if let Some(address) = self.link_address(peer, *id, &mut Default::default()) {
-                outcome = Outcome::Opened(receipt.clone(), address);
+                *outcome = Outcome::Opened(receipt.clone(), address);
             } else if let Disposition::Committed { result, .. } = &mut receipt.disposition {
                 *result = call::Shown::Withheld;
                 receipt.observation = None;
             }
         }
-        let publication = if changed {
-            Some(Publication::Application(instance))
-        } else if session_changed {
-            Some(Publication::Session(instance))
-        } else {
-            None
-        };
-        Ok((self, outcome, publication))
     }
 
     fn resolve_arguments(
@@ -1157,24 +1223,6 @@ impl Live {
         message.arguments = encode_resolved(fields).map_err(|_| ReasonClass::Invalid)?;
         message.handler = m.handler;
         Ok(message)
-    }
-
-    fn filter_receipt(
-        &mut self,
-        peer: &Peer,
-        m: &EventMessage,
-        outcome: &mut Outcome,
-    ) -> HostResult<()> {
-        if let Outcome::Receipt(receipt) = outcome {
-            self.application.receipts.deliver_in(
-                self.core.store(),
-                &peer.verified,
-                m.instance.as_slice().try_into()?,
-                m.outcome_target().ok_or("Invalid invocation site")?,
-                receipt,
-            )?;
-        }
-        Ok(())
     }
 
     fn authorize(
