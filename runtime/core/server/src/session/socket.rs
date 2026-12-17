@@ -18,6 +18,7 @@ use commonfabric_core_abi::space::{
 };
 use commonfabric_core_address::{Address, parse_strict};
 use commonfabric_core_exec::space_instance::Session as SpaceSession;
+use futures_util::SinkExt;
 use tokio::sync::mpsc;
 pub(super) async fn alive() -> Response {
     Json(serde_json::json!({"status":"ready"})).into_response()
@@ -107,7 +108,9 @@ pub(super) fn upgrade(state: Arc<HttpState>, headers: HeaderMap, upgrade: RawUpg
                     let _ = timeout(WRITE_DEADLINE, send(&mut socket, *reason)).await;
                 }
             }
-            let _ = timeout(WRITE_DEADLINE, socket.send(Message::Close(None))).await;
+            // A peer close already queued its reply. Closing the sink flushes
+            // it, while sending a second close fails before the flush.
+            let _ = timeout(WRITE_DEADLINE, socket.close()).await;
         })
 }
 

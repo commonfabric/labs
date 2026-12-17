@@ -16,6 +16,7 @@ interface BrowserExports {
   readonly memory: WebAssembly.Memory;
   readonly alloc: (length: number) => number;
   readonly dealloc: (address: number, length: number) => void;
+  readonly guest_can_write: Entry;
   readonly deliver: Entry;
   readonly submit: Entry;
   readonly tick: Entry;
@@ -25,13 +26,21 @@ interface BrowserExports {
 function checkExports(
   exports: WebAssembly.Exports,
 ): asserts exports is WebAssembly.Exports & BrowserExports {
-  const { memory, alloc, dealloc, deliver, submit, tick, unsubscribe } =
-    exports;
+  const {
+    memory,
+    alloc,
+    dealloc,
+    deliver,
+    submit,
+    tick,
+    unsubscribe,
+    guest_can_write,
+  } = exports;
   if (
     !(memory instanceof WebAssembly.Memory) || typeof alloc !== "function" ||
     typeof dealloc !== "function" || typeof deliver !== "function" ||
     typeof submit !== "function" || typeof tick !== "function" ||
-    typeof unsubscribe !== "function"
+    typeof unsubscribe !== "function" || typeof guest_can_write !== "function"
   ) {
     throw new TypeError("Missing browser core WASM exports");
   }
@@ -48,7 +57,9 @@ function timedFrame(nowMs: number, buffer?: Bytes): Bytes {
 }
 
 /** Adapts one WASM instance's linear-memory transport to the CoreBridge. */
-export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge {
+export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge & {
+  guestCanWrite(request: Bytes): Bytes;
+} {
   checkExports(exports);
   const wasm: BrowserExports = exports;
 
@@ -83,6 +94,7 @@ export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge {
   }
 
   return {
+    guestCanWrite: (request) => exchange(wasm.guest_can_write, request),
     deliver: (buffer) => exchange(wasm.deliver, buffer),
     submit: (buffer, nowMs, mode) =>
       exchange(

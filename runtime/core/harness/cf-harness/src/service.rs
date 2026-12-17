@@ -967,6 +967,14 @@ impl Service {
         }
     }
 
+    /// The observations that bound a live progress update.
+    pub(crate) fn request_conversation(
+        &self,
+        session: &SessionId,
+    ) -> Option<harness_records::Label> {
+        self.harness.conversation(session)
+    }
+
     /// A session's state (RUN-7, RUN-10).
     pub(crate) fn state(&self, session: &SessionId) -> Refused<SessionState> {
         let stored = self.stored(session)?;
@@ -1164,6 +1172,15 @@ impl Service {
         params: TurnStartParams,
     ) -> Refused<TurnResult> {
         self.start_with(grant, params, None).await
+    }
+
+    pub(crate) fn request_handle(
+        &self,
+        session: &SessionId,
+        name: &str,
+        referent: harness_records::Referent,
+    ) -> Result<harness_records::Handle, StoreError> {
+        self.harness.request_handle(session, name, referent)
     }
 
     pub(crate) async fn start_with(

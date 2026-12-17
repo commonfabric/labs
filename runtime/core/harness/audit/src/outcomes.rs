@@ -284,6 +284,22 @@ impl Records {
                         "AUD-5: invented referent",
                     )?;
                 }
+                HandleSource::Request(name) => {
+                    let inputs = self.snapshot.caller.as_ref().and_then(|r| {
+                        serde_json::from_str::<std::collections::BTreeMap<String, Digest>>(r.text())
+                            .ok()
+                    });
+                    require(
+                        self.snapshot
+                            .idempotency_key
+                            .as_ref()
+                            .is_some_and(|k| k.as_str().starts_with("cf-request:"))
+                            && entry.held.is_none()
+                            && inputs.as_ref().and_then(|v| v.get(name))
+                                == Some(&entry.referent.request_digest()),
+                        "AUD-5: unbound request handle",
+                    )?;
+                }
                 HandleSource::Parent(call) => {
                     require(
                         self.snapshot

@@ -3,7 +3,11 @@
 import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
-import type { Review, SignedGesture } from "../trusted/review.ts";
+import {
+  encodeSignedGestureEvidence,
+  type Review,
+  type SignedGesture,
+} from "../trusted/review.ts";
 import { CollaborativeEditor } from "../bindings/collaborative.ts";
 import {
   type Bytes,
@@ -100,8 +104,10 @@ export interface RowClientHostOptions {
   readonly onError?: (error: unknown) => void;
   /** Maximum bytes retained by queued deliveries. Defaults to two full frames. */
   readonly maxQueuedDeliveryBytes?: number;
-  /** Milliseconds to wait for an idle core's session unsubscribe. Defaults to 100. */
+
+  /** Idle core unsubscribe timeout in milliseconds. Defaults to 5,000. */
   readonly shutdownTimeoutMs?: number;
+
   /** Terminates an owned worker and aborts any outstanding worker calls. */
   readonly releaseCore?: () => void;
 }
@@ -239,7 +245,7 @@ export class RowClientHost {
     this.#options = options;
     this.#maxQueuedDeliveryBytes = options.maxQueuedDeliveryBytes ??
       MAX_FRAME_BYTES * 2;
-    this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 100;
+    this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5000;
     if (
       !Number.isSafeInteger(this.#maxQueuedDeliveryBytes) ||
       this.#maxQueuedDeliveryBytes <= 0 ||
@@ -467,7 +473,7 @@ export class RowClientHost {
           epoch === this.#recoveryEpoch &&
           this.#subscriptions.get(sub.view.subId) === sub
         ) {
-          this.submit(event, new TextEncoder().encode(JSON.stringify(proof)));
+          this.submit(event, encodeSignedGestureEvidence(proof));
         }
       }).catch(() =>
         this.#options.renderer?.onRefused?.({

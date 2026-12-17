@@ -701,9 +701,13 @@ fn t_ident_11_explicit_profile_control_opens_a_session_as_the_profile() {
         2,
     );
     assert!(!path.exists());
+    let earliest = now().saturating_sub(60_000) / 1000 * 1000;
     s.ok(&[&issue[..], &["--no-expiry"]].concat());
     let bytes = fs::read(path).unwrap();
     let control = Delegation::decode(&bytes).unwrap();
+    let latest = now().saturating_sub(60_000) / 1000 * 1000;
+    assert!((earliest..=latest).contains(&control.not_before));
+    assert_eq!(control.not_before % 1000, 0);
     assert_eq!(control.expires, None);
     assert_eq!(control.delegate.as_str(), person);
     control
@@ -842,11 +846,6 @@ fn signed_directory_lifecycle() {
     assert!(!delta["projection"].as_str().unwrap().is_empty());
     drop(follow);
     let id = reply["client_event_id"].as_str().unwrap();
-    let path = dir.join("journal").join(format!("{id}.json"));
-    let record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(record["target"], verb);
-    assert_eq!(record["verb"], "add");
-    assert_eq!(record["args"][field], "added");
     s.run(
         1,
         &[
@@ -859,13 +858,15 @@ fn signed_directory_lifecycle() {
         ],
         8,
     );
+    fs::remove_file(dir.join("journal").join(format!("{id}.receipt"))).unwrap();
+    let pending = s.ok(&["journal", "--pending"]);
+    let record = &pending["entries"][0];
+    assert_eq!(record["client_event_id"], id);
+    assert_eq!(record["target"], verb);
+    assert_eq!(record["verb"], "add");
     assert!(record["timestamp"].is_u64());
-    assert!(record["request"].is_string());
-    fs::remove_file(path.with_extension("receipt")).unwrap();
-    assert_eq!(
-        s.ok(&["journal", "--pending"])["entries"][0]["client_event_id"],
-        id
-    );
+    assert!(record.get("args").is_none());
+    assert!(record.get("request").is_none());
     s.run(2, &["outcome", id], 2);
     assert_eq!(s.ok(&["outcome", id])["position"], reply["position"]);
     assert_eq!(s.ok(&["replay", id])["position"], reply["position"]);

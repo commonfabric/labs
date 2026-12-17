@@ -580,6 +580,44 @@ interface DemandResult<T> {
   error?: string;
 }
 
+type IssuePart = string | number | boolean | Principal | RowRef;
+type IssueKey = IssuePart | Readonly<Record<string, IssuePart>>;
+
+/** Sends a defined event once per site, owning row, scope and key. */
+export declare function once<Event>(
+  target: ((event: Event) => void) & { readonly [verb]: true },
+  event: NoInfer<Event> | undefined,
+  key?: IssueKey,
+): DemandResult<boolean>;
+export declare function once<Result = never>(
+  target: ((event: never) => void) & { readonly [verb]: true },
+  event: [Result] extends [never] ? never : NonNullValue,
+  key?: IssueKey,
+): DemandResult<Result>;
+
+/** A scoped harness request. Inputs remain references until the run reads them. */
+interface AgentRequest {
+  prompt: string | readonly string[];
+  inputs?: Readonly<
+    Record<string, RowRef | readonly RowRef[] | InstanceRef<object>>
+  >;
+  tools?: readonly string[];
+  profile?: string;
+  progress?: boolean;
+  key?: IssueKey;
+  ceiling?: readonly Principal[];
+}
+
+/** The latest milestone stays available after the run settles. */
+interface AgentResult<T> extends DemandResult<T> {
+  progress?: { message: string; sequence: number; time: number };
+}
+
+/** Requests one harness run for each defined request and issue key. */
+export declare function agent<Result>(
+  request: AgentRequest | undefined,
+): AgentResult<Result>;
+
 /** JSON data with optional object members. */
 type PlainData =
   | string

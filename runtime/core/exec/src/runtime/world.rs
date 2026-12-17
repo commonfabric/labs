@@ -323,6 +323,9 @@ impl ReferenceRead {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    pub issue_instance: Option<Id>,
+    /// Set only on a writer's trigger evaluation. A normal read cannot schedule work.
+    pub issues: Option<crate::issues::Candidates>,
     /// Other tabs' values in the client image, keyed by the host's entry number.
     pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.

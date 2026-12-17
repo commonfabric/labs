@@ -74,7 +74,7 @@ impl Output {
             // its cursor would skip that hole when computing the catch-up.
             if !packet.positions.is_empty()
                 && let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&packet.bytes)
-                && !frame.outcomes.is_empty()
+                && !frame.replies.is_empty()
             {
                 packet.bytes = outcomes_only(frame).encode().expect("Valid outcomes");
                 packet.positions.clear();
@@ -135,6 +135,7 @@ fn outcomes_only(frame: FrameMessage) -> ServerMessage {
     ServerMessage::Frame(FrameMessage {
         seq: 1,
         outcomes: frame.outcomes,
+        replies: frame.replies,
         ..Default::default()
     })
 }
@@ -333,7 +334,11 @@ impl Session {
         let mut output = self.output.lock().expect("session output lock");
         let replies = match &message {
             ServerMessage::Frame(frame) => {
-                frame.outcomes.len()
+                let Ok(events) = frame.wire_events() else {
+                    self.closed.cancel();
+                    return;
+                };
+                events.len()
                     + frame
                         .deltas
                         .iter()
@@ -376,7 +381,7 @@ impl Session {
                     sub.needs_resync = true;
                 }
             }
-            if frame.outcomes.is_empty() {
+            if frame.outcomes.is_empty() && frame.replies.is_empty() {
                 return;
             }
             let ServerMessage::Frame(frame) = message else {
@@ -459,6 +464,25 @@ mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn protocol_resync_preserves_the_complete_reply() {
+        use crate::protocol::{EventOutcome, Outcome, Reason, ReasonClass};
+
+        let frame = FrameMessage {
+            seq: 1,
+            outcomes: vec![EventOutcome {
+                client_event_id: vec![1],
+                kind: Outcome::Rejected {
+                    reason: Reason::new(ReasonClass::Policy),
+                },
+            }],
+            ..Default::default()
+        };
+        let bytes = ServerMessage::Frame(frame).encode().unwrap();
+        let (decoded, _) = FrameMessage::decode_batch(&bytes).unwrap();
+        assert_eq!(outcomes_only(decoded).encode().unwrap(), bytes);
+    }
 
     #[test]
     fn ident_4_client_65_only_the_authenticated_device_signs_a_represented_gesture() {

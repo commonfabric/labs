@@ -180,6 +180,18 @@ pub fn fixed_response(plan: &ExecutablePlan, id: RelationId) -> bool {
     let Some(relation) = plan.relations.get(&id) else {
         return false;
     };
+    if let Some(RuleDef {
+        principal: RulePrincipal::Writer { scope, output, .. },
+        ..
+    }) = plan.rules.get(&RuleId(id.0))
+    {
+        return *scope == relation.scope
+            && relation.fields.len() == 12
+            && relation
+                .fields
+                .get(&FieldId(11))
+                .is_some_and(|f| f.ty.ty == *output);
+    }
     let Some(effect) = plan.effects.get(&EffectId(id.0)) else {
         return false;
     };

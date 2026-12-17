@@ -180,6 +180,13 @@ impl Session {
         }
     }
 
+    pub(crate) fn principal_key(&self) -> &[u8] {
+        match &*self.principal.value {
+            Value::Principal(name) => name.index_key(),
+            _ => self.partition(),
+        }
+    }
+
     pub(crate) fn principal_label(&self) -> TimedLabel {
         self.principal.label.clone()
     }

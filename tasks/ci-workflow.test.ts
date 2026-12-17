@@ -1891,7 +1891,9 @@ test("compiled row releases pin both binaries while Watershed consumes Linux", a
     "main",
   ]);
   assertEquals(build["runs-on"], "ubuntu-24.04");
-  assertEquals(publish.needs, "build");
+  assertEquals(release.jobs.test.needs, "build");
+  assertEquals(release.jobs.test["continue-on-error"], undefined);
+  assertEquals(publish.needs, ["build", "test"]);
   assertEquals(mac.needs, undefined);
   assertEquals(
     mac["continue-on-error"],

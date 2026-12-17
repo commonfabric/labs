@@ -395,7 +395,10 @@ fn scanned(
     }
     let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
     named.extend(singletons(plan, &lock).map(|(_, _, relation, _)| relation));
-    for rule in plan.rules.values() {
+    for (id, rule) in &plan.rules {
+        if matches!(rule.principal, RulePrincipal::Writer { .. }) {
+            named.insert(RelationId(id.0));
+        }
         named.extend(collections(
             plan,
             plan.queries.get(&rule.query)?.inputs.iter().cloned(),

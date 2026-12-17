@@ -2,6 +2,7 @@
 
 import {
   type AdmitsSender,
+  agent,
   type Anchor,
   anchorsOf,
   type AnyOf,
@@ -33,6 +34,7 @@ import {
   llmDialog,
   type Members,
   nearest,
+  once,
   type Pattern,
   pattern,
   type PatternRef,
@@ -914,6 +916,36 @@ export const sharedEditor = (body: Text, range: TextRange) => (
 export const unboundEditor = <cf-code-editor $value="plain" />;
 
 type ConnectorRating = { confidence: "high" | "low"; values?: number[] };
+
+export function issuedTasks(
+  tasks: { text: string; version: number }[],
+  save: Verb<{ text: string }>,
+) {
+  return tasks.map((task) => {
+    const event = { text: task.text };
+    const sent = once(save, event, task.version);
+    const perUser = once<PerUser<boolean>>(save, task.text ? event : undefined);
+    const run = agent<ConnectorRating>({
+      prompt: ["Rate", task.text],
+      inputs: { task, tasks },
+      progress: true,
+      key: { version: task.version },
+      ceiling: [],
+    });
+    const message: string | undefined = run.progress?.message;
+    const value: ConnectorRating | undefined = run.result;
+    // @ts-expect-error A verb that accepts text cannot receive a number.
+    once(save, { text: 3 });
+    // @ts-expect-error An input names a reference.
+    agent<string>({ prompt: "Read", inputs: { task: task.text } });
+    return {
+      pending: sent.pending || perUser.pending,
+      error: run.error,
+      message,
+      value,
+    };
+  });
+}
 
 export function connectorTypes(active: boolean) {
   const prompt = active ? "rate" : undefined;

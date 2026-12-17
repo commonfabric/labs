@@ -240,7 +240,7 @@ pub async fn serve(
     if !config.dev_origins.is_empty() && !listen.ip().is_loopback() {
         return Err("Development origins require a loopback listener".into());
     }
-    let mut auth = auth
+    let auth = auth
         .with_dev_origins(config.dev_origins)?
         .with_host_origins(config.host_origins)?;
     if let Some(mode) = options.compile_mode {
@@ -279,7 +279,7 @@ pub async fn serve(
         HostResult::Ok(directory)
     })
     .await??;
-    auth.deployment.system_patterns = true;
+    let auth = auth.with_system_patterns();
     #[cfg(feature = "embed-assets")]
     if embedded {
         http::publish_embedded(&public)?;

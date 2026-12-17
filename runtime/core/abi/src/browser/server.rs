@@ -572,6 +572,48 @@ mod tests {
     }
 
     #[test]
+    fn frame_targets_stay_with_their_subscription_in_wire_order() {
+        use super::super::{Reader, blob, frame_policies, id_from_bytes};
+        use commonfabric_core_ir::plan::PlanHash;
+
+        let hash = PlanHash([5; 32]);
+        let mut message = Frame {
+            sequence: 1,
+            plans: vec![],
+            deltas: vec![],
+            settlements: vec![],
+        };
+        for subscription in [9, 2, 7] {
+            let mut policy = BrowserPolicy::default();
+            if subscription != 2 {
+                policy
+                    .targets
+                    .insert(hash, id_from_bytes(&[subscription as u8; 32]));
+            }
+            message.deltas.push(ConfirmedDelta {
+                subscription,
+                policy: Some(policy),
+                request_id: None,
+                space_position: 1,
+                user_position: None,
+                edits: vec![],
+                window: None,
+            });
+        }
+        let bytes = frame(&message, &[], &Default::default(), &Clone::clone).unwrap();
+        let (_, mut read) = Reader::message(&bytes).unwrap();
+        read.u64().unwrap();
+        blob(&mut read).unwrap();
+        let table = blob(&mut read).unwrap();
+        let policies = frame_policies(table).unwrap();
+        for delta in message.deltas {
+            let decoded = policies.get(&delta.subscription).unwrap().as_ref().unwrap();
+            assert_eq!(decoded.targets, delta.policy.unwrap().targets);
+        }
+        assert!(frame_policies(&table[..table.len() - 1]).is_err());
+    }
+
+    #[test]
     fn stored_and_literal_numbers_require_canonical_nan() {
         use super::super::{Reader, literal, stored};
         for bits in [0x7ff8_0000_0000_0001u64, 0xfff8_0000_0000_0000] {

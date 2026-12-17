@@ -18,12 +18,12 @@ import {
   FrameWriter,
 } from "@commonfabric/row-client/protocol";
 
-import { provision } from "../../../../../runtime/row-client/demo/serve.ts";
+import { provision } from "../../../../runtime/row-client/demo/serve.ts";
 import {
   connectDirectory,
   openSession,
   type SessionSigners,
-} from "../../../../../runtime/row-client/demo/session.ts";
+} from "../../../../runtime/row-client/demo/session.ts";
 
 /** Public fields of a board export needed by the four creation verbs. */
 export interface SnapshotTopic {

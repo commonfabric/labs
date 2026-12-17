@@ -222,10 +222,10 @@ impl<'a> Lower<'a, '_> {
             Ok(self.text_value(f, ""))
         }
     }
-    fn text_value(&mut self, f: &mut Frame, s: &str) -> Value {
+    pub(super) fn text_value(&mut self, f: &mut Frame, s: &str) -> Value {
         self.literal(f, TypeDef::String, Literal::String { value: s.into() })
     }
-    fn data_schema(&self, f: &Frame, ty: &Ty) -> Result<Json> {
+    pub(super) fn data_schema(&self, f: &Frame, ty: &Ty) -> Result<Json> {
         let mut check = vec![ty];
         while let Some(data) = check.pop() {
             match data {

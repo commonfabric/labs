@@ -1015,6 +1015,70 @@ impl Machine<'_, '_, '_> {
                 frame.locals.borrow_mut()[local.0 as usize] = Some(slot);
                 return Ok(None);
             }
+            Issue {
+                rule,
+                event,
+                key,
+                owner,
+            } => {
+                use commonfabric_core_ir::identity::Id;
+                let event = self.frozen_arg(frame, *event)?;
+                let key = self.frozen_arg(frame, *key)?;
+                let owner = if let Some(slot) = owner {
+                    let row = self.arg(frame, *slot)?;
+                    let Value::Reference(Reference::Row(key)) = &*row.value else {
+                        return Err(Failure::invalid_value());
+                    };
+                    Some(key.id)
+                } else {
+                    None
+                };
+                let world = self.environment.world;
+                let instance = world.issue_instance.unwrap_or(Id::from_bytes([0; 32]));
+                let RulePrincipal::Writer { site, scope, .. } = self.plan.rules[rule].principal
+                else {
+                    return Err(Failure::invalid_plan());
+                };
+                let marker = crate::issues::marker(
+                    self.environment.identity,
+                    instance,
+                    site,
+                    owner,
+                    (scope == Scope::PerUser).then(|| self.environment.session.principal_key()),
+                    &key.value,
+                )
+                .map_err(|_| Failure::invalid_value())?;
+                let row = crate::RowKey {
+                    relation: RelationId(rule.0),
+                    id: marker,
+                };
+                if let Some(prior) = world
+                    .rows
+                    .get(&row)
+                    .filter(|_| self.environment.in_scope(&row))
+                {
+                    self.use_read_label(&prior.existence)?;
+                    if let Some(out) = prior.fields.get(&FieldId(11)) {
+                        self.use_read_label(&out.label)?;
+                        return Ok(Some(Slot::immutable(self.with_branch(out.clone())?)));
+                    }
+                } else if let Some(pending) = &world.issues
+                    && pending.rule == *rule
+                    && !matches!(&*event.value, Value::Undefined)
+                {
+                    let mut event = match &*event.value {
+                        Value::Some(inner) => inner.clone(),
+                        _ => event,
+                    };
+                    event.label = self.operation_label()?;
+                    pending
+                        .events
+                        .borrow_mut()
+                        .entry(marker)
+                        .or_insert((owner, event));
+                }
+                Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
+            }
             Embedding { sink, text } => {
                 let mut input = self.arg(frame, *text)?;
                 let binding = self

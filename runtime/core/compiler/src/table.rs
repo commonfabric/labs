@@ -201,6 +201,8 @@ pub fn language() -> Table {
         ("WritePolicyAnyOf", "type", &[2][..]),
         ("cfcAtom", "const", &[0][..]),
         ("cfcPattern", "const", &[0][..]),
+        ("once", "function", &[1, 1][..]),
+        ("agent", "function", &[1][..]),
         ("generateText", "function", &[0][..]),
         ("generateObject", "function", &[1][..]),
         ("fetchText", "function", &[0][..]),

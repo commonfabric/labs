@@ -20,6 +20,7 @@ mod derived;
 mod effects;
 mod function;
 mod interface;
+mod issue;
 mod iteration;
 mod query;
 mod schema;
@@ -415,6 +416,7 @@ fn build(
             }
         }
         l.outputs(&body_file, body, &root, outputs, &output)?;
+        l.link_issues()?;
         l.declare_window_indexes();
         if l.graph.facts.listing_permissions.contains(&origin) {
             for (&view, out) in &l.plan.interface.outputs {

@@ -5,6 +5,7 @@ import {
   type DeviceIdentity,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
+import { encodeSignedGestureEvidence } from "@commonfabric/row-client";
 import {
   decodeRows,
   type ResultValue,
@@ -152,7 +153,7 @@ export async function proposalsPanel(
               await driver.invoke(driver.event(verb.id, args, settlement, {
                 instance,
                 planHash,
-                evidence: new TextEncoder().encode(JSON.stringify(proof)),
+                evidence: encodeSignedGestureEvidence(proof),
               })),
             );
           });

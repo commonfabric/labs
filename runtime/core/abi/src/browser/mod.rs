@@ -30,6 +30,12 @@ pub(super) mod views;
 use commonfabric_core_protocol::payload::*;
 
 impl Core {
+    /// Checks a guest delivery against two bounded CRAB labels and the
+    /// destination's witness requirement.
+    pub fn guest_can_write(&mut self, bytes: &[u8]) -> Vec<u8> {
+        reply(guest_write(bytes))
+    }
+
     /// Applies a server message using the row-client CRAB envelope.
     pub fn deliver(&mut self, bytes: &[u8]) -> Vec<u8> {
         reply(self.deliver_message(bytes))
@@ -254,33 +260,7 @@ impl Core {
             }
             5 => {
                 let plans = plans(blob(&mut read)?)?;
-                let table = blob(&mut read)?;
-                let mut identifiers = Reader::payload(table);
-                let mut policies = if table.is_empty() {
-                    PlanTable::new()
-                } else {
-                    let mut entries =
-                        list(&mut identifiers, |r| Ok((r.u32()?, Some(read_policy(r)?))))?;
-                    let extension = identifiers.rest();
-                    if !extension.is_empty() {
-                        let mut extra = Reader::payload(extension);
-                        for (_, policy) in &mut entries {
-                            read_slots(&mut extra, policy.as_mut().ok_or(Error::Encoding)?)?;
-                        }
-                        let remaining = extra.rest();
-                        if !remaining.is_empty() {
-                            let mut targets = Reader::payload(remaining);
-                            for (_, policy) in &mut entries {
-                                read_targets(
-                                    &mut targets,
-                                    policy.as_mut().ok_or(Error::Encoding)?,
-                                )?;
-                            }
-                            targets.finish()?;
-                        }
-                    }
-                    unique(entries)?
-                };
+                let mut policies = frame_policies(blob(&mut read)?)?;
                 let label_bytes = blob(&mut read)?;
                 let mut projected = Vec::new();
                 let deltas = list(&mut read, |read| {
@@ -487,6 +467,28 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
 
 use evidence::decode as decode_binary;
 
+fn frame_policies(table: &[u8]) -> Result<PlanTable<u32, Option<BrowserPolicy>>> {
+    if table.is_empty() {
+        return Ok(PlanTable::new());
+    }
+    let mut read = Reader::payload(table);
+    let mut entries = list(&mut read, |r| Ok((r.u32()?, Some(read_policy(r)?))))?;
+    // Extension tables follow the subscription order on the wire. Attach
+    // them before indexing the policies by subscription ID.
+    if !read.remaining().is_empty() {
+        for (_, policy) in &mut entries {
+            read_slots(&mut read, policy.as_mut().ok_or(Error::Encoding)?)?;
+        }
+        if !read.remaining().is_empty() {
+            for (_, policy) in &mut entries {
+                read_targets(&mut read, policy.as_mut().ok_or(Error::Encoding)?)?;
+            }
+        }
+    }
+    read.finish()?;
+    unique(entries)
+}
+
 fn read_slots(extra: &mut Reader, policy: &mut BrowserPolicy) -> Result<()> {
     policy.children = table(extra, 36, |r| {
         let hash = PlanHash(r.fixed()?);
@@ -601,6 +603,34 @@ fn payload_list<T>(bytes: &[u8], entry: fn(&mut Reader) -> Result<T>) -> Result<
     let result = list(&mut read, entry)?;
     read.finish()?;
     Ok(result)
+}
+
+fn guest_write(bytes: &[u8]) -> Result<Writer> {
+    use commonfabric_core_kernel::{Atom, Label, trusted::Guest};
+
+    fn label(read: &mut Reader) -> Result<Label> {
+        let label: Label = decode_binary(read)?;
+        for clause in &label.confidentiality {
+            if !matches!(clause.as_slice(), [Atom::Expires(_)])
+                && (clause.is_empty()
+                    || !clause
+                        .iter()
+                        .all(|atom| matches!(atom, Atom::User(s) if !s.is_empty())))
+            {
+                return Err(Error::Encoding);
+            }
+        }
+        Ok(label)
+    }
+
+    let mut read = Reader::new(bytes)?;
+    let observed = label(&mut read)?;
+    let destination = label(&mut read)?;
+    let requires_integrity = boolean(&mut read)?;
+    read.finish()?;
+    let mut out = Writer::success();
+    out.byte(Guest::can_write(&observed, &destination, requires_integrity).into())?;
+    Ok(out)
 }
 
 fn labels(bytes: &[u8]) -> Result<Vec<(u32, commonfabric_core_kernel::Label)>> {

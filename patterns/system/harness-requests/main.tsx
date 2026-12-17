@@ -16,6 +16,14 @@ interface Request {
   requestId: string;
   requester: Principal;
   prompt: string;
+  promptParts?: string;
+  readCeiling?: string;
+  inputs?: string;
+  tools?: string;
+  profile?: string;
+  resultSchema?: string;
+  progress?: boolean;
+  milestone?: { message: string; sequence: number; time: number };
   claimants: { claimant: Principal; at: number }[];
   status: string;
   claimant?: Principal;
@@ -43,6 +51,7 @@ const claim = handler<Lease, Queue>(
         !(row.status === "claimed" && time >= row.leaseUntil))
     ) throw new Error("Request unavailable");
     row.status = "claimed";
+    row.milestone = undefined;
     row.claimant = sessionKey;
     row.claimants = [...row.claimants, { claimant: sessionKey, at: time }];
     row.claimedAt = time;
@@ -62,12 +71,48 @@ const renew = handler<Lease, Queue>(
   },
 );
 
+function milestone(
+  row: Request,
+  sessionKey: Principal,
+  time: number,
+  message: string,
+) {
+  if (
+    row.status !== "claimed" ||
+    row.claimant !== sessionKey || time >= row.leaseUntil ||
+    row.progress !== true
+  ) throw new Error("Active progress claim required");
+  const sequence = (row.milestone?.sequence ?? 0) + 1;
+  return { message, sequence, time };
+}
+
+interface Progress {
+  requestId: string;
+  message: string;
+}
+
+const recordProgress = handler<Progress, Queue>(
+  ({ requestId, message }, state, { sessionKey, time }) => {
+    const row = state.requests.find((r) => r.requestId === requestId);
+    if (row === undefined) throw new Error("Request unavailable");
+    row.milestone = milestone(row, sessionKey, time, message);
+  },
+);
+
+const reportProgress = handler<Progress, Queue>(
+  ({ requestId, message }, state, { sessionKey, time }) => {
+    const row = state.requests.find((r) => r.requestId === requestId);
+    if (row === undefined) throw new Error("Request unavailable");
+    row.milestone = milestone(row, sessionKey, time, message);
+  },
+);
+
 const recordResult = handler<{ requestId: string; result: string }, Queue>(
-  ({ requestId, result }, state, { sessionKey }) => {
+  ({ requestId, result }, state, { sessionKey, time }) => {
     const row = state.requests.find((r) => r.requestId === requestId);
     if (
       row === undefined || row.status !== "claimed" ||
-      row.claimant !== sessionKey
+      row.claimant !== sessionKey || time >= row.leaseUntil
     ) throw new Error("Claim required");
     row.result = result;
     row.status = "completed";
@@ -80,6 +125,14 @@ export const HarnessRequests = pattern((state: PatternState<Queue>) => ({
     requestId: r.requestId,
     requester: r.requester,
     prompt: r.prompt,
+    promptParts: r.promptParts,
+    readCeiling: r.readCeiling,
+    inputs: r.inputs,
+    profile: r.profile,
+    progress: r.progress,
+    resultSchema: r.resultSchema,
+    tools: r.tools,
+    milestone: r.milestone,
     claimants: r.claimants,
     status: r.status,
     claimant: r.claimant,
@@ -89,6 +142,8 @@ export const HarnessRequests = pattern((state: PatternState<Queue>) => ({
   })),
   claim: claim(state),
   renew: renew(state),
+  reportProgress: reportProgress(state),
+  recordProgress: recordProgress(state),
   recordResult: recordResult(state),
   [UI]: (
     <section>

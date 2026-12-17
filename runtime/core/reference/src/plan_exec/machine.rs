@@ -664,7 +664,22 @@ impl<'p> Machine<'p, '_, '_> {
             FrameKind::Block,
             frame.locals.clone(),
             path,
-            self.branch_arguments(frame, &arm.arguments)?,
+            arm.arguments
+                .iter()
+                .map(|&id| {
+                    let mut slot = frame.slot(id)?;
+                    let datum = self.datum(&slot)?;
+                    slot.datum.label = if slot.mutable.is_none()
+                        && matches!(&*datum.value, Value::Text(_))
+                        && let Some(branch) = &self.branch
+                    {
+                        self.labels.observe(&datum.label, branch)?
+                    } else {
+                        self.with_branch(datum)?.label
+                    };
+                    Ok(slot)
+                })
+                .collect::<Step<Vec<_>>>()?,
         )
     }
 

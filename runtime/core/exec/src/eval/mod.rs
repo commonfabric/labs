@@ -21,7 +21,7 @@ pub mod indexed;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod invalidation;
 pub(crate) mod library;
-mod order;
+pub(crate) mod order;
 mod query;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use query::LookupCache;
@@ -103,6 +103,8 @@ pub struct EventAllocations(pub(crate) std::cell::Cell<(PlanTable<SiteId, u64>, 
 
 /// Snapshot inputs resolved by the authenticated execution host.
 pub struct Evaluator<'a> {
+    /// A firing inherits the entire trigger even if the verb ignores its argument.
+    pub trigger: Option<&'a TimedLabel>,
     pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
     pub session: &'a Session,
@@ -165,6 +167,7 @@ impl<'a> Evaluator<'a> {
     ) -> Self {
         Self {
             plan,
+            trigger: None,
             world,
             session,
             identity,

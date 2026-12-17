@@ -2176,8 +2176,8 @@ fn child_plan(app: &CompiledPlan, name: &str) -> ExecutablePlan {
 #[test]
 fn fabrichat_adapters_resolve_every_provider_view_and_verb() {
     use commonfabric_core_ir::plan::ViewId;
-    let open = include_str!("../../../../base/pattern-language/fidelity/fabrichat/open.tsx");
-    let pieces = include_str!("../../../../base/pattern-language/fidelity/fabrichat/pieces.tsx");
+    let open = include_str!("../../../../base/pattern-language/fabrichat/open.tsx");
+    let pieces = include_str!("../../../../base/pattern-language/fabrichat/pieces.tsx");
     for source in [open, pieces] {
         let (app, _) = linked(&request(source));
         let adapter = child_plan(&app, "Adapter");
@@ -2231,12 +2231,11 @@ fn catalog_and_dispatch_resolve_sends_to_the_same_provider() {
     );
     req.modules.insert(
         "catalog.tsx".into(),
-        include_str!("../../../../base/pattern-language/fidelity/fabrichat/catalog.tsx").into(),
+        include_str!("../../../../base/pattern-language/fabrichat/catalog.tsx").into(),
     );
     req.modules.insert(
         "dispatch.tsx".into(),
-        include_str!("../../../../base/pattern-language/fidelity/fabrichat/probes/dispatch.tsx")
-            .into(),
+        include_str!("../../../../base/pattern-language/fabrichat/probes/dispatch.tsx").into(),
     );
     let (app, _) = linked(&req);
     let plan = child_plan(&app, "Provider");

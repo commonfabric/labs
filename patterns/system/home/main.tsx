@@ -13,6 +13,7 @@ import {
   addJournalEntry,
   addSpace,
   adoptSpace,
+  announceAgent,
   changeMembership,
   chooseProfile,
   createPiece,
@@ -125,6 +126,11 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
       name: row.name,
       role: row.role,
     })),
+    announceAgent: announceAgent(state),
+    // The private collection also admits a worker bounded to the owner's label.
+    agentNotices: state.agentNotices.map(
+      (r) => ({ queue: r.queue, requestId: r.requestId, space: r.space }),
+    ),
     startSpaceAct: startSpaceAct(state),
     acknowledgeSpaceAct: acknowledgeSpaceAct(state),
     pendingSpaceActs: state.spaceActs.filter((row) =>
@@ -647,6 +653,11 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                   <section style="padding:20px 24px">
                     <h2 style="font-size:19px;margin:0 0 16px">Agent runs</h2>
                     {state.runs.length === 0 && <p>No agent runs yet.</p>}
+                    {state.agentNotices.length > 0 && (
+                      <p>
+                        Active requests are available to your connected harness.
+                      </p>
+                    )}
                     {state.runs.map((run) => (
                       <p>
                         {run.title}{" "}

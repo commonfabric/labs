@@ -1,6 +1,6 @@
 # Browser CRAB v1 payloads
 
-The four browser exports use the same owned buffers as the scalar ABI. A request
+The browser exports use the same owned buffers as the scalar ABI. A request
 starts with `CRAB 01`. A reply starts with that header and a status byte. Status
 zero introduces the payloads below. Status one uses the scalar ABI error
 envelope.
@@ -70,6 +70,11 @@ canonical envelopes.
 
 ## Requests and replies
 
+- `guest_can_write` takes two kernel evidence label blobs (observed and
+  destination) and a byte indicating whether the destination requires integrity.
+  Each confidentiality clause contains one or more users (tag 0, text) or a
+  single expiry (tag 3, u64). The reply contains one byte, 1 for an allowed
+  write and 0 for a refusal. Guests supply no integrity witnesses.
 - `deliver` accepts a [server message](../../row-client/src/protocol/codec.ts)
   for a view with two local changes. The host owns the transport sequence and
   correlates request IDs before dispatch. It replaces the sequence with a

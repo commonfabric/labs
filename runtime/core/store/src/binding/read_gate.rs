@@ -52,7 +52,7 @@ impl ReadGate {
         let pause = Pause(self);
         let (state, _) = self
             .changed
-            .wait_timeout_while(state, Duration::from_secs(2), |state| state.running != 0)
+            .wait_timeout_while(state, Duration::from_secs(30), |state| state.running != 0)
             .expect("read gate");
         let busy = state.running != 0;
         drop(state);

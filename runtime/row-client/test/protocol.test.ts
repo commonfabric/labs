@@ -422,7 +422,11 @@ describe("protocol", () => {
       },
     ];
 
-    it("matches the pinned bytes and Rust browser vectors in both directions", async () => {
+    it("matches the pinned bytes and Rust browser vectors in both directions", {
+      ignore:
+        Deno.permissions.querySync({ name: "run", command: "cargo" }).state !==
+          "granted",
+    }, async () => {
       const cwd = new URL("../../core/", import.meta.url);
       const pinned =
         (await Deno.readTextFile(new URL("abi/tests/source.hex", cwd))).trim()

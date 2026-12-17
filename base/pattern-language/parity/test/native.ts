@@ -120,7 +120,7 @@ export async function build(dir: string) {
   );
   await Deno.writeTextFile(join(dir, "rows.rs"), included);
   const members = fromFileUrl(
-    new URL("../../fidelity/fabrichat/members.rs", import.meta.url),
+    new URL("../../fabrichat/members.rs", import.meta.url),
   );
   await Promise.all([
     run("rustc", args, undefined, { CARGO_MANIFEST_DIR: dir }),

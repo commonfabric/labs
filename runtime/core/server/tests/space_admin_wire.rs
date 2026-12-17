@@ -3809,7 +3809,11 @@ async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
             .try_sign(format!("cf-gesture\n{payload}").as_bytes())
             .unwrap()
             .to_vec();
-        serde_json::to_vec(&json!({"signature":signature,"payload":payload})).unwrap()
+        commonfabric_core_kernel::trusted::SignedGesture {
+            payload: payload.clone(),
+            signature,
+        }
+        .encode_evidence()
     };
     for (n, signer) in [(4, None), (5, Some(2)), (6, Some(1)), (7, Some(1))] {
         let mut m = app.call(n, "deliver");
@@ -4524,10 +4528,13 @@ async fn instance_arguments_check_each_provider_as_the_current_reader() {
         let path = dir
             .path()
             .join("journal-1")
-            .join(format!("{}.json", hex::encode([24; 32])));
-        let entry: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        let bytes = hex::decode(entry["request"].as_str().unwrap()).unwrap();
-        let ClientMessage::Event(mut message) = ClientMessage::decode(&bytes).unwrap() else {
+            .join(format!("{}.entry", hex::encode([24; 32])));
+        let entry = fs::read(path).unwrap();
+        let mut payload = commonfabric_core_protocol::wire::Reader::payload(
+            entry.strip_prefix(b"CFJR\x01").unwrap(),
+        );
+        let bytes = commonfabric_core_protocol::payload::blob(&mut payload).unwrap();
+        let ClientMessage::Event(mut message) = ClientMessage::decode(bytes).unwrap() else {
             panic!()
         };
         message.client_event_id = vec![52; 32];

@@ -35,7 +35,7 @@ originals remains open.
   [Topics client](../tasks/topics/README.md) uses the interactive board.
 - [FabriChat](system/fabrichat/main.tsx) includes message rows and attachment
   providers. See the
-  [delivery limits](../base/pattern-language/fidelity/fabrichat/GAPS.md).
+  [delivery limits](../base/pattern-language/fabrichat/GAPS.md).
 - [FabriFile](system/fabrifile/main.tsx) stores file references, previews
   images, audio, and video, and offers each file for download. Run its
   [native tests](system/fabrifile/main.test.ts) with
@@ -43,5 +43,5 @@ originals remains open.
 - [Home](system/home/main.tsx) presents the owner's directory.
   [Home protocols](system/home-protocols/main.tsx) is a separate locked plan for
   spaces and offers. Its
-  [client contract](../base/pattern-language/fidelity/home-protocols/README.md)
-  describes admission and delivery requirements.
+  [client contract](../base/pattern-language/home-protocols/README.md) describes
+  admission and delivery requirements.

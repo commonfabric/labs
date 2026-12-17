@@ -38,7 +38,12 @@ pub const LIMIT: Duration = Duration::from_secs(60);
 /// commands are two captures (AGENT-50).
 static CAPTURES: Mutex<Option<Captures>> = Mutex::new(None);
 
-pub const BINARY: &str = env!("CARGO_BIN_EXE_cf-harness");
+// The server's signed fixture runs the same worker built by the paired
+// worker test target, alongside the row server.
+pub const BINARY: &str = match option_env!("CARGO_BIN_EXE_cf-harness") {
+    Some(path) => path,
+    None => "cf-harness",
+};
 
 pub struct World {
     pub gateway: Gateway,
@@ -212,7 +217,19 @@ impl World {
     }
 
     pub fn command(&self, name: &str) -> Command {
-        binary::command(Path::new(BINARY), &self.place, name)
+        let path = match option_env!("CARGO_BIN_EXE_commonfabric-row-server") {
+            Some(server) => {
+                let path = Path::new(server).with_file_name(BINARY);
+                assert!(
+                    path.is_file(),
+                    "Missing `{}`. Run `cargo build --locked -p harness-binary --bin cf-harness` before the server worker tests.",
+                    path.display()
+                );
+                path
+            }
+            None => PathBuf::from(BINARY),
+        };
+        binary::command(&path, &self.place, name)
     }
 
     pub fn output(&self, name: &str, arguments: &[&str]) -> Output {

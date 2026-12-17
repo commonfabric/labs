@@ -296,6 +296,16 @@ pub struct ModelView {
     pub attachments: Vec<Attachment>,
 }
 
+impl Referent {
+    /// Commits the input address and kind without disclosing either in the caller record.
+    pub fn request_digest(&self) -> Digest {
+        Digest::of(
+            &serde_json::to_vec(&(&self.identity, &self.kind, &self.space, &self.shape))
+                .expect("string tuple"),
+        )
+    }
+}
+
 /// Something a model view names (TOOL-6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Referent {

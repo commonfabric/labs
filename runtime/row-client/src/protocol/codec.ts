@@ -489,8 +489,7 @@ export function decodeServerMessage(
   // A live replacement advances positions without completing a request.
   // The host forwards the original First bytes to the core for installation.
   if (
-    message.kind === "first" && baselineMode in bytes &&
-    bytes[baselineMode] === "live"
+    message.kind === "first" && baselineMode.get(bytes) === "live"
   ) {
     return {
       kind: "frame",

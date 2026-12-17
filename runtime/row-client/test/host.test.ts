@@ -12,6 +12,7 @@ import {
   decodeClientMessage,
   decodeServerMessage,
   encodeMessage,
+  encodeSignedGestureEvidence,
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
@@ -2150,7 +2151,12 @@ describe("host", () => {
     });
   });
 
-  describe("WASM boundary", () => {
+  const native = {
+    ignore:
+      Deno.permissions.querySync({ name: "run", command: "cargo" }).state !==
+        "granted",
+  };
+  describe("WASM boundary", native, () => {
     async function releaseCore() {
       const cwd = new URL("../../core/", import.meta.url);
       const cargo = async (...args: string[]) => {
@@ -2177,7 +2183,8 @@ describe("host", () => {
       );
       const wasm = await Deno.readFile(
         new URL(
-          "target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm",
+          (Deno.env.get("CARGO_TARGET_DIR") ?? "target") +
+            "/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm",
           cwd,
         ),
       );
@@ -2678,6 +2685,9 @@ describe("host", () => {
       expect(errors).toEqual([]);
       await host.close();
     });
+  });
+
+  describe("WASM adapter", () => {
     it("packs host time and scope into single requests and copies replies from grown memory", async () => {
       const memory = new WebAssembly.Memory({ initial: 1 });
       const requests: Bytes[] = [];
@@ -2701,6 +2711,7 @@ describe("host", () => {
         submit: exchange,
         tick: exchange,
         unsubscribe: exchange,
+        guest_can_write: exchange,
       });
       const gesture = new FrameWriter();
       gesture.text("\ud800");
@@ -2728,7 +2739,10 @@ describe("host", () => {
 });
 
 it("T-CLIENT-24 asks on focus and sends one confirmed event with the displayed title", async () => {
-  const signed = { payload: "approval", signature: [1, 2] };
+  const signed = {
+    payload: "approval",
+    signature: new Uint8Array(5261).fill(42),
+  };
   const confirmReview = spy(() => Promise.resolve(signed));
   const f = fixture(undefined, { confirmReview });
   f.show();
@@ -2770,7 +2784,7 @@ it("T-CLIENT-24 asks on focus and sends one confirmed event with the displayed t
   ]]);
   expect(f.transport.events()).toEqual([{
     ...event("approved"),
-    evidence: new TextEncoder().encode(JSON.stringify(signed)),
+    evidence: encodeSignedGestureEvidence(signed),
   }]);
   f.transport.receive(
     frame(3n, [{

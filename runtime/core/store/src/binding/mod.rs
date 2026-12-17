@@ -2034,7 +2034,7 @@ mod tests {
                     ("synchronous", 2),
                     ("secure_delete", 1),
                     ("auto_vacuum", 2),
-                    ("busy_timeout", 2_000),
+                    ("busy_timeout", 30_000),
                     ("wal_autocheckpoint", 0),
                     #[cfg(target_os = "macos")]
                     ("fullfsync", 1),
@@ -2320,7 +2320,7 @@ mod tests {
                 let start = Instant::now();
                 let result = write_position(&mut store, 9000);
                 assert!(matches!(result, Err(Error::CheckpointBusy)), "{result:?}");
-                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(start.elapsed() < Duration::from_secs(35));
                 assert!(!store.readers.is_paused());
                 assert_eq!(read_position(snapshot)?, [0_u64.to_le_bytes()]);
                 Ok(())

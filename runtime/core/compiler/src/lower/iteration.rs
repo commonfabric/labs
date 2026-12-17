@@ -288,6 +288,16 @@ impl<'a> Lower<'a, '_> {
         if body.params.items.len() > args.len() || body.params.rest.is_some() {
             return Err(f.fail("use only the available callback parameters"));
         }
+        if let Some(row) = args.first()
+            && matches!(
+                self.plan.types[row.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            )
+        {
+            f.slots.insert("$issueOwner".into(), row.clone());
+        }
         for (param, value) in body.params.items.iter().zip(args) {
             if param.initializer.is_some() || param.optional {
                 return Err(f.fail("use fixed callback parameters"));
@@ -852,6 +862,9 @@ impl<'a> Lower<'a, '_> {
             return self.stringify(f, value);
         }
         if let Ty::Author(n) = &target {
+            if matches!(n.as_str(), "once" | "agent") {
+                return self.issue_value(f, c, &args, n == "agent");
+            }
             if matches!(
                 n.as_str(),
                 "fetch" | "fetchText" | "fetchJson" | "generateText" | "generateObject"

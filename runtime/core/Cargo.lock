@@ -469,11 +469,14 @@ dependencies = [
  "commonfabric-core-verify",
  "futures-util",
  "getrandom 0.4.4",
+ "harness-kit",
+ "harness-records",
  "hex",
  "hmac",
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "ring",
  "rmp-serde",
  "rusqlite",
  "serde",
@@ -481,9 +484,11 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tower-http",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

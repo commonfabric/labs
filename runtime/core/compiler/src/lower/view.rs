@@ -1961,6 +1961,14 @@ impl<'a> Lower<'a, '_> {
             if name != "[UI]"
                 && pipeline.is_none()
                 && collection_output
+                && !self
+                    .graph
+                    .facts
+                    .issue_attributes
+                    .keys()
+                    .any(|(module, start)| {
+                        module == file && (e.span().start..e.span().end).contains(start)
+                    })
                 && base.block.instructions.is_empty()
             {
                 if declared
@@ -1989,6 +1997,7 @@ impl<'a> Lower<'a, '_> {
                     projection.hole(value, SinkClass::Title);
                 }
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
+                self.ui_issues(&f, &parameters, &inputs)?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;
@@ -2751,6 +2760,15 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | UnionGet { union: value, .. }
         | UnionNew { value, .. }
         | ArrayReverse { array: value } => visit(value),
+        Issue {
+            event, key, owner, ..
+        } => {
+            visit(event);
+            visit(key);
+            if let Some(owner) = owner {
+                visit(owner);
+            }
+        }
         MyRole { viewer, reference } => {
             visit(viewer);
             if let Some(reference) = reference {

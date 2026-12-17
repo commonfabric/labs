@@ -274,7 +274,6 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
         let actor = peer.session.principal;
-        let name = did(&actor.0);
         let Some(plan) = self.instance_plan(peer, instance, None) else {
             return Ok(self);
         };
@@ -303,6 +302,19 @@ impl Live {
             )?;
             settings.configure(&mut self.core);
         }
+        self.prepare_actor(actor, instance, &plan, settings)
+    }
+
+    /// Internal events also need the principal-dependent policy classes
+    /// when no viewer has opened the destination instance.
+    fn prepare_actor(
+        mut self,
+        actor: commonfabric_core_store::events::PrincipalId,
+        instance: [u8; 32],
+        plan: &InstancePlan,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let name = did(&actor.0);
         if plan.plan.policies.is_empty() {
             return Ok(self);
         }
@@ -483,7 +495,19 @@ impl Execution<'_> {
         };
         let mut collect = |key: RelationKey, row: commonfabric_core_store::binding::Row| {
             let scope = plan.relations[&key.relation].scope;
-            if owns(key.relation, row.owner)
+            let marker = plan
+                .rules
+                .get(&RuleId(key.relation.0))
+                .is_some_and(|r| matches!(r.principal, RulePrincipal::Writer { .. }));
+            let belongs = if marker {
+                use commonfabric_core_store::schema::Value;
+                row.fields.get(&0) == Some(&Value::Bytes(instance.to_vec()))
+                    && (scope == Scope::PerSpace
+                        || row.fields.get(&7) == Some(&Value::Bytes(principal.to_vec())))
+            } else {
+                owns(key.relation, row.owner)
+            };
+            if belongs
                 && row.partition
                     == if scope == Scope::PerSpace {
                         0
@@ -1217,6 +1241,7 @@ impl Execution<'_> {
             }
         }
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        world.issue_instance = Some(Id::from_bytes(instance));
         for (relation, id) in grouped_labels {
             let value = labels
                 .intern(ui::portable(reads::resolved_class(&store, id)?)?)

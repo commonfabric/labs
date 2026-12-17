@@ -1,8 +1,11 @@
 //! Drives the durable outbox from host ticks and connector notifications.
 
+// Reserved internal destinations for the Home handoff, never exported verbs.
+pub(crate) const NOTICE: u32 = u32::MAX - 1;
+pub(crate) const CANCEL_NOTICE: u32 = u32::MAX - 2;
 mod harness;
 pub use harness::Harness;
-pub(crate) use harness::RequestWrite;
+pub(crate) use harness::{AgentPayload, RequestWrite, agent_bytes, requests};
 pub mod http;
 pub mod model;
 

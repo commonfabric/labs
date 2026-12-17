@@ -13,7 +13,7 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
-import { seed } from "../../../../base/pattern-language/fidelity/topics/test/snapshot.ts";
+import { seed } from "../../../../base/pattern-language/topics/test/snapshot.ts";
 import { connectDirectory } from "../../../row-client/demo/session.ts";
 import {
   bindFixture,
@@ -207,7 +207,7 @@ describe("large-relations", () => {
         demo = await fixture(
           "topics",
           size,
-          resolve(core, "../../base/pattern-language/fidelity/topics/main.tsx"),
+          resolve(core, "../../base/pattern-language/topics/main.tsx"),
         );
       });
 

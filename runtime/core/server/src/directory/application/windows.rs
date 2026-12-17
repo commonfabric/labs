@@ -431,6 +431,8 @@ fn application(
 /// occurrence labels only for relations selected by its bindings.
 fn captured_world(parent: &World, relations: &std::collections::BTreeSet<RelationId>) -> World {
     let mut world = World {
+        issue_instance: parent.issue_instance,
+        issues: None,
         presence: Default::default(),
         instance_members: parent.instance_members.clone(),
         instance_roles: parent.instance_roles.clone(),

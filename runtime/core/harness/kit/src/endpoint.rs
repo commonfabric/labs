@@ -515,6 +515,7 @@ impl Handler for Shared {
 pub struct Endpoint {
     server: Server,
     shared: Arc<Shared>,
+    delay: Duration,
 }
 
 impl Drop for Endpoint {
@@ -545,7 +546,11 @@ impl Endpoint {
             delay,
         };
         let server = Server::start(bind, Arc::new(delayed))?;
-        Ok(Self { server, shared })
+        Ok(Self {
+            server,
+            shared,
+            delay,
+        })
     }
 
     /// The endpoint's name.
@@ -560,13 +565,16 @@ impl Endpoint {
 
     /// Wait for any response currently being written to record its departure
     /// time so clocks read afterward order at or after the last response.
-    pub(crate) fn settle_writes(&self) {
+    pub(crate) fn settle_writes(&self) -> bool {
         let state = self.shared.lock();
-        let (_state, _waited) = self
+        let (state, _waited) = self
             .shared
             .changed
-            .wait_timeout_while(state, WRITE_LIMIT, |state| state.writing > 0)
+            .wait_timeout_while(state, WRITE_LIMIT.saturating_add(self.delay), |state| {
+                state.writing > 0
+            })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.writing == 0
     }
 
     /// Every request received so far, in the order they arrived. A response
@@ -576,7 +584,9 @@ impl Endpoint {
         let (state, _waited) = self
             .shared
             .changed
-            .wait_timeout_while(state, WRITE_LIMIT, |state| state.writing > 0)
+            .wait_timeout_while(state, WRITE_LIMIT.saturating_add(self.delay), |state| {
+                state.writing > 0
+            })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.received.clone()
     }

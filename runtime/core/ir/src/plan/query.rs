@@ -67,6 +67,21 @@ record! {
 impl QueryDef {
     /// Collects room reads through operators, computed arguments and nested queries.
     pub fn presence_fields(&self, plan: &ExecutablePlan) -> PlanKeys<FieldUse> {
+        self.dependencies(plan).0
+    }
+
+    pub fn dependencies(
+        &self,
+        plan: &ExecutablePlan,
+    ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
+        self.walk_dependencies(plan, |_, _| {})
+    }
+
+    fn walk_dependencies(
+        &self,
+        plan: &ExecutablePlan,
+        mut visit: impl FnMut(&QueryDef, &mut dyn FnMut(&QueryId)),
+    ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
         let mut fields = PlanKeys::new();
         let mut pending = vec![self];
         let mut seen_queries = PlanKeys::new();
@@ -80,6 +95,7 @@ impl QueryDef {
                     pending.push(def);
                 }
             };
+            visit(query, &mut enqueue);
             for node in &query.nodes {
                 match &node.operator {
                     Operator::Present { field } => {
@@ -190,7 +206,16 @@ impl QueryDef {
                 }
             }
         }
-        fields
+        (fields, seen)
+    }
+
+    pub fn issues(&self, plan: &ExecutablePlan, rule: RuleId) -> bool {
+        self.dependencies(plan).1.iter().any(|id| {
+            plan.functions.get(id.0 as usize).is_some_and(|f| {
+                f.body
+                    .contains_op(|op| matches!(op,Operation::Issue{rule:r,..} if *r==rule))
+            })
+        })
     }
 
     /// The room snapshot is an input to the client stage only.
@@ -491,6 +516,7 @@ tagged! {
         0 => InstalledBy,
         1 => InstanceOwner,
         2 => Declared { principal: PolicyAtom },
+        3 => Writer { site: SiteId, scope: Scope, output: TypeId, agent: bool, ceiling: Option<PolicyId> },
     }
 }
 
@@ -510,6 +536,101 @@ record! {
 }
 
 impl ExecutablePlan {
+    pub fn issue_key(&self, ty: TypeId) -> bool {
+        let scalar = |ty: TypeId| {
+            matches!(
+                self.types.get(ty.0 as usize),
+                Some(
+                    TypeDef::String
+                        | TypeDef::Number
+                        | TypeDef::Bool
+                        | TypeDef::Principal
+                        | TypeDef::Int
+                        | TypeDef::Enum { .. }
+                        | TypeDef::Reference {
+                            kind: RefKind::RowRef { .. } | RefKind::Instance { .. }
+                        }
+                )
+            )
+        };
+        scalar(ty)
+            || matches!(self.types.get(ty.0 as usize),Some(TypeDef::Record{fields}) if fields.values().all(|f| !f.optional && scalar(f.ty)))
+    }
+
+    pub fn issue_scope_allows(&self, q: &QueryDef, scope: Scope) -> bool {
+        let allowed = |s| s == Scope::PerSpace || s == scope;
+        let binding = |id: &InputId| {
+            self.inputs
+                .get(id)
+                .and_then(|i| i.scope)
+                .is_some_and(allowed)
+        };
+        let relation = |id: &RelationId| self.relations.get(id).is_some_and(|r| allowed(r.scope));
+        let field = |f: &FieldUse| {
+            relation(&f.relation)
+                && self
+                    .interface
+                    .field_scopes
+                    .get(f)
+                    .is_none_or(|s| allowed(*s))
+        };
+        let mut valid = true;
+        let (presence, functions) = q.walk_dependencies(self, |query, enqueue| {
+            let mut collection = |source: &CollectionSource| match source {
+                CollectionSource::Relation { relation: r } => relation(r),
+                CollectionSource::Binding { input } => binding(input),
+                CollectionSource::Field { field: f } => field(f),
+                CollectionSource::Query { query } => {
+                    enqueue(query);
+                    self.queries.contains_key(query)
+                }
+            };
+            valid &= query.nodes.iter().all(|node| match &node.operator {
+                Operator::Scan { relation: r } | Operator::PointRead { relation: r, .. } => {
+                    relation(r)
+                }
+                Operator::Input { input, .. } => binding(input),
+                Operator::CollectionPointRead { collection: c, .. } => collection(c),
+                _ => true,
+            });
+            valid &= query.parameters.iter().all(|p| match p.source {
+                ParameterSource::Input { input } => binding(&input),
+                _ => true,
+            });
+            valid &= query.inputs.iter().all(|i| match i {
+                ViewInput::Binding { input } | ViewInput::MirrorPosition { input } => {
+                    binding(input)
+                }
+                ViewInput::BindingRelation { input, relation: r } => binding(input) && relation(r),
+                ViewInput::ThroughField { field: f, target } => field(f) && relation(target),
+                ViewInput::Override { field: f } => field(f),
+                ViewInput::Relation { relation: r } | ViewInput::NextExpiry { relation: r } => {
+                    relation(r)
+                }
+                ViewInput::Members { collection: c, .. } => collection(c),
+                ViewInput::View { view } => self
+                    .views
+                    .get(view)
+                    .is_some_and(|v| collection(&CollectionSource::Query { query: v.query })),
+                ViewInput::Viewer => scope == Scope::PerUser,
+                ViewInput::PolicyPosition
+                | ViewInput::GrantPosition
+                | ViewInput::CurrentDate
+                | ViewInput::TimeBucket { .. } => true,
+            });
+        });
+        valid
+            && presence.is_empty()
+            && functions.into_iter().all(|id| {
+                self.functions.get(id.0 as usize).is_some_and(|f| {
+                    let reads = &f.effects.reads;
+                    reads.relations.iter().all(relation)
+                        && reads.fields.iter().all(field)
+                        && reads.inputs.iter().all(binding)
+                })
+            })
+    }
+
     /// Tests the storage and field contracts of a direct text search.
     pub fn can_index_text(&self, relation: RelationId, fields: &[FieldId]) -> bool {
         let def = &self.relations[&relation];

@@ -141,6 +141,7 @@ dependencies = [
  "hex",
  "http",
  "serde",
+ "serde_json",
  "time",
 ]
 

@@ -1999,6 +1999,14 @@ impl<'a> Lower<'a, '_> {
         let params = params.clone();
         self.fork_projection(&mut f);
         let row = f.item_parameter(from.row_type)?;
+        if matches!(
+            self.plan.types[row.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::RowRef { .. }
+            }
+        ) {
+            f.slots.insert("$issueOwner".into(), row.clone());
+        }
         let arg = c
             .arguments
             .last()

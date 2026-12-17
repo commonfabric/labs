@@ -175,6 +175,17 @@ impl<'a> Checker<'a, '_> {
                 _ => return Err(self.bad(s, "write both pattern type arguments or type the first parameter as PatternState<Input>")),
             }
         }
+        if matches!(&callee, T::Author(n) if n == "once" || n == "agent") {
+            if attributes
+                .iter()
+                .any(|(n, _)| !matches!(n.as_str(), "PerSpace" | "PerUser" | "MaxConfidentiality"))
+            {
+                return Err(self.error(s, "LANG-136 requires PerSpace or PerUser"));
+            }
+            self.facts
+                .issue_attributes
+                .insert((self.file.clone(), s.start), attributes.clone());
+        }
         if !attributes.is_empty() && matches!(&callee, T::Author(n) if n=="pattern" || n=="handler")
         {
             if !decorated_result
@@ -616,6 +627,62 @@ impl<'a> Checker<'a, '_> {
                 let obj = self.checked(x, &reasons)?;
                 let reason = self.member(obj, "reason", s)?;
                 self.reason(&reason, s)?
+            }
+            ("once", [] | [_], [verb, event, ..]) if args.len() <= 3 => {
+                let T::Verb(input) = self.expr(verb, None)? else {
+                    return Err(self.error(s, "LANG-136 requires a verb reference"));
+                };
+                self.checked(event, &(*input).clone().optional())?;
+                if let Some(key) = args.get(2) {
+                    self.expr(key, None)?;
+                }
+                T::record([
+                    ("error", T::String.optional()),
+                    ("pending", T::Bool),
+                    ("result", ts.first().cloned().unwrap_or(T::Bool).optional()),
+                ])
+            }
+            ("agent", [result], [request]) => {
+                let ty = self.expr(request, None)?;
+                let t = if let T::Optional(t) = &ty { &**t } else { &ty };
+                let fields = t
+                    .fields()
+                    .ok_or_else(|| self.error(s, "expected a request record"))?;
+                let prompt = &fields
+                    .get("prompt")
+                    .ok_or_else(|| self.error(s, "agent requires a prompt"))?
+                    .ty;
+                let strings = T::Array(T::String.into(), Mode::Readonly);
+                if !self.assignable(prompt, &T::String)? {
+                    self.require(prompt, &strings, s)?;
+                }
+                for (name, field) in fields {
+                    match name.as_str() {
+                        "profile" => self.require(&field.ty, &T::String, s)?,
+                        "tools" => self.require(&field.ty, &strings, s)?,
+                        "progress" => self.require(&field.ty, &T::Bool, s)?,
+                        "inputs" if field.ty.fields().is_some() => (),
+                        "key" | "ceiling" | "prompt" => (),
+                        _ => return Err(self.error(s, "invalid agent request field")),
+                    }
+                }
+                if !decodable(result) {
+                    return Err(self.error(s, "expected a JSON result"));
+                }
+                T::record([
+                    ("error", T::String.optional()),
+                    ("pending", T::Bool),
+                    (
+                        "progress",
+                        T::record([
+                            ("message", T::String),
+                            ("sequence", T::Number),
+                            ("time", T::Number),
+                        ])
+                        .optional(),
+                    ),
+                    ("result", result.clone().optional()),
+                ])
             }
             ("generateObject" | "fetchJson", [_], [x])
             | ("generateText" | "fetchText" | "fetch" | "llmDialog", [], [x]) => {

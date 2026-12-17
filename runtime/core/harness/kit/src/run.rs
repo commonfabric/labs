@@ -73,8 +73,9 @@ pub struct Ran {
     /// What the harness wrote to its standard error.
     pub errors: String,
     /// The time of the run, from before the harness was started until the
-    /// scenario's last action ended, divided between the harness and what
-    /// it waited on (HTEST-1).
+    /// scenario's last action ended and any in-flight gateway or endpoint
+    /// response writes settled, divided between the harness and what it
+    /// waited on (HTEST-1).
     pub time: HarnessTime,
     /// The span [`Self::time`] is of, on the kit's clock.
     pub span: Span,
@@ -865,8 +866,9 @@ pub fn run_world_with(
         }
     };
     // The span of the run's time starts before the harness is started and
-    // ends when the scenario's last action has. Its waits are read when the
-    // run is over, and count for the part of them inside the span.
+    // ends after the scenario's last action finishes and in-flight gateway or
+    // endpoint response writes settle. Its waits are read when the run is
+    // over, and count for the part of them inside the span.
     let from = clock::now();
     let ran = |observed: Observed, mut failures: Vec<String>, errors: String, to: Duration| {
         let mut waits: Vec<Wait> = gateway.waits();
@@ -969,9 +971,18 @@ pub fn run_world_with(
     };
     let acted = act(scenario, &mut session, &mut failures);
     session.take_up(Doing::Wait);
-    gateway.settle_writes();
-    for endpoint in &endpoints {
-        endpoint.settle_writes();
+    if !gateway.settle_writes() {
+        failures.push(
+            "the scripted gateway did not finish writing its responses before the run span closed"
+                .into(),
+        );
+    }
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        if !endpoint.settle_writes() {
+            failures.push(format!(
+                "scripted tool endpoint {index} did not finish writing its responses before the run span closed"
+            ));
+        }
     }
     let acted_until = clock::now();
     let events = session.request(|session| session.events());

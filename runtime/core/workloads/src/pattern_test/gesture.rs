@@ -177,7 +177,8 @@ mod tests {
             42,
             b"event",
         );
-        let mut signed = review.sign(&actor, &target().contract).unwrap();
+        let signed = review.sign(&actor, &target().contract).unwrap();
+        let mut signed = SignedGesture::decode_evidence(&signed.encode_evidence()).unwrap();
         signed.signature[0] ^= 1;
         assert_eq!(
             review.verify(&actor, &mut session, target(), &signed, 42),
