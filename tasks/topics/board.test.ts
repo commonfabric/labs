@@ -14,7 +14,7 @@ import { reader } from "./browse.ts";
 import { parameters } from "./session.ts";
 import { changes, record } from "./follow.ts";
 import { topicRecord } from "./topic.ts";
-import { checkIndexedText, split } from "./write.ts";
+import { split } from "./write.ts";
 
 const space = "cf://localhost:8090/did:peer:example/cfrow1:";
 const first = space + "a".repeat(64);
@@ -383,13 +383,6 @@ describe("Topics board", () => {
     } finally {
       await Deno.remove(dir, { recursive: true });
     }
-  });
-  it("accepts long prose and catches an oversized indexed word", () => {
-    checkIndexedText("a bc".repeat(12000));
-    checkIndexedText("猫".repeat(11000));
-    checkIndexedText("a".repeat(32750));
-    expect(() => checkIndexedText("և".repeat(11000))).toThrow(/long word/);
-    expect(() => checkIndexedText("a".repeat(32751))).toThrow(/long word/);
   });
   it("keeps a surrogate pair intact at the codec boundary", () => {
     const text = "a".repeat(32767) + "🍎" + "b".repeat(32768);

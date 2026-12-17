@@ -2766,14 +2766,13 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             coarse_time_ms: events.last().ok_or("Empty turn")?.admitted_at_ms(),
             ..Default::default()
         };
-        let compact = resources.sequencer.durable().batch.is_multiple_of(4);
         if indexed {
             options.derive = Some(&mut prepare);
             options.write_plane = Some(Box::new(|w, records| {
                 if !records.is_empty() {
                     return Err(binding::Error::Format("Unsupported plane records"));
                 }
-                pending.write(w, compact)
+                pending.write(w)
             }));
         }
         let report = match &mut self.image {

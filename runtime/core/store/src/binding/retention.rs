@@ -44,6 +44,7 @@ impl Store {
             ));
         }
         self.ensure_writable_connection()?;
+        self.merge_pending_text_indexes(false)?;
         let _pause = self.readers.pause()?;
         let (history_floor, retry_pending, mut cleanup_pending) = self.maintenance(|db| {
             let cutoff = i128::from(policy.now_ms) - i128::from(policy.retry_window_ms);
@@ -75,6 +76,12 @@ impl Store {
             })?;
             cleanup_pending |= hashes.len() > 1;
         }
+        cleanup_pending |= self.text_merges.pending.values().any(|(_, step)| {
+            matches!(
+                step,
+                super::MergeStep::Cleanup(_) | super::MergeStep::Retire
+            )
+        });
         let before = self.free_pages()?;
         if before != 0 {
             self.maintenance(|db| {

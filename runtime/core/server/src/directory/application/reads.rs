@@ -14,7 +14,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::eval::indexed::{Bound, SortedWindow, sorted_window_for};
@@ -31,13 +31,12 @@ use crate::{
     exec_core::demand::{collections, include_targets, include_type_targets},
 };
 
-/// The relations a request names, and the one among them that it reads only
-/// as a window of an index.
+/// The relations a request names and the indexes that can supply them.
 pub(in crate::directory) struct Named {
     pub(super) posting_query: Option<QueryId>,
     seeks: BTreeSet<(RelationId, SearchIndexId)>,
     relations: BTreeSet<RelationId>,
-    window: Option<SortedWindow>,
+    windows: BTreeMap<RelationId, SortedWindow>,
     search: Option<(QueryId, RelationId)>,
     /// The relations an event appends to. It creates rows in them and has no
     /// other effect on them, where a move counts as a removal.
@@ -49,13 +48,30 @@ impl Named {
         &mut self,
         demand: &commonfabric_core_exec::eval::indexed::groups::Demand,
     ) {
-        if let Some(first) = self.window.as_mut().and_then(|w| w.first.as_mut()) {
+        for first in self.windows.values_mut().filter_map(|w| w.first.as_mut()) {
             first.demand = demand.clone();
         }
     }
 
+    /// The reference load for a scan that exhausts the evaluator budget.
+    /// Keep only the verified index operations and include every relation.
+    pub(super) fn window_reference(&self, plan: &ExecutablePlan) -> Option<Self> {
+        (!self.windows.is_empty()).then(|| Self {
+            relations: plan.relations.keys().copied().collect(),
+            windows: self.windows.clone(),
+            posting_query: None,
+            seeks: Default::default(),
+            search: None,
+            appends: Default::default(),
+        })
+    }
+
+    pub(super) fn searching(&self) -> bool {
+        self.search.is_some()
+    }
+
     pub(super) fn indexed(&self) -> bool {
-        self.window.is_some() || self.search.is_some() || self.posting_query.is_some()
+        !self.windows.is_empty() || self.search.is_some() || self.posting_query.is_some()
     }
 }
 
@@ -74,15 +90,9 @@ pub(super) fn direct<L, P>(
     live.zip(peer).filter(|_| !branch && !queued)
 }
 
-/// A read grant checks loaded rows individually. A mounted or configured
-/// root can read rows outside the input summary.
-pub(super) fn bounded(
-    mounted: bool,
-    configured: bool,
-    granted: Option<bool>,
-    admits: impl FnOnce() -> bool,
-) -> bool {
-    !mounted && !configured && granted == Some(false) && admits()
+/// A grant can supply a second clearance at the row check.
+pub(super) fn bounded(granted: bool, admits: impl FnOnce() -> bool) -> bool {
+    !granted && admits()
 }
 
 pub(super) fn local_fields(plan: &ExecutablePlan, relation: RelationId) -> bool {
@@ -92,38 +102,265 @@ pub(super) fn local_fields(plan: &ExecutablePlan, relation: RelationId) -> bool 
         .all(|field| field.relation != relation)
 }
 
-/// The relations a read of `view` names. A view with a template mounts
-/// further views, so a read of one is not bounded.
+/// A member collection supplied by a binding or a field can reach
+/// arbitrary rows. Follow view and query references from this request
+/// so an unrelated member list does not disable a local index.
+fn sources<'a>(
+    plan: &'a ExecutablePlan,
+    inputs: impl IntoIterator<Item = &'a ViewInput>,
+) -> Option<BTreeSet<RelationId>> {
+    let mut pending = inputs.into_iter().collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    while let Some(input) = pending.pop() {
+        if !seen.insert(input) {
+            continue;
+        }
+        match input {
+            ViewInput::Members {
+                collection: CollectionSource::Binding { .. } | CollectionSource::Field { .. },
+                ..
+            } => return None,
+            ViewInput::Members {
+                collection: CollectionSource::Query { query },
+                ..
+            } => pending.extend(&plan.queries.get(query)?.inputs),
+            ViewInput::View { view } => {
+                let def = plan.views.get(view)?;
+                pending.extend(&def.inputs);
+                pending.extend(&plan.queries.get(&def.query)?.inputs);
+            }
+            _ => {}
+        }
+    }
+    Some(collections(plan, seen.into_iter().cloned()))
+}
+
+/// Direct reads bind both principal and session key to the viewer. The
+/// connection ID, controls, room snapshot and external authorities are
+/// private to each connection and must not contribute to a shared image.
+pub(super) fn session_independent(plan: &ExecutablePlan) -> bool {
+    plan.interface.requires.is_empty()
+        && plan.sub_plans.is_empty()
+        && !plan.inputs.values().any(|i| i.wish.is_some())
+        && !plan
+            .relations
+            .values()
+            .any(|r| r.scope == Scope::PerSession)
+        && !plan
+            .interface
+            .field_scopes
+            .values()
+            .any(|s| *s == Scope::PerSession)
+        && !plan.queries.values().any(|q| q.reads_presence())
+}
+
+/// Collects every possible list and conditional arm before evaluating the
+/// selectors. A static child receives only the captured host collections
+/// and references. Its own view numbers belong to a separate namespace.
+fn mounted(
+    plan: &ExecutablePlan,
+    root: ViewId,
+) -> Option<(BTreeSet<ViewId>, BTreeSet<RelationId>)> {
+    let mut views = BTreeSet::new();
+    let mut relations = BTreeSet::new();
+    let mut pending = plan
+        .views
+        .get(&root)?
+        .template
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let template = plan.templates.get(&id)?;
+        // The root template itself uses the subscription window. Only an
+        // independent list or capture can require another read of that view.
+        if template.view != root {
+            views.insert(template.view);
+        }
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => nodes.extend(children),
+                TemplateNode::List { view, item, .. } => {
+                    views.insert(*view);
+                    pending.push(*item);
+                }
+                TemplateNode::Region { arms, default, .. } => {
+                    pending.extend(arms.values());
+                    pending.extend(default);
+                }
+                TemplateNode::Application { sub_plan, bindings } => {
+                    let site = plan.sub_plans.get(sub_plan)?;
+                    if plan.interface.ref_sites.contains_key(sub_plan)
+                        || !matches!(site.target, SubPlanTarget::Plan { .. })
+                    {
+                        return None;
+                    }
+                    let mut captures = site
+                        .bindings
+                        .values()
+                        .chain(bindings.values())
+                        .collect::<Vec<_>>();
+                    while let Some(binding) = captures.pop() {
+                        match binding {
+                            Binding::Collection { relation } => {
+                                relations.insert(*relation);
+                            }
+                            Binding::Output { view, .. } => {
+                                views.insert(*view);
+                            }
+                            // A computed capture can consult state outside
+                            // the containing view's input summary.
+                            Binding::Compute { .. } => return None,
+                            Binding::Query { query, captured } => {
+                                relations.extend(sources(plan, &plan.queries.get(query)?.inputs)?);
+                                captures.extend(captured.values());
+                            }
+                            Binding::Verb { state, .. } => captures.extend(state.values()),
+                            Binding::Input { input } => include_type_targets(
+                                plan,
+                                vec![plan.inputs.get(input)?.ty],
+                                &mut relations,
+                            )?,
+                            Binding::Column { .. }
+                            | Binding::FieldRef { .. }
+                            | Binding::Constant { .. } => {}
+                        }
+                    }
+                    include_type_targets(
+                        plan,
+                        vec![plan.views.get(&template.view)?.row_type],
+                        &mut relations,
+                    )?;
+                }
+                TemplateNode::MemberView { .. } => return None,
+                TemplateNode::Guest { .. }
+                | TemplateNode::Text { .. }
+                | TemplateNode::Hole { .. } => {}
+            }
+        }
+    }
+    Some((views, relations))
+}
+
+/// A final JSX projection with no additional sources, arguments or
+/// filtering has the same row dependencies as a unary map. Ask the core
+/// to prove the lookup on that shape once at installation. The evaluator
+/// always receives the original verified plan.
+pub(super) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, SortedWindow> {
+    let mut shape = None;
+    let mut windows = BTreeMap::new();
+    for (&id, query) in &plan.queries {
+        let Some(last) = query.nodes.last() else {
+            continue;
+        };
+        let Operator::Project {
+            from,
+            sources,
+            arguments,
+            function,
+            filter: false,
+            first: false,
+        } = &last.operator
+        else {
+            continue;
+        };
+        if !sources.is_empty()
+            || !arguments.is_empty()
+            || !matches!(
+                query.nodes.get(from.node.0 as usize).map(|n| &n.operator),
+                Some(Operator::Window { .. })
+            )
+        {
+            continue;
+        }
+        let lookup = shape.get_or_insert_with(|| plan.clone());
+        lookup
+            .queries
+            .get_mut(&id)
+            .unwrap()
+            .nodes
+            .last_mut()
+            .unwrap()
+            .operator = Operator::Map {
+            from: from.clone(),
+            function: *function,
+            sub_key: None,
+        };
+        if let Some(window) = sorted_window_for(lookup, id, &[]) {
+            windows.insert(id, window);
+        }
+    }
+    windows
+}
+
+/// Only a sole use can replace a whole collection with a page. The
+/// subscriber's count applies to the root, never to a nested list.
 pub(super) fn view(
     plan: &ExecutablePlan,
-    view: ViewId,
+    root: ViewId,
     caller: &[Literal],
     count: Option<u32>,
+    projected: &BTreeMap<QueryId, SortedWindow>,
 ) -> Option<Named> {
-    let view = plan.views.get(&view)?;
-    // A field kept for each session is joined to a row after the load, by
-    // the row's identifier, so such a relation is loaded whole.
-    let window = sorted_window_for(plan, view.query, caller)
-        .filter(|window| local_fields(plan, window.relation))
-        .map(|mut window| {
-            // A client cursor needs the rows through the anchor. A first
-            // page can stop at its count when the index supplies the order.
-            if window.sorted && window.rows.is_none() {
+    let (views, mut relations) = mounted(plan, root)?;
+    let mut shared = BTreeSet::new();
+    let mut windows = BTreeMap::new();
+    let mut search = None;
+    let mut posting_query = None;
+    // Visit the subscription separately. If a list mounts the same view,
+    // the shared relation must cover both windows.
+    for id in std::iter::once(root).chain(views) {
+        let view = plan.views.get(&id)?;
+        let query = plan.queries.get(&view.query)?;
+        let inputs = view.inputs.iter().chain(&query.inputs);
+        for relation in sources(plan, inputs)? {
+            if !relations.insert(relation) {
+                shared.insert(relation);
+            }
+        }
+        let arguments = if id == root { caller } else { &[] };
+        if let Some(mut window) = sorted_window_for(plan, view.query, arguments)
+            .or_else(|| projected.get(&view.query).cloned())
+            // A matching index owned by another query does not turn a scan
+            // into a paged read. Keep its full evaluator work and limits.
+            && (window.rows.is_some()
+                || window.first.is_some()
+                || plan.interface.index_reads.contains_key(&view.query))
+            && local_fields(plan, window.relation)
+            && !plan.relations[&window.relation].allow_skip
+        {
+            if id == root && window.sorted && window.rows.is_none() {
                 window.rows = count;
             }
-            window
-        });
-    let query = plan.queries.get(&view.query)?;
-    let search = commonfabric_core_exec::eval::postings::Site::windowed(plan, query)
-        .filter(|site| local_fields(plan, site.relation))
-        .map(|site| (view.query, site.relation));
-    view.template.is_none().then(|| Named {
-        posting_query: commonfabric_core_exec::eval::postings::Site::new(plan, query, 0)
-            .map(|_| view.query),
+            windows.insert(window.relation, window);
+        }
+        if id == root
+            && view.template.is_none()
+            && commonfabric_core_exec::eval::postings::Site::new(plan, query, 0).is_some()
+        {
+            posting_query = Some(view.query);
+        }
+        if (id == root || search.is_none() && query.parameters.is_empty())
+            && let Some(site) = commonfabric_core_exec::eval::postings::Site::windowed(plan, query)
+            && local_fields(plan, site.relation)
+            && !plan.relations[&site.relation].allow_skip
+        {
+            search = Some((view.query, site.relation));
+        }
+    }
+    windows.retain(|r, _| !shared.contains(r));
+    Some(Named {
         seeks: Default::default(),
-        relations: collections(plan, view.inputs.iter().cloned()),
-        window,
-        search,
+        relations,
+        windows,
+        posting_query,
+        search: search.filter(|(_, r)| !shared.contains(r)),
         appends: BTreeSet::new(),
     })
 }
@@ -136,9 +373,7 @@ pub(super) fn handler(
     handler: HandlerId,
     arguments: PlanSet<RelationId>,
 ) -> Option<Named> {
-    if plan.interface.reviewed_writers.contains(&handler) {
-        return None;
-    }
+    let reviewed = plan.interface.reviewed_writers.contains(&handler);
     let handler = plan.handlers.get(&handler)?;
     let effects = &handler.effects;
     if !effects.sends.is_empty() || !effects.creates_instances.is_empty() {
@@ -174,11 +409,14 @@ pub(super) fn handler(
     }
     let mut mandatory = arguments.iter().copied().collect::<BTreeSet<_>>();
     include_type_targets(plan, parameters, &mut mandatory)?;
+    if reviewed {
+        // Review selects the owning row from the mounted image with live
+        // controls. The writer can also inspect rows outside that window.
+        let root = crate::http::root_view(plan)?;
+        mandatory.extend(view(plan, root, &[], None, &BTreeMap::new())?.relations);
+    }
     for query in &effects.reads.queries {
-        mandatory.extend(collections(
-            plan,
-            plan.queries.get(query)?.inputs.iter().cloned(),
-        ));
+        mandatory.extend(sources(plan, &plan.queries.get(query)?.inputs)?);
     }
     let mut seeks = commonfabric_core_exec::eval::indexed::handler_seeks(plan, handler)?;
     seeks.retain(|(r, _)| {
@@ -193,7 +431,7 @@ pub(super) fn handler(
         seeks,
         appends: effects.creates.difference(&relations).copied().collect(),
         relations,
-        window: None,
+        windows: Default::default(),
         search: None,
     })
 }
@@ -217,7 +455,7 @@ pub(super) fn singletons<'a>(
 pub(super) struct Loaded {
     pub seeks: BTreeSet<(RelationId, SearchIndexId)>,
     pub scanned: BTreeSet<RelationId>,
-    pub window: Option<SortedWindow>,
+    pub windows: BTreeMap<RelationId, SortedWindow>,
     pub search: Option<(QueryId, RelationId)>,
     pub appends: BTreeSet<RelationId>,
 }
@@ -234,30 +472,44 @@ impl Loaded {
 /// relation the request reads as a window of an index is scanned only where
 /// one of those needs it too. Returns `None` where the plan does not bound
 /// them.
-pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -> Option<Loaded> {
+pub(super) fn loaded(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+    named: Named,
+    inputs: Option<&[[u32; 3]]>,
+) -> Option<Loaded> {
     let Named {
         posting_query: _,
         mut seeks,
         mut relations,
-        window,
+        mut windows,
         search,
         appends,
     } = named;
     if let Some((_, r)) = search {
         relations.remove(&r);
     }
-    if let Some(window) = &window {
+    for window in windows.values() {
         relations.remove(&window.relation);
     }
     for (r, _) in &seeks {
         relations.remove(r);
     }
-    let scanned = scanned(plan, lock, relations)?;
+    // Configured roots use an explicit binding table and own every author
+    // partition. Owner-scoped event and posting indexes cannot cover them.
+    if let Some(inputs) = inputs {
+        relations.extend(inputs.iter().map(|[_, r, _]| RelationId(*r)));
+        relations.extend(seeks.iter().map(|(r, _)| *r));
+        relations.extend(&appends);
+        relations.extend(search.map(|(_, r)| r));
+    }
+    let scanned = scanned(plan, lock, relations, inputs.is_some())?;
     seeks.retain(|(r, _)| !scanned.contains(r));
+    windows.retain(|r, _| !scanned.contains(r));
     Some(Loaded {
         seeks,
         search: search.filter(|(_, r)| !scanned.contains(r)),
-        window: window.filter(|window| !scanned.contains(&window.relation)),
+        windows,
         appends: appends.difference(&scanned).copied().collect(),
         scanned,
     })
@@ -337,9 +589,62 @@ pub(super) fn window_rows(
     })
 }
 
+/// Configured collections span authors. Only the public class can use a
+/// single unscoped index page without merging label observations.
+pub(super) fn configured_window(
+    snapshot: &Snapshot<'_>,
+    key: RelationKey,
+    window: &SortedWindow,
+    time: i64,
+    prefix: &[Option<Value>],
+) -> commonfabric_core_store::binding::Result<Option<Vec<Row>>> {
+    use commonfabric_core_store::binding::Window;
+    let Some(limit) = window.rows else {
+        return Ok(None);
+    };
+    if window.first.is_some()
+        || !window.sorted
+        || snapshot.live_classes(key, window.index, time)? != [0]
+        || snapshot
+            .next_expiry(key, i64::MIN)?
+            .is_some_and(|end| end < time)
+    {
+        return Ok(None);
+    }
+    let page = |prefix: &[Option<Value>], limit| {
+        snapshot.window(
+            key,
+            Window {
+                index: window.index,
+                class: 0,
+                prefix,
+                reverse: false,
+                limit,
+            },
+        )
+    };
+    // NaN ties with every rank under the evaluator's subtraction comparator.
+    let mut unordered = prefix.to_vec();
+    unordered.push(Some(Value::Number(Number::new(f64::NAN).bits())));
+    if !page(&unordered, 1)?.is_empty() {
+        return Ok(None);
+    }
+    let mut rows = page(prefix, limit.max(2))?;
+    if rows.is_empty() && !prefix.is_empty() {
+        // A nonmatching row makes the evaluator observe the predicate's
+        // input label even when the result has no members.
+        rows = page(&[], 1)?;
+    }
+    Ok(rows
+        .iter()
+        .all(|row| row.partition == 0 && row.visibility.get(&window.index) == Some(&0))
+        .then_some(rows))
+}
+
 /// Resolves the same singleton and default as the evaluator. A missing
 /// value, an expired binding or withheld provenance requires ordinary evaluation.
 pub(super) fn prefix(
+    plan: &ExecutablePlan,
     window: &SortedWindow,
     policy: &super::BrowserPolicy,
     rows: &[super::ConfirmedRow],
@@ -350,6 +655,12 @@ pub(super) fn prefix(
         Some((_, Bound::Value(v))) => v,
         Some((_, Bound::Input(input))) => {
             let addr = policy.inputs.get(input)?;
+            // Browser controls replace session defaults after candidate selection.
+            if plan.relations.get(&addr.relation)?.scope == Scope::PerSession
+                || plan.interface.field_scopes.get(addr) == Some(&Scope::PerSession)
+            {
+                return None;
+            }
             let row = &rows.iter().find(|r| r.relation == addr.relation)?.row;
             if row.expiry.is_some_and(|end| end < policy.time as i64)
                 || !viewer.allows(row.labels.existence)
@@ -372,37 +683,27 @@ fn scanned(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
     mut named: BTreeSet<RelationId>,
+    configured: bool,
 ) -> Option<BTreeSet<RelationId>> {
-    // A member collection held in a field or bound from another instance
-    // reaches rows that no input summary names.
-    let unbounded = |input: &ViewInput| {
-        matches!(
-            input,
-            ViewInput::Members {
-                collection: CollectionSource::Binding { .. } | CollectionSource::Field { .. },
-                ..
-            }
-        )
-    };
-    if plan
-        .views
-        .values()
-        .flat_map(|view| view.inputs.iter())
-        .chain(plan.queries.values().flat_map(|query| query.inputs.iter()))
-        .any(unbounded)
-    {
-        return None;
+    if !configured || lock.is_some() {
+        let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
+        named.extend(singletons(plan, &lock).map(|(_, _, relation, _)| relation));
     }
-    let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
-    named.extend(singletons(plan, &lock).map(|(_, _, relation, _)| relation));
+    for captures in plan.interface.verb_captures.values() {
+        include_type_targets(
+            plan,
+            captures
+                .values()
+                .map(|c| plan.inputs[&c.input].ty)
+                .collect(),
+            &mut named,
+        )?;
+    }
     for (id, rule) in &plan.rules {
         if matches!(rule.principal, RulePrincipal::Writer { .. }) {
             named.insert(RelationId(id.0));
         }
-        named.extend(collections(
-            plan,
-            plan.queries.get(&rule.query)?.inputs.iter().cloned(),
-        ));
+        named.extend(sources(plan, &plan.queries.get(&rule.query)?.inputs)?);
     }
     loop {
         let before = named.len();
@@ -413,10 +714,7 @@ fn scanned(
                 | RelationSource::Interface {
                     collection: CollectionSource::Query { query },
                     ..
-                } => named.extend(collections(
-                    plan,
-                    plan.queries.get(query)?.inputs.iter().cloned(),
-                )),
+                } => named.extend(sources(plan, &plan.queries.get(query)?.inputs)?),
                 RelationSource::Interface {
                     collection: CollectionSource::Relation { relation },
                     ..

@@ -618,7 +618,7 @@ impl Live {
                 &display,
                 labels,
                 ui::is_directory(&installed),
-            )
+            )?
             .ok()?;
         let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;
         let mut selected = owners.iter().filter(|(tid, row)| {

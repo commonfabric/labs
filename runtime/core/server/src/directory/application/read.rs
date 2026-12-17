@@ -19,11 +19,14 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_ir::{
     identity::Id,
-    plan::{PlanTable, ViewId},
+    plan::{PlanHash, PlanTable, ViewId},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct Read {
+    // Hold the worker's verification cache entry for this subscription.
+    _plan: std::sync::Arc<commonfabric_core_ir::plan::ExecutablePlan>,
+    session_independent: bool,
     grouped: commonfabric_core_exec::eval::indexed::groups::Demand,
     initial: Option<Box<InstancePlan>>,
     delivery: Option<Delivery>,
@@ -225,6 +228,8 @@ impl Read {
         Some(Self {
             instance,
             hash: plan.hash,
+            _plan: plan.plan.clone(),
+            session_independent: super::reads::session_independent(&plan.plan),
             grouped: Default::default(),
             initial: Some(Box::new(plan)),
             slot,
@@ -281,170 +286,268 @@ impl Read {
         tables: &mut Dictionaries,
         delta: bool,
     ) -> Option<Vec<u8>> {
+        self.release_with(live, peer, demand, sub, tables, delta, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::directory) fn release_with(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        demand: &Demand,
+        sub: u32,
+        tables: &mut Dictionaries,
+        delta: bool,
+        fanout: Option<&mut Fanout>,
+    ) -> Option<Vec<u8>> {
         self.limit = None;
         self.deferred = false;
-        // The first release shares the subscription's authenticated turn.
-        // Every subsequent release reopens the branch under live authority.
+        // Each peer reopens the installation under its own live authority,
+        // even when another subscription has already evaluated the view.
         let mut installed = match self.initial.take() {
             Some(plan) => *plan,
             None => self.current(live, peer, demand.branch)?,
         };
-        if self.browser.is_some() {
-            installed.ui = Some(super::Ui::load(
-                live.core.store(),
-                &installed.plan,
-                self.instance,
-            )?);
-            self.browser.as_mut()?.attach(
+        if let Some(browser) = &mut self.browser {
+            browser.attach(
                 live,
                 peer,
                 demand.branch.unwrap_or(0),
                 self.instance,
                 self.hash,
             );
-            let projection = live.projection(peer, self.instance, &installed, true)?;
-            if self.defer(live, delta, &projection.dependencies) {
-                return None;
-            }
-            let positions = projection.positions;
-            let mut dependencies = projection.dependencies.clone();
-            let bytes = self.browser.as_mut()?.release(
-                live,
-                peer,
-                demand,
-                sub,
-                tables,
-                &mut self.recipient,
-                &mut self.limit,
-                &installed,
-                projection,
-                &mut dependencies,
-                delta,
-            );
-            if bytes.is_none() {
-                self.defer(live, delta, &dependencies);
-                return None;
-            }
-            self.positions = positions;
-            self.dependencies = dependencies;
-            return bytes;
-        }
-        if self.delivery.is_none() {
+        } else if self.delivery.is_none() {
             self.sponsor(live, &installed, crate::lifecycle::now() as i64)?;
         }
-        // A linked view needs the verified imports of this exact installation.
-        let assets;
-        let verified = if installed.branch.is_none() && !installed.plan.sub_plans.is_empty() {
-            assets = crate::http::PlanAssets::from_store(live.core.store(), installed.hash).ok()?;
+        let plan = &installed.plan;
+        if self.browser.is_some()
+            || installed.branch.is_none()
+                && live
+                    .core
+                    .store()
+                    .installation(plan.header.lineage)
+                    .ok()?
+                    .is_some()
+        {
+            installed.ui = Some(super::Ui::load(live.core.store(), plan, self.instance)?);
+        }
+        let assets = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+            Some(
+                live.application
+                    .assets(live.core.store(), installed.hash)
+                    .ok()?,
+            )
+        } else {
+            None
+        };
+        let checked;
+        let verified = if let Some(assets) = &assets {
             assets.root(installed.hash)?.installed.verified()
         } else {
-            commonfabric_core_verify::verify_plan(&installed.plan).ok()?
+            checked = live.application.checked(&installed)?;
+            checked.verified()
         };
-        if installed.branch.is_none()
-            && live
-                .core
-                .store()
-                .installation(installed.plan.header.lineage)
-                .ok()?
-                .is_some()
-        {
-            installed.ui = Some(super::Ui::load(
-                live.core.store(),
-                &installed.plan,
-                self.instance,
-            )?);
+        let ViewWindow { cursor, count } = &demand.window;
+        if *count > 65536 {
+            return None;
         }
-        let skip = installed.plan.queries[&installed.plan.views[&self.slot].query].row_set_mode
-            == commonfabric_core_ir::plan::RowSetMode::Skip;
+        let request = client::BrowserSubscription {
+            id: sub,
+            space: live.core.space_id().to_vec(),
+            instance: self.instance.to_vec(),
+            plan: installed.hash,
+            view: self.slot,
+            params: commonfabric_core_abi::view_parameters(&demand.parameters)?,
+            window: commonfabric_core_exec::subs::ViewWindow {
+                after: if cursor.is_empty() {
+                    None
+                } else {
+                    Some(Id::from_bytes(cursor.as_slice().try_into().ok()?))
+                },
+                count: Some(*count),
+            },
+        };
+        let skip = self.browser.is_some()
+            || plan.queries[&plan.views[&self.slot].query].row_set_mode
+                == commonfabric_core_ir::plan::RowSetMode::Skip;
         let compute = |named| {
             let mut failure = None;
-            let mut deferred = None;
-            let computed = live
-                .projection_of(peer, self.instance, &installed, skip, named)
-                .and_then(|projection| {
-                    if delta
-                        && !projection
-                            .dependencies
-                            .is_disjoint(&live.application.busy_sources.borrow())
-                    {
-                        deferred = Some(projection.dependencies);
-                        return None;
-                    }
+            let mut dependencies = BTreeSet::new();
+            let mut scan = None;
+            let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
+                let mut projection =
+                    live.projection_of(peer, self.instance, &installed, skip, named)?;
+                if scan.is_some() {
+                    projection.search = scan.take();
+                }
+                dependencies = std::mem::take(&mut projection.dependencies);
+                if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
+                    return None;
+                }
+                if let Some(browser) = &self.browser {
+                    browser.compute(
+                        live,
+                        peer,
+                        &installed,
+                        &verified,
+                        assets.as_deref(),
+                        &request,
+                        projection,
+                        &mut dependencies,
+                        &mut failure,
+                        scan,
+                        delta,
+                    )
+                } else {
                     self.compute(
                         live,
                         peer,
-                        demand,
-                        sub,
+                        &request,
                         &installed,
                         &verified,
                         projection,
-                        delta,
+                        &mut dependencies,
                         &mut failure,
+                        scan,
                     )
-                });
-            (computed, failure, deferred)
-        };
-        let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
-        let mut names = super::reads::view(
-            &installed.plan,
-            self.slot,
-            &params,
-            demand
-                .window
-                .cursor
-                .is_empty()
-                .then_some(demand.window.count),
-        );
-        if let Some(named) = &mut names {
-            named.demand(&self.grouped);
-        }
-        let pin = check_loads() || names.as_ref().is_some_and(|n| n.indexed());
-        let compare = || {
-            let (computed, failure, deferred) = compute(names);
-            if check_loads() {
-                let (whole, other, other_deferred) = compute(None);
-                assert_eq!(
-                    deferred.is_some(),
-                    other_deferred.is_some(),
-                    "CF_CHECK_LOADS: view {:?} defer",
-                    self.slot
-                );
-                assert_eq!(
-                    computed.as_ref().map(Computed::sent),
-                    whole.as_ref().map(Computed::sent),
-                    "CF_CHECK_LOADS: view {:?} frame",
-                    self.slot
-                );
-                assert_eq!(
-                    failure.map(|(error, _)| error),
-                    other.map(|(error, _)| error),
-                    "CF_CHECK_LOADS: view {:?} refusal",
-                    self.slot
-                );
-                // Only the full projection can contain unrelated withheld rows.
-                if let (Some((error, visible)), Some((_, all_visible))) = (failure, other) {
-                    assert!(
-                        visible == all_visible
-                            || (error.bound.is_some() && visible && !all_visible),
-                        "CF_CHECK_LOADS: view {:?} disclosure",
-                        self.slot
-                    );
                 }
+            };
+            let mut rendered = evaluate(named, &mut scan);
+            if scan.is_some() {
+                // A posting list cannot represent this query. Load all
+                // contributors under the same snapshot and policy.
+                rendered = evaluate(None, &mut scan);
             }
-            (computed, failure, deferred)
+            (rendered, failure, dependencies)
         };
-        let (computed, failure, deferred) = if pin {
-            commonfabric_core_store::binding::Reader::with_snapshot(
-                &live.reader,
-                crate::lifecycle::now() / 1000,
-                compare,
-            )
-            .ok()?
+        // All deltas at one publication observe expiry at the same instant.
+        let time = fanout
+            .as_ref()
+            .map_or_else(|| crate::lifecycle::now() / 1000, |f| f.time);
+        let fan_out = fanout.is_some();
+        let evaluate = || {
+            let mut names = if installed.branch.is_some() || !plan.interface.requires.is_empty() {
+                None
+            } else {
+                let cached = live.application.executable.borrow();
+                let windows = cached.get(&self.hash).map(|code| &code.windows);
+                super::reads::view(
+                    plan,
+                    self.slot,
+                    &request.params,
+                    cursor.is_empty().then_some(*count),
+                    windows.unwrap_or(&BTreeMap::new()),
+                )
+            };
+            if let Some(named) = &mut names {
+                named.demand(&self.grouped);
+            }
+            let pin = fan_out || check_loads() || names.as_ref().is_some_and(|n| n.indexed());
+            let compare = || {
+                let narrowed = names.is_some();
+                let search = names.as_ref().is_some_and(|n| n.searching());
+                let reference = names
+                    .as_ref()
+                    .filter(|_| check_loads())
+                    .and_then(|n| n.window_reference(plan));
+                let result = compute(names);
+                // A search in a conditional arm might never run. If eager
+                // preparation fails, let the selected template decide.
+                if search && result.0.is_none() {
+                    return compute(None);
+                }
+                // A bound is disclosable only if all rows of the complete image
+                // are visible, including rows outside the request.
+                let disclose = narrowed
+                    && result
+                        .1
+                        .is_some_and(|(error, visible)| visible && error.bound.is_some());
+                if narrowed && (check_loads() || disclose) {
+                    let full = compute(None);
+                    if check_loads() {
+                        // A full scan can exhaust the evaluator budget even
+                        // when the declared page fits (VIEW-14). Keep those
+                        // index operations for comparison only. Disclosure
+                        // depends on the visibility of the full scan.
+                        let checked = if let Some(reference) = reference
+                            && full.1.is_some_and(|(error, _)| {
+                                matches!(
+                                    error.bound,
+                                    Some((
+                                        call::Limit::ValueBytes
+                                            | call::Limit::Fuel
+                                            | call::Limit::Elements,
+                                        _
+                                    ))
+                                )
+                            }) {
+                            Some(compute(Some(reference)))
+                        } else {
+                            None
+                        };
+                        let checked = checked.as_ref().unwrap_or(&full);
+                        assert_eq!(
+                            result.1.map(|f| f.0),
+                            checked.1.map(|f| f.0),
+                            "CF_CHECK_LOADS: refusal {:?}",
+                            self.slot
+                        );
+                        assert_eq!(
+                            result.2, checked.2,
+                            "CF_CHECK_LOADS: dependencies {:?}",
+                            self.slot
+                        );
+                        assert_eq!(
+                            result.0.is_some(),
+                            checked.0.is_some(),
+                            "CF_CHECK_LOADS: admission {:?}",
+                            self.slot
+                        );
+                        if let (Some(a), Some(b)) = (&result.0, &checked.0) {
+                            assert_eq!(a.image, b.image, "CF_CHECK_LOADS: image {:?}", self.slot);
+                            assert!(
+                                a.policy == b.policy,
+                                "CF_CHECK_LOADS: policy {:?}",
+                                self.slot
+                            );
+                            assert_eq!(a.positions, b.positions);
+                            assert_eq!(a.classes, b.classes);
+                            assert_eq!(a.plans, b.plans);
+                            assert_eq!(a.providers, b.providers);
+                        }
+                    }
+                    if disclose {
+                        return full;
+                    }
+                }
+                result
+            };
+            if pin {
+                commonfabric_core_store::binding::Reader::with_snapshot(&live.reader, time, compare)
+                    .ok()
+            } else {
+                Some(compare())
+            }
+        };
+        let (rendered, failure, dependencies) = if let Some(cache) = fanout
+            && !check_loads()
+            && self.session_independent
+            && let Some(key) =
+                Group::new(peer, demand, &installed, &request, self.browser.is_some())
+        {
+            if let Some((image, deps)) = cache.images.get(&key) {
+                (Some(image.clone()), None, deps.clone())
+            } else {
+                let result = evaluate()?;
+                if let Some(image) = &result.0 {
+                    cache.images.insert(key, (image.clone(), result.2.clone()));
+                }
+                result
+            }
         } else {
-            compare()
+            evaluate()?
         };
-        if let Some(dependencies) = deferred {
-            self.defer(live, delta, &dependencies);
+        if self.defer(live, delta, &dependencies) {
             return None;
         }
         self.limit = failure.and_then(|(error, visible)| {
@@ -454,282 +557,49 @@ impl Read {
                 None
             }
         });
-        let Computed {
-            mut bytes,
-            next,
-            mut positions,
-            dependencies,
-            unchanged,
-        } = computed?;
-        if delta {
-            self.unchanged = unchanged;
-        }
-        let view = self.slot;
-        let count = &demand.window.count;
-        if let Some(delivery) = &mut self.delivery {
-            if delta {
-                delivery.count = *count;
-            }
-            delivery.release(sub, &mut positions, &mut bytes, delta, tables)?;
-        } else {
-            let (projected, more) = commonfabric_core_abi::describe::project_rows(
-                &bytes,
+        let rendered = rendered?;
+        let session = BrowserSession {
+            principal: did(&peer.session.principal.0),
+            id: peer.id.to_vec(),
+        };
+        if let Some(browser) = &mut self.browser {
+            let release = Release {
+                plan: &verified,
+                session: &session,
+                policy: &rendered.policy,
+            };
+            let bytes = browser.release(
+                live,
+                peer,
+                demand,
+                tables,
+                &mut self.recipient,
+                &installed,
+                assets.as_deref(),
+                release,
+                request,
+                &rendered,
                 delta,
-                view.0,
-                &[0, 1, 2].into(),
-                *count,
             )?;
-            bytes = projected;
-            positions.user = None;
-            tables.identifiers.extend(sub.to_le_bytes());
-            tables.identifiers.extend(self.instance);
-            tables.identifiers.extend(self.hash.0);
-            tables.identifiers.extend(view.0.to_le_bytes());
-            tables.identifiers.push(more.into());
+            self.positions = rendered.positions;
+            self.dependencies = dependencies;
+            return Some(bytes);
         }
-        self.dependencies = dependencies;
-        self.positions = positions;
-        self.recipient = next;
-        Some(bytes)
-    }
-
-    /// Evaluates the view over one projection and checks what the recipient
-    /// may be sent. The underlying cause and permission to disclose
-    /// its detail are independent.
-    #[allow(clippy::too_many_arguments)]
-    fn compute(
-        &self,
-        live: &Live,
-        peer: &Peer,
-        demand: &Demand,
-        sub: u32,
-        installed: &InstancePlan,
-        verified: &commonfabric_core_verify::VerifiedPlan<'_>,
-        projection: Projection,
-        delta: bool,
-        failure: &mut Option<(super::ui::ReadFailure, bool)>,
-    ) -> Option<Computed> {
-        let Projection {
-            mut policy,
-            session,
-            mut world,
-            search,
-            mounted,
-            configured,
-            borrowed,
-            external_fields,
-            mut labels,
-            positions,
-            mut dependencies,
+        let Rendered {
+            policy,
             classes,
+            image,
+            mut positions,
             ..
-        } = projection;
-        let (caller, display) = policy.session(&session, 0, &labels).ok()?;
-        let query_bindings = BTreeMap::new();
-        let authority = BTreeMap::new();
-        let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
-        let view = self.slot;
-        let ViewWindow { cursor, count } = &demand.window;
-        if *count > 65536 {
-            return None;
-        }
-        let window = commonfabric_core_exec::subs::ViewWindow {
-            after: if cursor.is_empty() {
-                None
-            } else {
-                Some(Id::from_bytes(cursor.as_slice().try_into().ok()?))
-            },
-            count: Some(*count),
-        };
-        let mut page = window.clone();
-        let mut prepared = None;
-        // A whole-relation check can exceed the VM array bound. Use the
-        // independent scan scorer there, with the persisted entry numbers.
-        let query = installed.plan.views[&view].query;
-        let reference = check_loads()
-            && search.is_none()
-            && world.rows.len() > 1_000
-            && installed.branch.is_none()
-            && !mounted.sites.contains_key(&query)
-            && (commonfabric_core_exec::eval::postings::Site::windowed(
-                &installed.plan,
-                &installed.plan.queries[&query],
-            )
-            .is_some()
-                || (!configured
-                    && commonfabric_core_exec::eval::postings::Site::new(
-                        &installed.plan,
-                        &installed.plan.queries[&query],
-                        0,
-                    )
-                    .is_some_and(|site| {
-                        !borrowed.contains(&site.relation)
-                            && super::reads::local_fields(&installed.plan, site.relation)
-                            && !external_fields.iter().any(|f| f.relation == site.relation)
-                    })));
-        let search = if reference {
-            live.reader
-                .borrow_mut()
-                .read(|s| {
-                    super::ExecSpaceCore::directory_site(s, &installed.plan, installed.hash, query)
-                })
-                .ok()?
-                .map(|site| super::TextRead {
-                    site,
-                    classes: Default::default(),
-                })
-        } else {
-            search
-        };
-        if let Some(search) = search {
-            use commonfabric_core_exec::eval::{
-                constant_datum,
-                postings::{Page, Postings},
-            };
-            let relation = search.site.relation;
-            let sites = [(query, search.site)].into();
-            let args = params
-                .iter()
-                .map(|v| constant_datum(v, &labels.public()))
-                .collect::<Vec<_>>();
-            let eval = Evaluator::new(
-                verified,
-                &world,
-                &caller,
-                &live.application.identity,
-                &query_bindings,
-                &authority,
-            );
-            let mut result = live
-                .reader
-                .borrow_mut()
-                .read(|snapshot| {
-                    let source = Postings {
-                        snapshot,
-                        sites: &sites,
-                        expired: &Default::default(),
-                        classes: &search.classes,
-                    };
-                    Ok(eval.prepare_search(
-                        &source,
-                        query,
-                        &args,
-                        Page {
-                            owner: &self.instance,
-                            after: page.after,
-                            count: *count as usize,
-                            reference,
-                        },
-                        &mut labels,
-                    ))
-                })
-                .ok()?
-                .map_err(|cause| {
-                    *failure = Some((super::ui::ReadFailure { cause, bound: None }, false));
-                })
-                .ok()?;
-            let mut resolved = search.classes;
-            let mut selected = Vec::new();
-            for row in result.rows.drain(..) {
-                for &id in row
-                    .field_labels
-                    .values()
-                    .chain([&row.labels.existence, &row.labels.derived])
-                {
-                    if let std::collections::btree_map::Entry::Vacant(slot) = resolved.entry(id) {
-                        let label =
-                            super::ui::portable(super::reads::resolved_class(&classes, id)?)?;
-                        if !peer.verified.admits_label(&label) {
-                            return None;
-                        }
-                        slot.insert(labels.intern(label).ok()?);
-                    }
-                }
-                selected.push(client::ConfirmedRow {
-                    relation,
-                    row: row.into(),
-                });
-            }
-            client::update_rows(
-                &mut world,
-                &policy,
-                &installed.plan,
-                selected,
-                &resolved,
-                &labels.public(),
-                &Default::default(),
-            )
-            .ok()?;
-            if result.cursor_applied {
-                page.after = None;
-            }
-            prepared = Some(result);
-        }
-        let mut eval = Evaluator::new(
-            verified,
-            &world,
-            &caller,
-            &live.application.identity,
-            &query_bindings,
-            &authority,
-        );
-        eval.prepared_search = prepared.as_ref();
-        let subscription = client::BrowserSubscription {
-            id: sub,
-            space: live.core.space_id().to_vec(),
-            instance: self.instance.to_vec(),
-            plan: installed.hash,
-            view,
-            params,
-            window: page,
-        };
-        let template = installed.plan.views[&view].template.is_some();
-
-        let mut image =
-            match mounted.image(live, &subscription, &eval, &display, &mut labels, template) {
-                Ok(image) => image,
-                Err(reached) => {
-                    let visible = reached.visible(&world, &display, &mut labels);
-                    *failure = Some((reached, visible));
-                    return None;
-                }
-            };
-        live.release_links(peer, &installed.plan, &mut image, &mut dependencies);
-        for packed in image.values() {
-            if !peer.verified.admits_label(&packed.existence)
-                || packed.rows.iter().chain(packed.support.values()).any(|r| {
-                    !peer.verified.admits_label(&r.label)
-                        || r.fields
-                            .values()
-                            .flat_map(|f| &f.labels)
-                            .any(|l| !peer.verified.admits_label(l))
-                })
-            {
-                return None;
-            }
-        }
-        // Check direct editor copies against session defaults, as on a
-        // browser mount. A row client receives no durable singleton state.
-        policy.inputs.retain(|_, field| {
-            template
-                && installed.plan.relations[&field.relation].scope
-                    == commonfabric_core_ir::plan::Scope::PerSession
-        });
-        let classes = policy
-            .bindings
-            .values()
-            .copied()
-            .filter(|id| *id != 0)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .map(|id| Some((id, super::ui::portable(classes.class_shape(id)?)?)))
-            .collect::<Option<Vec<_>>>()?;
+        } = rendered;
         let release = Release {
-            plan: verified,
+            plan: &verified,
             session: &session,
             policy: &policy,
         };
-        let (bytes, next, unchanged) = if delta {
+        let window = request.window.clone();
+        let subscription = request;
+        let (mut bytes, next, unchanged) = if delta {
             let edits = views::diff(self.recipient.views(sub)?, &image);
             let unchanged = edits.values().all(|changes| changes.is_empty());
             let frame = client::Frame {
@@ -792,31 +662,393 @@ impl Read {
             next.admit(&checked).ok()?;
             (f.rows, next, false)
         };
-        Some(Computed {
-            bytes,
-            next,
+        if delta {
+            self.unchanged = unchanged;
+        }
+        let view = self.slot;
+        let count = &demand.window.count;
+        if let Some(delivery) = &mut self.delivery {
+            if delta {
+                delivery.count = *count;
+            }
+            delivery.release(sub, &mut positions, &mut bytes, delta, tables)?;
+        } else {
+            let (projected, more) = commonfabric_core_abi::describe::project_rows(
+                &bytes,
+                delta,
+                view.0,
+                &[0, 1, 2].into(),
+                *count,
+            )?;
+            bytes = projected;
+            positions.user = None;
+            tables.identifiers.extend(sub.to_le_bytes());
+            tables.identifiers.extend(self.instance);
+            tables.identifiers.extend(self.hash.0);
+            tables.identifiers.extend(view.0.to_le_bytes());
+            tables.identifiers.push(more.into());
+        }
+        self.dependencies = dependencies;
+        self.positions = positions;
+        self.recipient = next;
+        Some(bytes)
+    }
+
+    /// Evaluates the view over one projection and checks what the recipient
+    /// may be sent. The underlying cause and permission to disclose
+    /// its detail are independent.
+    #[allow(clippy::too_many_arguments)]
+    fn compute(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        subscription: &client::BrowserSubscription,
+        installed: &InstancePlan,
+        verified: &commonfabric_core_verify::VerifiedPlan<'_>,
+        projection: Projection,
+        dependencies: &mut BTreeSet<[u8; 32]>,
+        failure: &mut Option<(super::ui::ReadFailure, bool)>,
+        scan: &mut Option<super::TextRead>,
+    ) -> Option<Rendered> {
+        let mut projection = projection;
+        let mut subscription = subscription.clone();
+        let prepared = projection.prepare_search(
+            live,
+            peer,
+            &mut subscription,
+            installed,
+            verified,
+            true,
+            failure,
+            scan,
+        )?;
+        let Projection {
+            mut policy,
+            session,
+            world,
+            mounted,
+            mut labels,
             positions,
-            dependencies,
-            unchanged,
+            classes,
+            ..
+        } = projection;
+        let (caller, display) = policy.session(&session, 0, &labels).ok()?;
+        let query_bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let view = self.slot;
+        let mut eval = Evaluator::new(
+            verified,
+            &world,
+            &caller,
+            &live.application.identity,
+            &query_bindings,
+            &authority,
+        );
+        eval.prepared_search = prepared.as_ref();
+        let template = installed.plan.views[&view].template.is_some();
+
+        let mut image =
+            match mounted.image(live, &subscription, &eval, &display, &mut labels, template)? {
+                Ok(image) => image,
+                Err(reached) => {
+                    let visible = reached.visible(&world, &display, &mut labels);
+                    *failure = Some((reached, visible));
+                    return None;
+                }
+            };
+        live.release_links(peer, &installed.plan, &mut image, dependencies);
+        for packed in image.values() {
+            if !peer.verified.admits_label(&packed.existence)
+                || packed.rows.iter().chain(packed.support.values()).any(|r| {
+                    !peer.verified.admits_label(&r.label)
+                        || r.fields
+                            .values()
+                            .flat_map(|f| &f.labels)
+                            .any(|l| !peer.verified.admits_label(l))
+                })
+            {
+                return None;
+            }
+        }
+        // Check direct editor copies against session defaults, as on a
+        // browser mount. A row client receives no durable singleton state.
+        policy.inputs.retain(|_, field| {
+            template
+                && installed.plan.relations[&field.relation].scope
+                    == commonfabric_core_ir::plan::Scope::PerSession
+        });
+        let classes = policy
+            .bindings
+            .values()
+            .copied()
+            .filter(|id| *id != 0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|id| Some((id, super::ui::portable(classes.class_shape(id)?)?)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Rendered {
+            image,
+            policy,
+            classes,
+            positions,
+            rows: vec![],
+            plans: Default::default(),
+            providers: Default::default(),
         })
     }
 }
 
-/// What one release computed from a projection.
-struct Computed {
-    /// The rows or the delta as the recipient decodes them, with their
-    /// labels.
-    bytes: Vec<u8>,
-    next: Recipient,
-    positions: Positions,
-    dependencies: std::collections::BTreeSet<[u8; 32]>,
-    unchanged: bool,
+impl Projection {
+    /// Loads winning rows before the evaluator walks the mounted templates.
+    /// Nested lists use their own authored bounds and no client cursor.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_search(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        request: &mut client::BrowserSubscription,
+        installed: &InstancePlan,
+        verified: &super::VerifiedPlan,
+        reference: bool,
+        failure: &mut Option<(super::ui::ReadFailure, bool)>,
+        scan: &mut Option<super::TextRead>,
+    ) -> Option<Option<commonfabric_core_exec::eval::postings::Prepared>> {
+        let search = self.search.take();
+        let mut page = request.window.clone();
+        let plan = &installed.plan;
+        let root = plan.views[&request.view].query;
+        let query = search.as_ref().map_or(root, |s| s.query);
+        let world = &self.world;
+        let labels = &mut self.labels;
+        let policy = &self.policy;
+        // A whole-relation check can exceed the VM array bound. Use the
+        // independent scan scorer there, with the persisted entry numbers.
+        let reference = reference
+            && check_loads()
+            && search.is_none()
+            && world.rows.len() > 1_000
+            && installed.branch.is_none()
+            && !self.mounted.sites.contains_key(&query)
+            && (commonfabric_core_exec::eval::postings::Site::windowed(
+                &installed.plan,
+                &installed.plan.queries[&query],
+            )
+            .is_some()
+                || (!self.configured
+                    && commonfabric_core_exec::eval::postings::Site::new(
+                        &installed.plan,
+                        &installed.plan.queries[&query],
+                        0,
+                    )
+                    .is_some_and(|site| {
+                        !self.borrowed.contains(&site.relation)
+                            && super::reads::local_fields(&installed.plan, site.relation)
+                            && !self
+                                .external_fields
+                                .iter()
+                                .any(|f| f.relation == site.relation)
+                    })));
+        let search = if reference {
+            live.reader
+                .borrow_mut()
+                .read(|s| {
+                    super::ExecSpaceCore::directory_site(s, &installed.plan, installed.hash, query)
+                })
+                .ok()?
+                .map(|site| super::TextRead {
+                    query,
+                    site,
+                    classes: Default::default(),
+                })
+        } else {
+            search
+        };
+        let Some(search) = search else {
+            return Some(None);
+        };
+        let (caller, _) = policy.session(&self.session, 0, labels).ok()?;
+        let query_bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let params = if query == root {
+            request.params.as_slice()
+        } else {
+            page = Default::default();
+            &[]
+        };
+        use commonfabric_core_exec::eval::{
+            constant_datum,
+            postings::{Page, Postings},
+        };
+        let relation = search.site.relation;
+        let sites = [(query, search.site)].into();
+        let args = params
+            .iter()
+            .map(|v| constant_datum(v, &labels.public()))
+            .collect::<Vec<_>>();
+        let eval = Evaluator::new(
+            verified,
+            world,
+            &caller,
+            &live.application.identity,
+            &query_bindings,
+            &authority,
+        );
+        let result = live
+            .reader
+            .borrow_mut()
+            .read(|snapshot| {
+                let source = Postings {
+                    snapshot,
+                    sites: &sites,
+                    expired: &Default::default(),
+                    classes: &search.classes,
+                };
+                Ok(eval.prepare_search(
+                    &source,
+                    query,
+                    &args,
+                    Page {
+                        owner: &policy.instance,
+                        after: page.after,
+                        count: page.count.unwrap_or(u32::MAX) as usize,
+                        reference,
+                    },
+                    labels,
+                ))
+            })
+            .ok()?
+            .map_err(|cause| {
+                *failure = Some((super::ui::ReadFailure { cause, bound: None }, false));
+            })
+            .ok()?;
+        let Some(mut result) = result else {
+            let mut site = sites[&query].clone();
+            site.scan_only = true;
+            *scan = Some(super::TextRead {
+                query,
+                site,
+                classes: Default::default(),
+            });
+            return None;
+        };
+        let mut resolved = search.classes;
+        let mut selected = Vec::new();
+        for row in result.rows.drain(..) {
+            for &id in row
+                .field_labels
+                .values()
+                .chain([&row.labels.existence, &row.labels.derived])
+            {
+                if let std::collections::btree_map::Entry::Vacant(slot) = resolved.entry(id) {
+                    let label =
+                        super::ui::portable(super::reads::resolved_class(&self.classes, id)?)?;
+                    if !peer.verified.admits_label(&label) {
+                        return None;
+                    }
+                    slot.insert(labels.intern(label).ok()?);
+                }
+            }
+            selected.push(client::ConfirmedRow {
+                relation,
+                row: row.into(),
+            });
+        }
+        client::update_rows(
+            &mut self.world,
+            policy,
+            &installed.plan,
+            selected,
+            &resolved,
+            &labels.public(),
+            &Default::default(),
+        )
+        .ok()?;
+        if result.cursor_applied {
+            request.window.after = None;
+        }
+        Some(Some(result))
+    }
 }
 
-impl Computed {
-    /// The parts a client or a later release can observe.
-    fn sent(&self) -> (&[u8], Positions, &std::collections::BTreeSet<[u8; 32]>) {
-        (&self.bytes, self.positions, &self.dependencies)
+/// A checked image before recipient-specific diffing, ID allocation and redaction.
+#[derive(Clone)]
+pub(super) struct Rendered {
+    pub policy: client::BrowserPolicy,
+    pub positions: Positions,
+    pub image: views::Image,
+    pub classes: Vec<(u32, commonfabric_core_kernel::Label)>,
+    pub rows: Vec<client::ConfirmedRow>,
+    pub plans: BTreeMap<PlanHash, Vec<u8>>,
+    pub providers: BTreeMap<[u8; 32], PlanHash>,
+}
+
+/// Exists for one publication under one space writer. Role, clearance,
+/// catalog and input bindings are fixed for a direct principal in this turn.
+pub(in crate::directory) struct Fanout {
+    time: u64,
+    images: BTreeMap<Group, (Rendered, BTreeSet<[u8; 32]>)>,
+}
+
+impl Default for Fanout {
+    fn default() -> Self {
+        Self {
+            time: crate::lifecycle::now() / 1000,
+            images: Default::default(),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Group {
+    authority: String,
+    principal: [u8; 32],
+    redaction: [u8; 32],
+    instance: [u8; 32],
+    hash: PlanHash,
+    browser: bool,
+    view: ViewId,
+    parameters: Vec<u8>,
+    cursor: Vec<u8>,
+    count: u32,
+}
+
+impl Group {
+    fn new(
+        peer: &Peer,
+        demand: &Demand,
+        installed: &InstancePlan,
+        request: &client::BrowserSubscription,
+        browser: bool,
+    ) -> Option<Self> {
+        use commonfabric_core_kernel::{Atom, Label};
+        if demand.branch.is_some()
+            || peer.session.acts_for
+            || !peer.verified.unrestricted()
+            || peer.verified.has_read_grant()
+        {
+            return None;
+        }
+        // Compare an opaque commitment under the viewer's actual redactor.
+        // The marker cannot name a DID. Each release still redacts its own labels.
+        let label = peer.verified.redact(Label {
+            confidentiality: vec![vec![Atom::User(String::new())]],
+            ..Default::default()
+        });
+        let Atom::Redacted { digest } = label.confidentiality[0][0] else {
+            return None;
+        };
+        Some(Self {
+            authority: peer.authority.to_string(),
+            principal: peer.session.principal.0,
+            redaction: digest,
+            instance: request.instance.as_slice().try_into().ok()?,
+            hash: installed.hash,
+            browser,
+            view: request.view,
+            parameters: demand.parameters.clone(),
+            cursor: demand.window.cursor.clone(),
+            count: demand.window.count,
+        })
     }
 }
 

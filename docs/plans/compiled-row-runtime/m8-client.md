@@ -103,14 +103,26 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - [ ] **Goal.** A trusted action's arguments are built by the server from
       what it showed, and its gesture evidence comes from something the
       server did not construct.
-- **Needs.** Nothing more. The rulings on verifying a trusted action, on
+- **Needs.** [C.2, C.7, and C.8](contracts-lane.md) for the session
+  handshake, `outcome` queries, and space restore journals, M2
+  for the store, and M4 for maintained views. The rulings on verifying a
+  trusted action, on
   gesture evidence, and on the check in the browser are in
   [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
 - **Read first.** Client and rendering: "Trusted actions". Labels and
   policy: LABEL-25 to LABEL-28.
-- **Files owned.** `runtime/row-client/src/trusted/` and the matching
-  checks in `runtime/core/kernel/`, under the correspondence gate.
-- **Tests.** T-LABEL-11, T-CLIENT-24, and T-CLIENT-27, and the cases of
+- **Files owned.** `runtime/row-client/src/trusted/`, the matching checks
+  in `runtime/core/kernel/` under the correspondence gate, and the D52
+  signer-table, speculative `live_root`, `apply_provisional`, and burst-seal
+  hooks in `runtime/core/store/`, `runtime/core/exec/`, and
+  `runtime/core/server/src/session/` (after C.2).
+- **Tests.** T-LABEL-11, T-CLIENT-24, T-CLIENT-27, T-CLIENT-32, T-STORE-30,
+  T-STORE-31's speculative-burst cases, T-VIEW-28's provisional-delta
+  cases, T-LABEL-43's speculative-bound cases, T-SPACE-7's shell surface,
+  T-CONN-6's reviewed-action gesture-claim restore case, the live
+  reviewed-gesture and speculative-burst cases of T-CALL-8 and T-CALL-11
+  (with effect-sink dispatch-count assertions completed in
+  [M9.2](m9-effects-and-agents.md)), and the cases of
   T-CLIENT-20 and T-LABEL-38 for evidence.
 
 ### M8.8 The UI package and the shell without the replaced packages
@@ -256,8 +268,11 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 
 ### M8.7 The figures
 
-- [ ] **Goal.** Every end-to-end target, on compiled patterns, in browsers,
-      through the proxy.
+- [ ] **Goal.** Every end-to-end target on compiled patterns in browsers
+      through the proxy, together with the signed-interaction and
+      speculative-burst server targets, wire bounds, and TGT-21 work-count
+      and unrelated-history scaling checks (at 100, 1,000, and 10,000 rows
+      of unrelated history with the visible window fixed) of D52 (T-TGT-15).
 - **Role.** The measurer.
 
 ## Gate
@@ -286,4 +301,11 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - The WebAssembly build is within its size and start budget, and the
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).
-- M8.6 is merged with T-CLIENT-24 and T-CLIENT-27 passing in a browser.
+- M8.6 is merged with T-CLIENT-24, T-CLIENT-27, T-CLIENT-32, T-SPACE-7's
+  shell surface, T-CONN-6's reviewed-action gesture-claim restore case, and
+  the live reviewed-gesture and speculative-burst cases of T-CALL-8 and
+  T-CALL-11 passing in a browser, and D52's
+  signed-interaction and speculative-burst targets, wire bounds, and TGT-21
+  work-count and unrelated-history scaling checks (across 100, 1,000, and
+  10,000 rows of unrelated history with the visible window fixed) hold
+  (M8.7, T-TGT-15).

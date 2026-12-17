@@ -47,11 +47,13 @@ milestones 0 to 6.
       across spaces, and waking parked spaces.
 - [ ] **Gate A.** Every target in
       [Targets and measurement](../../specs/compiled-row-runtime/01-targets-and-measurement.md#the-gate)
-      holds on hand-written plans, apart from the targets across servers
-      and the large-store targets. The first need a second server host and
-      are decided at [M10](m10-two-servers.md)'s gate, and the second are
+      holds on hand-written plans, apart from the targets across servers,
+      the large-store targets, and the signed-interaction and
+      speculative-burst targets of D52. The first need a second server host
+      and are decided at [M10](m10-two-servers.md)'s gate, the second are
       decided at the gate of [the large-store lane](large-store-lane.md),
-      as the specification's gate says.
+      and the third are decided at [M8](m8-client.md)'s gate, as the
+      specification's gate says.
       The result is recorded, and a person decides whether the work
       continues.
 - [ ] [The language lane](language-lane.md), beside M0 to M6. The language

@@ -3,7 +3,6 @@
 import { z } from "zod";
 
 import { sha256 } from "@commonfabric/content-hash";
-import { tokenize } from "@commonfabric/pattern-language/tokenizer";
 
 import { load, save } from "./board.ts";
 import type { Session } from "./session.ts";
@@ -21,19 +20,6 @@ export function split(text: string) {
     start = end;
   }
   return { first: parts[0] ?? "", rest: parts.slice(1) };
-}
-
-/** Rejects oversized words before a write reaches the full-text index. */
-export function checkIndexedText(value: string) {
-  // FTS5 reserves 18 bytes of the 32 KiB term for the field identifier.
-  const encoder = new TextEncoder();
-  for (const { term } of tokenize(value)) {
-    if (encoder.encode(term).length > 32768 - 18) {
-      throw new Error(
-        "Break up the long word in the indexed text before submitting it.",
-      );
-    }
-  }
 }
 
 /** One author-approved change, before resolving row references. */
@@ -64,8 +50,6 @@ function action(
     request;
   if (command === "new") {
     const title = request.args[0].trim();
-    checkIndexedText(title);
-    checkIndexedText(text);
     const { first, rest } = split(text);
     return {
       verb: "file",
@@ -80,7 +64,6 @@ function action(
     case "title":
     case "body": {
       const value = command === "title" ? text.trim() : text;
-      checkIndexedText(value);
       const { first, rest } = split(value);
       return {
         verb: "update",
@@ -92,7 +75,6 @@ function action(
     }
     case "comment": {
       const body = text.trim();
-      checkIndexedText(body);
       const { first, rest } = split(body);
       return {
         verb: "comment",
@@ -108,9 +90,7 @@ function action(
         throw new Error("Choose web or pr for --kind.");
       }
       const url = text.trim();
-      checkIndexedText(url);
       const caption = label.trim();
-      checkIndexedText(caption);
       return {
         verb: "link",
         args: {
@@ -199,7 +179,6 @@ export async function write(
   if (!/^[0-9a-f]{64}$/.test(id)) {
     throw new Error("Expected a 64-digit hexadecimal invocation ID.");
   }
-  if (agent) checkIndexedText(agent);
   const target = command === "new"
     ? undefined
     : await discussion(session, args[0]);

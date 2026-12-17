@@ -4899,3 +4899,78 @@ async fn instance_sender_replays_after_reconnect_and_provider_revocation() {
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_receipt_alone_allows_the_next_event_to_reference_its_row() {
+    use commonfabric_core_exec::{Datum, Reference, RowKey, Value as V};
+    use commonfabric_core_ir::{identity::Id, plan::RelationId};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type Principal} from '@commonfabric/pattern-language';
+interface Item {title:string}
+type State = {owner:Principal; items:Default<Item[],[]>};
+const record=handler<{},State>((_,s,{issuer})=>{
+  if (issuer !== s.owner) throw new Error("Owner required");
+  s.items.push({title:"recorded"});
+});
+const mark=handler<{item:Item},State>(({item},s)=>{
+  const row=s.items.find(r=>r===item);
+  if(row!==undefined) row.title="marked";
+});
+export const Inbox=pattern((s:PatternState<State>,{viewer})=>{
+  const items=s.items.filter((_)=>viewer===s.owner);
+  return {items:items.map(row=>row.title),record:record(s),mark:mark(s)};
+});
+"#;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        source,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted { lock, .. } = saved else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let app = Inbox::bind(&mut owner, target, &lock).await;
+    let first = invoke(&mut owner, app.call(9, "record")).await;
+    assert!(first.deltas.is_empty());
+    let Outcome::Receipt(receipt) = &first.replies[0].kind else {
+        panic!("{first:?}")
+    };
+    let Disposition::Committed { minted, .. } = &receipt.disposition else {
+        panic!("{receipt:?}")
+    };
+    let row = RowKey {
+        relation: RelationId(lock.relations.active["entry#Inbox.items"]),
+        id: Id::from_bytes(minted[0].id),
+    };
+    let mut mark = app.call(10, "mark");
+    let mut input = socket::browser_event(&owner, 10, app.description.plan_hash, &[10; 32]);
+    input.arguments = [(
+        0,
+        Datum::new(
+            V::Reference(Reference::Row(row)),
+            commonfabric_core_kernel::LabelDictionary::new().public(),
+        ),
+    )]
+    .into();
+    let ClientMessage::Event(encoded) =
+        ClientMessage::decode(&commonfabric_core_abi::Core::encode_event(&input).unwrap()).unwrap()
+    else {
+        panic!()
+    };
+    mark.arguments = encoded.arguments;
+    let second = invoke(&mut owner, mark).await;
+    assert!(
+        matches!(second.outcomes[0].kind, Outcome::Committed { .. }),
+        "{second:?}"
+    );
+    app.assert_items(&mut owner, None, &["marked"]).await;
+}

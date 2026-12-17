@@ -17,17 +17,68 @@ fn verb(plan: &ExecutablePlan) -> Option<Named> {
 }
 
 #[test]
-fn a_template_can_mount_other_views() {
+fn a_local_template_has_a_bounded_read_set() {
     let mut plan = fixture();
-    assert!(view(&plan, VIEW, &[], None).is_none());
+    assert!(view(&plan, VIEW, &[], None, &Default::default()).is_some());
     plan.views.get_mut(&VIEW).unwrap().template = None;
-    assert!(view(&plan, VIEW, &[], None).is_some());
+    assert!(view(&plan, VIEW, &[], None, &Default::default()).is_some());
+}
+
+#[test]
+fn a_dynamic_member_cannot_supply_a_static_read_set() {
+    let mut plan = fixture();
+    plan.templates.get_mut(&TemplateId(0)).unwrap().root = TemplateNode::MemberView {
+        member: HoleId(0),
+        interface: InterfaceId(0),
+        view: VIEW,
+    };
+    assert!(view(&plan, VIEW, &[], None, &Default::default()).is_none());
+    plan.interface.reviewed_writers.insert(HANDLER);
+    assert!(verb(&plan).is_none());
+}
+
+#[test]
+fn repeated_reads_keep_verification_bound_to_the_installation() {
+    use super::super::{InstancePlan, Worker};
+    use std::sync::Arc;
+    let mut store = Store::open_in_memory().unwrap();
+    let worker = Worker::new(&mut store, &Default::default()).unwrap();
+    let mut plan = fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let bytes = encode_executable(&plan).unwrap();
+    let installed = InstancePlan {
+        plan: worker.executable(&store, hash, bytes.clone()).unwrap(),
+        hash,
+        ui: None,
+        branch: None,
+        lock: None,
+        existence: Default::default(),
+    };
+    let checked = worker.checked(&installed).unwrap();
+    plan.views.clear();
+    let replacement = encode_executable(&plan).unwrap();
+    assert!(
+        worker
+            .executable(&store, hash, replacement.clone())
+            .is_none()
+    );
+    assert!(
+        worker
+            .executable(&store, executable_hash(&plan).unwrap(), replacement)
+            .is_none()
+    );
+    assert!(Arc::ptr_eq(
+        &installed.plan,
+        &worker.executable(&store, hash, bytes).unwrap()
+    ));
+    assert!(Arc::ptr_eq(&checked, &worker.checked(&installed).unwrap()));
 }
 
 #[test]
 fn a_session_field_needs_a_join_before_windowing() {
     let mut plan = fixture();
     assert!(local_fields(&plan, REL));
+    assert!(session_independent(&plan));
     plan.interface.field_scopes.insert(
         FieldUse {
             relation: REL,
@@ -36,6 +87,7 @@ fn a_session_field_needs_a_join_before_windowing() {
         Scope::PerSession,
     );
     assert!(!local_fields(&plan, REL));
+    assert!(!session_independent(&plan));
 }
 
 #[test]
@@ -83,6 +135,10 @@ fn creating_an_instance_can_read_other_relations() {
 fn a_reviewed_writer_needs_the_mounted_template() {
     let mut plan = fixture();
     plan.interface.reviewed_writers.insert(HANDLER);
+    let named = verb(&plan).unwrap();
+    assert!(named.relations.contains(&REL));
+    assert!(!named.appends.contains(&REL));
+    plan.views.get_mut(&VIEW).unwrap().template = None;
     assert!(verb(&plan).is_none());
 }
 
@@ -110,13 +166,13 @@ fn an_unresolved_row_reference_prevents_a_selective_load() {
 
 #[test]
 fn a_missing_lock_cannot_identify_the_singletons() {
-    assert!(scanned(&fixture(), None, Default::default()).is_none());
+    assert!(scanned(&fixture(), None, Default::default(), false).is_none());
 }
 
 #[test]
 fn an_invalid_lock_cannot_identify_the_singletons() {
     for bad in [&b"{}"[..], &[255]] {
-        assert!(scanned(&fixture(), Some(bad), Default::default()).is_none());
+        assert!(scanned(&fixture(), Some(bad), Default::default(), false).is_none());
     }
 }
 
@@ -130,7 +186,9 @@ fn members(source: CollectionSource) {
             collection: source,
             interface: InterfaceId(0),
         });
-    assert!(scanned(&plan, Some(lock().as_bytes()), Default::default()).is_none());
+    assert!(view(&plan, VIEW, &[], None, &Default::default()).is_none());
+    // An unrelated direct append can still use the occurrence index.
+    assert!(loaded(&plan, Some(lock().as_bytes()), verb(&plan).unwrap(), None).is_some());
 }
 
 #[test]
@@ -155,7 +213,7 @@ fn interface(source: CollectionSource) {
         interface: InterfaceId(0),
         fields: Default::default(),
     };
-    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into()).is_none());
+    assert!(scanned(&plan, Some(lock().as_bytes()), [REL].into(), false).is_none());
 }
 
 #[test]
@@ -181,7 +239,7 @@ fn a_missing_interface_query_has_no_source_summary() {
 #[test]
 fn a_borrowed_collection_always_loads_its_rows() {
     let plan = fixture();
-    let load = loaded(&plan, Some(lock().as_bytes()), verb(&plan).unwrap()).unwrap();
+    let load = loaded(&plan, Some(lock().as_bytes()), verb(&plan).unwrap(), None).unwrap();
     assert!(load.appends.contains(&REL));
     assert!(!load.scan(REL, false));
     assert!(load.scan(REL, true));
@@ -191,7 +249,7 @@ fn a_borrowed_collection_always_loads_its_rows() {
 fn an_argument_target_overrides_an_append() {
     let plan = fixture();
     let names = handler(&plan, HANDLER, [REL].into()).unwrap();
-    let load = loaded(&plan, Some(lock().as_bytes()), names).unwrap();
+    let load = loaded(&plan, Some(lock().as_bytes()), names, None).unwrap();
     assert!(load.scan(REL, false));
     assert!(load.appends.is_empty());
 }
@@ -214,15 +272,15 @@ fn a_second_use_of_a_window_relation_requires_all_rows() {
         posting_query: None,
         seeks: Default::default(),
         relations: [REL].into(),
-        window: Some(window()),
+        windows: [(REL, window())].into(),
         search: None,
         appends: Default::default(),
     };
     let mut lock = PlanLock::new("01".repeat(32)).unwrap();
     lock.relations.active.insert("root/PerSpace".into(), REL.0);
     lock.fields.entry(REL.0).or_default();
-    let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), names).unwrap();
-    assert!(load.window.is_none());
+    let load = loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), names, None).unwrap();
+    assert!(load.windows.is_empty());
     assert!(load.scanned.contains(&REL));
 }
 
@@ -325,36 +383,28 @@ fn a_queue_request_reads_the_selected_request_row() {
 }
 
 #[test]
-fn a_mounted_interface_can_read_unlisted_rows() {
-    assert!(!bounded(true, false, Some(false), || true));
-}
-
-#[test]
-fn a_configured_root_can_read_unlisted_rows() {
-    assert!(!bounded(false, true, Some(false), || true));
+fn configured_bindings_override_an_indexed_read() {
+    let plan = fixture();
+    let mut names = verb(&plan).unwrap();
+    names.windows.insert(REL, window());
+    let load = loaded(&plan, None, names, Some(&[[0, REL.0, KEY.0]])).unwrap();
+    assert!(load.windows.is_empty());
+    assert!(load.scanned.contains(&REL));
 }
 
 #[test]
 fn a_grant_needs_the_second_row_check() {
-    assert!(!bounded(false, false, Some(true), || true));
-}
-
-#[test]
-fn a_projection_without_a_peer_cannot_skip_label_checks() {
-    assert!(!bounded(false, false, None, || true));
+    assert!(!bounded(true, || true));
 }
 
 #[test]
 fn one_inadmissible_class_requires_all_rows() {
-    assert!(!bounded(false, false, Some(false), || false));
+    assert!(!bounded(false, || false));
 }
 
 #[test]
 fn a_direct_local_verb_is_bounded() {
-    assert!(
-        direct(Some(()), Some(()), false, false).is_some()
-            && bounded(false, false, Some(false), || true)
-    );
+    assert!(direct(Some(()), Some(()), false, false).is_some() && bounded(false, || true));
 }
 
 #[test]
@@ -392,7 +442,7 @@ fn a_peer_who_cannot_admit_a_label_needs_the_complete_load() {
 
 #[test]
 fn a_missing_view_has_no_relation_summary() {
-    assert!(view(&fixture(), ViewId(42), &[], None).is_none());
+    assert!(view(&fixture(), ViewId(42), &[], None, &Default::default()).is_none());
 }
 
 #[test]
@@ -402,7 +452,15 @@ fn a_missing_handler_has_no_effect_summary() {
 
 #[test]
 fn a_missing_relation_has_no_source_summary() {
-    assert!(scanned(&fixture(), Some(lock().as_bytes()), [RelationId(42)].into()).is_none());
+    assert!(
+        scanned(
+            &fixture(),
+            Some(lock().as_bytes()),
+            [RelationId(42)].into(),
+            false
+        )
+        .is_none()
+    );
 }
 
 #[test]

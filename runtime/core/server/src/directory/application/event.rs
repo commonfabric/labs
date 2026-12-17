@@ -2188,13 +2188,6 @@ impl Execution<'_> {
             overlay.commit_decision = invocation(self.generation, m, disposition, true);
             overlay.commit_decision.record_observation(observation);
         }
-        // A tokenizer error inside SQLite would interrupt the whole batch.
-        // Refuse this event while its labeled decision is still available.
-        if !ExecSpaceCore::indexed_text_fits(plan, &overlay) {
-            let mut decision = overlay.commit_decision;
-            decision.refuse(RefusalReason::class(ReasonClass::Budget));
-            return Ok((EventOverlay::new(decision), vec![], Effects::default()));
-        }
         if installed.branch.is_some() {
             for request in requests.drain(..) {
                 let denied = |_| ReasonClass::Policy;
@@ -2755,7 +2748,6 @@ fn commit(
     let ingress = queued.ingress;
     let proof = caller.and_then(|(peer, _, _)| peer.provenance());
     let mut prepare = text.prepare();
-    let compact = sequencer.durable().batch.is_multiple_of(4);
     let report = check.submit(
         &mut sequencer,
         vec![queued],
@@ -2785,7 +2777,7 @@ fn commit(
                         peer.creator_delegate(),
                     )?;
                 }
-                text.write(writer, compact)
+                text.write(writer)
             })),
             coarse_time_ms: time,
             ..Default::default()

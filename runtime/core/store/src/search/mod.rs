@@ -4,23 +4,13 @@ mod fts5;
 mod index;
 mod query;
 pub use index::FORMAT;
-pub use query::Ranked;
+pub use query::{Ranked, RankedCursor};
 
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{search, text::Text};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{LabelClassId, binding};
-
-/// Checks the actual normalized term bytes before an event can reach FTS5.
-pub fn fits_index(text: &Text) -> bool {
-    use commonfabric_core_oplib::{Fuel, tokenize};
-    tokenize::tokenize(text, &mut Fuel::new(u64::MAX)).is_ok_and(|tokens| {
-        tokens
-            .iter()
-            .all(|token| token.term.len() <= fts5::MAX_TERM_BYTES)
-    })
-}
 
 /// The SQLite version used by the native text index.
 pub fn sqlite_version() -> &'static str {

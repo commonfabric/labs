@@ -45,7 +45,8 @@ use commonfabric_core_store::{
     labels::LabelStore,
     schema::RelationKey,
 };
-pub(super) use read::Read;
+use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
+pub(super) use read::{Fanout, Read};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 /// Occurrence flags are scoped to a single authenticated connection.
@@ -56,7 +57,7 @@ pub(super) type SessionColumns = BTreeMap<
 
 pub(super) struct Worker {
     assets: RefCell<Option<crate::http::RetainedPlans>>,
-    executable: RefCell<Option<Executable>>,
+    executable: RefCell<BTreeMap<PlanHash, Executable>>,
     mounts: RefCell<ui::Mounts>,
     pub directory: std::sync::Weak<super::create::Shared>,
     pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
@@ -95,13 +96,15 @@ impl Sequencing {
 }
 
 struct Executable {
-    hash: PlanHash,
+    windows: BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
+    checked: Option<Arc<InstalledPlan>>,
     bytes: Vec<u8>,
     plan: Arc<ExecutablePlan>,
 }
 
 impl Worker {
-    /// Each resident space retains only its most recent immutable code.
+    /// Keeps verification evidence with the immutable code for hot installations.
+    /// The byte comparison also covers a replacement under a stale store key.
     pub(super) fn executable(
         &self,
         store: &Store,
@@ -109,28 +112,50 @@ impl Worker {
         bytes: Vec<u8>,
     ) -> Option<Arc<ExecutablePlan>> {
         let mut cached = self.executable.borrow_mut();
-        if let Some(entry) = cached.as_ref()
-            && entry.hash == hash
+        if let Some(entry) = cached.get(&hash)
             && entry.bytes == bytes
         {
             return Some(entry.plan.clone());
         }
         let plan = decode_executable(&bytes).ok()?;
-        if executable_hash(&plan).ok()? != hash {
-            return None;
-        }
-        if plan.sub_plans.is_empty() {
-            commonfabric_core_verify::verify_plan(&plan).ok()?;
+        let checked = if plan.sub_plans.is_empty() {
+            Some(Arc::new(
+                InstalledPlan::from_executable(plan.clone(), hash).ok()?,
+            ))
         } else {
+            if executable_hash(&plan).ok()? != hash {
+                return None;
+            }
             self.assets(store, hash).ok()?.entries.get(&hash)?;
-        }
+            None
+        };
         let plan = Arc::new(plan);
-        *cached = Some(Executable {
+        // A live subscription pins its plan. Reclaim cold installations
+        // together on a miss so interleaved views never displace one another.
+        cached.retain(|_, entry| Arc::strong_count(&entry.plan) > 1);
+        cached.insert(
             hash,
-            bytes,
-            plan: plan.clone(),
-        });
+            Executable {
+                windows: reads::projected_windows(&plan),
+                checked,
+                bytes,
+                plan: plan.clone(),
+            },
+        );
         Some(plan)
+    }
+
+    /// A nested provider can evict the root while it is being projected.
+    fn checked(&self, installed: &InstancePlan) -> Option<Arc<InstalledPlan>> {
+        if let Some(entry) = self.executable.borrow().get(&installed.hash)
+            && Arc::ptr_eq(&entry.plan, &installed.plan)
+            && let Some(checked) = &entry.checked
+        {
+            return Some(checked.clone());
+        }
+        Some(Arc::new(
+            InstalledPlan::from_executable((*installed.plan).clone(), installed.hash).ok()?,
+        ))
     }
 
     pub(super) fn assets(
@@ -213,6 +238,7 @@ impl Worker {
 }
 
 struct TextRead {
+    query: QueryId,
     site: commonfabric_core_exec::eval::postings::Site,
     classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
 }
@@ -526,7 +552,7 @@ impl Execution<'_> {
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
-        let mut pending_window = None;
+        let mut pending_windows = Vec::new();
         let posting_query = named.as_ref().and_then(|n| n.posting_query);
         let mut pending_search = None;
         let mut loaded = None;
@@ -607,37 +633,36 @@ impl Execution<'_> {
             )
         } else {
             loaded = named.and_then(|named| {
-                if configured || installed.ui.is_some() || peer.is_none() {
-                    return None;
-                }
-                let mut load = reads::loaded(plan, installed.lock.as_deref(), named)?;
+                let peer = peer?;
+                let mut load = reads::loaded(
+                    plan,
+                    installed.lock.as_deref(),
+                    named,
+                    ui.and_then(|u| u.inputs.as_deref()),
+                )?;
                 // A grant for another space can acquire a Home fallback
                 // after loading. Keep the row labels for that clearance check.
                 if (!load.seeks.is_empty() || load.search.is_some())
                     && delegated.is_none()
-                    && peer?.verified.has_read_grant()
+                    && peer.verified.has_read_grant()
                 {
                     return None;
                 }
-                if !reads::bounded(
-                    false,
-                    false,
-                    peer.map(|p| p.verified.has_read_grant()),
-                    || peer.is_some_and(|p| reads::admits_every_class(&store, p)),
-                ) {
+                if !reads::bounded(peer.verified.has_read_grant(), || {
+                    reads::admits_every_class(&store, peer)
+                }) {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
-                    let target = load
-                        .window
-                        .as_ref()
-                        .map(|w| w.relation)
-                        .or_else(|| load.search.map(|(_, r)| r));
-                    if target.is_none() && load.seeks.is_empty() {
+                    if configured
+                        || load.windows.is_empty() && load.search.is_none() && load.seeks.is_empty()
+                    {
                         return None;
                     }
                     load.scanned
                         .extend(plan.relations.keys().copied().filter(|r| {
-                            Some(*r) != target && !load.seeks.iter().any(|(id, _)| id == r)
+                            !load.windows.contains_key(r)
+                                && load.search.is_none_or(|(_, id)| id != *r)
+                                && !load.seeks.iter().any(|(id, _)| id == r)
                         }));
                 }
                 Some(load)
@@ -743,7 +768,12 @@ impl Execution<'_> {
                                     .next_expiry(key, i64::MIN)?
                                     .is_none_or(|end| end >= time as i64)
                                 {
-                                    pending_search = Some(site);
+                                    if site.scan_only {
+                                        for row in snapshot.scan_relation(key)? {
+                                            collect(key, row);
+                                        }
+                                    }
+                                    pending_search = Some((query, site));
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
                                     // supply the live statistics for this snapshot.
@@ -774,7 +804,7 @@ impl Execution<'_> {
                             }
                             // A window reads the rows at the start of its
                             // index, where those answer as the relation does.
-                            let window = loaded.window.as_ref().filter(|w| w.relation == relation);
+                            let window = loaded.windows.get(&relation);
                             let Some(window) = window else {
                                 if !loaded.appends.contains(&relation) {
                                     continue;
@@ -807,7 +837,7 @@ impl Execution<'_> {
                             };
                             // The equality input can belong to a later
                             // singleton. Resolve it after binding all inputs.
-                            pending_window = Some((key, window.clone()));
+                            pending_windows.push((key, window.clone()));
                             continue;
                         }
                         for mut row in snapshot.scan_relation(key)? {
@@ -1039,7 +1069,7 @@ impl Execution<'_> {
             for relation in seeks
                 .keys()
                 .map(|&(relation, _)| relation)
-                .chain(pending_search.iter().map(|site| site.relation))
+                .chain(pending_search.iter().map(|(_, site)| site.relation))
             {
                 let key = RelationKey {
                     lineage: plan.header.lineage,
@@ -1052,7 +1082,9 @@ impl Execution<'_> {
                     return None;
                 }
             }
-            if let Some(site) = &pending_search {
+            if let Some((_, site)) = &pending_search
+                && !site.scan_only
+            {
                 for (_, components) in reader
                     .read(|s| s.text_classes_for(site.index, &instance))
                     .ok()?
@@ -1062,8 +1094,8 @@ impl Execution<'_> {
             }
         }
         let mut grouped_labels = vec![];
-        let mut withheld_membership = None;
-        if let Some((key, window)) = pending_window {
+        let mut withheld_membership = Vec::new();
+        for (key, window) in pending_windows {
             let relation = window.relation;
             let peer = peer?;
             let viewer = reads::Viewer {
@@ -1074,9 +1106,23 @@ impl Execution<'_> {
                 admits: &|label| peer.verified.admits_label(label),
                 delegated: &|label| peer.verified.admits_read_label(label),
             };
-            let prefix = reads::prefix(&window, &policy, &rows, &viewer);
+            let prefix = reads::prefix(plan, &window, &policy, &rows, &viewer);
             let selected = reader
                 .read(|snapshot| {
+                    if configured {
+                        if let Some(prefix) = prefix
+                            && let Some(found) = reads::configured_window(
+                                snapshot,
+                                key,
+                                &window,
+                                time as i64,
+                                &prefix,
+                            )?
+                        {
+                            return Ok(Some(found));
+                        }
+                        return snapshot.scan_relation(key).map(Some);
+                    }
                     if !viewer.projection_admitted(snapshot, key, &instance)? {
                         // A grant outside this space requires actor clearance only
                         // if Home supplies a fallback. Let the full load decide.
@@ -1115,7 +1161,7 @@ impl Execution<'_> {
                     if let Some(class) =
                         viewer.withheld_membership(snapshot, key, &instance, time as i64)?
                     {
-                        withheld_membership = Some((relation, class));
+                        withheld_membership.push((relation, class));
                         return Ok(Some(vec![]));
                     }
                     snapshot.scan_relation(key).map(Some)
@@ -1124,7 +1170,7 @@ impl Execution<'_> {
             rows.extend(
                 selected
                     .into_iter()
-                    .filter(|row| row.owner == instance && row.partition == 0)
+                    .filter(|row| (configured || row.owner == instance) && row.partition == 0)
                     .map(|row| ConfirmedRow {
                         relation,
                         row: row.into(),
@@ -1142,7 +1188,7 @@ impl Execution<'_> {
             .bindings
             .values()
             .chain(&search_classes)
-            .chain(withheld_membership.as_ref().map(|(_, id)| id))
+            .chain(withheld_membership.iter().map(|(_, id)| id))
         {
             let shape = reads::resolved_class(&store, id)?;
             classes.insert(id, labels.intern(ui::portable(shape)?).ok()?);
@@ -1184,8 +1230,7 @@ impl Execution<'_> {
         // when the stored collection is complete and unmodified.
         let mut mounted = MountedSearch::default();
         let template = skip && installed.ui.is_some();
-        if (template || posting_query.is_some())
-            && pending_search.is_none()
+        if (template || posting_query.is_some() && pending_search.is_none())
             && installed.branch.is_none()
         {
             for (&query, def) in &plan.queries {
@@ -1251,7 +1296,7 @@ impl Execution<'_> {
                 .ok()?;
             world.existence.insert(relation, joined);
         }
-        if let Some((relation, class)) = withheld_membership {
+        for (relation, class) in withheld_membership {
             let label = labels
                 .join_ids(world.existence.get(&relation)?, &classes[&class])
                 .ok()?;
@@ -1303,14 +1348,17 @@ impl Execution<'_> {
             // A linked consumer needs the same verified imports for its
             // Home parameters as it does for the view itself.
             let assets;
-            let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+            let checked;
+            let verified: VerifiedPlan = if installed.branch.is_none() && !plan.sub_plans.is_empty()
+            {
                 assets = self
                     .application
                     .assets(self.core?.store(), installed.hash)
                     .ok()?;
                 assets.root(installed.hash)?.installed.verified()
             } else {
-                commonfabric_core_verify::verify_plan(plan).ok()?
+                checked = self.application.checked(installed)?;
+                checked.verified()
             };
             fallback
                 .bind(
@@ -1403,11 +1451,19 @@ impl Execution<'_> {
             policy.access.display.push(fact);
         }
         if !mounted.sites.is_empty() {
-            mounted.classes = std::mem::take(&mut classes);
+            mounted.classes = if pending_search.is_some() {
+                classes.clone()
+            } else {
+                std::mem::take(&mut classes)
+            };
         }
         Some(Projection {
             mounted,
-            search: pending_search.map(|site| TextRead { site, classes }),
+            search: pending_search.map(|(query, site)| TextRead {
+                query,
+                site,
+                classes,
+            }),
             seeks,
             configured,
             origins,

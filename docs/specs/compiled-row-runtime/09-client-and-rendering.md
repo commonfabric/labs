@@ -112,14 +112,16 @@ that a reader can skip
 | `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds |
 | `window` | Client to server | A subscription number and a new cursor and count |
 | `unsubscribe` | Client to server | A subscription number |
-| `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, and gesture evidence where the action is trusted |
-| `first` | Server to client | The answer to a `subscribe`: the plans the client lacks, the window's rows, the support rows, a filled change list, and the positions the rows are current at |
-| `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
+| `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, an optional `sealed_burst` descriptor when sealing or replaying an open micro-frame burst (CLIENT-115, CALL-2), the session's `session_slot` and per-space `event_seq`, and the event's inline ML-DSA-65 signature (or signed gesture evidence where the action is trusted, CLIENT-65, CLIENT-112) |
+| `micro` | Client to server | A 16-bit `session_slot`, a 16-bit session-local `burst_slot` (bound on the burst's opening frame to the 32-byte `space_digest` of SPACE-1, the 32-byte `plan_hash`, a single target's `DATA-17` identifiers and handler, a 16-byte `burst_id` retry key, optional `after_burst_id`, and opening `created_at_ms`), a consecutive per-burst `burst_seq` (`1..=max_unsealed_frames`), the canonical `abi`-encoded argument or durable-anchored text delta of a `speculative-coalescing` edit, and a 16-byte session keyed hash, with no request identifier (CLIENT-113, SERVER-8) |
+| `seal` | Client to server | The 32-byte `space_digest` (SPACE-1), `session_slot`, `burst_slot`, `burst_id`, optional `after_burst_id`, `plan_hash`, opening `created_at_ms`, `to_seq`, the burst's chain head digest $H_{\text{to\_seq}}$, `sealed_at_ms`, and one ML-DSA-65 batch signature (CLIENT-115) |
+| `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
+| `frame` | Server to client | A session sequence number, positions, the confirmed deltas of every subscription that changed, any provisional live deltas, byte-equivalent seal promotions, provisional reverts, or `burst_expired(burst_id)` writer notices (VIEW-93, CLIENT-114 to CLIENT-116), the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
 | `present` | Client to server | A room, named by a subscription that reads it, the field, and the owning row. The label of the value. The session's value for the room, or none to clear it (CLIENT-95) |
 | `presence` | Server to client | A room, and each entry that changed since the last such message to the session: its number, its principal, and its value, or its removal. Or that the session may not read the room, or that its entry is not relayed (LABEL-106, SERVER-59) |
-| `save` | Client to server | A request identifier, the space, a bundle, the compile's options, and optionally the hash of the plan the client expects ([LIFE-54](13-lifecycle-and-migration.md#saving-a-pattern)) |
+| `save` | Client to server | A request identifier, the space, a bundle, the compile's options, optionally the hash of the plan the client expects ([LIFE-54](13-lifecycle-and-migration.md#saving-a-pattern)), and for an installing save (without `check`, LIFE-66) its `client_event_id`, `created_at_ms`, `session_slot`, `event_seq`, and inline ML-DSA-65 signature (`"cf-save-v2\0"`) |
 | `saved` | Server to client | The response to a `save`: the diagnostics, and where the compile reported no error, the hash of each plan, the lock as the compile changed it, and the outcome of the event that installed them |
 | `source` | Client to server | A request identifier, the space, and the hash of a plan |
 | `bundle` | Server to client | The response to a `source`: the plan's source record, its bundle, and its debug section, or a statement that the plan has none |
@@ -127,7 +129,6 @@ that a reader can skip
 | `resolve`, `resolved` | Client to server, and back | A canonical address, and what it designates ([ADDR-14](18-addresses.md#resolution)) |
 | `describe`, `described` | Client to server, and back | An instance, and its interface ([READ-4](19-interface-and-reads.md#describing)) |
 | `outcome`, `settled` | Client to server, and back | A client event identifier and its target, and the event's recorded outcome or its state ([CALL-18](20-invocation-and-outcomes.md#finding-an-outcome-again)) |
-| `review`, `nonce` | Client to server, and back | A reviewed action of a template (CLIENT-90), or a space and a reviewed verb of its space instance ([SPACE-25](21-spaces-and-membership.md#the-space-instance)), and a nonce for evidence of a gesture |
 | `create`, `created` | Client to server, and back | A genesis, and the space it made ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) |
 
 A `subscribe` may also carry the flag `once`
@@ -148,10 +149,22 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
   confirmed writes in one step, so no row is counted twice and none is
   missing between the two.
 - **CLIENT-17.** The client event identifier is the retry key of
-  [Store and commit](06-store-and-commit.md#events). After a reconnection
-  the client sends its unacknowledged events again, in order, with the same
-  identifiers, and receives the recorded outcome for any that had already
-  been admitted.
+  [Store and commit](06-store-and-commit.md#events). On the same session, a
+  client resends an unacknowledged message as signed (CLIENT-24). Across a
+  reconnection (CONN-15, CONN-16), once the client has verified no
+  unjournaled restore gap could cover the retained `sent_generation` (from
+  the space's `first` on this session, or by querying `outcome` under
+  CALL-18 first when unsubscribed or when `sent_generation` cannot exclude a
+  gap), it re-signs and sends its unacknowledged ordinary events in order
+  with the same identifiers and retained logical invocations (CALL-10), while
+  for any uncertain reviewed action it always queries `outcome` first
+  (CALL-18) without re-signing old gesture evidence
+  (CLIENT-112): applying the recorded outcome if settled, waiting if
+  admitted and not yet synced, presenting the action on the refreshed
+  confirmed surface for a fresh gesture only when `settled` proves the
+  action never ran (`created_at_ms >= trimmed_before_ms` with no unjournaled
+  restore gap, CALL-18), and transitioning to `Unknowable` (CALL-10)
+  otherwise.
 - **CLIENT-18.** A client names a row only by an identifier the server sent
   to that session. The server keeps, per session, the set of identifiers it
   has sent. An event that names any other identifier is refused before a
@@ -343,13 +356,18 @@ A person's own gesture is shown before the server answers. The client
 predicts the result by running the handler, and the server's frames remain
 the only source of confirmed state.
 
-- **CLIENT-42.** Confirmed rows change only when a `frame` is applied. A
-  prediction never writes to them, so a refusal cannot leave them wrong.
+- **CLIENT-42.** Confirmed rows are initialized from `first`'s confirmed
+  baseline and change only when a `frame`'s confirmed deltas (or a
+  byte-equivalent `sealed` promotion, VIEW-93) are applied. Neither remote
+  `provisional` overlays nor local predictions ever write to them, so an
+  expiry or a refusal cannot leave them wrong.
 - **CLIENT-43.** A gesture enters the core as one event. The core gives it a
   client event identifier and runs the event's handler: the same function, by
   the same hash, through the same executor as the server. The handler reads
-  the _visible state_, which is the confirmed rows with the writes of every
-  earlier pending event applied in order.
+  the _visible state_, which layers any active remote `provisional`
+  overlays on top of `confirmed_rows` and then applies the writes of every
+  earlier local pending event in order (CLIENT-114), whereas trusted
+  surfaces read `confirmed_rows` alone (CLIENT-51).
 - **CLIENT-44.** The core records which earlier pending events wrote
   something this handler read, including rows they created. Those are the
   event's dependencies, and they are sent with it. An event does not depend
@@ -409,10 +427,17 @@ the only source of confirmed state.
   confirmed or refused by the server's outcome, and it is never dropped
   without a report.
 - **CLIENT-82.** A client that has an editor on a text field is sent that
-  field's changes as edits with their versions, and not as the whole text.
-  The editor maps them over its own unconfirmed edits, by the mapping of
-  DATA-82, which the core in the browser supplies. Every other reader of
-  the field is sent its value.
+  field's changes as edits with their versions and committed `span_token`
+  slice coordinates, and not as the whole text
+  (including any `DATA-82` slice relocation `(old_child_start,
+  new_child_start, len)` when a parent `span_token` commits after one or
+  more anchored orphan children, together with translated `DATA-84` range
+  offsets under CLIENT-83, and on a reconnect or `CONN-18` resync `first`
+  the committed `span_token` slice coordinate map since the subscription's
+  prior position or `HistoryUnavailable`, VIEW-93). The editor maps them
+  over its own unconfirmed edits, by the mapping of DATA-82, which the core
+  in the browser supplies. Every other reader of the field is sent its
+  value.
 - **CLIENT-83.** An editor draws a highlight for each range its host
   passes, between the offsets the core gives for the range's anchors,
   mapped over the editor's unconfirmed edits. It never decides where an
@@ -636,73 +661,356 @@ the server and in the browser.
 
 ### Trusted actions
 
-A reviewed surface is a template hash and an action node within it, endorsed
-by a trust statement over the hash. The template declares the action's
-_disclosure set_, which is the bindings a person must have seen for the
-action to mean what the surface says, and which handler arguments are bound
-to which holes.
+Every client interaction is cryptographically attributable to the session's
+signing key ([IDENT-4](22-identity-and-delegation.md#principals), D52), with
+no pre-flight nonce round trip and no repeated 1,952-byte ML-DSA-65 public
+key on the wire. A reviewed surface is a template hash and an action node
+within it, endorsed by a trust statement over the hash. The template
+declares the action's _disclosure set_, which is the bindings a person must
+have seen for the action to mean what the surface says, and which handler
+arguments are bound to which holes. At commit the core verifies a gesture by
+recomputing the disclosure set over the space's memory image, as the owner
+has ruled ([Rulings needed](08-labels-and-policy.md#rulings-needed)).
 
-The first implementation follows the specification as written (§6, §18.4):
-the server materializes a canonical labeled review tree at a stated position,
-computes the snapshot digest over that tree, and verifies a gesture bound to
-it. This is the one case in which a rendered tree is stored. Verifying by
-recomputing the disclosure set is a row in
-[Rulings needed](08-labels-and-policy.md#rulings-needed).
+For high-frequency interactions such as typing in a shared document or
+dragging a slider, three ways of combining ML-DSA-65 signing with real-time
+collaboration were compared against the real-time targets:
 
-- **CLIENT-65.** Evidence of a gesture is produced by the shell's own surface,
-  outside every pattern's elements, and is signed with the session's signing key
-  ([IDENT-4](22-identity-and-delegation.md#principals)). The signature covers
-  the plan hash, the template hash, the action node, the session's handles for
-  the instance and the owning row the action belongs to, the positions the
-  surface was drawn at, the digest of the disclosed values, the values the
-  person entered, a nonce the server issued, and the time of the gesture.
-- **CLIENT-80.** When the server issues a nonce for a review, it records
-  with the nonce the instance, the owning row, the template hash, the
-  action node, and the positions of the review. When it verifies evidence
-  it takes the instance and the row from that record and from nowhere
-  else, and refuses evidence whose signed handles differ from the record.
-  Two items of a list that show the same values share a plan, a template,
-  and an action node, and evidence of a gesture on one does not authorize
-  the action on the other.
-- **CLIENT-90.** A client asks for the nonce of a template's reviewed
-  action (PLAN-100) with `review`, which carries the instance, the owning
-  row, the template hash, the action node, and the positions the client's
-  rows are current at. The server returns `nonce` and keeps the record of
-  CLIENT-80. A client asks when it draws the action's element or when the
-  element takes focus, so the gesture itself sends one `event`. Asking
-  ahead admits nothing the person did not see: the evidence states the
-  positions, and a disclosed value that changed after them refuses the
-  action (CLIENT-72). A nonce admits one event and lapses at the time
-  `nonce` states. The server keeps at most a configured number of unspent
-  nonces for a session and answers `busy` beyond it (CLIENT-24), and a
-  session with an `acts-for` link is sent none (IDENT-15). The shell
-  signs the evidence when the person acts on the element that the host
-  drew from the template (CLIENT-31). No code of a pattern and no guest
-  frame takes part in it.
-- **CLIENT-66.** The server verifies the signature and each covered field. It
-  does not construct evidence, and no field has a default. An action with no
-  evidence is refused (LABEL-25).
+| Design | Collaborator latency at 50 ms RTT | SQLite and cross-space safety | Why chosen or not |
+| --- | --- | --- | --- |
+| Hold micro-frames on the server until the batch signature arrives | Batch window plus one hop (about 250 to 300 ms) | Clean: nothing leaves the session buffer before the signature | Not taken: adds a quarter-second lag to live sliders, scrubbers, and shared typing |
+| Commit unsealed micro-frames durably at once and run an undo commit if the signature misses its deadline | One hop in and one hop out (about 65 ms) | Unsafe and expensive: syncs every burst frame or writes unsigned rows to `batch_log`, leaks unverified state to rules, connectors, and other spaces (XSPACE-12), and lets an unsealed write force cascading rollbacks of other members' commits | Not taken |
+| Speculative live overlay with bounded revert ("first-immediate, speculative-live, revert-or-seal") | Zero batch delay on the first edit from idle; about 65 ms (12 ms on loopback) for burst edits via `provisional` deltas from `live_root` | Clean: durable commits, rules, outbox requests, cross-space heads, and trusted surfaces (CLIENT-51) read `confirmed_rows` / `durable_root` only; one seal syncs the whole burst (STORE-80), and a missing signature drops the overlay in memory and reverts collaborators' screens at the deadline | Chosen (CLIENT-113 to CLIENT-116) |
+
+- **CLIENT-112.** Every discrete `event` message (and every installing
+  `save`, LIFE-66) carries an inline 3,309-byte ML-DSA-65 signature by the
+  session's signing key, referencing `session_slot` (`CONN-26`,
+  [IDENT-1](22-identity-and-delegation.md#principals)) so the 1,952-byte
+  public key is never repeated per message. An ordinary event signs
+  `"cf-event-v2\0"` (an event from a guest frame signs
+  `"cf-guest-event-v2\0"` with the frame's cumulative taint label,
+  LABEL-107) over `session_anchor` (CONN-26), the 32-byte `space_digest`
+  ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)) and optional
+  branch identifier, the canonical `abi`-encoded `target` (`instance`,
+  `handler`, and `owning_row`), the 32-byte `plan_hash`, `client_event_id`,
+  `be64(event_seq)`, `be64(created_at_ms)`, the optional `abi`-encoded
+  `after_burst_id` ordering predecessor and `sealed_burst` descriptor
+  (CLIENT-115, CLIENT-116), and the SHA-256 digest of the canonical
+  `abi`-encoded `(arguments, dependencies, session_scope_values)`;
+  an installing `save` signs `"cf-save-v2\0"` over `session_anchor`,
+  `space_digest` (and optional branch), `client_event_id`,
+  `be64(event_seq)`, `be64(created_at_ms)`, `SHA256(abi(bundle,
+  compile_options))`, and `abi(expected_plan_hash, condition)`. On arrival
+  the server verifies the signature and `session_anchor` first; if
+  `(principal, target, client_event_id)` already matches a recorded or
+  admitted event (STORE-15), it returns that event's outcome without
+  consuming a new `event_seq` (so a redelivery or a `busy` retry on the
+  same session needs no re-signing, CLIENT-24). For a new event, the server
+  requires `event_seq` to be unused in the session's monotonic sequence
+  window for that space (a `busy` or `rejected` response before admission
+  leaves `event_seq` unused for retry, while an admitted event consumes
+  `event_seq` whether it commits or refuses). Across a reconnection to a
+  new session (`CONN-15`, `CONN-16`), an unsettled ordinary event or
+  installing `save` retains its complete logical invocation and
+  `sent_generation` (CALL-10), checks `outcome` first whenever needed to
+  exclude an unjournaled restore gap, and when safe to replay is re-signed
+  under the new `session_anchor` and fresh `event_seq`; for an uncertain reviewed
+  action (CLIENT-65), the client first queries `outcome` (CALL-18, waiting
+  if `Admitted`, applying if `Settled` including after a `SERVER-49`
+  restore, moving to `Unknowable` if trimmed or across an unjournaled
+  restore gap, and prompting for a fresh gesture only when `NotRecorded`
+  proves it never ran) and never re-signs gesture
+  evidence without a fresh gesture by the person.
+- **CLIENT-65.** Evidence of a gesture on a reviewed action is produced by
+  the shell's own surface, outside every pattern's elements, and is signed
+  in zero extra round trips with the session's signing key
+  (`"cf-gesture-v2\0"`). The signature covers every field of CLIENT-112
+  together with the template hash, the action node and its target path, the
+  session's handles for the instance and the owning row the action belongs
+  to, the durable positions `rendered_positions` and the session delivery
+  sequence `be64(render_seq)` (the CLIENT-14 sequence number of the `first`
+  or `frame` that delivered that subscription's confirmed state to this
+  session) the surface was drawn at, `snapshot_digest` over the canonical
+  labeled render slice of that action (each disclosed binding's value, its
+  kernel label record, and the component provenance at
+  `rendered_positions`), the canonical value digest `discloses_digest` of
+  the action's declared `discloses` bindings, and the digest of the values
+  the person entered. No server-issued pre-flight nonce is requested or
+  waited for.
+- **CLIENT-80.** The server verifies that the signed handles for the
+  instance and the owning row belong to the identifiers delivered to this
+  session (CLIENT-18) and equal the event's target, and takes the instance
+  and the owning row from those verified signed fields alone. Two items of
+  a list that show the same values share a plan, a template, and an action
+  node, and evidence of a gesture on one does not authorize the action on
+  the other.
+- **CLIENT-90.** The shell signs the gesture evidence of CLIENT-65 at the
+  moment the person activates the element that the host drew from the
+  template (CLIENT-31), or confirms on the shell's confirmation surface
+  (CLIENT-73), on a browser event marked trusted (`event.isTrusted`), and
+  sends one `event` message. A session with an `acts-for` link (IDENT-15),
+  code of a pattern, and a guest frame never produce gesture evidence, and
+  gesture evidence presented on an `acts-for` session is refused.
+- **CLIENT-66.** The server verifies the signature and each covered field
+  against the session's authenticated key and `session_anchor`. It does not
+  construct evidence, and no field has a default. A reviewed action with no
+  gesture evidence is refused (LABEL-25).
 - **CLIENT-67.** The server builds the action's arguments from the template's
-  declared bindings and its own rows. It accepts a client's value only for a
-  hole the template declares as a person's input. It reads no binding from
-  the evidence, and takes the row the action applies to from the nonce's
-  record (CLIENT-80) and not from the event that carries the evidence.
-- **CLIENT-68.** The positions in the evidence are not later than the
-  space's current positions.
-- **CLIENT-69.** The nonce is consumed in the transaction that commits the
-  handler, in the monotone plane of LABEL-51. A nonce is refused a second
-  time after a restart.
+  declared bindings and its own rows in the memory image for the signed
+  instance and owning row (CLIENT-80). It accepts a client's value only for
+  a hole the template declares as a person's input, checked against the
+  signed person-input digest, and reads no row binding from the event's
+  untrusted payload.
+- **CLIENT-68.** The server session maps each confirmed delivery's
+  `render_seq` for a space to the delivery's server timestamp
+  `rendered_at_ms` (on SERVER-16's clock) and internal durable batch number
+  $B_{\text{render}}$ without exposing that batch number on the wire
+  (STORE-44). Rebuilding the state after $B_{\text{render}}$ under STORE-31
+  reads only `Prior values` of batches $B > B_{\text{render}}$ (all committed
+  at or after `rendered_at_ms`), and STORE-64 and STORE-65 retain every batch
+  within `history_window_ms >= render_validity_ms` (`CONN-9`) and never trim
+  any batch $B > B_{\text{render}}$ of an open session's still-valid delivery,
+  even when $B_{\text{render}}$ itself committed before an idle span older
+  than `history_window_ms`. Private writes by other principals therefore
+  never shorten a confirmed render's lifetime. In valid gesture evidence,
+  `rendered_positions` is no later than the space's current durable positions
+  and `commit_time_ms - rendered_at_ms <= render_validity_ms` (with no
+  separate `history_floor` check on $B_{\text{render}}$); if `commit_time_ms -
+  rendered_at_ms > render_validity_ms` while the surface sat open, the action
+  settles as `Refused` with reason class `stale-render`
+  ([CALL-14](20-invocation-and-outcomes.md))—identically whether other
+  principals were idle or active before or after delivery (CALL-13,
+  T-CALL-1)—so the shell refreshes the subscription's confirmed state at a
+  new `render_seq` and asks for a fresh gesture.
+- **CLIENT-69.** The digest of the signed gesture evidence is consumed in
+  the transaction that commits the handler, in the monotone plane of
+  LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,
+  client_event_id)` returns the recorded outcome (CLIENT-17, STORE-15), and
+  any other reuse of the gesture evidence is refused, across a restart and
+  a restore as well.
 - **CLIENT-70.** A plan is endorsed only by a trust statement that names its
-  hash. With no list of endorsements, no plan is endorsed.
+  hash (or a valid succession chain under LABEL-97). With no list of
+  endorsements, no plan is endorsed.
 - **CLIENT-71.** A policy that requires a further proof of presence refuses
   the action when no verifier for that proof is configured.
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit
-  against current state. A change to a reviewed binding after the cited
-  positions refuses the action and returns the new value. A change outside
-  the disclosure set does not.
+  against current state. Requiring `render_seq`'s delivery age to lie within
+  `render_validity_ms` so every batch $B > B_{\text{render}}$ needed by
+  STORE-31 is retained under STORE-64 and STORE-65 (CLIENT-68),
+  the core reconstructs the action's labeled render slice from
+  `(template_hash, action_node, instance, owning_row)` in the memory image
+  (retrieving historical values at that batch from retained `batch_log`
+  entries under STORE-31 where needed and recording the verified slice in
+  `batch_log`'s `Events` entry so audit and replay survive later trims) and
+  recomputes both `snapshot_digest` (covering the bindings'
+  canonical label records, component provenance, and integrity thresholds
+  under §3.8.1 and §3.8.4) and `discloses_digest`, as the owner has ruled
+  ([Rulings needed](08-labels-and-policy.md#rulings-needed)). If both match
+  the signed digests, the check passes even when unrelated rows or
+  non-disclosed fields of the owning row changed after `rendered_positions`.
+  If any disclosed value or required label changed, the action is refused
+  and the current disclosed values are returned.
 - **CLIENT-73.** An action whose policy requires it is confirmed in a surface
   the shell draws outside any pattern's box. A guest frame cannot appear
   inside it.
+
+### Signed interactions and burst overlays
+
+- **CLIENT-113.** High-frequency edits to `speculative-coalescing` handlers
+  (LABEL-111: shared `Text` `applyChanges` handlers and pure
+  value-replacement setters) on a space's main line (branch-targeted edits
+  under [LIFE-70](13-lifecycle-and-migration.md#administration) always send
+  discrete signed `event`s, and a `micro` or `seal` naming a branch is
+  `rejected` as `invalid`) use _first-immediate, burst-chained_ signing.
+  When the session has no unsealed `micro` frame in flight for the target
+  and has been idle past the burst window, the edit is sent at once as a
+  Tier-1 signed `event` (CLIENT-112) with zero batching delay. Further
+  edits to that target open a single-target burst binding a 16-bit
+  session-local `burst_slot` to `(space_digest, plan_hash, target, burst_id,
+  after_burst_id, created_at_ms)` on the burst's opening `micro` frame
+  (`burst_seq = 1`, using the 32-byte `space_digest` of SPACE-1 and direct
+  `DATA-17` target identifiers, with `after_burst_id` naming any still-unsettled
+  predecessor burst on the same target, so continuation frames `burst_seq =
+  2..=max_unsealed_frames` carry only `session_slot`, `burst_slot`,
+  `burst_seq`, the canonical `abi`-encoded step argument `step_bytes_i`,
+  and a 16-byte keyed hash under `micro_mac_key`, CONN-26, freeing
+  `burst_slot` when the burst seals or expires). Each burst runs its own
+  independent hash chain from
+  $H_0 = \text{SHA256}(\text{"cf-burst-init-v2\0"} \parallel
+  \text{session\_anchor} \parallel \text{space\_digest} \parallel
+  \text{plan\_hash} \parallel \text{burst\_id} \parallel
+  \text{abi}(\text{after\_burst\_id}) \parallel
+  \text{be64}(\text{created\_at\_ms}) \parallel \text{abi}(\text{target}))$,
+  advancing on each accepted `micro` step $i$ as
+  $H_i = \text{SHA256}(\text{"cf-step-v2\0"} \parallel H_{i-1} \parallel
+  \text{be32}(i) \parallel \text{SHA256}(\text{step\_bytes}_i))$ (where
+  `step_bytes_i` is the exact `abi`-encoded argument/text-delta bytes alone,
+  identical across opening and continuation frames; a refused or `busy`
+  step leaves $H$ unchanged, an exact duplicate `(burst_slot, burst_seq,
+  step_bytes_i)` is an idempotent no-op, and conflicting bytes close the
+  session with `protocol`). Because every `speculative-coalescing` burst
+  composes deterministically into one canonical single-event argument (one
+  composed `DATA-82` change set advancing `Text.version` by `1` under
+  STORE-80, or the final setter value) and fires occurrence rules once for
+  the committed burst event, sealing live and replaying the coalesced
+  argument produce identical rows, versions, and rule firings.
+- **CLIENT-114.** A verified `micro` frame updates the space's speculative
+  live root through `apply_provisional` (STORE-88) and is broadcast to
+  cleared maintained subscribers on the frame tick as a `provisional` delta
+  (VIEW-93). Receiving clients layer other sessions' provisional changes
+  between `confirmed_rows` and their own `pending_events` (`visible_state =
+  confirmed_rows ⊕ remote_provisional ⊕ local_pending`), so collaborators
+  see live typing and slider movement within one network hop plus one frame
+  tick. For a `Text` field (DATA-81), provisional deltas identify each
+  active provisional insertion slice by `(span_token, base_offset,
+  coord_start, len)` (where `span_token` is the 16-byte opaque HMAC token
+  derived from the space's mint secret, `abi(principal, target)`, and the
+  retry key, and `coord_start .. coord_start + len` names each surviving
+  character's immutable per-action UTF-16 creation coordinate preserved with
+  deleted-coordinate tombstones through burst coalescing, STORE-88), and
+  every pure-insertion text change formed while viewing an active provisional
+  overlay—whether sent in a `micro` frame or in an ordinary discrete `event`
+  by an idle writer, and retained across retries (CALL-10)—carries its
+  durable `base_version` range together with optional `anchor = (span_token,
+  coord, side)` (`Before` or `After` the observed character `coord`). Deleting
+  characters created earlier within the writer's currently open burst
+  coalesces directly into that open burst's `micro` stream as a collapsed
+  coordinate tombstone (STORE-88), whereas any edit whose deleted or replaced
+  range overlaps unconfirmed provisional characters from another burst (such
+  as pressing Backspace on a rotated in-flight predecessor burst's insertion
+  or deleting across another session's unsealed slice) applies at once to the
+  author's local screen in `local_pending` (recording any durable range, any
+  replacement text, and the targeted provisional `(span_token, coord_start,
+  len)` slice—together with the local `client_event_id` or `burst_id` when
+  the targeted slice belongs to the writer's own rotated in-flight
+  predecessor—in `CALL-10`'s local pending queue, with subsequent local edits
+  on that field queued in FIFO order behind it) and is held locally until the
+  awaited burst settles or reverts: once the awaited burst commits durably
+  (delivering its `span_token` slice coordinates in `frame`, `first`, or the
+  author's own `Committed` delivery/redelivery frame),
+  the client maps `(span_token, coord_start, len)` to its confirmed range at
+  the new `confirmed_version` and sends the rebased edit(s) followed by any
+  FIFO queued edits on that field, whereas if the awaited burst settles as
+  `Refused` or expires without recovery, the provisional deletion portion
+  collapses to a no-op (sending nothing for that edit when no durable range
+  and no replacement text remain, leaving confirmed text intact, and then
+  flushing any FIFO queued edits on that field); on a reconnect or `CONN-18`
+  resync `first`, any slice belonging to a locally pending unsettled
+  predecessor of this client stays queued until that predecessor's replay or
+  `outcome` settles (resolving against its replay outcome, and reporting an
+  editor conflict without deleting confirmed text if the predecessor enters
+  `Unknowable`), while each awaited remote `span_token` not still in
+  `provisional_snapshot` resolves against `first`'s committed `span_token`
+  slice map since the subscription's prior position (VIEW-93, CLIENT-82:
+  rebasing and deleting when `span_token` committed, collapsing to a no-op
+  without deleting another writer's identical text when `span_token` is
+  absent from complete span history, and on `HistoryUnavailable` skipping the
+  unresolvable provisional deletion with an editor conflict report without
+  deleting confirmed text while proceeding with subsequent queued edits whose
+  base or anchor still resolves). Under DATA-82 and STORE-88, that immutable `(span_token, coord,
+  side)` anchor preserves the exact observed character boundary across
+  earlier-span, prefix, or interior deletions before or after observation,
+  distinguishes equal retry keys across principals, and orders each connected
+  anchor group as a contiguous unit against independent insertions by the
+  group's earliest committed member (relocating any out-of-order orphan-child
+  slices and their DATA-84 anchors via CLIENT-82 when a parent `span_token`
+  commits late). Trusted surfaces continue to render strictly from
+  `confirmed_rows` (CLIENT-51), so an unsealed remote edit never alters a
+  reviewed action's disclosure set.
+- **CLIENT-115.** A client seals its open `micro` burst with one ML-DSA-65
+  signature over `"cf-batch-sig-v2\0"`, `session_anchor`, `space_digest`
+  (SPACE-1), `plan_hash`, `abi(target)`, `burst_id`,
+  `abi(after_burst_id)`, `be64(created_at_ms)`, `be32(to_seq)`, the burst's
+  chain head $H_{\text{to\_seq}}$, and `be64(sealed_at_ms)` whenever the
+  earliest of these triggers fires: an idle pause (proposed at `200 ms`),
+  burst age `seal_age_ms` (proposed at `500 ms` from `created_at_ms`),
+  `max_unsealed_frames` (proposed at `32`), `max_unsealed_bytes` (proposed
+  at `64 KiB`), blur, or session close, or implicitly on the next discrete
+  pattern `event` carrying `sealed_burst` (CALL-2; space-instance verbs of
+  SPACE-25 disallow `sealed_burst` and seal any open pattern burst
+  standalone first: `LiveBurst(burst_slot, burst_id, after_burst_id,
+  plan_hash, created_at_ms, to_seq, H_{\text{to\_seq}})` on the same session
+  while the burst is active, or `ReplayBurst(burst_id, after_burst_id,
+  target, plan_hash, created_at_ms, coalesced_argument)` when piggybacking
+  recovery ahead of a distinct second invocation). When `seal_age_ms`, frame
+  count, or byte count fires while input continues, the client sends `seal`
+  and immediately opens an independent new burst with a fresh `burst_id`,
+  `burst_slot`, `after_burst_id = Some(prev_burst_id)` (whenever
+  `prev_burst_id` is not yet durably settled), `created_at_ms`, and
+  per-burst $H_0$ starting at `burst_seq = 1`: speculative `micro` frames of
+  the successor burst apply to `live_root` at once, while same-target seals
+  and replays settle in creation order (returning `busy` if
+  `after_burst_id` is not yet admitted or settled, STORE-89). For an `event`
+  carrying `sealed_burst`, admission reserves capacity and two consecutive
+  ingress identifiers for the pair as a unit (deferring both to the next
+  batch if the current batch lacks room, returning `busy` without recording
+  either key if the queue is full or `after_burst_id` is unsettled, or
+  responding `rejected` with class `budget` and bound `batch-pair` of
+  CALL-29 without consuming either key if the pair exceeds an empty batch's
+  cap under SERVER-22: on `budget(batch-pair)` for an ordinary invocation
+  the client seals `burst_id` standalone first and then resends the ordinary
+  event without `sealed_burst`, whereas for a reviewed action—whose signed
+  gesture evidence covered the rejected `sealed_burst` descriptor—the client
+  seals `burst_id` standalone first, waits for `burst_id`'s durable
+  `Outcome` frame under CALL-9, applies any accompanying confirmed delta or
+  VIEW-93 seal promotion in that frame—refreshing the confirmed surface only
+  if its subscription had been dropped or marked for resynchronization,
+  since an unchanged subscription receives no delta under VIEW-50—and then
+  obtains a fresh gesture for the known-unadmitted reviewed action). Once
+  admitted, the coalesced burst runs first under `(principal, target_burst,
+  retry_key = burst_id)` and the discrete invocation runs second in the same
+  batch under `(principal, target_event, retry_key = client_event_id)`
+  (STORE-89): if the discrete invocation is refused (including under
+  CLIENT-72 when a reviewed action's `discloses` set includes the field the
+  burst just updated), the burst still commits durably and updates the
+  trusted surface on the next frame for a fresh gesture while the discrete
+  invocation records its refusal.
+- **CLIENT-116.** Every open `micro` burst has a server-enforced seal
+  deadline stated in `welcome` (proposed at `1,000 ms` from the burst's
+  opening frame). If no valid seal arrives before the deadline, if the
+  session disconnects, or if the client equivocates, the server drops only
+  that burst from `live_root` (STORE-89, leaving any rotated later burst on
+  its own independent per-burst chain untouched), recomputes overlapping
+  provisional `Text` fields from `durable_root` plus remaining provisional
+  spans, sends maintained subscribers a `reverted` delta (VIEW-93), sends
+  the authoring session a `burst_expired(burst_id)` notice in `frame` even
+  when the writer holds no subscription (while `outcome` under CALL-18
+  reports no record for an unsealed `burst_id`), and on equivocation ends
+  the session with reason `protocol` (CONN-17). Upon receiving
+  `burst_expired(burst_id)`, a `rejected` response with class
+  `expired-burst` (CALL-14) to a late `seal` or `LiveBurst` (including an
+  implicit seal delayed past the deadline by `busy`), or a
+  seal-acknowledgment timeout, the writer recovers the burst in creation
+  order ahead of any rotated successor burst on the same target (waiting for
+  `after_burst_id` to settle—whether `Committed` or `Refused`—before
+  sending the successor's standalone recovery, and encoding `after_burst_id`
+  as ordering-only rather than a `CLIENT-44` read dependency so a refused
+  predecessor setter never cancels an independently valid successor under
+  CLIENT-47): for a standalone burst (with no second invocation), by sending
+  one ordinary signed `event` (CLIENT-112, CALL-2) with `client_event_id =
+  burst_id`, `target`, `created_at_ms`, `plan_hash`, `arguments =
+  coalesced_argument`, optional ordering `after_burst_id`, and `sealed_burst
+  = None` (consuming one ingress identifier and recording one outcome under
+  `burst_id`, STORE-89); when paired with a distinct second ordinary
+  invocation, via `ReplayBurst`; and when a reviewed action carrying
+  `LiveBurst` is rejected on the same session with `expired-burst` (for
+  example after a `busy` retry crossed `seal_deadline_ms`) or
+  `budget(batch-pair)`, so CALL-7 guarantees neither key ran, by settling
+  `burst_id` standalone first, waiting for `burst_id`'s durable `Outcome`
+  frame (CALL-9, applying any accompanying confirmed delta or VIEW-93
+  promotion without blocking when an unchanged subscription emits no delta
+  under VIEW-50, and refreshing the confirmed surface if needed), and
+  obtaining a fresh gesture for the known-unadmitted reviewed action (and if
+  a later burst on that `Text` field is already open, rebasing or rotating
+  it cleanly). Across a reconnect with
+  an unsettled reviewed action (and any burst piggybacked on it), the client
+  queries `outcome` (CALL-18) for each key first: applying `Settled`,
+  waiting on `Admitted`, moving to `Unknowable` (CALL-10) without replaying
+  or re-prompting if `NotRecorded` has `created_at_ms < trimmed_before_ms`
+  or an unjournaled restore gap (CALL-18), and when `NotRecorded` proves a
+  key never ran, replaying an unrecorded `burst_id` as a standalone single
+  `event` first and asking for a fresh gesture if `client_event_id` never
+  ran.
 - **CLIENT-93.** The component library has one control by which a
   pattern's view asks the person to make a space or to change one,
   `cf-space-act`. Its `act` is one of five:
@@ -722,8 +1030,9 @@ recomputing the disclosure set is a row in
   what [SPACE-18](21-spaces-and-membership.md#the-space-instance) adds.
   What the view proposed is a value a hole was sent, and it proves
   nothing. The events are the person's own: the shell builds them from
-  what its surface showed and produces the evidence of SPACE-25 for each
-  reviewed verb, each with its own nonce, and one act of the person on a
+  what its surface showed and produces the zero-round-trip evidence of
+  SPACE-25 for each reviewed verb, each bound to its own client event
+  identifier and the session anchor, and one act of the person on a
   surface that showed several grants covers each of them. The control
   does nothing in a session with an `acts-for` link, and nothing where
   `me` shows a role that does not admit the act. A guest frame holds no
@@ -1057,7 +1366,9 @@ presence.
 | Evidence is unsigned, and names which stored row backs each argument | CLIENT-65, CLIENT-67 | T-CLIENT-12 | C-165 |
 | Handler arguments of a trusted action come from the request | CLIENT-67 | T-CLIENT-12 | C-164 |
 | A draw position later than the current position is accepted | CLIENT-68 | T-CLIENT-12 | C-165 |
-| Nonces are kept in memory only and can be used again after a restart | CLIENT-69 | T-CLIENT-12 | C-165 |
+| Consumed gesture digests are kept in memory only and can be replayed under a new event identifier after a restart | CLIENT-69 | T-CLIENT-12 | C-165 |
+| A reviewed action waits on a pre-flight `review -> nonce` round trip, or ordinary discrete events carry no client signature | CLIENT-65, CLIENT-90, CLIENT-112 | T-CLIENT-24, T-CLIENT-32 | |
+| High-frequency burst edits either block collaborator views for 250 ms or stay on collaborators' screens after the writer withholds the batch signature past the seal deadline, or leak unsealed values into a trusted surface's disclosure set | CLIENT-51, CLIENT-113 to CLIENT-116 | T-CLIENT-32 | |
 | A required further proof with no configured verifier is accepted | CLIENT-71 | T-CLIENT-12 | C-165 |
 | With no endorsement list, every plan counts as endorsed | CLIENT-70 | T-CLIENT-12 | C-165 |
 | Reviewing a gesture by replaying history from a buffer that wraps during a slow review | CLIENT-72 | T-CLIENT-12 | A-050 |
@@ -1148,12 +1459,14 @@ process, with the registered `cf-*` components.
   by hand, evidence signed by a key that is not the session's signing key,
   no evidence, evidence whose arguments are bound to a row other than the
   one disclosed, positions
-  later than the current ones, a nonce used a second time after a server
-  restart, and a required further proof with no verifier. A request that
-  carries values for bound arguments does not change what the handler
-  receives. A reviewed binding changed after the cited positions refuses the
-  action and returns the new value, and a change outside the disclosure set
-  does not.
+  later than the current ones, gesture evidence replayed under a second
+  client event identifier after a server restart, gesture evidence signed
+  under another session's anchor, and a required further proof with no
+  verifier. A request that carries values for bound arguments does not
+  change what the handler receives. A reviewed binding changed after the
+  cited positions refuses the action and returns the new value, and a
+  change outside the disclosure set—including a change to another field of
+  the same row—does not.
 - **T-CLIENT-13. Scopes on screen.** Two tabs of one person and a second
   person: a draft stays in its tab, a preference follows the person to the
   other tab, a send clears the draft, a refused send returns it, and the
@@ -1225,14 +1538,24 @@ process, with the registered `cf-*` components.
   the binding of a handler that a trusted-action policy names. A
   `discloses` value that fills no hole, and an argument that reads a view
   value outside the disclosure set, fail to compile, and a plan with the
-  mark removed is rejected by the verifier. The client sends `review`
-  when the control takes focus, and one gesture then sends one `event`.
-  The disclosed title changes after the nonce was issued: the action is
-  refused and the client is given the new title. A change to a value
-  outside the set refuses nothing. An event whose arguments name another
-  row than the nonce's record runs on the record's row. A session over
-  its bound of unspent nonces is answered `busy`, and a lapsed nonce is
-  refused after a restart.
+  mark removed is rejected by the verifier. Focusing and activating the
+  control sends one `event` and zero pre-flight messages. When the
+  disclosed title changes before the gesture commits, the action is
+  refused and the client is given the new title; when the title is changed
+  and changed back to the disclosed value, or when a non-disclosed field
+  on the same row changes, the action commits. An event whose payload
+  names another row than the signed gesture evidence is refused, a gesture
+  signed on a session with an `acts-for` link is refused, and comparing a
+  quiet space against a run in which another member commits 1,000 private
+  user-partition writes at the same render age—as well as delivering at the
+  end of an idle span older than `history_window_ms` versus after a recent
+  private write, followed in both runs by another private write and a trim
+  before acting within `render_validity_ms`—gives equal outcome bytes
+  (apart from CALL-13 visible positions) both before `render_validity_ms`
+  (both gestures commit) and after `render_validity_ms` (both gestures
+  settle as `Refused` with class `stale-render`, after which refreshing the
+  subscription at a new `render_seq` and confirming with a fresh gesture
+  commits).
 - **T-CLIENT-25. A principal in a view.** `cf-principal` bound to the
   viewer shows the identifier IDENT-1 gives and copies that text.
   `cf-principal-input` sends an event that carries a `Principal` for a
@@ -1253,7 +1576,8 @@ process, with the registered `cf-*` components.
   shell's surface shows the principal and the role proposed, and the
   member relation gains that entry and no other. A `create` that
   proposes three subjects is confirmed by one act, and each `grant`
-  carries evidence with its own nonce. The control opens no surface in a
+  carries zero-round-trip evidence bound to its own client event
+  identifier and the session anchor. The control opens no surface in a
   session with an `acts-for` link, for a writer where the act needs an
   owner, or from inside a guest frame. The control's event reaches its
   verb once, after a `grant`, and before a `leave` of the space the
@@ -1344,6 +1668,89 @@ process, with the registered `cf-*` components.
   result and refusal detail labels by value. Check a subscription delta.
   Equal commitments compare equal across numberings. Different commitments
   do not substitute for one another, and neither supplies clearance.
+- **T-CLIENT-32. Key-indexed signatures, live burst overlays, and revert on
+  missing seal.** Every discrete `event` and installing `save` from a
+  browser or row client carries a key-indexed 3,309-byte ML-DSA-65
+  signature with no repeated public key and is refused when tampered with
+  or replayed across sessions. In two browsers watching a shared slider and
+  a shared text note, the first edit from idle commits immediately with an
+  inline signature; a subsequent burst of 20 rapid edits streams as `micro`
+  frames that appear on the second browser's screen before any `seal` is
+  sent while a trusted confirmation surface continues to display only
+  `confirmed_rows`, and typing continuously every `100 ms` past two
+  `seal_deadline_ms` intervals with no `200 ms` pause rotates bursts via
+  `seal_age_ms` with zero reverts. On an implicit seal via a reviewed
+  `send`, both commits succeed in one batch when `send`'s `discloses` set
+  excludes the edited field, whereas when `discloses` includes the edited
+  text the burst commits, `send` is refused with the newly settled text,
+  and a fresh gesture on the updated surface commits (including after a
+  lost frame). On `"ab"`, when writer A provisionally inserts `"X"` at
+  offset 1 and writer B (both as a `micro` burst and as an idle discrete
+  `event`) inserts `"Y"` before `"b"` while writer C concurrently commits
+  `"Z"` at offset 0, A sealing before B yields live `"ZaXYb"` and confirmed
+  `"ZaXYb"`, B sealing before A yields confirmed `"ZaYb"` and live
+  `"ZaXYb"` followed by confirmed `"ZaXYb"` when A seals (and equally when A
+  disconnects after B commits and replays `burst_id` on a new session; when
+  A provisionally inserts `"P"` at offset 0 and `"XZ"` at offset 1 in one
+  burst, B anchors `"Y"` at `X|Z`, and A deletes `"P"` before restart,
+  yielding `"aXYZb"` in both retry orders; when A inserts `"PXZ"` as one
+  slice at offset 1, anchoring `"Y"` at `P|XZ` *before* A trims `"P"` yields
+  `"aYXZb"` in both retry orders whereas anchoring `"Y"` at `X|Z` *after* A
+  trims `"P"` yields `"aXYZb"` in both retry orders, and anchoring `"Y"` at
+  `XPZ|Q` before A deletes interior `"P"` yields `"aXZYQb"` in both retry
+  orders; and when two principals choose the identical 16-byte `burst_id` on
+  the same target to insert `"XZ"` and `"MW"` at offset 1 of `"ab"` while a
+  third writer anchors `"Y"` at `X|Z` of `"XZ"`'s `span_token`, all six
+  post-restart commit permutations keep `"XYZ"` contiguous and never split
+  `"MW"`, yielding `"aXYZMWb"` in the four orders where `"XZ"` or `"Y"`
+  commits before `"MW"`—including `"Y"`, then `"MW"`, then `"XZ"`—and
+  `"aMWXYZb"` in the two orders where `"MW"` commits before both `"XZ"` and
+  `"Y"`; when A provisionally inserts `"XZT"` at `a|b`, B anchors `"Y"`
+  after `"Z"`, C anchors `"W"` after `"X"`, and after a restart they commit
+  in separate batches `B`, `C`, `A`, durable states transition `"aYb" ->
+  "aYWb" -> "aXWZYTb"` with CLIENT-82 editors converging to `"aXWZYTb"` and
+  DATA-84 comment anchors on `"Y"` and `"W"` translated intact; and when a
+  writer inserts `"XZ"` at offset 1 of `"ab"`, rotates under CLIENT-115, and
+  presses Backspace to delete `"Z"` before confirmation, holding and
+  rebasing the provisional deletion yields `"aXb"` after live sealing and
+  after reconnect both when `first` arrives before the writer replays
+  `burst_id` and when `first` arrives after `burst_id` already committed,
+  whereas refusing the `"XZ"` predecessor leaves `"ab"`
+  intact; and when B queues Backspace against A's provisional `"Z"` of `"XZ"`
+  plus a follow-up insertion `"!"` after `"b"`, stalls under CONN-18, and
+  resynchronizes via `first` showing confirmed `"aXZb"` at the same
+  `Text.version`, B deletes `"Z"` and applies `"!"` to yield `"aXb!"` when A
+  sealed `"XZ"`, leaves C's `"XZ"` intact and still applies `"!"` to yield
+  `"aXZb!"` when A's burst reverted and C committed identical `"XZ"`, and on
+  `HistoryUnavailable` after a `text_ops` trim reports the stale provisional
+  deletion without deleting confirmed text), and A expiring without replay yields live and confirmed `"ZaYb"`,
+  with `Text.version` and
+  occurrence rules matching an uninterrupted seal across an intervening
+  durable write. When a slider burst ending at `10` loses its `seal` and
+  rotates at `500 ms` into a second burst ending at `20` that pauses at
+  `700 ms` before the first burst expires at `1,000 ms`, `after_burst_id`
+  holds the second seal until the first burst's standalone recovery `event`
+  (`client_event_id = burst_id`, `sealed_burst = None`, consuming one
+  ingress identifier and recording one outcome) commits `10`, so the slider
+  settles at `20` and occurrence rules fire `10` then `20`; and when the
+  predecessor burst is refused by the handler while the rotated successor
+  sets `20`, `20` still commits on both the live `seal` path and the
+  post-reconnect standalone recovery path without CLIENT-47 cancellation.
+  Dropping a non-subscribing writer's `seal` entirely delivers
+  `burst_expired(burst_id)` without stranding an already-rotated next burst
+  and recovers via that standalone single `event`, as does a late `seal`
+  rejected as `expired-burst`; when a reviewed `send` carrying `LiveBurst`
+  is rejected on the same session—either as `expired-burst` after a `busy`
+  delay past `seal_deadline_ms` or as `budget` with bound `batch-pair`
+  (including when the burst edited a field outside every subscription window
+  the writer holds, so `burst_id`'s standalone commit returns an
+  outcome-only `frame` with zero subscription deltas under CALL-9 and
+  VIEW-50)—the client awaits `burst_id`'s durable outcome frame, refreshes
+  the confirmed surface when changed, and commits `send` on a fresh gesture;
+  an equivocating `seal` closes the session with `protocol`; and disconnects both before
+  admission and after commit of a piggybacked burst recover cleanly under
+  `burst_id` and `client_event_id` without duplicating text or re-signing
+  old gesture evidence.
 
 ## Interfaces to other modules
 

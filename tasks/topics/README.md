@@ -51,7 +51,7 @@ fill the runtime's 1,000-hit window. A display name is searchable with its
 contribution. `similar` uses up to 32 distinct words from the input and ranks
 titles and bodies matching any of them. Titles have double weight. The JSON
 `matching` count covers that bounded result after title exclusions, before
-`--limit`. Split words longer than 32,750 bytes after index normalization.
+`--limit`.
 
 ## Using the terminal
 

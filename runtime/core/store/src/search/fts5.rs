@@ -8,15 +8,17 @@ use std::{
     slice, str,
 };
 
-use commonfabric_core_oplib::{Fuel, text::Text, tokenize};
+use commonfabric_core_oplib::{Fuel, search::MAX_TERM_BYTES, text::Text, tokenize};
 use libsqlite3_sys as ffi;
 use rusqlite::{Connection, Error, Result};
 
-pub(super) const HEADER_LEN: usize = 18;
-pub(super) const MAX_TERM_BYTES: usize = 32_768 - HEADER_LEN;
+const HEADER_LEN: usize = 17;
+// Leave one byte beyond the longest accepted query. A longer document
+// token shares every searchable prefix but cannot equal an exact query.
+const _: () = assert!(HEADER_LEN + MAX_TERM_BYTES < 32_768);
 
 pub(super) fn header(part: i64) -> String {
-    format!("~{part:016x}:")
+    format!("~{part:016x}")
 }
 
 fn check(code: c_int) -> Result<()> {
@@ -150,10 +152,7 @@ unsafe extern "C" fn tokenize_field(
     // SAFETY: FTS5 keeps this input buffer live for the callback invocation.
     let bytes = unsafe { slice::from_raw_parts(text.cast::<u8>(), length) };
     let (header, body) = bytes.split_at(HEADER_LEN);
-    if header[0] != b'~'
-        || header[HEADER_LEN - 1] != b':'
-        || !header[1..HEADER_LEN - 1].iter().all(u8::is_ascii_hexdigit)
-    {
+    if header[0] != b'~' || !header[1..].iter().all(u8::is_ascii_hexdigit) {
         return ffi::SQLITE_ERROR;
     }
     if flags & ffi::FTS5_TOKENIZE_QUERY != 0 {
@@ -176,11 +175,9 @@ unsafe extern "C" fn tokenize_field(
     };
     let mut qualified = header.to_vec();
     for token in tokens {
-        if token.term.len() > MAX_TERM_BYTES {
-            return ffi::SQLITE_TOOBIG;
-        }
+        let term = token.term.as_bytes();
         qualified.truncate(HEADER_LEN);
-        qualified.extend_from_slice(token.term.as_bytes());
+        qualified.extend_from_slice(&term[..term.len().min(MAX_TERM_BYTES + 1)]);
         // SAFETY: FTS5 consumes the token bytes during this call. The offsets
         // describe a range of the live input including its fixed header.
         let code = unsafe {

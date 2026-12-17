@@ -262,7 +262,9 @@ counts a compiled plan has to match.
 - **Rules.** The space's owner alone saves (LIFE-59), and that decision
   is made at one site (LIFE-60). A replay of the log runs no compiler
   (LIFE-55). A plan with no bundle stays installable (LIFE-58).
-- **Tests.** T-LIFE-13, T-LIFE-14, T-STORE-26, and T-LABEL-31.
+- **Tests.** T-LIFE-13, T-LIFE-14, T-STORE-26, T-LABEL-31, T-SPACE-5's
+  second-owner `save` case, and the live plan-upgrade queue and restart
+  cases of T-CALL-9 and T-CALL-11.
 
 ## Gate
 

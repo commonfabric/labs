@@ -344,6 +344,7 @@ declares one only where the author asks.
   | The policy position and the grant position, when access decides which rows appear | LABEL-5, LABEL-52 |
   | The time bucket, when the view reads the date or the time | A view can change with no write |
   | The next expiry among the rows read | A row stops being readable at its expiry (LABEL-4) |
+  | The published revision of each wished export or mounted foreign handle the view reads | [Across spaces and servers](12-across-spaces-and-servers.md) |
   | The position of each mirror of another space the view reads | [Across spaces and servers](12-across-spaces-and-servers.md) |
 
 - **VIEW-32.** The plan verifier checks that the declared set covers every
@@ -469,15 +470,17 @@ A view is in one of three states.
   and where, which left, and which fields of which rows changed, with the
   values and labels of what entered or changed. Its size is proportional to
   the change.
-- **VIEW-47.** A subscriber that applies every delta holds exactly what a
-  fresh read at the same position returns.
+- **VIEW-47.** A subscriber that applies every confirmed delta holds
+  exactly what a fresh read at the same durable position returns, while any
+  active speculative overlay is tracked apart by its `provisional_rev`
+  (VIEW-93).
 - **VIEW-48.** A delta is computed in one of two ways: by an incremental
   form of the view's operators, or by reading the window again and comparing
   it with the rows last returned. Both give the same delta. The second costs
   the window's count and is used until a count of work requires the first.
-- **VIEW-49.** Deltas are queued at step 4 of the sequencer and released
-  after the commit is durable, on the tick LABEL-54 describes. A delta is
-  checked for delivery to its viewer class when it is released.
+- **VIEW-49.** Confirmed deltas are queued at step 4 of the sequencer and
+  released after the commit is durable, on the tick LABEL-54 describes. A
+  delta is checked for delivery to its viewer class when it is released.
 - **VIEW-50.** A commit that changes nothing a subscriber holds sends that
   subscriber nothing. The outcome of an event is reported by its own
   acknowledgment, and no client learns an outcome by waiting for a delta.
@@ -509,6 +512,68 @@ read or return a short page.
 - **VIEW-54.** The ceiling of a display is checked when a delta is released
   to it (LABEL-8). It is not part of a viewer class, so the number of
   classes does not grow with the number of connected displays.
+- **VIEW-91.** One incremental execution engine serves every plan and every
+  client kind in an open space (D50). Verified plan code is shared per
+  lineage, while instance bindings (`~root`, child instances, and dynamic
+  instances alike) load on first demand from `instances` and `bindings` and
+  stay maintained in memory. Space-partition rows and their keyed indexes
+  live once in the space's memory image (STORE-41); each active viewer
+  class layers only its user-partition bindings, `Home` wish bindings, and
+  window cursors over that shared base, accounted against the space's
+  memory budget (STORE-84) rather than capped by a fixed slot count. Views
+  that read wishes, foreign handles, links, titles, file references, space
+  membership, or reviewed actions stay maintained in this one engine and
+  never park their caches when an upstream wish revision is unchanged
+  (VIEW-34) or introduce extra relation scans for feature detection (while
+  preserving the declared per-member cost of viewer-dependent sorts and
+  filters under VIEW-86 and recomputation where VIEW-9 and CORE-44 allow).
+- **VIEW-92.** Foreign instance and row handles stored in loaded rows are
+  tracked by an incremental reference-count table updated as rows enter,
+  change, or leave, and never by an extra scan of a relation to discover
+  handles.
+  Release checks for inside links, outside links, and titles
+  ([CLIENT-109 to CLIENT-111](09-client-and-rendering.md#links-and-the-title),
+  [LABEL-109](08-labels-and-policy.md#observations)) run incrementally over
+  only the rows entering or changing in a window delta, while engine
+  clients continue to receive the cleared base rows of the window for local
+  prediction.
+- **VIEW-93.** Every `first` response for a maintained subscription (an
+  initial `subscribe` without `once` and a slow-session or gap resync,
+  CONN-15, SERVER-18, CONN-18) delivers the subscription's confirmed baseline
+  at the current durable positions together with an optional
+  `provisional_snapshot` tagged with the subscription's current
+  `provisional_rev` whenever the speculative live root (STORE-88) differs in
+  that window (and on a reconnect or `CONN-18` resync from a prior position,
+  for each cleared `Text` field in the window that changed since that prior
+  position, either the committed `span_token` slice coordinate map from
+  `STORE-79`'s retained `text_ops` for all versions since that position or a
+  `HistoryUnavailable` mark when `text_ops` no longer retains all versions of
+  that field since that position or `generation` changed; an unchanged field
+  in the same generation has an empty map and is never `HistoryUnavailable`,
+  CLIENT-82, CLIENT-114); a one-shot `subscribe` with
+  `once` (READ-10, VIEW-10) returns the confirmed baseline alone with zero
+  provisional overlay. Maintained subscriptions enter
+  speculative updates through `apply_provisional`
+  ([Core execution](04-core-execution.md#the-entry-points)) and release
+  deltas on the frame tick of LABEL-54 marked `provisional` with
+  `(base_positions, provisional_rev)`, after passing the same
+  per-viewer-class clearance and display-ceiling checks as confirmed deltas
+  (VIEW-49, VIEW-54). No session slot or connection identifier of the
+  writer is sent in a `provisional` delta, and a write withheld from a
+  viewer emits zero bytes to that viewer (LABEL-35). When a chain seals
+  (STORE-89), a session receives a mark-only `sealed` promotion without
+  resending row bytes only when it holds `promoted_provisional_rev`, no
+  other unsealed provisional overlay remains on the window, and the newly
+  committed durable window projection is byte-for-byte equal to what that
+  `provisional_rev` delivered; in every other case (including when another
+  session's provisional overlay remains active, after a rebase, or for a
+  late or resynchronized subscriber), `frame` delivers the explicit
+  confirmed delta bytes and any rebased remaining `provisional` overlay.
+  When a chain expires or its session ends without sealing, a `reverted`
+  delta returns each affected subscription to the durable root's output
+  (plus any remaining active provisional overlays). Rules (VIEW-63) and
+  durable derived relations (VIEW-20) evaluate against the durable root
+  only and never fire on provisional overlays.
 
 ### Incremental forms
 
@@ -761,6 +826,9 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A one-shot read is said to write nothing durable, and a `skip` read owes a durable audit record | VIEW-10 | T-VIEW-22 | D-008 |
 | A window led by confidentiality alone walks rows whose existence is withheld, a mixed-class ranking reads every group, a partial keeps one integrity that a removal cannot restore, and a lookup inside a filter forces a scan | VIEW-14, VIEW-30, the key of a grouped derived relation, VIEW-5 | T-STORE-24, T-VIEW-23 | D-022 |
 | A latest-state rule that counts gives different totals when the same writes arrive in one batch or in two | VIEW-64 | T-VIEW-23 | D-010 |
+| A view that reads a wish, a link, a file reference, membership, or a dynamic instance disables its demand cache or falls back to a full-relation scan, or evicts active viewer classes at a small fixed slot cap | VIEW-31, VIEW-91, VIEW-92 | T-VIEW-28 | |
+| Discovering foreign references scans every row of a loaded relation on each turn, or link projection withholds confirmed base rows from predicting clients | VIEW-92 | T-VIEW-28 | |
+| An unsealed speculative micro-frame triggers a durable rule or writes a durable derived relation before its batch signature arrives | VIEW-93, STORE-88 | T-VIEW-28 | |
 
 ## Tests
 
@@ -934,6 +1002,29 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   that gives a group a new first row, the next read holds it. The window
   by a key is exported with no `map`, and a row client reads it by a
   window as rows of the collection's type (PLAN-102).
+- **T-VIEW-28. Unified incremental views and provisional deltas.** A space
+  holds 10,000 rows of a plan that binds a `Home` wish, renders an inside
+  link and an outside link, holds a `BlobRef`, reads `myRole`, and declares
+  a `TrustedActionWrite` handler, with 16 distinct viewer classes and one
+  row client subscribed at once. A one-row write while the wished export's
+  revision is unchanged reads rows proportional to the 50-row window and
+  scans no relation, every engine client receives confirmed window rows for
+  prediction, and a write from the row client updates the same maintained
+  views without dropping any browser subscription (while a separate view
+  that orders on a viewer-dependent field executes the declared per-member
+  read of VIEW-86). Two rows sharing one foreign target keep its demand
+  lease open when one row retargets and release the lease once when the
+  second row unloads. While a session streams unsealed micro-frames,
+  maintained subscriptions receive `provisional` deltas on the frame tick
+  while a concurrent `subscribe` with `once` receives only the durable
+  baseline; when writer B seals while writer A's overlay remains open and A
+  then expires (including with a `first` taken between those two steps),
+  subscribers receive B's explicit confirmed delta plus A's remaining
+  overlay and then converge to a fresh `read` at each durable position; a
+  late subscriber and a CONN-18 resynchronized subscriber converge whether
+  `seal` or `reverted` follows; an armed rule over the edited relation
+  fires zero times until the seal arrives; and an unsealed chain whose
+  deadline passes emits a `reverted` delta that restores the durable output.
 
 ## Interfaces to other modules
 
@@ -942,7 +1033,7 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   the interface entries of VIEW-11 and VIEW-20.
 - [Core execution](04-core-execution.md) runs the functions inside
   operators, checks VIEW-32 in the plan verifier, and exposes `read`,
-  `subscribe`, `unsubscribe`, and `tick`.
+  `subscribe`, `unsubscribe`, `apply_provisional`, and `tick`.
 - [Data model](05-data-model.md) defines the identity of derived elements,
   bindings, overrides, and queries that take parameters.
 - [Store and commit](06-store-and-commit.md) provides the indexes, the

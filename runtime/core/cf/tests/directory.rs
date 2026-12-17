@@ -3435,22 +3435,6 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
             json!({"rows":[{"0":"Ada","1":body,"2":[rest],"3":"Lunch"}]}),
         )
     };
-    // Both parts fit on their own. The event must settle without reaching SQLite.
-    let too_long = file(&"a".repeat(32750), "b");
-    assert_eq!(too_long["class"], "budget", "{too_long}");
-    let outcome = s.run(
-        1,
-        &["outcome", too_long["client_event_id"].as_str().unwrap()],
-        28,
-    );
-    assert_eq!(outcome["class"], "budget");
-    assert_eq!(
-        invoke(
-            "file",
-            json!({"rows":[{"0":"և".repeat(11000),"1":"","2":[],"3":"Hello"}]})
-        )["class"],
-        "budget"
-    );
     let first = file("Hello", " world");
     let second = file("Next", "");
     let one = first["minted"][0].as_str().unwrap();
@@ -3498,6 +3482,29 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
         s.run(2, &["call", &target, &args], 24);
         s.ok(&["call", &target, &args]);
     }
+
+    // A term can outgrow the posting index after joining chunks or folding
+    // Unicode. The event still commits and the full term remains searchable.
+    let joined = file(&"a".repeat(32750), "b");
+    assert_eq!(joined["status"], "committed", "{joined}");
+    let outcome = s.ok(&["outcome", joined["client_event_id"].as_str().unwrap()]);
+    assert_eq!(outcome["position"], joined["position"]);
+    let author = "և".repeat(11000);
+    let folded = invoke(
+        "file",
+        json!({"rows":[{"0":author,"1":"","2":[],"3":"Hello"}]}),
+    );
+    assert_eq!(folded["status"], "committed", "{folded}");
+    let mut parameter = vec![1, 0, 0, 0, 4];
+    parameter.extend((author.encode_utf16().count() as u32).to_le_bytes());
+    parameter.extend(author.encode_utf16().flat_map(u16::to_le_bytes));
+    let matches = s.ok(&[
+        "read",
+        &format!("{app}/matches"),
+        "--parameters",
+        &hex::encode(parameter),
+    ]);
+    assert_eq!(matches["rows"].as_array().map(Vec::len), Some(1));
 }
 
 #[test]
