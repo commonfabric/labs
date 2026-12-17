@@ -250,6 +250,18 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn convert_value(&mut self, f: &mut Frame, v: Value, ty: TypeId) -> Result<Value> {
+        self.convert_checked_value(f, v, ty, None)
+    }
+
+    /// A singleton string type shares its plan representation with any string.
+    /// The checked field type supplies the cases allowed at an enum column.
+    pub(super) fn convert_checked_value(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        ty: TypeId,
+        checked: Option<&Ty>,
+    ) -> Result<Value> {
         if matches!(
             self.plan.types[ty.0 as usize],
             TypeDef::Reference {
@@ -293,6 +305,19 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Optional { value } => value,
             _ => v.ty,
         };
+        if matches!(self.plan.types[source.0 as usize], TypeDef::String)
+            && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. })
+            && let Some(checked) = checked
+        {
+            let checked = match checked {
+                Ty::Optional(inner) => inner.as_ref(),
+                other => other,
+            };
+            let converted = self.map_optional(f, v, |this, arm, value| {
+                this.enum_initializer(arm, value, payload, checked)
+            })?;
+            return self.convert_value(f, converted, ty);
+        }
         if source != payload
             && matches!(self.plan.types[source.0 as usize], TypeDef::Enum { .. })
             && matches!(
@@ -835,7 +860,8 @@ impl<'a> Lower<'a, '_> {
                 TypeDef::String | TypeDef::Enum { .. }
             )
         {
-            v = self.enum_initializer(f, v, payload, e.span())?;
+            let checked = self.graph.checked(&f.file, e.span())?.clone();
+            v = self.enum_initializer(f, v, payload, &checked)?;
         }
         self.cast_value(f, v, ty, e.span())
     }
@@ -855,7 +881,7 @@ impl<'a> Lower<'a, '_> {
         f: &mut Frame,
         v: Value,
         ty: TypeId,
-        span: Span,
+        checked: &Ty,
     ) -> Result<Value> {
         if let Some(Operation::Constant { constant }) = f.definition(v.id)
             && let Constant::Value {
@@ -869,8 +895,7 @@ impl<'a> Lower<'a, '_> {
         }
         // A narrower enum can assign different tags. Index by the actual
         // string so the selected tag carries the source label.
-        let checked = self.graph.checked(&f.file, span)?.clone();
-        let literals = match &checked {
+        let literals = match checked {
             Ty::Union(items) => items.as_slice(),
             t => std::slice::from_ref(t),
         };
@@ -1092,6 +1117,7 @@ impl<'a> Lower<'a, '_> {
         if !f.pure {
             f.branch.extend(evaluate.branch.iter().cloned());
         }
+        f.merge_bindings(&evaluate);
         let keep = Box::new(keep.arm(ty, Some(first.id)));
         let evaluate = Box::new(evaluate.arm(ty, Some(other.id)));
         let (yes, no) = if and {

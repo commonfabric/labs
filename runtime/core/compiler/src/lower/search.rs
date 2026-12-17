@@ -412,6 +412,7 @@ impl<'a> Lower<'a, '_> {
                     id,
                     ty: self.plan.relations[&relation].row_type,
                     trace: Trace::new(),
+                    allocation: None,
                 },
                 _ => self.expr(f, args[0])?,
             };

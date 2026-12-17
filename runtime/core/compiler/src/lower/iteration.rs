@@ -12,6 +12,12 @@ impl Frame {
         };
         for binding in self.env.values_mut() {
             let value = match binding {
+                Binding::Local(value) | Binding::Mutable(_, value)
+                    if collection.allocation.is_some()
+                        && value.allocation == collection.allocation =>
+                {
+                    value
+                }
                 Binding::Local(value) if value.id == collection.id => value,
                 Binding::Mutable(id, value) if Some(*id) == local => value,
                 _ => continue,
@@ -219,7 +225,11 @@ impl<'a> Lower<'a, '_> {
             body: Box::new(inner.block),
         };
         if let Some(v) = initial {
-            Ok(Some(f.push(v.ty, op, trace)))
+            let mut result = f.push(v.ty, op, trace);
+            if fold_start.is_none() {
+                result.allocation = v.allocation;
+            }
+            Ok(Some(result))
         } else {
             f.effect(op);
             Ok(None)
@@ -881,6 +891,7 @@ impl<'a> Lower<'a, '_> {
         }
         if matches!(&target,Ty::Builtin(n) if n=="String") {
             let value = self.expr(f, args[0])?;
+            let value = self.present(f, value)?;
             return self.stringify(f, value);
         }
         if let Ty::Author(n) = &target {
@@ -1041,6 +1052,9 @@ impl<'a> Lower<'a, '_> {
             && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Mutable))
             && let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize]
         {
+            if array.allocation.is_none() {
+                return Err(f.fail("use `push` on a local array or assign a new array to state"));
+            }
             let values = args
                 .iter()
                 .map(|arg| self.expected(f, arg, element))
@@ -1097,7 +1111,11 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => return Err(f.fail("unsupported collection operation")),
             };
-            return Ok(f.push(ty, op, array.trace));
+            let mut result = f.push(ty, op, array.trace);
+            if matches!(name, "set" | "add") {
+                result.allocation = array.allocation;
+            }
+            return Ok(result);
         }
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(self.graph.error(

@@ -8,6 +8,8 @@ pub(super) struct Value {
     pub id: ValueId,
     pub ty: TypeId,
     pub trace: Trace,
+    // Local collection allocation shared by aliases and mutator results.
+    pub allocation: Option<ValueId>,
 }
 
 #[derive(Clone)]
@@ -89,17 +91,33 @@ impl Frame {
             id,
             ty,
             trace: Trace::new(),
+            allocation: None,
         }
     }
 
     pub fn push(&mut self, ty: TypeId, operation: Operation, trace: Trace) -> Value {
         let id = ValueId(self.types.len() as u32);
         self.types.push(ty);
+        let allocation = match operation {
+            Operation::ArrayNew { .. }
+            | Operation::ArrayConcat { .. }
+            | Operation::ArraySlice { .. }
+            | Operation::SetValues { .. }
+            | Operation::MapEntries { .. }
+            | Operation::SetNew { .. }
+            | Operation::MapNew { .. } => Some(id),
+            _ => None,
+        };
         self.block.instructions.push(Instruction {
             operation,
             result: Some(ty),
         });
-        Value { id, ty, trace }
+        Value {
+            id,
+            ty,
+            trace,
+            allocation,
+        }
     }
 
     // Branches and loops pass captured slots in order. Merge influences
@@ -111,6 +129,9 @@ impl Frame {
                 (Binding::Mutable(id, target), Some(Binding::Mutable(other, value)))
                     if id == other =>
                 {
+                    if target.allocation != value.allocation {
+                        target.allocation = None;
+                    }
                     target.trace.extend(value.trace.iter().cloned())
                 }
                 (Binding::Local(target), Some(Binding::Local(value))) if target.id == value.id => {
@@ -863,7 +884,9 @@ impl<'a> Lower<'a, '_> {
                 Binding::Field(name) => self.read(f, &name, s),
                 Binding::Local(v) => Ok(v),
                 Binding::Mutable(local, v) => {
-                    Ok(f.push(v.ty, Operation::LocalGet { local }, v.trace))
+                    let mut read = f.push(v.ty, Operation::LocalGet { local }, v.trace);
+                    read.allocation = v.allocation;
+                    Ok(read)
                 }
                 Binding::EventPath(name, path) => {
                     let (field, ty) = f.events[&name];
@@ -1524,7 +1547,19 @@ impl<'a> Lower<'a, '_> {
                 let ty = self.scalar(&Ty::Record(fields.clone()))?;
                 self.expected(&mut inner, branch, ty)?
             } else {
-                self.expr(&mut inner, branch)?
+                let value = self.expr(&mut inner, branch)?;
+                if matches!(
+                    self.plan.types[value.ty.0 as usize],
+                    TypeDef::Optional { .. }
+                ) && self
+                    .graph
+                    .checked(&f.file, branch.get_inner_expression().span())?
+                    .printable()
+                {
+                    self.present(&mut inner, value)?
+                } else {
+                    value
+                }
             };
             let value = if missing {
                 let ty = self.optional(value.ty);
@@ -1563,6 +1598,8 @@ impl<'a> Lower<'a, '_> {
                 b = self.cast_value(&mut no, b, ty, branches[1].span())?;
             }
         }
+        f.merge_bindings(&yes);
+        f.merge_bindings(&no);
         let mut trace = condition.trace;
         trace.extend(a.trace);
         trace.extend(b.trace);
@@ -1570,7 +1607,7 @@ impl<'a> Lower<'a, '_> {
             f.branch.extend(yes.branch.iter().cloned());
             f.branch.extend(no.branch.iter().cloned());
         }
-        Ok(f.push(
+        let mut result = f.push(
             a.ty,
             Operation::If {
                 condition: condition.id,
@@ -1578,7 +1615,12 @@ impl<'a> Lower<'a, '_> {
                 no: Box::new(no.arm(b.ty, Some(b.id))),
             },
             trace,
-        ))
+        );
+        // Only captured allocations have the same identity in both arms.
+        if a.allocation == b.allocation {
+            result.allocation = a.allocation.filter(|id| *id < result.id);
+        }
+        Ok(result)
     }
 
     // A switch proves the tag before extracting a payload. A nested
@@ -2815,6 +2857,10 @@ impl<'a> Lower<'a, '_> {
             ),
             _ => None,
         };
+        let checked = self
+            .graph
+            .checked(&f.file, arg.get_inner_expression().span())?
+            .clone();
         for (index, key) in names.iter().enumerate() {
             let (field, ty, default) = self.row_field(f, relation, key, span)?;
             let value = match (&record, &entries) {
@@ -2827,21 +2873,29 @@ impl<'a> Lower<'a, '_> {
                         id,
                         ty: f.types[id.0 as usize],
                         trace: Trace::new(),
+                        allocation: None,
                     }
                 }
                 (Some(record), None) => self.member(f, record.clone(), key, span)?,
                 (None, None) => self.event_field(f, key, span)?,
             };
-            let value = if default.is_some()
+            let source = checked
+                .fields()
+                .and_then(|fields| fields.get(key))
+                .map(|field| &field.ty);
+            let use_default = default.is_some()
                 && matches!(
                     self.plan.types[value.ty.0 as usize],
                     TypeDef::Optional { .. }
-                ) {
-                let optional = self.optional(ty);
-                let value = self.cast_value(f, value, optional, span)?;
+                );
+            let target = if use_default { self.optional(ty) } else { ty };
+            let value = self
+                .convert_checked_value(f, value, target, source)
+                .map_err(|error| self.locate(&f.file, span, error))?;
+            let value = if use_default {
                 self.present_or(f, value, default)?
             } else {
-                self.cast_value(f, value, ty, span)?
+                value
             };
             trace.extend(value.trace);
             fields.push(RecordEntry {

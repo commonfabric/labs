@@ -73,7 +73,10 @@ impl Frame {
         }
         for b in self.env.values_mut() {
             if let Binding::Local(v) = b {
-                shift(&mut v.id)
+                shift(&mut v.id);
+                if let Some(id) = &mut v.allocation {
+                    shift(id);
+                }
             }
         }
         self.types.insert(at, ty);
@@ -82,6 +85,7 @@ impl Frame {
             id: ValueId(at as u32),
             ty,
             trace: Trace::new(),
+            allocation: None,
         })
     }
 }

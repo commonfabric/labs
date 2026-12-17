@@ -2457,3 +2457,59 @@ export const rows = test("string collections", t => {
     );
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+#[test]
+fn pushes_guarded_optional_strings_directly_and_through_string() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { title: string }[] };
+const add = handler<{}, State>((_, s) => {
+  const draft: { note?: string } = { note: "A" };
+  s.items.push({ title: draft.note ? draft.note : "fallback" });
+});
+const convert = handler<{ note?: string }, State>(({ note }, s) => {
+  const draft: { note?: string } = { note };
+  s.items.push({ title: draft.note ? String(draft.note) : "fallback" });
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), convert: convert(s), items: s.items,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("guarded strings", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sends(app.convert, { note: "B" }),
+    ada.sends(app.convert, {}),
+    ada.sees(app.items, [{ title: "A" }, { title: "B" }, { title: "fallback" }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn pushes_a_singleton_string_field_into_an_enum_column() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { mode: "closed" | "open" }[] };
+const add = handler<{}, State>((_, s) => {
+  const draft: { mode: "open" } = { mode: "open" };
+  s.items.push(draft);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("singleton case", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sees(app.items, [{ mode: "open" }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}

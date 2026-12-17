@@ -6233,3 +6233,67 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         );
     }
 }
+
+#[test]
+fn collection_writes_keep_inputs_through_chains_and_conditional_arms() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { found: { active: boolean }[] };
+type Event = { mode: "closed" | "open"; pick: boolean };
+const add = handler<Event, State>(({ mode, pick }, s) => {
+  const draft: { mode: "closed" | "open" } = { mode };
+  BODY
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for body in [
+        r#"const modes = new Set<string>();
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: modes.has("open") });"#,
+        r#"let modes = new Map<string, string>();
+  modes.set("first", "closed").set("next", draft.mode);
+  s.found.push({ active: modes.get("next") === "open" });"#,
+        r#"const modes = new Set<string>();
+  const result = pick ? modes.add(draft.mode) : modes.add("closed");
+  s.found.push({ active: modes.has("open") });"#,
+    ] {
+        let (compiled, _) = accepted(&request(&source.replace("BODY", body)));
+        assert!(
+            compiled.flows.iter().any(|flow| {
+                flow.sink == "write to found" && flow.value.iter().any(|input| input.read == "mode")
+            }),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn scalar_state_arrays_reject_in_place_push() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { titles: string[] };
+const add = handler<{}, State>((_, s) => {
+  BODY
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for body in [
+        r#"s.titles.push("x");"#,
+        r#"const titles = s.titles; titles.push("x");"#,
+        r#"const length = s.titles.push("x");"#,
+    ] {
+        let error = refused(&request(&source.replace("BODY", body)), "PLAN-61");
+        assert!(error.message.contains("local array"), "{error:?}");
+    }
+}
+
+#[test]
+fn singleton_enum_columns_keep_the_source_input() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { mode: "closed" | "open" }[] };
+const add = handler<{ mode: "open" }, State>(({ mode }, s) => {
+  const draft: { mode: "open" } = { mode };
+  s.items.push(draft);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "mode")
+    }));
+}
