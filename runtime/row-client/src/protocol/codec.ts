@@ -28,13 +28,7 @@ import type {
   UnknownMessage,
   ViewWindow,
 } from "./messages.ts";
-import {
-  limits,
-  type Outcome,
-  readResponse,
-  type StaleRender,
-  writeResponse,
-} from "./outcome.ts";
+import { limits, readResponse, writeResponse } from "./outcome.ts";
 import {
   branchField,
   lockModes,
@@ -876,7 +870,7 @@ export function decodeOutcomeQuery(bytes: Bytes): OutcomeQuery {
 }
 
 /** Encodes a query response using the same receipt as a frame. */
-export function encodeSettled(message: Settled<Outcome | StaleRender>): Bytes {
+export function encodeSettled(message: Settled): Bytes {
   const w = new FrameWriter();
   w.messageKind(SETTLED);
   w.u64(positive(message.seq));
@@ -916,28 +910,18 @@ export function encodeSettled(message: Settled<Outcome | StaleRender>): Bytes {
 }
 
 /** Decodes a settlement, rejecting admission responses inside a receipt. */
-export function decodeSettled(bytes: Bytes): Settled;
-export function decodeSettled(
-  bytes: Bytes,
-  reviewed: true,
-): Settled<Outcome | StaleRender>;
-export function decodeSettled(
-  bytes: Bytes,
-  reviewed = false,
-): Settled<Outcome | StaleRender> {
+export function decodeSettled(bytes: Bytes): Settled {
   const { kind, body } = readEnvelope(bytes);
   if (kind !== SETTLED) throw new TypeError("Expected settled reply");
   const r = new FrameReader(body, "payload");
   const seq = positive(r.u64());
   const { requestId, fields, route } = readQueryFields(r, 2, 3);
   const payload = new FrameReader(fields.get(2)!, "payload");
-  let state: SettledState<Outcome | StaleRender>;
+  let state: SettledState;
   switch (payload.u8()) {
     case 0: {
       const clientEventId = payload.bytes(32).toHex();
-      const outcome = reviewed
-        ? readResponse(payload, true)
-        : readResponse(payload);
+      const outcome = readResponse(payload);
       if (outcome.kind === "busy" || outcome.kind === "rejected") {
         throw new TypeError("Expected durable outcome");
       }

@@ -22,7 +22,8 @@ fn c1_interactions() {
     let anchor = session_anchor(v["serverDid"].as_str().unwrap(), &[1; 16], &[2; 16], key);
     assert_eq!(anchor.as_slice(), bytes(&v["anchor"]));
     assert_eq!(space_digest(&[12; 1952]).as_slice(), bytes(&v["space"]));
-    let mut heads = [[0; 32]; 3];
+    let mut heads = [[0; 32]; 4];
+    let mut openings = Vec::new();
     let mut target = None;
     let mut predecessor = None;
     for c in v["accepted"].as_array().unwrap() {
@@ -77,6 +78,7 @@ fn c1_interactions() {
                     (1, 2) => "d",
                     (2, 1) => "XYZ",
                     (2, 2) => "!",
+                    (3, 1) => "solo",
                     _ => unreachable!(),
                 };
                 let arg =
@@ -93,17 +95,22 @@ fn c1_interactions() {
                         .unwrap()
                 };
                 if let Some(o) = &m.opening {
-                    assert!(o.target.owning_row.is_some());
-                    assert_eq!(o.after_burst_id, predecessor);
-                    if let Some(t) = &target {
-                        assert_eq!(&o.target, t);
+                    openings.push((slot, o.target.owning_row.is_some()));
+                    if slot == 3 {
+                        assert_eq!(o.after_burst_id, None);
+                    } else {
+                        assert_eq!(o.after_burst_id, predecessor);
+                        if let Some(t) = &target {
+                            assert_eq!(&o.target, t);
+                        }
+                        predecessor = Some(o.burst_id);
+                        target = Some(o.target.clone());
                     }
-                    predecessor = Some(o.burst_id);
-                    target = Some(o.target.clone());
                     *head = o.initial_head(anchor, sha256).unwrap();
                     assert_eq!(head.as_slice(), bytes(&trace(0)["head"]));
                 }
                 assert!(f.len() - m.step_bytes.len() <= if m.opening.is_some() { 256 } else { 36 });
+                assert_eq!(m.step_bytes, bytes(&trace(m.burst_seq)["step"]));
                 *head = step_head(*head, m.burst_seq.into(), &m.step_bytes, sha256);
                 assert_eq!(head.as_slice(), bytes(&trace(m.burst_seq)["head"]));
                 m.encode().unwrap()
@@ -209,6 +216,7 @@ fn c1_interactions() {
         };
         assert_eq!(encoded, f, "{}", c["name"]);
     }
+    assert_eq!(openings, [(1, true), (2, true), (3, false)]);
     for c in v["refused"].as_array().unwrap() {
         let f = bytes(&c["hex"]);
         assert!(
@@ -230,32 +238,19 @@ fn call_18_restore_evidence_and_settled_stale_render() {
         outcome::{Disposition, Outcome, Reason, ReasonClass},
         outcome_query::{RestoreGeneration, Settled, SettledState},
     };
-    let mut reply = Settled {
+    let reply = |state| Settled {
         seq: 9,
         request_id: 7,
-        state: SettledState::NotRecorded {
-            trimmed_before_ms: -1,
+        state,
+    };
+    let missing = |journal_gap_gen| SettledState::NotRecordedWithRestore {
+        trimmed_before_ms: -1,
+        restore: RestoreGeneration {
+            generation: 5,
+            journal_gap_gen,
         },
     };
-    for restore in [
-        None,
-        Some(RestoreGeneration {
-            generation: 5,
-            journal_gap_gen: None,
-        }),
-        Some(RestoreGeneration {
-            generation: 5,
-            journal_gap_gen: Some(3),
-        }),
-    ] {
-        let encoded = reply.encode_with_restore(restore).unwrap();
-        assert_eq!(
-            Settled::decode_with_restore(&encoded),
-            Some((reply.clone(), restore))
-        );
-        assert_eq!(Settled::decode(&encoded), Some(reply.clone()));
-    }
-    reply.state = SettledState::Found(Outcome {
+    let stale = SettledState::Found(Outcome {
         event: Some(vec![1; 32]),
         request: None,
         generation: 5,
@@ -264,5 +259,24 @@ fn call_18_restore_evidence_and_settled_stale_render() {
         },
         observation: None,
     });
-    assert_eq!(Settled::decode(&reply.encode().unwrap()), Some(reply));
+    for state in [
+        SettledState::NotRecorded {
+            trimmed_before_ms: -1,
+        },
+        missing(None),
+        missing(Some(3)),
+        missing(Some(5)),
+        stale,
+    ] {
+        let message = reply(state);
+        let encoded = message.encode().unwrap();
+        let decoded = Settled::decode(&encoded).unwrap();
+        assert_eq!(decoded, message);
+        assert_eq!(decoded.encode().unwrap(), encoded);
+    }
+    assert!(reply(missing(Some(6))).encode().is_none());
+    let mut invalid = reply(missing(Some(5))).encode().unwrap();
+    let gap = invalid.len() - 8;
+    invalid[gap..].copy_from_slice(&6u64.to_le_bytes());
+    assert!(Settled::decode(&invalid).is_none());
 }

@@ -8,9 +8,14 @@ import { describe, it } from "@commonfabric/test-support/test";
 import vectors from "../../../core/abi/vectors/interactions.json" with {
   type: "json",
 };
+import { RowDriver } from "../../src/driver/mod.ts";
 import { SigningKey } from "../../src/identity/mod.ts";
 import type { Bytes } from "../../src/protocol/binary.ts";
-import { decodeSettled, encodeSettled } from "../../src/protocol/codec.ts";
+import {
+  decodeSettled,
+  encodeMessage,
+  encodeSettled,
+} from "../../src/protocol/codec.ts";
 import { decodeControl, encodeControl } from "../../src/protocol/session.ts";
 import { spaceArguments } from "../../src/protocol/space.ts";
 import * as codec from "../../src/trusted/interaction.ts";
@@ -66,6 +71,39 @@ describe("Session interactions", () => {
       [3, 3n, "budget"],
     ]);
   });
+  it("counts a failure before the next frame in the session transcript", async () => {
+    const socket = { close() {} } as WebSocket;
+    const driver = RowDriver.directory(
+      socket,
+      vectors.space,
+      new SigningKey(hex(vectors.seed)),
+    );
+    const deliver = (bytes: Bytes) =>
+      socket.onmessage!(
+        new MessageEvent("message", { data: bytes.slice().buffer }),
+      );
+    deliver(codec.encodeFailure({
+      seq: 1n,
+      requestId: 7,
+      clientEventId: new Uint8Array(32),
+      reason: "stale-render",
+    }));
+    deliver(encodeMessage({
+      kind: "frame",
+      seq: 2n,
+      plans: new Uint8Array(),
+      identifiers: new Uint8Array(),
+      labels: new Uint8Array(),
+      deltas: [],
+      outcomes: [],
+    }));
+    expect(await driver.receive(0)).toMatchObject({
+      kind: "interaction-failure",
+      seq: 1n,
+      reason: "stale-render",
+    });
+    expect(await driver.receive(1)).toMatchObject({ kind: "frame", seq: 2n });
+  });
   it("retains restore evidence and settled stale renders", () => {
     for (
       const state of [
@@ -89,7 +127,7 @@ describe("Session interactions", () => {
       ] as const
     ) {
       const reply = { kind: "settled", seq: 9n, requestId: 7, state } as const;
-      expect(decodeSettled(encodeSettled(reply), true)).toEqual(reply);
+      expect(decodeSettled(encodeSettled(reply))).toEqual(reply);
     }
   });
   it("signs the replay burst alone under its original identifier", () => {
@@ -117,6 +155,7 @@ describe("Session interactions", () => {
   it("advances independent chains over the exact step bytes", () => {
     const heads = new Map<number, Bytes>();
     let previous: codec.Opening | undefined;
+    const openings = new Map<number, boolean>();
     for (const v of vectors.accepted) {
       if (!v.step) continue;
       const bytes = hex(v.hex);
@@ -125,25 +164,28 @@ describe("Session interactions", () => {
       expect(codec.authenticate(m, mac).mac).toEqual(m.mac);
       expect(m.stepBytes.toHex()).toEqual(v.step);
       const value =
-        [["abc", "d"], ["XYZ", "!"]][m.burstSlot - 1][m.burstSeq - 1];
+        [["abc", "d"], ["XYZ", "!"], ["solo"]][m.burstSlot - 1][m.burstSeq - 1];
       expect(m.stepBytes).toEqual(
         spaceArguments(new Map([[1, { kind: "text", value }]])),
       );
       if (m.opening) {
-        expect(m.opening.target.owningRow).toBeDefined();
-        expect(m.opening.afterBurstId).toEqual(previous?.burstId);
-        if (previous) expect(m.opening.target).toEqual(previous.target);
-        previous = m.opening;
+        openings.set(m.burstSlot, m.opening.target.owningRow !== undefined);
+        if (m.burstSlot === 3) {
+          expect(m.opening.afterBurstId).toBeUndefined();
+        } else {
+          expect(m.opening.afterBurstId).toEqual(previous?.burstId);
+          if (previous) expect(m.opening.target).toEqual(previous.target);
+          previous = m.opening;
+        }
       }
       expect(bytes.length - m.stepBytes.length).toBeLessThanOrEqual(
         m.opening ? 256 : 36,
       );
       const expected = (seq: number) =>
-        vectors.trace.find((t) => t.slot === m.burstSlot && t.seq === seq)
-          ?.head;
+        vectors.trace.find((t) => t.slot === m.burstSlot && t.seq === seq);
       if (m.opening) {
         const first = codec.initialHead(anchor, m.opening);
-        expect(first.toHex()).toEqual(expected(0));
+        expect(first.toHex()).toEqual(expected(0)?.head);
         heads.set(m.burstSlot, first);
       }
       const head = codec.stepHead(
@@ -151,9 +193,13 @@ describe("Session interactions", () => {
         m.burstSeq,
         m.stepBytes,
       );
-      expect(head.toHex()).toEqual(expected(m.burstSeq));
+      expect(expected(m.burstSeq)).toMatchObject({
+        step: v.step,
+        head: head.toHex(),
+      });
       heads.set(m.burstSlot, head);
     }
+    expect([...openings]).toEqual([[1, true], [2, true], [3, false]]);
   });
   it("binds signatures to the opening key, session, and render sequence", () => {
     expect(anchor.toHex()).toEqual(vectors.anchor);

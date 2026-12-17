@@ -26,7 +26,13 @@ pub struct Settled {
 pub enum SettledState {
     Found(Outcome),
     Admitted,
-    NotRecorded { trimmed_before_ms: i64 },
+    NotRecorded {
+        trimmed_before_ms: i64,
+    },
+    NotRecordedWithRestore {
+        trimmed_before_ms: i64,
+        restore: RestoreGeneration,
+    },
 }
 
 fn request(bytes: &[u8]) -> Option<u32> {
@@ -70,10 +76,6 @@ pub struct RestoreGeneration {
 
 impl Settled {
     pub fn encode(&self) -> Option<Vec<u8>> {
-        self.encode_with_restore(None)
-    }
-
-    pub fn encode_with_restore(&self, restore: Option<RestoreGeneration>) -> Option<Vec<u8>> {
         if self.seq == 0 || self.request_id == 0 {
             return None;
         }
@@ -90,19 +92,19 @@ impl Settled {
                 state.bytes(&reply).ok()?;
             }
             SettledState::Admitted => state.byte(1).ok()?,
-            SettledState::NotRecorded { trimmed_before_ms } => {
+            SettledState::NotRecorded { trimmed_before_ms }
+            | SettledState::NotRecordedWithRestore {
+                trimmed_before_ms, ..
+            } => {
                 state.byte(2).ok()?;
                 state.bytes(&trimmed_before_ms.to_le_bytes()).ok()?;
             }
         }
         let id = self.request_id.to_le_bytes();
         let state = state.finish();
-        let Some(restore) = restore else {
+        let SettledState::NotRecordedWithRestore { restore, .. } = self.state else {
             return w.tagged(&[&id, &state]);
         };
-        if !matches!(self.state, SettledState::NotRecorded { .. }) {
-            return None;
-        }
         let mut metadata = Writer::payload();
         metadata.u64(restore.generation).ok()?;
         if let Some(gap) = restore.journal_gap_gen {
@@ -115,10 +117,6 @@ impl Settled {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        Some(Self::decode_with_restore(bytes)?.0)
-    }
-
-    pub fn decode_with_restore(bytes: &[u8]) -> Option<(Self, Option<RestoreGeneration>)> {
         let (SETTLED, mut r) = Reader::message(bytes).ok()? else {
             return None;
         };
@@ -144,10 +142,10 @@ impl Settled {
             _ => return None,
         };
         r.finish().ok()?;
-        let restore = if let Some(bytes) = metadata {
-            if !matches!(state, SettledState::NotRecorded { .. }) {
+        let state = if let Some(bytes) = metadata {
+            let SettledState::NotRecorded { trimmed_before_ms } = state else {
                 return None;
-            }
+            };
             let mut m = Reader::payload(bytes);
             let generation = m.u64().ok()?;
             let journal_gap_gen = if m.remaining().is_empty() {
@@ -159,20 +157,20 @@ impl Settled {
             if journal_gap_gen.is_some_and(|gap| gap > generation) {
                 return None;
             }
-            Some(RestoreGeneration {
-                generation,
-                journal_gap_gen,
-            })
+            SettledState::NotRecordedWithRestore {
+                trimmed_before_ms,
+                restore: RestoreGeneration {
+                    generation,
+                    journal_gap_gen,
+                },
+            }
         } else {
-            None
+            state
         };
-        (seq != 0).then_some((
-            Self {
-                seq,
-                request_id: request(id)?,
-                state,
-            },
-            restore,
-        ))
+        (seq != 0).then_some(Self {
+            seq,
+            request_id: request(id)?,
+            state,
+        })
     }
 }

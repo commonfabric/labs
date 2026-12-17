@@ -647,6 +647,23 @@ impl Client {
                 json: json!({"status":"not-recorded","trimmed_before_ms":trimmed_before_ms}),
                 ..Default::default()
             },
+            SettledState::NotRecordedWithRestore {
+                trimmed_before_ms,
+                restore,
+            } => {
+                let mut json = json!({
+                    "status": "not-recorded",
+                    "trimmed_before_ms": trimmed_before_ms,
+                    "generation": restore.generation,
+                });
+                if let Some(gap) = restore.journal_gap_gen {
+                    json["journal_gap_gen"] = json!(gap);
+                }
+                LabeledOutcome {
+                    json,
+                    ..Default::default()
+                }
+            }
         };
         reply.json["client_event_id"] = json!(hex::encode(id));
         reply.json["outcome_target"] = json!(hex::encode(target));

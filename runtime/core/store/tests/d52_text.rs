@@ -229,29 +229,31 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
                         assert_eq!(version, index as u64);
                         if matches!(n, 1 | 3) && order == [2, 3, 1] && !independent {
                             let shift = if n == 1 { 2 } else { 0 };
-                            for (slot, offset) in [
-                                (1 + shift, 2),
-                                (2 + shift, 3),
-                                (5 + shift, 1),
-                                (6 + shift, 2),
-                            ] {
-                                view.anchor_text(
-                                    &mut overlay,
-                                    FIELD,
-                                    Some(2),
-                                    text::Anchor {
-                                        holder: Field {
-                                            field: if slot <= 4 { 5 + shift } else { 9 + shift },
-                                            ..FIELD
+                            // Hold each selection before the parent arrives and
+                            // also submit it against the same base after the move.
+                            for (first, offsets) in
+                                [(1, [2, 3]), (5, [1, 2]), (9, [0, 1]), (13, [3, 4])]
+                            {
+                                let holder = Field {
+                                    field: first + shift + 4,
+                                    ..FIELD
+                                };
+                                for (slot, offset) in (first + shift..).zip(offsets) {
+                                    view.anchor_text(
+                                        &mut overlay,
+                                        FIELD,
+                                        Some(2),
+                                        text::Anchor {
+                                            holder,
+                                            slot,
+                                            offset,
+                                            right: false,
+                                            writer_label: 8,
+                                            field_label: 8,
                                         },
-                                        slot,
-                                        offset,
-                                        right: false,
-                                        writer_label: 8,
-                                        field_label: 8,
-                                    },
-                                )?
-                                .unwrap();
+                                    )?
+                                    .unwrap();
+                                }
                             }
                         }
                         if n == 2 && !independent && order.len() == 3 {
@@ -323,6 +325,9 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
             let mut units = utf16("ab");
             let mut ties = 0;
             for op in &ops {
+                if !independent && order == [2, 3, 1] && op.version == 3 {
+                    assert_eq!(units, utf16("aYWb"));
+                }
                 units = op.edit.apply(&units).unwrap();
                 let Some(record) = op.provisional.as_ref() else {
                     continue;
@@ -369,11 +374,18 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
                     ),
                     (2, 3)
                 );
-                assert_eq!((at(1), at(2)), (2, 3));
-                assert_eq!((at(3), at(4)), (2, 3));
-                assert_eq!((at(5), at(6)), (4, 5));
-                assert_eq!((at(7), at(8)), (4, 5));
-                assert_eq!(&units[at(1) as usize..at(2) as usize], utf16("W"));
+                for shift in [0, 2] {
+                    for (slot, expected, selected) in [
+                        (9, (0, 1), "a"),
+                        (5, (4, 5), "Y"),
+                        (1, (2, 3), "W"),
+                        (13, (6, 7), "b"),
+                    ] {
+                        let range = (at(slot + shift), at(slot + shift + 1));
+                        assert_eq!(range, expected, "{selected}");
+                        assert_eq!(&units[range.0 as usize..range.1 as usize], utf16(selected));
+                    }
+                }
                 let pending = Edit::new(
                     4,
                     vec![Change {
@@ -416,7 +428,7 @@ fn all_six_orders_keep_connected_groups_contiguous() {
 }
 
 #[test]
-fn late_parent_relocates_orphans_and_their_positions() {
+fn late_parent_relocates_orphans_but_preserves_adjacent_ranges() {
     assert_eq!(run(&[2, 3, 1], insertion("XZT", None), 1, false), "aXWZYTb");
 }
 

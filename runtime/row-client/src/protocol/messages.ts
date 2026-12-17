@@ -5,7 +5,7 @@
 
 import type { Bytes, Session } from "./binary.ts";
 import type { EditorDelivery, EditorRequest } from "./collaborative.ts";
-import type { Bound, Outcome, Response, StaleRender } from "./outcome.ts";
+import type { Bound, Outcome, Response } from "./outcome.ts";
 
 /** Confirmed positions in the space and the viewer's optional user partition. */
 export interface Positions {
@@ -355,10 +355,10 @@ export interface OutcomeQuery extends Session {
 }
 
 /** A missing record is conclusive only within the window and across a complete journal. */
-export type SettledState<T extends Outcome | StaleRender = Outcome> =
+export type SettledState =
   | {
     readonly kind: "found";
-    readonly outcome: T & { readonly clientEventId: string };
+    readonly outcome: Outcome & { readonly clientEventId: string };
   }
   | { readonly kind: "admitted" }
   | {
@@ -369,10 +369,9 @@ export type SettledState<T extends Outcome | StaleRender = Outcome> =
   };
 
 /** Query reply in the session's shared delivery sequence. */
-export interface Settled<T extends Outcome | StaleRender = Outcome>
-  extends Session {
+export interface Settled extends Session {
   readonly kind: "settled";
   readonly seq: bigint;
   readonly requestId: number;
-  readonly state: SettledState<T>;
+  readonly state: SettledState;
 }

@@ -713,12 +713,21 @@ impl KeptEdit {
         if from > to {
             return self.range(to, from).map(|(a, b)| (b, a));
         }
+        if from == to {
+            let at = self.position(from, false)?;
+            return Ok((at, at));
+        }
         if !self.provisional.as_ref().is_some_and(|p| {
             p.relocations
                 .iter()
                 .any(|r| from < r.old_child_start + r.len && to > r.old_child_start)
         }) {
-            return Ok((self.position(from, false)?, self.position(to, false)?));
+            // A range touching a moved child from outside stays on the
+            // corresponding edge of the replacement.
+            return Ok((
+                self.edit.position(from, false)?,
+                self.edit.position(to, false)?,
+            ));
         }
         let selection = Edit::new(
             self.edit.input_len(),

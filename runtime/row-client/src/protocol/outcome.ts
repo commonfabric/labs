@@ -63,6 +63,7 @@ const classes = [
   "evidence",
   "budget",
   "unavailable",
+  "stale-render",
 ] as const;
 
 /** Static identifier for a rejection or refusal. */
@@ -106,7 +107,7 @@ export type Reason =
   }
   | { readonly class: "budget"; readonly detail?: Bound }
   | {
-    readonly class: "not-found" | "unavailable";
+    readonly class: "not-found" | "unavailable" | "stale-render";
     readonly detail?: never;
   };
 
@@ -382,32 +383,13 @@ export function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
   }
 }
 
-/** Only reviewed interactions have a render whose validity can expire. */
-export interface StaleRender {
-  readonly kind: "refused";
-  readonly generation: bigint;
-  readonly requestId?: number;
-  readonly reason: { readonly class: "stale-render"; readonly detail?: never };
-  readonly detailLabel?: never;
-}
-
-const staleRenderCode = 10;
-
 /** Skips a future class's entire detail before returning a generic refusal. */
 function readReason(
   r: FrameReader,
-): { reason: Reason; present: boolean; staleRender?: boolean } {
+): { reason: Reason; present: boolean } {
   const tag = r.u8();
   const code = classes[tag];
   const bytes = r.blob();
-  if (tag === staleRenderCode) {
-    if (bytes.length) throw new TypeError("Unexpected refusal detail");
-    return {
-      reason: { class: "unavailable" },
-      present: false,
-      staleRender: true,
-    };
-  }
   if (code === undefined) {
     return { reason: { class: "unavailable" }, present: !!bytes.length };
   }
@@ -461,13 +443,9 @@ function readReason(
 /** Bounds every detail separately so readers can skip unknown classes. */
 function writeReason(
   w: FrameWriter,
-  reason: Reason | StaleRender["reason"],
+  reason: Reason,
 ): void {
-  w.u8(
-    reason.class === "stale-render"
-      ? staleRenderCode
-      : classes.indexOf(reason.class),
-  );
+  w.u8(classes.indexOf(reason.class));
   const d = new FrameWriter("payload");
   if (reason.detail !== undefined) {
     switch (reason.class) {
@@ -505,18 +483,10 @@ function writeReason(
 }
 
 /** Reads one complete reply including any tagged extensions. */
-export function readResponse(frame: FrameReader): Response;
-export function readResponse(
-  frame: FrameReader,
-  reviewed: true,
-): Response | StaleRender;
-export function readResponse(
-  frame: FrameReader,
-  reviewed = false,
-): Response | StaleRender {
+export function readResponse(frame: FrameReader): Response {
   const r = new FrameReader(frame.blob(), "payload");
   const tag = r.u8();
-  let reply: Response | StaleRender;
+  let reply: Response;
   let pendingDetail = false;
   if (tag === 3) reply = { kind: "busy", retryAfterMs: r.u32() };
   else if (tag === 6) {
@@ -540,11 +510,9 @@ export function readResponse(
         break;
       }
       case 1: {
-        const { reason, present, staleRender } = readReason(r);
+        const { reason, present } = readReason(r);
         pendingDetail = present;
-        reply = reviewed && staleRender
-          ? { ...meta, kind: "refused", reason: { class: "stale-render" } }
-          : { ...meta, kind: "refused", reason };
+        reply = { ...meta, kind: "refused", reason };
         break;
       }
       case 2:
@@ -599,7 +567,7 @@ export function readResponse(
 /** Writes a length-delimited reply with room for tagged extensions. */
 export function writeResponse(
   frame: FrameWriter,
-  reply: Response | StaleRender,
+  reply: Response,
 ): void {
   const w = new FrameWriter("payload");
   w.u8(
