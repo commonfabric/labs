@@ -243,7 +243,7 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | Hot fan-out from one producer commit to 100 open consumer spaces | F13 |
   | Hot cross-space membership revocation propagation in memory | F4 + F40 |
   | A rule fired across spaces, through both commits | 2 × F5 + F8 |
-  | Cold three-hop chain wake and incremental catch-up | F9 for 3 files in parallel + F12 + 2 × (F7 taken at 51 rows) |
+  | Cold three-hop chain wake and incremental catch-up | F9 for 3 files in parallel + F12 + 2 × (F7 taken at 51 rows, for 50 distinct changed projected rows plus 1 watermark row on both $B$ and $A$) |
   | Cold three-hop chain read once | F9 for 3 files in parallel + F12 |
   | A summary from 100 spaces in parallel | F13 |
   | The same with all 100 spaces parked | F9 for 100 files |

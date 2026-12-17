@@ -167,6 +167,7 @@ of the specification is named neither by a work package nor here.
 | T-LABEL-38 | The language lane's L.8 for the compile error, M7.7 for the verifier, and M8.6 for the commit check |
 | T-CLIENT-24 | M7.5 for the mark and the compile errors, and M8.6 for zero-round-trip gesture evidence and disclosure recomputation |
 | T-CLIENT-32 | M8.6 for key-indexed signatures, speculative burst overlays, and revert on missing seal |
+| T-CALL-8, T-CALL-11 | The contracts lane's C.7 for outcome records and wire reason encodings, and M8.6 for live reviewed-gesture and speculative-burst cases |
 | T-CONN-16 | The contracts lane's C.2 |
 | T-STORE-30 | M8.6 for interned signers and sealed bursts |
 | T-STORE-31 | M6.4 for read-only wakes and watermarks, and M8.6 for speculative live-root isolation and deadline revert |

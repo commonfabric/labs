@@ -43,7 +43,8 @@ success the sender may not observe, and retrieval.
   | Created time | The client | Used for the refusal of STORE-17 and for nothing else |
 | Plan | The client | The hash of the plan the client formed the event against. Used to decide `plan-changed` (CALL-8) and for nothing else |
   | Dependencies, session-scope values | A predicting client | As CLIENT-44 and CLIENT-53 define |
-  | Optional sealed burst | A client sealing or replaying a micro-frame burst ahead of a second invocation | Either `LiveBurst(burst_slot, burst_id, after_burst_id, plan_hash, burst_created_at_ms, to_seq, chain_head)` on the burst's session or `ReplayBurst(burst_id, after_burst_id, target_burst, plan_hash, burst_created_at_ms, coalesced_argument)` when piggybacking recovery ahead of a distinct second invocation (CLIENT-115, CLIENT-116; standalone recovery of a burst alone sends an ordinary single `event` with `client_event_id = burst_id` and `sealed_burst = None`, and space-instance verbs of SPACE-25 disallow `sealed_burst` and are `rejected` as `invalid`). Admitted or deferred with the invocation as an atomic two-event pair against SERVER-22's batch caps (returning `busy` if `after_burst_id` is unsettled, or `rejected` with class `budget` and bound `batch-pair` of CALL-29 without consuming either key if an empty batch cannot fit both); once admitted, the burst runs first under `retry_key = burst_id` and the invocation runs second in the same batch under `client_event_id` |
+  | Optional ordering predecessor (`after_burst_id`) | A client recovering a rotated micro-frame burst standalone | Names an earlier rotated burst on the same `(principal, target)` that must settle first without `CLIENT-47` cancellation if refused (STORE-89, CLIENT-116) |
+  | Optional sealed burst | A client sealing or replaying a micro-frame burst ahead of a second invocation | Either `LiveBurst(burst_slot, burst_id, after_burst_id, plan_hash, burst_created_at_ms, to_seq, chain_head)` on the burst's session or `ReplayBurst(burst_id, after_burst_id, target_burst, plan_hash, burst_created_at_ms, coalesced_argument)` when piggybacking recovery ahead of a distinct second invocation (CLIENT-115, CLIENT-116; standalone recovery of a burst alone sends an ordinary single `event` with `client_event_id = burst_id`, optional ordering `after_burst_id`, and `sealed_burst = None`, and space-instance verbs of SPACE-25 disallow `sealed_burst` and are `rejected` as `invalid`). Admitted or deferred with the invocation as an atomic two-event pair against SERVER-22's batch caps (returning `busy` if `after_burst_id` is unsettled, or `rejected` with class `budget` and bound `batch-pair` of CALL-29 without consuming either key if an empty batch cannot fit both); once admitted, the burst runs first under `retry_key = burst_id` and the invocation runs second in the same batch under `client_event_id` |
   | Key slot, event sequence, and signature | The client or the shell | The session's key-indexed ML-DSA-65 interaction signature over `session_anchor` and `event_seq` (CLIENT-112), or signed gesture evidence where the action is trusted (CLIENT-65, SPACE-25) |
   | Request identifier | The client | Carried to the outcome and the deltas for tracing (SERVER-10). It identifies nothing durable. |
 
@@ -126,13 +127,18 @@ A client holds an event in one of these states:
 | Rejected | The response was `rejected` | Reports the reason. A corrected action is a new event with a new identifier. |
 | Unknowable | The event is uncertain and the retry window has passed | Reports that it cannot tell whether the action took effect, and reads the state the action would have changed |
 
-- **CALL-10.** A client that may need to find an outcome or resend after
-  its process ends retains the complete logical invocation of CALL-2:
-  `client_event_id`, `target`, `created_at_ms`, `plan` hash, `arguments`,
-  any predicting-client `dependencies` and `session-scope values`, and for
-  any unsettled burst its logical `(burst_id, after_burst_id, target_burst,
-  plan_hash, burst_created_at_ms, coalesced_argument)` (or the signed
-  message bytes while on the same session). On a new session, ordinary
+- **CALL-10.** A client that may need to find an outcome or resend (whether
+  on the same session after a `busy` or `expired-burst` response or after a
+  reconnect or process restart) retains the complete logical invocation of
+  CALL-2 until durable settlement: `client_event_id`, `target`,
+  `created_at_ms`, `plan` hash, `arguments`, any predicting-client
+  `dependencies` and `session-scope values`, and for any unsettled burst its
+  logical `(burst_id, after_burst_id, target_burst, plan_hash,
+  burst_created_at_ms, coalesced_argument)` (or reconstructible steps, kept
+  even on the same session because a signed `seal` or `LiveBurst` carries
+  only the chain head digest $H_{\text{to\_seq}}$ and not
+  `coalesced_argument`; an ordinary event may also cache its signed message
+  bytes for same-session `busy` redelivery). On a new session, ordinary
   events regenerate `session_slot`, `event_seq`, any `ReplayBurst` encoding
   (or standalone recovery `event` with `client_event_id = burst_id` and
   `sealed_burst = None`), and the signature over the new `session_anchor`

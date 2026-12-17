@@ -558,16 +558,28 @@ they typed.
   `text.version` reads the version as a number. Offsets into it count UTF-16
   code units, as an index into a JavaScript string does.
 - **DATA-82.** An _edit_ is a list of changes, each a range of the text
-  and the text that replaces it, stated against one version of the field.
+  and the text that replaces it (with an optional provisional-span anchor
+  `(span_id, sub_offset)` when formed against an active speculative overlay,
+  [STORE-88](06-store-and-commit.md#positions),
+  [CLIENT-114](09-client-and-rendering.md#signed-interactions-and-burst-overlays)),
+  stated against one version of the field.
   An edit is an event's write like any other and is committed at the
   event's position. An edit stated against an earlier version is mapped
   through the edits committed since, and then applied: text inserted at
-  the same offset by two edits keeps the order of their commits, and a
-  change inside text that another edit deleted becomes an insertion where
-  the deletion began. The mapping is a function of the two edits alone, is
-  written in this specification's terms and tested against CodeMirror's
-  change sets, and is the same in both builds. An edit is refused as stale
-  only when the store no longer holds the edits since its version
+  the same offset by two edits keeps the order of their commits, except
+  where one of the two edits carries a provisional-span anchor `(span_id,
+  sub_offset)` matching a span `span_id` of the other edit (which takes
+  precedence over commit order in both arrival orders: placing the anchored
+  insertion before that span at `sub_offset == 0`, after it at `sub_offset
+  >= len`, and splitting the span at `sub_offset` into `[0..sub_offset)`
+  before and `[sub_offset..len)` after the anchored insertion when `0 <
+  sub_offset < len`, clamping `sub_offset` to the span's surviving length),
+  and a change inside text that another edit deleted becomes an insertion
+  where the deletion began. The mapping is a function of the two edits
+  (including their span identifiers and anchors) alone, is written in this
+  specification's terms and tested against CodeMirror's change sets for
+  unanchored edits, and is the same in both builds. An edit is refused as
+  stale only when the store no longer holds the edits since its version
   (STORE-79).
 - **DATA-83.** A handler edits a text field with `applyChanges`, stated
   against the text it read. A handler runs at one position, so its edit

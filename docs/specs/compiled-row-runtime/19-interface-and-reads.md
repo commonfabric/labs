@@ -137,8 +137,11 @@ struct Export {
 - **READ-10.** A `subscribe` with the flag `once` is a _read_. The server
   returns one `first`, at a durable position that the `first`
   states, and holds no subscription afterwards. The demand a read
-  creates ends when its response is sent. A read commits nothing: it
-  admits no event, advances no position, and materializes no row that a
+  creates ends when its response is sent. Apart from a `skip` read that
+  drops a withheld contributor and records the durable audit event of
+  [VIEW-10](07-queries-views-and-rules.md) and
+  [LABEL-84](08-labels-and-policy.md), a read commits nothing and admits no
+  event; in every case it materializes no derived or watermark row that a
   later reader would find.
 - **READ-11.** A `subscribe` may carry a _projection_: a list of fields
   of the view's row type, by permanent identifier. The server sends only
@@ -239,10 +242,11 @@ struct Export {
   plan, and one that may not read the instance's existence, each get the
   refusal of an unreadable row, in equal bytes in two worlds that differ
   in whether the instance exists.
-- **T-READ-3. A read changes nothing.** Before and after 1,000 reads and
-  describes, the space's positions, its event table, its rows, and the
-  count of materialized derived rows are equal, and no subscription or
-  demand remains. `described` is equal bytes in two worlds that differ
+- **T-READ-3. A read changes nothing.** Before and after 1,000 reads (none
+  dropping a withheld `skip` contributor, whose audit event T-VIEW-22
+  covers) and describes, the space's positions, its event table, its rows,
+  and the count of materialized derived rows are equal, and no subscription
+  or demand remains. `described` is equal bytes in two worlds that differ
   in every row of the space.
 - **T-READ-4. Narrowing.** A read with a window and a projection sends
   the selected fields of the window's rows and no other bytes of the

@@ -311,8 +311,12 @@ struct Welcome {
   After `closing` the server admits no event from the session. An event
   the session sent that was not admitted gets no outcome: on its next
   session the client re-signs and sends unsettled ordinary events, and for
-  an uncertain reviewed action queries `outcome` first and presents any
-  unrecorded action for a fresh gesture (CONN-15, CLIENT-112).
+  an uncertain reviewed action queries `outcome` first as
+  [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event) specifies
+  (applying `Settled`, waiting on `Admitted`, entering `Unknowable` when
+  `NotRecorded` has `created_at_ms < trimmed_before_ms`, and presenting the
+  action for a fresh gesture only when `created_at_ms >= trimmed_before_ms`
+  proves it never ran, CONN-15, CLIENT-112).
 - **CONN-18.** A session that does not read its messages is not ended for
   that. The server drops its queued deltas and marks its subscriptions
   for resynchronization

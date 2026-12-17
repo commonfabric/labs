@@ -683,8 +683,9 @@ collaboration were compared against the real-time targets:
   branch identifier, the canonical `abi`-encoded `target` (`instance`,
   `handler`, and `owning_row`), the 32-byte `plan_hash`, `client_event_id`,
   `be64(event_seq)`, `be64(created_at_ms)`, the optional `abi`-encoded
-  `sealed_burst` descriptor (CLIENT-115), and the SHA-256 digest of the
-  canonical `abi`-encoded `(arguments, dependencies, session_scope_values)`;
+  `after_burst_id` ordering predecessor and `sealed_burst` descriptor
+  (CLIENT-115, CLIENT-116), and the SHA-256 digest of the canonical
+  `abi`-encoded `(arguments, dependencies, session_scope_values)`;
   an installing `save` signs `"cf-save-v2\0"` over `session_anchor`,
   `space_digest` (and optional branch), `client_event_id`,
   `be64(event_seq)`, `be64(created_at_ms)`, `SHA256(abi(bundle,
@@ -837,20 +838,20 @@ collaboration were compared against the real-time targets:
   confirmed_rows ⊕ remote_provisional ⊕ local_pending`), so collaborators
   see live typing and slider movement within one network hop plus one frame
   tick. For a `Text` field (DATA-81), provisional deltas identify each
-  active provisional insertion span by `(provisional_seq, base_offset,
-  len)`, and every text edit formed while viewing an active provisional
-  overlay—whether sent in a `micro` frame or in an ordinary discrete
-  `event` by an idle writer—carries `(base_version,
-  provisional_seq, sub_offset, changes)` stating its durable `base_version`
-  range together with the `provisional_seq` and `sub_offset` (`0` before the
-  span, `len` after the span, or `0 < sub_offset < len` inside an
-  unconfirmed insertion) at a shared durable offset (`provisional_seq = 0`
-  if before all provisional spans at that offset); the server resolves and
-  records that provisional tie-break anchor on commit (STORE-88, splitting
-  the older span when `0 < sub_offset < len`) so live sealing and
-  post-reconnect replay yield identical text order. Trusted surfaces
-  continue to render strictly from `confirmed_rows` (CLIENT-51), so an
-  unsealed remote edit never alters a reviewed action's disclosure set.
+  active provisional insertion span by `(span_id, base_offset, len)` (where
+  `span_id` is the 16-byte opaque HMAC token derived from the space's mint
+  secret, `burst_id`, and `span_ordinal`, STORE-88), and every text change
+  formed while viewing an active provisional overlay—whether sent in a
+  `micro` frame or in an ordinary discrete `event` by an idle writer, and
+  retained across retries (CALL-10)—carries its durable `base_version` range
+  together with optional `anchor = (span_id, sub_offset)` (`0` before that
+  span, `len` after it, or `0 < sub_offset < len` inside an unconfirmed
+  insertion); under DATA-82 and STORE-88, that durable `span_id` anchor
+  survives a disconnect or server restart before either writer commits and
+  produces identical text order across live sealing and both post-restart
+  retry orders. Trusted surfaces continue to render strictly from
+  `confirmed_rows` (CLIENT-51), so an unsealed remote edit never alters a
+  reviewed action's disclosure set.
 - **CLIENT-115.** A client seals its open `micro` burst with one ML-DSA-65
   signature over `"cf-batch-sig-v2\0"`, `session_anchor`, `space_digest`
   (SPACE-1), `plan_hash`, `abi(target)`, `burst_id`,
@@ -881,7 +882,13 @@ collaboration were compared against the real-time targets:
   either key if the queue is full or `after_burst_id` is unsettled, or
   responding `rejected` with class `budget` and bound `batch-pair` of
   CALL-29 without consuming either key if the pair exceeds an empty batch's
-  cap under SERVER-22 so the client seals `burst_id` separately first). Once
+  cap under SERVER-22: on `budget(batch-pair)` for an ordinary invocation
+  the client seals `burst_id` standalone first and then resends the ordinary
+  event without `sealed_burst`, whereas for a reviewed action—whose signed
+  gesture evidence covered the rejected `sealed_burst` descriptor—the client
+  seals `burst_id` standalone first, waits for its confirmed delta to
+  refresh the shell's trusted surface, and obtains a fresh gesture for the
+  known-unadmitted reviewed action). Once
   admitted, the coalesced burst runs first under `(principal, target_burst,
   retry_key = burst_id)` and the discrete invocation runs second in the same
   batch under `(principal, target_event, retry_key = client_event_id)`
@@ -906,15 +913,25 @@ collaboration were compared against the real-time targets:
   `expired-burst` (CALL-14) to a late `seal` or `LiveBurst` (including an
   implicit seal delayed past the deadline by `busy`), or a
   seal-acknowledgment timeout, the writer recovers the burst in creation
-  order ahead of any rotated successor burst on the same target: for a
-  standalone burst (with no second invocation), by sending one ordinary
-  signed `event` (CLIENT-112, CALL-2) with `client_event_id = burst_id`,
-  `target`, `created_at_ms`, `plan_hash`, `arguments = coalesced_argument`,
-  any unsettled predecessor in `dependencies`, and `sealed_burst = None`
-  (consuming one ingress identifier and recording one outcome under
-  `burst_id`, STORE-89); or when paired with a distinct second ordinary
-  invocation, via `ReplayBurst` (and if a later burst on that `Text` field
-  is already open, rebasing or rotating it cleanly). Across a reconnect with
+  order ahead of any rotated successor burst on the same target (waiting for
+  `after_burst_id` to settle—whether `Committed` or `Refused`—before
+  sending the successor's standalone recovery, and encoding `after_burst_id`
+  as ordering-only rather than a `CLIENT-44` read dependency so a refused
+  predecessor setter never cancels an independently valid successor under
+  CLIENT-47): for a standalone burst (with no second invocation), by sending
+  one ordinary signed `event` (CLIENT-112, CALL-2) with `client_event_id =
+  burst_id`, `target`, `created_at_ms`, `plan_hash`, `arguments =
+  coalesced_argument`, optional ordering `after_burst_id`, and `sealed_burst
+  = None` (consuming one ingress identifier and recording one outcome under
+  `burst_id`, STORE-89); when paired with a distinct second ordinary
+  invocation, via `ReplayBurst`; and when a reviewed action carrying
+  `LiveBurst` is rejected on the same session with `expired-burst` (for
+  example after a `busy` retry crossed `seal_deadline_ms`) or
+  `budget(batch-pair)`, so CALL-7 guarantees neither key ran, by settling
+  `burst_id` standalone first, refreshing the confirmed trusted surface, and
+  obtaining a fresh gesture for the known-unadmitted reviewed action (and if
+  a later burst on that `Text` field is already open, rebasing or rotating
+  it cleanly). Across a reconnect with
   an unsettled reviewed action (and any burst piggybacked on it), the client
   queries `outcome` (CALL-18) for each key first: applying `Settled`,
   waiting on `Admitted`, moving to `Unknowable` (CALL-10) without replaying
@@ -1590,10 +1607,11 @@ process, with the registered `cf-*` components.
   `"Z"` at offset 0, A sealing before B yields live `"ZaXYb"` and confirmed
   `"ZaXYb"`, B sealing before A yields confirmed `"ZaYb"` and live
   `"ZaXYb"` followed by confirmed `"ZaXYb"` when A seals (and equally when A
-  disconnects before receiving B's committed delta and replays `burst_id` on
-  a new session, as well as when A provisionally inserts `"XZ"`, B commits
-  `"Y"` at sub-offset 1 inside `"XZ"`, and A disconnects and replays to
-  yield `"aXYZb"` via STORE-88 span splitting), and A expiring without
+  disconnects after B commits and replays `burst_id` on a new session, as
+  well as when A provisionally inserts `"XZ"`, B forms `"Y"` at sub-offset 1
+  inside `"XZ"`'s `span_id`, and the server restarts before either commits,
+  producing `"aXYZb"` under both post-restart retry orders `B then A` and `A
+  then B` via DATA-82 and STORE-88 span splitting), and A expiring without
   replay yields live and confirmed `"ZaYb"`, with `Text.version` and
   occurrence rules matching an uninterrupted seal across an intervening
   durable write. When a slider burst ending at `10` loses its `seal` and
@@ -1602,15 +1620,22 @@ process, with the registered `cf-*` components.
   holds the second seal until the first burst's standalone recovery `event`
   (`client_event_id = burst_id`, `sealed_burst = None`, consuming one
   ingress identifier and recording one outcome) commits `10`, so the slider
-  settles at `20` and occurrence rules fire `10` then `20`. Dropping a
-  non-subscribing writer's `seal` entirely delivers `burst_expired(burst_id)`
-  without stranding an already-rotated next burst and recovers via that
-  standalone single `event`, as do a late `seal` rejected as `expired-burst`
-  and an implicit seal pushed past `seal_deadline_ms` by `busy`; an
-  equivocating `seal` closes the session with `protocol`; and disconnects
-  both before admission and after commit of a piggybacked burst recover
-  cleanly under `burst_id` and `client_event_id` without duplicating text or
-  re-signing old gesture evidence.
+  settles at `20` and occurrence rules fire `10` then `20`; and when the
+  predecessor burst is refused by the handler while the rotated successor
+  sets `20`, `20` still commits on both the live `seal` path and the
+  post-reconnect standalone recovery path without CLIENT-47 cancellation.
+  Dropping a non-subscribing writer's `seal` entirely delivers
+  `burst_expired(burst_id)` without stranding an already-rotated next burst
+  and recovers via that standalone single `event`, as does a late `seal`
+  rejected as `expired-burst`; when a reviewed `send` carrying `LiveBurst`
+  is rejected on the same session—either as `expired-burst` after a `busy`
+  delay past `seal_deadline_ms` or as `budget` with bound `batch-pair`—the
+  client commits `burst_id` standalone first, refreshes the confirmed
+  trusted surface, and commits `send` on a fresh gesture; an equivocating
+  `seal` closes the session with `protocol`; and disconnects both before
+  admission and after commit of a piggybacked burst recover cleanly under
+  `burst_id` and `client_event_id` without duplicating text or re-signing
+  old gesture evidence.
 
 ## Interfaces to other modules
 

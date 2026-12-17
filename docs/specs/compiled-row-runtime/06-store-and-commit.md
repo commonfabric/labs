@@ -588,7 +588,9 @@ A _position_ is a point in a space's order of commits.
   `meta` inside it, and takes the root registered for those positions. The
   store keeps the root of every position an open read transaction can show.
 - **STORE-48.** A read does not pass through the sequencer and creates no
-  event.
+  event, apart from a `skip` read that drops a withheld contributor and
+  owes the durable audit record of [VIEW-10](07-queries-views-and-rules.md)
+  and [LABEL-84](08-labels-and-policy.md).
 - **STORE-88.** Alongside the durable root of STORE-46, an open space may
   hold a speculative _live root_ in memory while one or more sessions have
   unsealed high-frequency micro-frame chains
@@ -596,51 +598,54 @@ A _position_ is a point in a space's order of commits.
   active burst's verified speculative overlay on top of the durable root by
   copying only changed chunks (STORE-34), maintaining for each edited `Text`
   field an arrival-ordered list of provisional spans `(burst_id,
-  span_ordinal, provisional_seq, base_offset, len)` anchored to
-  `durable_root`'s `Text` version (`base_version`) and ordered at equal
-  durable offsets by `(provisional_seq, sub_offset)` (CLIENT-114). Entering a
-  micro-frame into the live root via `apply_provisional` writes zero bytes
-  to SQLite, `batch_log`, `change_index`, or `outbox`. One-shot reads
-  (VIEW-10), rules (VIEW-63), and every read from another space (XSPACE-14)
-  read the durable root alone. Durable sequencer batches always run against
-  the durable root; when a commit updates a `Text` field (whether from an
-  ordinary `event` or a sealed burst) whose edit specified
-  `(provisional_seq, sub_offset)` relative to an active provisional span
-  (CLIENT-114), the store resolves `provisional_seq` in its live overlay
-  table to `(anchor_burst_id, span_ordinal, sub_offset)`, records that
-  provisional tie-break anchor with the committed `Text` edit in the retained
-  edit history of STORE-79 and `batch_log` (without exposing
-  `anchor_burst_id` to other clients), and rebases still-open older
-  provisional spans onto the new `confirmed_version`: placing the older span
-  left of an insertion at `sub_offset == len`, right of one at `sub_offset ==
-  0`, and splitting the older span at `sub_offset` into `[0..sub_offset)`
-  left and `[sub_offset..len)` right of an insertion at `0 < sub_offset <
-  len`. If the older writer disconnects before sealing and later replays its
-  `base_version` edit under `burst_id` (CLIENT-116), `DATA-82` mapping across
-  the retained STORE-79 edit history applies any recorded `(anchor_burst_id
-  == burst_id, span_ordinal, sub_offset)` tie-break (including span
-  splitting), so live sealing and post-reconnect replay produce identical
-  text, `Text.version`, and anchors and no durable commit ever depends on an
+  span_ordinal, span_id, base_offset, len)` anchored to `durable_root`'s
+  `Text` version (`base_version`), where `span_ordinal` indexes the
+  contiguous insertion ranges `0, 1, ...` of `burst_id`'s canonical
+  coalesced `DATA-82` change set and `span_id =
+  Trunc128(HMAC-SHA256(space_mint_secret, "cf-text-span-v2\0" || burst_id ||
+  be32(span_ordinal)))` is a 16-byte opaque token derived from the space's
+  durable mint secret ([SPACE-6](21-spaces-and-membership.md)) that hides
+  `burst_id` while surviving a disconnect or server restart (CLIENT-114).
+  Entering a micro-frame into the live root via `apply_provisional` writes
+  zero bytes to SQLite, `batch_log`, `change_index`, or `outbox`. One-shot
+  reads (VIEW-10), rules (VIEW-63), and every read from another space
+  (XSPACE-14) read the durable root alone. Durable sequencer batches always
+  run against the durable root; every committed `Text` edit (whether from an
+  ordinary `event`, a sealed burst, or a replayed burst under
+  `client_event_id = burst_id`) records in the retained edit history of
+  STORE-79 and `batch_log` both the derived `span_id` of each insertion span
+  it commits (computed from `space_mint_secret`, its retry key, and
+  `span_ordinal`) and any `(span_id, sub_offset)` provisional-span anchor
+  carried by its changes. Under `DATA-82`'s anchor precedence, a matching
+  `(span_id, sub_offset)` orders the two edits identically during live
+  rebasing and across both post-disconnect or post-restart retry orders
+  (whether the anchored edit commits before the provisional writer retries
+  `burst_id` or after, splitting the `span_id` span at `sub_offset` when `0
+  < sub_offset < len`), so live sealing and recovery produce identical text,
+  `Text.version`, and anchors and no durable commit ever depends on an
   unsealed micro-frame.
 - **STORE-89.** When a session seals an open micro-frame burst with an
   ML-DSA-65 batch signature ([CLIENT-115](09-client-and-rendering.md)), or
   recovers an expired or disconnected burst as a single ordinary `event`
   with `client_event_id = burst_id` and `sealed_burst = None` (or via
   `ReplayBurst` ahead of a second invocation, CLIENT-116, CALL-2), admission
-  first verifies any `after_burst_id` predecessor on `(principal, target)`
-  (returning `busy` if that earlier rotated burst is not yet admitted or
-  settled so same-target bursts always settle in creation order). The
-  sequencer then checks `(principal, target, retry_key = burst_id)` in
-  `events_retry` (STORE-15) and, if unrecorded, commits the burst's coalesced
-  writes against the durable root in one transaction with one sync (STORE-26,
-  STORE-80), recording the `events` row under `burst_id`, the burst steps or
-  coalesced argument, and the signature in `batch_log` and advancing the
-  durable root. When a burst's seal deadline passes without a valid
-  signature ([CLIENT-116](09-client-and-rendering.md)), the space drops only
-  that expired burst's overlay from the live root in memory (preserving any
-  newer rotated burst on its own per-burst chain, and dropping all open
-  bursts of the session when the session ends or equivocates) with zero
-  SQLite reads and zero syncs.
+  first checks any `after_burst_id` ordering predecessor on `(principal,
+  target)`: if that earlier rotated burst is not yet admitted or settled,
+  admission returns `busy` so same-target bursts always run in creation
+  order, whereas once `after_burst_id` settles—even if `after_burst_id`
+  settled as `Refused`—an independently valid successor burst proceeds
+  without `CLIENT-47` cancellation. The sequencer then checks `(principal,
+  target, retry_key = burst_id)` in `events_retry` (STORE-15) and, if
+  unrecorded, commits the burst's coalesced writes against the durable root
+  in one transaction with one sync (STORE-26, STORE-80), recording the
+  `events` row under `burst_id`, the burst steps or coalesced argument, and
+  the signature in `batch_log` and advancing the durable root. When a
+  burst's seal deadline passes without a valid signature
+  ([CLIENT-116](09-client-and-rendering.md)), the space drops only that
+  expired burst's overlay from the live root in memory (preserving any newer
+  rotated burst on its own per-burst chain, and dropping all open bursts of
+  the session when the session ends or equivocates) with zero SQLite reads
+  and zero syncs.
 
 ### Durability
 

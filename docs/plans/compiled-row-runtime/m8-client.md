@@ -116,7 +116,8 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
   `runtime/core/server/src/session/` (after C.2).
 - **Tests.** T-LABEL-11, T-CLIENT-24, T-CLIENT-27, T-CLIENT-32, T-STORE-30,
   T-STORE-31's speculative-burst cases, T-VIEW-28's provisional-delta
-  cases, and T-LABEL-43's speculative-bound cases, and the cases of
+  cases, T-LABEL-43's speculative-bound cases, the live reviewed-gesture and
+  speculative-burst cases of T-CALL-8 and T-CALL-11, and the cases of
   T-CLIENT-20 and T-LABEL-38 for evidence.
 
 ### M8.8 The UI package and the shell without the replaced packages
@@ -295,8 +296,9 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - The WebAssembly build is within its size and start budget, and the
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).
-- M8.6 is merged with T-CLIENT-24, T-CLIENT-27, and T-CLIENT-32 passing in
-  a browser, and D52's signed-interaction and speculative-burst targets,
-  wire bounds, and TGT-21 work-count and unrelated-history scaling checks
-  (across 100, 1,000, and 10,000 rows of unrelated history with the visible
-  window fixed) hold (M8.7, T-TGT-15).
+- M8.6 is merged with T-CLIENT-24, T-CLIENT-27, T-CLIENT-32, and the live
+  reviewed-gesture and speculative-burst cases of T-CALL-8 and T-CALL-11
+  passing in a browser, and D52's signed-interaction and speculative-burst
+  targets, wire bounds, and TGT-21 work-count and unrelated-history scaling
+  checks (across 100, 1,000, and 10,000 rows of unrelated history with the
+  visible window fixed) hold (M8.7, T-TGT-15).

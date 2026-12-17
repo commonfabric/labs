@@ -120,23 +120,29 @@ same time.
 ### C.1 Vectors and the row-client driver
 
 - [ ] **Goal.** One file of vectors for every message kind (including
-      opening and continuation `micro` frames for both instance and complete
-      rotated row-bound targets showing every `CONN-6` envelope byte,
+      opening `micro` frames for both instance and complete rotated
+      row-bound targets showing every `CONN-6` envelope byte without
+      `request_id`, `session_slot`, `burst_slot`, `burst_seq`,
       `space_digest`, `plan_hash`, `instance`, `handler`, `owning_row`,
-      `burst_id`, `after_burst_id`, `created_at_ms`, `step_bytes`, and MAC
-      within `<= 256` bytes and `<= 36` bytes respectively, `seal`,
-      standalone single-event burst recovery with `client_event_id =
-      burst_id` and `sealed_burst = None`, implicit `LiveBurst` and
-      `ReplayBurst` events, a rejected `~space/grant` carrying
-      `sealed_burst`, installing `save` signatures, recovery responses and
-      outcomes for `budget` with bound `batch-pair`, `expired-burst`, and
-      `stale-render`, and a mixed trace of per-burst `CLIENT-113`
-      hash-chain steps from $H_0$ showing the exact `step_bytes_i` input and
-      resulting head $H_i$ at each step), one for addresses, one for
-      self-describing and key-indexed signatures, delegations, and control
-      statements, and one for release statements, retractions, deprecations,
-      and hand-overs, each with accepted and refused cases, and a row client
-      in Rust and in TypeScript that tests use to drive a server.
+      `burst_id`, `after_burst_id`, `created_at_ms`, and 16-byte MAC within
+      `<= 256` bytes of framing overhead apart from `step_bytes`, plus
+      `step_bytes`; continuation `micro` frames showing the `CONN-6`
+      envelope without `request_id`, `session_slot`, `burst_slot`,
+      `burst_seq`, and 16-byte MAC within `<= 36` bytes of framing overhead
+      apart from `step_bytes`, plus `step_bytes`; `seal`; standalone
+      single-event burst recovery with `client_event_id = burst_id`,
+      optional `after_burst_id`, and `sealed_burst = None`; implicit
+      `LiveBurst` and `ReplayBurst` events; a rejected `~space/grant`
+      carrying `sealed_burst`; installing `save` signatures; recovery
+      responses and outcomes for `budget` with bound `batch-pair`,
+      `expired-burst`, and `stale-render`; and a mixed trace of per-burst
+      `CLIENT-113` hash-chain steps from $H_0$ showing the exact
+      `step_bytes_i` input and resulting head $H_i$ at each step), one for
+      addresses, one for self-describing and key-indexed signatures,
+      delegations, and control statements, and one for release statements,
+      retractions, deprecations, and hand-overs, each with accepted and
+      refused cases, and a row client in Rust and in TypeScript that tests
+      use to drive a server.
 - **Read first.** CONN-2, CONN-6, ADDR-13, IDENT-1, FOLLOW-3 to FOLLOW-6.
 - **Files owned.** `runtime/core/abi/vectors/`,
   `runtime/row-client/src/driver/`.
@@ -222,8 +228,11 @@ same time.
 - **Files owned.** `runtime/core/store/src/events/`, the outcome types in
   `runtime/core/abi/`, `runtime/row-client/src/host/pending-events.ts`.
 - **Rules.** The cases of T-CALL that need an effect are completed in
-  [M9](m9-effects-and-agents.md), and the ones that need the command line
-  in C.12. Each is written here.
+  [M9](m9-effects-and-agents.md), the live reviewed-gesture and
+  speculative-burst cases of T-CALL-8 and T-CALL-11 in
+  [M8.6](m8-client.md) (their outcome records and wire reason encodings are
+  tested here), and the ones that need the command line in C.12. Each is
+  written here.
 - **Tests.** T-CALL-1 to T-CALL-14.
 
 ### C.8 Spaces and members

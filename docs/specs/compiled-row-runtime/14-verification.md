@@ -256,7 +256,7 @@ code it tests.
 | [Connection and compatibility](17-connection-and-compatibility.md#tests) | `T-CONN-1` to `T-CONN-16` | 16 | The contracts lane: C.1 and C.2 from M3, and C.3 at M8 for builds and assets |
 | [Addresses](18-addresses.md#tests) | `T-ADDR-1` to `T-ADDR-10` | 10 | The contracts lane: C.1 and C.4 from M1 for the codec, C.5 at M5 for resolution, C.12 for the tools |
 | [Interface and reads](19-interface-and-reads.md#tests) | `T-READ-1` to `T-READ-9` | 9 | The contracts lane: C.6 at M4, and M7 for descriptions (T-READ-8), H.16 for person evidence (T-READ-9) |
-| [Invocation and outcomes](20-invocation-and-outcomes.md#tests) | `T-CALL-1` to `T-CALL-15` | 15 | The contracts lane: C.7 from M3, with the effect cases at M9 |
+| [Invocation and outcomes](20-invocation-and-outcomes.md#tests) | `T-CALL-1` to `T-CALL-15` | 15 | The contracts lane: C.7 from M3, with the live reviewed-gesture and speculative-burst cases (T-CALL-8, T-CALL-11) at M8.6 and the effect cases at M9 |
 | [Spaces and membership](21-spaces-and-membership.md#tests) | `T-SPACE-1` to `T-SPACE-13` | 13 | The contracts lane: C.8 at M6.4, M8 for evidence (T-SPACE-7), and C.14 at M10 across servers (T-SPACE-11) |
 | [Identity and delegation](22-identity-and-delegation.md#tests) | `T-IDENT-1` to `T-IDENT-16` | 16 | The contracts lane: C.1 for vectors, C.9, C.15 for the shell (T-IDENT-9), and C.14 at M10 (T-IDENT-10), with T-IDENT-15 at M11.9 |
 | [Sharing and invitations](23-sharing-and-invitations.md#tests) | `T-SHARE-1` to `T-SHARE-14` | 14 | The contracts lane: C.10, and C.17 for the shipped protocols (T-SHARE-11) |

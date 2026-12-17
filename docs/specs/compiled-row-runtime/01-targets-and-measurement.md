@@ -102,8 +102,8 @@ Across spaces on one server:
 | Hot fan-out from one producer commit to 100 open consumer spaces in parallel, while 10,000 parked consumers stay asleep | 3.0 ms | 8.0 ms |
 | Hot cross-space membership revocation propagation in memory, from a 10,000-member space's published revocation head across two derived hops to subscriber removal deltas queued | 0.50 ms | 1.5 ms |
 | A rule in one space fired by a commit in another, through both durable commits | 3.0 ms | 8.0 ms |
-| Cold three-hop chain wake and incremental catch-up ($C \to B \to A$ parked on solid-state storage, 50 relevant changes among 10,000 commits in $C$, persisting updated watermarks on $B$ and $A$ under sustained demand) | 22 ms | 50 ms |
-| Cold three-hop chain read once (`subscribe` with `once`, catching up $C \to B \to A$ transiently in read-only mode with 50 relevant changes among 10,000 commits in $C$ and zero durable catch-up writes across all three spaces, apart from a `skip` read that owes a VIEW-10 audit record) | 18 ms | 42 ms |
+| Cold three-hop chain wake and incremental catch-up ($C \to B \to A$ parked on solid-state storage, 50 relevant changes across 50 distinct keys among 10,000 commits in $C$ updating 50 projected rows in $B$ and 50 projected rows in $A$, persisting those rows and updated watermarks on $B$ and $A$ under sustained demand) | 22 ms | 50 ms |
+| Cold three-hop chain read once (`subscribe` with `once`, catching up $C \to B \to A$ transiently in read-only mode across those 50 distinct-key changes among 10,000 commits in $C$ with zero durable catch-up writes across all three spaces, apart from a `skip` read that owes a VIEW-10 audit record) | 18 ms | 42 ms |
 | Read a summary and its labels from 100 spaces in parallel | 5 ms | 15 ms |
 | The same when all 100 spaces start parked on local solid-state storage | 40 ms | 100 ms |
 
