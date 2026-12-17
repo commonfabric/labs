@@ -241,7 +241,11 @@ impl WaveCoordinator {
                 commits.insert(id, result);
             }
             for (id, h) in arrivals() {
-                staged.remove(&id);
+                // A local head supersedes the staged output, but still
+                // owes evaluation against the wave's pinned upstream cut.
+                if staged.remove(&id).is_some() {
+                    dirty.insert(id);
+                }
                 commits.insert(id, h);
             }
         }

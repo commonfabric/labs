@@ -103,6 +103,17 @@ impl Paths {
         Ok(())
     }
 
+    pub(super) fn check(&self, target: Key, t: &Topology) -> Result<(), UnavailableReason> {
+        t.check(&[], target)?;
+        self.active
+            .iter()
+            .try_for_each(|path| t.check(path, target))
+    }
+
+    pub(super) fn contains(&self, path: &[Key]) -> bool {
+        self.active.contains(path)
+    }
+
     pub fn release(&mut self, path: &[Key]) -> bool {
         self.active.remove(path)
     }
@@ -129,8 +140,8 @@ impl Paths {
 #[derive(Default)]
 pub struct Coalescer {
     mirrors: BTreeMap<Key, Topology>,
-    targets: BTreeMap<(Key, u64), u64>,
-    deadline: Option<u64>,
+    targets: BTreeMap<(Key, u64), (u64, u64)>,
+    pending: bool,
 }
 
 impl Coalescer {
@@ -143,32 +154,32 @@ impl Coalescer {
 
     pub fn arrive(&mut self, id: Key, t: Topology, stamp: Option<Origin>, arrival_ms: u64) {
         self.install(id, t);
-        self.deadline
-            .get_or_insert(arrival_ms.saturating_add(WINDOW_MS));
+        self.pending = true;
         if let Some(o) = stamp {
-            let pos = self.targets.entry((o.space, o.generation)).or_default();
+            let (pos, _) = self
+                .targets
+                .entry((o.space, o.generation))
+                .or_insert((o.position, arrival_ms.saturating_add(WINDOW_MS)));
             *pos = (*pos).max(o.position);
         }
     }
 
-    /// Called by the periodic frame tick. A later push cannot extend a hold.
+    /// A frame includes every pending input, so each lagging sibling
+    /// gets its own origin's full arrival window.
     pub fn tick(&mut self, now_ms: u64) -> bool {
-        let Some(end) = self.deadline else {
-            return false;
-        };
-        if now_ms < end
-            && self.mirrors.values().any(|t| {
+        if !self.pending
+            || self.mirrors.values().any(|t| {
                 t.upstream_origins.iter().any(|o| {
                     self.targets
                         .get(&(o.space, o.generation))
-                        .is_some_and(|&p| p > o.position)
+                        .is_some_and(|&(p, end)| now_ms < end && p > o.position)
                 })
             })
         {
             return false;
         }
         self.targets.clear();
-        self.deadline = None;
+        self.pending = false;
         true
     }
 }

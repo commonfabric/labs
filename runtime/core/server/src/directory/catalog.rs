@@ -518,28 +518,81 @@ impl Catalog {
     }
 
     pub fn save_watch(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
-        self.store_watch(peer, w, false)
+        self.store_watch(peer, w, false, false)
     }
 
     pub fn register_consumer(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
-        self.store_watch(peer, w, true)
+        self.store_watch(peer, w, true, false)
     }
 
-    fn store_watch(&self, peer: SpaceId, w: &RuleWatch, upstream: bool) -> HostResult<()> {
+    /// A late reply cannot recreate a canceled watch or rewind its cursor.
+    pub(crate) fn acknowledge_watch(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
+        self.store_watch(peer, w, true, true)
+    }
+
+    fn store_watch(
+        &self,
+        peer: SpaceId,
+        w: &RuleWatch,
+        upstream: bool,
+        require_existing: bool,
+    ) -> HostResult<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
+        let prior = tx
+            .query_row(
+                "SELECT registration FROM rule_watches
+             WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?",
+                params![peer, w.source_space, w.consumer, w.watch, upstream],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        if let Some(bytes) = prior {
+            let old: RuleWatch = rmp_serde::from_slice(&bytes)?;
+            if old.latest_state != w.latest_state
+                || old.source_gen > w.source_gen
+                || old.acked_by_gen.iter().any(|(g, a)| {
+                    w.acked_by_gen.get(g).is_none_or(|b| {
+                        b.last < a.last || b.verified_through_batch < a.verified_through_batch
+                    })
+                })
+            {
+                return Err("Stale RuleWatch cursor".into());
+            }
+            if old == *w {
+                return Ok(());
+            }
+        } else {
+            if require_existing {
+                return Err("RuleWatch canceled".into());
+            }
+            tx.execute(
+                "INSERT INTO rule_watches VALUES(?,?,?,?,?,?)",
+                params![
+                    peer,
+                    w.source_space,
+                    w.consumer,
+                    w.watch,
+                    rmp_serde::to_vec(w)?,
+                    upstream
+                ],
+            )?;
+            mark_backed(&tx)?;
+            tx.commit()?;
+            return Ok(());
+        }
         tx.execute(
-            "INSERT OR REPLACE INTO rule_watches VALUES(?,?,?,?,?,?)",
+            "UPDATE rule_watches SET registration=?
+             WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?",
             params![
+                rmp_serde::to_vec(w)?,
                 peer,
                 w.source_space,
                 w.consumer,
                 w.watch,
-                rmp_serde::to_vec(w)?,
                 upstream
             ],
         )?;
-        mark_backed(&tx)?;
         tx.commit()?;
         Ok(())
     }

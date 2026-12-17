@@ -660,3 +660,208 @@ fn t_xspace_17_skip_audit_promotes_only_the_space_that_owes_the_event() {
         );
     }
 }
+
+#[test]
+fn overlapping_local_commit_recomputes_branch_before_join() {
+    let mut graph = WaveCoordinator::default();
+    for (to, slot, from) in [(B, 1, C), (D, 1, C), (A, 1, B), (A, 2, D)] {
+        graph.retarget(to, slot, Some(mount(from))).unwrap();
+    }
+    for id in [A, B, C, D] {
+        graph.seed(id, head(0));
+    }
+    let mut arrivals = [Heads::from([(C, head(2))]), Heads::from([(B, head(1))])].into_iter();
+    let frames = Mutex::new(vec![]);
+    let result = graph
+        .run(
+            [(C, head(1))].into(),
+            || arrivals.next().unwrap_or_default(),
+            |id, cut, _| {
+                if id == A {
+                    frames
+                        .lock()
+                        .unwrap()
+                        .push((cut[&B].position, cut[&D].position));
+                }
+                Ok(head(cut[&C].position))
+            },
+        )
+        .unwrap();
+    assert_eq!(frames.into_inner().unwrap(), [(2, 2)]);
+    assert_eq!(result[&B].position, 2);
+}
+
+#[test]
+fn cold_seek_reads_only_the_bound_group() {
+    let root = tempfile::tempdir().unwrap();
+    let mut nodes = vec![];
+    for space in [C, B] {
+        let path = root.path().join(space[0].to_string());
+        let mut store = Store::open(&path).unwrap();
+        store.install_plan(&plan()).unwrap();
+        let mut inputs = vec![];
+        if space == C {
+            let mut source = Space::open(C, store, 0, |_| Ok(())).unwrap();
+            let event = admitted(&mut source, 1);
+            source
+                .submit(
+                    vec![event],
+                    &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                        let mut edit = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                        for n in 0..1024 {
+                            edit.upserts.push((REL, row(n, 123)));
+                        }
+                        Ok(edit)
+                    },
+                    BatchOptions {
+                        coarse_time_ms: 100,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            source.park().unwrap();
+        } else {
+            store
+                .write(|w| {
+                    w.absorb(
+                        KEY,
+                        &Watermark {
+                            source_space: C,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .unwrap();
+            store.park().unwrap();
+            inputs.push(Input {
+                source: (C, KEY),
+                bucket_ms: None,
+                ranges: vec![BoundRange {
+                    relation: REL,
+                    index: INDEX,
+                    visibility: 0,
+                    prefix: vec![Some(Stored::Int(23))],
+                    lower: vec![],
+                    upper: vec![],
+                }],
+            });
+        }
+        nodes.push(Node {
+            id: space,
+            path,
+            inputs,
+        });
+    }
+    let mut engine = Engine::default();
+    let work = ColdCatchup::default()
+        .run(&nodes, Demand::Once, 100, &mut engine)
+        .unwrap();
+    assert_eq!(work[&C].rows_decoded, 2);
+    assert!(work[&C].rows_read < 100);
+    assert_eq!(
+        engine.values.keys().copied().collect::<Vec<_>>(),
+        [id(46), id(47)]
+    );
+    nodes[1].inputs[0].ranges[0].prefix.clear();
+    let mut cold = ColdCatchup::default();
+    let mut sweep = IdleSweep::new(BackgroundCatchup::Budgeted, 0, 0);
+    sweep.advanced(
+        B,
+        &mut ExportMetrics {
+            parked: 2,
+            ..Default::default()
+        },
+        1,
+    );
+    std::thread::scope(|scope| {
+        let mut job = cold.background(scope, &nodes, 100, &mut engine).unwrap();
+        let mut chunks = 0;
+        let mut complete = false;
+        let idle = Cell::new(true);
+        for _ in 0..4096 {
+            sweep
+                .turn(
+                    || idle.get(),
+                    |hub, deadline| {
+                        assert_eq!(hub, B);
+                        chunks += 1;
+                        complete = job.resume(deadline, || idle.get())?.is_some();
+                        idle.set(false);
+                        Ok(complete)
+                    },
+                )
+                .unwrap();
+            if complete {
+                break;
+            }
+            sweep
+                .turn(|| false, |_, _| panic!("live rule has priority"))
+                .unwrap();
+            if chunks == 10 {
+                // A live reader can finish while this job holds its source
+                // cut. The incomplete hub still exposes the previous watermark.
+                let mut foreground = Engine::default();
+                ColdCatchup::default()
+                    .run(&nodes, Demand::Once, 100, &mut foreground)
+                    .unwrap();
+                assert_eq!(foreground.values.len(), 1024);
+                let hub = ParkedRead::open(&nodes[1].path).unwrap();
+                assert_eq!(
+                    hub.snapshot()
+                        .watermark(C, KEY)
+                        .unwrap()
+                        .unwrap()
+                        .source_space_pos,
+                    0
+                );
+            }
+            idle.set(true);
+        }
+        assert!(complete && chunks > 10);
+    });
+    assert_eq!(engine.values.len(), 1024);
+    let hub = ParkedRead::open(&nodes[1].path).unwrap();
+    assert_eq!(
+        hub.snapshot()
+            .watermark(C, KEY)
+            .unwrap()
+            .unwrap()
+            .source_space_pos,
+        1
+    );
+    assert!(hub.snapshot().get(REL, &id(1023)).unwrap().is_some());
+}
+
+#[test]
+fn advances_while_a_hub_is_paused_schedule_one_fresh_snapshot() {
+    let mut sweep = IdleSweep::new(BackgroundCatchup::Budgeted, 0, 0);
+    let mut metrics = ExportMetrics {
+        parked: 2,
+        ..Default::default()
+    };
+    sweep.advanced(B, &mut metrics, 1);
+    let idle = Cell::new(true);
+    sweep
+        .turn(
+            || idle.get(),
+            |_, _| {
+                idle.set(false);
+                Ok(false)
+            },
+        )
+        .unwrap();
+    for _ in 0..3 {
+        sweep.advanced(B, &mut metrics, 2);
+    }
+    let mut runs = 0;
+    sweep
+        .turn(
+            || true,
+            |_, _| {
+                runs += 1;
+                Ok(true)
+            },
+        )
+        .unwrap();
+    assert_eq!(runs, 2);
+}

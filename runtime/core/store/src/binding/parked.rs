@@ -1,4 +1,4 @@
-//! STORE-90 pins a parked snapshot without creating a writer or a WAL.
+//! STORE-90 pins a parked snapshot in a read-only SQLite transaction.
 
 use super::*;
 use crate::sequencer::{BatchLimits, SequencerState};
@@ -8,25 +8,26 @@ pub struct ParkedRead {
     catalog: Catalog,
     path: PathBuf,
     head: SpacePositions,
-    _shared: lock::SpaceLock,
 }
 
 impl ParkedRead {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().canonicalize()?;
-        let shared = lock::shared(&path)?;
-        let bytes = wal::inspect(&path, false)?;
         if lock::sidecar(&path, "-wal").try_exists()?
             && !lock::sidecar(&path, "-shm").try_exists()?
         {
             return Err(Error::Format("WAL requires recovery before a parked read"));
         }
-        let db = Database::open_lease(&path)?;
-        db.record_wal_validation(bytes);
+        // SQLite pins the WAL read mark across checkpoints. An immutable
+        // connection would miss a concurrent writer replacing main-file pages.
+        let db = Database::open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.keep_wal_on_close()?;
         db.batch("BEGIN DEFERRED")?;
         if !current_metadata(&db)? {
             return Err(Error::Format("Parked space requires migration"));
         }
+        // Pin the SQLite read mark before inspecting committed WAL frames.
+        db.record_wal_validation(wal::inspect(&path, false)?);
         let head = crate::sequencer::check_positions(&db)?;
         let catalog = Catalog::load(&db)?;
         Ok(Self {
@@ -34,7 +35,6 @@ impl ParkedRead {
             catalog,
             path,
             head,
-            _shared: shared,
         })
     }
 
@@ -55,7 +55,7 @@ impl ParkedRead {
     }
 
     /// Recheck identity and positions under the exclusive lock before claiming
-    /// the epoch. A competing writer in the lock upgrade gap forces a retry.
+    /// the epoch. A concurrent change forces a retry.
     fn upgrade(self) -> Result<Store> {
         let identity = self.db.identity()?;
         let head = self.head.clone();
@@ -74,7 +74,8 @@ impl ParkedRead {
 
     pub fn promote(self, limits: BatchLimits) -> Result<(Store, SequencerState)> {
         let mut store = self.upgrade()?;
-        store.restart_wal_for_wake()?;
+        // RESTART waits for readers of existing frames. Promotion can
+        // append the epoch to that WAL while their snapshots remain pinned.
         let state = SequencerState::open(&mut store, limits)?;
         Ok((store, state))
     }

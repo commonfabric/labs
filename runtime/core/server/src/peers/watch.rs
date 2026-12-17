@@ -28,6 +28,8 @@ pub struct RuleWatch {
 pub struct RuleWake {
     pub cursor: RuleWatch,
     pub events: Vec<Occurrence>,
+    /// Segment limits become verified only after the last firing commits.
+    pub through: BTreeMap<u64, u64>,
     pub revoked: bool,
 }
 
@@ -58,6 +60,7 @@ impl RuleWatch {
             .ok_or("restore-gap")?;
         let mut cursor = self.clone();
         let mut events = vec![];
+        let mut limits = BTreeMap::new();
         for (i, &(generation, _)) in lineage.iter().enumerate().skip(start) {
             cursor.source_gen = generation;
             let end = lineage.get(i + 1).map_or(pos, |x| x.1);
@@ -67,6 +70,7 @@ impl RuleWatch {
             } else {
                 batch
             };
+            limits.insert(generation, through);
             let ack = cursor.acked_by_gen.entry(generation).or_default();
             let verified = ack.verified_through_batch.max(prior);
             if verified < through && floor > verified.saturating_add(1) {
@@ -83,6 +87,7 @@ impl RuleWatch {
         Ok(RuleWake {
             cursor,
             events,
+            through: limits,
             revoked: false,
         })
     }
@@ -98,7 +103,7 @@ impl RuleWatch {
             &[Occurrence],
             &commonfabric_core_kernel::FactoredLabel,
         ) -> HostResult<()>,
-    ) -> HostResult<()> {
+    ) -> HostResult<Self> {
         if (
             self.source_space,
             self.consumer,
@@ -113,10 +118,11 @@ impl RuleWatch {
             return Err("Mismatched rule wake".into());
         }
         if wake.revoked {
-            return db.cancel_watch(peer, self, false);
+            db.cancel_watch(peer, self, false)?;
+            return Ok(self.clone());
         }
         if wake.cursor.source_gen < self.source_gen {
-            return Ok(());
+            return Ok(self.clone());
         }
         self.source_gen = wake.cursor.source_gen;
         for (g, ack) in wake.cursor.acked_by_gen {
@@ -154,6 +160,19 @@ impl RuleWatch {
                     Some((e.key.source_pos, e.key.ordinal));
             }
             db.save_watch(peer, self)?;
+        }
+        self.verify_through(&wake.through)?;
+        db.save_watch(peer, self)?;
+        Ok(self.clone())
+    }
+
+    fn verify_through(&mut self, limits: &BTreeMap<u64, u64>) -> HostResult<()> {
+        for (generation, &batch) in limits {
+            let ack = self
+                .acked_by_gen
+                .get_mut(generation)
+                .ok_or("Unknown rule generation")?;
+            ack.verified_through_batch = ack.verified_through_batch.max(batch);
         }
         Ok(())
     }
@@ -205,19 +224,38 @@ impl Peer {
                 RuleWake {
                     cursor: w.clone(),
                     events: vec![],
+                    through: BTreeMap::new(),
                     revoked: true,
                 }
             };
             if before_trim || wake.revoked || !wake.events.is_empty() {
-                self.rule_wake(&wake)
-                    .and_then(|p| p.acknowledged())
-                    .map_err(watch_error)?;
-                if wake.revoked {
-                    db.cancel_watch(peer, &w, true)?;
-                }
+                self.push_watch(db, &wake)?;
             }
         }
         Ok(())
+    }
+
+    /// Only a durable receiver cursor authorizes advancing the source.
+    /// Bound the acknowledged positions to the exact wake sent on this call.
+    pub fn push_watch(&self, db: &Catalog, wake: &RuleWake) -> HostResult<()> {
+        let peer = self.remote().digest();
+        let ack = self.rule_wake(wake).map_err(watch_error)?;
+        let mut expected = wake.cursor.clone();
+        if wake.revoked {
+            return db.cancel_watch(peer, &expected, true);
+        }
+        for e in &wake.events {
+            let a = expected
+                .acked_by_gen
+                .get_mut(&e.key.origin_gen)
+                .ok_or("Unknown rule generation")?;
+            a.last = Some((e.key.source_pos, e.key.ordinal));
+        }
+        expected.verify_through(&wake.through)?;
+        if ack != expected {
+            return Err("Mismatched RuleWatch acknowledgment".into());
+        }
+        db.acknowledge_watch(peer, &ack)
     }
 }
 

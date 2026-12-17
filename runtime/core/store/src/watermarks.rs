@@ -17,12 +17,27 @@ CREATE TABLE IF NOT EXISTS upstream_watermarks (
  export_rev INTEGER NOT NULL, next_clock_ms INTEGER, authority_deps BLOB NOT NULL,
  PRIMARY KEY(source_space,export_key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS export_changes (
- export_key BLOB, revision INTEGER, changes BLOB, PRIMARY KEY(export_key,revision)) WITHOUT ROWID;
+ export_key BLOB, revision INTEGER, changes BLOB, batch INTEGER NOT NULL, PRIMARY KEY(export_key,revision)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS rule_occurrences (
  source_space BLOB, watch BLOB, origin_gen INTEGER, source_pos INTEGER, ordinal INTEGER,
  batch INTEGER NOT NULL, before_label BLOB, after_label BLOB,
  PRIMARY KEY(source_space,watch,origin_gen,source_pos,ordinal)) WITHOUT ROWID;
 ";
+fn prepare_exports(db: &Database) -> Result<()> {
+    db.batch(TABLES)?;
+    if db
+        .query(
+            "SELECT 1 FROM pragma_table_info('export_changes') WHERE name='batch'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.batch("ALTER TABLE export_changes ADD COLUMN batch INTEGER NOT NULL DEFAULT 0")?;
+    }
+    db.batch("CREATE INDEX IF NOT EXISTS export_batch ON export_changes(batch)")
+}
+
 fn installed(db: &Database) -> Result<bool> {
     Ok(!db
         .query(
@@ -111,45 +126,45 @@ fn revision(db: &Database, key: ExportKey) -> Result<u64> {
 
 fn lineage(db: &Database) -> Result<Vec<(u64, u64)>> {
     let generation = meta(db, "generation")?;
-    let mut chain: Vec<(u64, u64)> = match db
+    let chain: Vec<(u64, u64)> = match db
         .query("SELECT v FROM meta WHERE k='generation_lineage'", [], |r| {
             r.get::<_, Vec<u8>>(0)
         })?
         .pop()
     {
-        Some(bytes) => rmp_serde::from_slice(&bytes)
-            .map_err(|_| Error::Format("Invalid generation lineage"))?,
-        None => vec![(0, 0)],
+        Some(bytes) => rmp_serde::from_slice(&bytes).map_err(|_| Error::Format("restore-gap"))?,
+        None if generation == 0 => vec![(0, 0)],
+        None => return Err(Error::Format("restore-gap")),
     };
     let pos = meta(db, "space_position")?;
     if chain.first() != Some(&(0, 0))
         || chain
             .windows(2)
             .any(|w| w[0].0 >= w[1].0 || w[0].1 > w[1].1)
-        || chain.last().is_none_or(|&(g, p)| g > generation || p > pos)
+        || chain
+            .last()
+            .is_none_or(|&(g, p)| g != generation || p > pos)
     {
-        return Err(Error::Format("Inconsistent generation lineage"));
+        return Err(Error::Format("restore-gap"));
     }
-    if chain.last().unwrap().0 < generation {
-        chain.push((generation, pos));
+    // Generation numbers may skip sibling restores. The fork markers
+    // in this file identify exactly the ancestors of this branch.
+    let mut forks = db
+        .query("SELECT k FROM meta WHERE k GLOB 'fork_batch/*'", [], |r| {
+            r.get::<_, String>(0)
+        })?
+        .into_iter()
+        .map(|key| {
+            key["fork_batch/".len()..]
+                .parse::<u64>()
+                .map_err(|_| Error::Format("restore-gap"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    forks.sort_unstable();
+    if forks.into_iter().ne(chain.iter().skip(1).map(|&(g, _)| g)) {
+        return Err(Error::Format("restore-gap"));
     }
     Ok(chain)
-}
-
-pub(crate) fn record_lineage(db: &Database) -> Result<()> {
-    let chain = lineage(db)?;
-    let generation = meta(db, "generation")?;
-    if generation != 0 {
-        db.execute(
-            "INSERT OR IGNORE INTO meta VALUES(?,?)",
-            params![
-                format!("fork_batch/{generation}"),
-                meta(db, "batch")?.to_le_bytes()
-            ],
-        )?;
-    }
-    db.execute("INSERT INTO meta VALUES('generation_lineage',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE v<>excluded.v",[encode(&chain)?])?;
-    Ok(())
 }
 
 impl Writer<'_> {
@@ -178,16 +193,60 @@ impl Writer<'_> {
     ) -> Result<u64> {
         let revision = self.advance_export(key)?;
         self.write_op(|db| {
-            db.batch(TABLES)?;
+            prepare_exports(db)?;
             let encoded = encode(&key)?;
             if changes.is_none() {
                 db.execute("DELETE FROM export_changes WHERE export_key=?", [&encoded])?;
             }
             db.execute(
-                "INSERT INTO export_changes VALUES(?,?,?)",
-                params![encoded, revision, changes.map(|v| encode(&v)).transpose()?],
+                "INSERT INTO export_changes VALUES(?,?,?,?)",
+                params![
+                    encoded,
+                    revision,
+                    changes.map(|v| encode(&v)).transpose()?,
+                    meta(db, "batch")?
+                ],
             )?;
             Ok(revision)
+        })
+    }
+
+    /// Discard one page of history per maintenance transaction.
+    pub fn trim_export_changes(&self) -> Result<usize> {
+        self.write_op(|db| {
+            if !installed(db)? {
+                return Ok(0);
+            }
+            prepare_exports(db)?;
+            db.execute(
+                "DELETE FROM export_changes WHERE (export_key,revision) IN
+                 (SELECT export_key,revision FROM export_changes
+                  WHERE batch < ? ORDER BY batch LIMIT 256)",
+                [meta(db, "history_floor")?],
+            )
+        })
+    }
+
+    /// Pass the minimum committed cursor of all registrations for this watch and generation.
+    pub fn trim_occurrences(&self, watch: [u8; 32], through: RetryKey) -> Result<usize> {
+        self.write_op(|db| {
+            if !installed(db)? {
+                return Ok(0);
+            }
+            db.execute(
+                "DELETE FROM rule_occurrences
+                 WHERE (source_space,watch,origin_gen,source_pos,ordinal) IN
+                 (SELECT source_space,watch,origin_gen,source_pos,ordinal FROM rule_occurrences
+                  WHERE source_space=? AND watch=? AND origin_gen=? AND (source_pos,ordinal)<=(?,?)
+                  ORDER BY source_pos,ordinal LIMIT 256)",
+                params![
+                    through.source_space,
+                    watch,
+                    through.origin_gen,
+                    through.source_pos,
+                    through.ordinal
+                ],
+            )
         })
     }
 
@@ -244,12 +303,24 @@ impl Writer<'_> {
             if new_gen <= meta(db, "generation")? {
                 return Err(Error::Format("Restore generation must advance"));
             }
-            record_lineage(db)?;
+            let mut chain = lineage(db)?;
+            chain.push((new_gen, meta(db, "space_position")?));
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES('generation_lineage',?)",
+                [encode(&chain)?],
+            )?;
+            db.execute(
+                "INSERT INTO meta VALUES(?,?)",
+                params![
+                    format!("fork_batch/{new_gen}"),
+                    meta(db, "batch")?.to_le_bytes()
+                ],
+            )?;
             db.execute(
                 "INSERT OR REPLACE INTO meta VALUES('generation',?)",
                 [new_gen.to_le_bytes()],
             )?;
-            record_lineage(db)
+            Ok(())
         })
     }
 }
@@ -259,7 +330,18 @@ impl Snapshot<'_> {
         revision(self.db(), key)
     }
     pub fn fork_batch(&self, generation: u64) -> Result<u64> {
-        meta(self.db(), &format!("fork_batch/{generation}"))
+        if generation == 0 {
+            return Ok(0);
+        }
+        self.db()
+            .query(
+                "SELECT v FROM meta WHERE k=?",
+                [format!("fork_batch/{generation}")],
+                |r| r.get::<_, [u8; 8]>(0),
+            )?
+            .pop()
+            .map(u64::from_le_bytes)
+            .ok_or(Error::Format("restore-gap"))
     }
     pub fn generation_lineage(&self) -> Result<Vec<(u64, u64)>> {
         lineage(self.db())
@@ -270,12 +352,27 @@ impl Snapshot<'_> {
         after: u64,
     ) -> Result<Option<std::collections::BTreeMap<[u8; 32], bool>>> {
         let mut ids = std::collections::BTreeMap::new();
+        let mut cursor = after;
         if installed(self.db())? {
-            for bytes in self.db().query("SELECT changes FROM export_changes WHERE export_key=? AND revision>? ORDER BY revision",params![encode(&key)?,after],|r|r.get::<_,Option<Vec<u8>>>(0))?{
-                let Some(bytes)=bytes else{return Ok(None)};
-                let part:Vec<([u8;32],bool)>=rmp_serde::from_slice(&bytes).map_err(|_|Error::Format("Invalid derived change index"))?;
+            let entries = self.db().query(
+                "SELECT revision,changes FROM export_changes
+                 WHERE export_key=? AND revision>? ORDER BY revision",
+                params![encode(&key)?, after],
+                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+            )?;
+            for (revision, bytes) in entries {
+                let Some(bytes) = bytes else { return Ok(None) };
+                if revision != cursor + 1 {
+                    return Ok(None);
+                }
+                cursor = revision;
+                let part: Vec<([u8; 32], bool)> = rmp_serde::from_slice(&bytes)
+                    .map_err(|_| Error::Format("Invalid derived change index"))?;
                 ids.extend(part);
             }
+        }
+        if cursor != self.export_rev(key)? {
+            return Ok(None);
         }
         Ok(Some(ids))
     }
@@ -317,6 +414,18 @@ impl Snapshot<'_> {
 }
 
 impl Snapshot<'_> {
+    /// Last change to either grant that can supply this point fact.
+    pub fn role_revision(&self, principal: [u8; 32]) -> Result<u64> {
+        self.db()
+            .query(
+                "SELECT coalesce(max(changed_at),0) FROM members WHERE subject IN (?,x'')",
+                [principal],
+                |r| r.get(0),
+            )?
+            .pop()
+            .ok_or(Error::Format("Missing role revision"))
+    }
+
     /// Both delegation changes and membership changes invalidate a role fact.
     pub fn authority_positions(&self) -> Result<(u64, u64)> {
         self.db().query("SELECT coalesce((SELECT max(id) FROM policies),0),
@@ -330,6 +439,139 @@ mod tests {
     use crate::binding::{ParkedRead, Store};
     use crate::park::lock::sidecar;
     use std::fs;
+
+    #[test]
+    fn retention_keeps_unacknowledged_ordinals_and_invalidates_old_exports() {
+        let mut store = Store::open_in_memory().unwrap();
+        let key = ExportKey {
+            instance: [1; 32],
+            export: 1,
+            params_digest: [0; 32],
+        };
+        let label = crate::two_commit::encode_label(
+            &commonfabric_core_kernel::FactoredLabel::try_from(
+                commonfabric_core_kernel::Label::default(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        store
+            .write(|w| {
+                for n in 1u64..=64 {
+                    w.write_op(|db| {
+                        db.execute(
+                            "INSERT OR REPLACE INTO meta VALUES('batch',?)",
+                            [n.to_le_bytes()],
+                        )
+                        .map(|_| ())
+                    })?;
+                    w.advance_derived_export(key, Some(&[([n as u8; 32], true)]))?;
+                    for ordinal in 0..2 {
+                        w.retain_occurrence(
+                            [2; 32],
+                            &Occurrence {
+                                key: RetryKey {
+                                    source_space: [1; 32],
+                                    origin_gen: 0,
+                                    source_pos: n,
+                                    ordinal,
+                                },
+                                batch: n,
+                                before_label: None,
+                                after_label: Some(label.clone()),
+                            },
+                        )?;
+                    }
+                }
+                w.write_op(|db| {
+                    db.execute(
+                        "INSERT OR REPLACE INTO meta VALUES('history_floor',?)",
+                        [64u64.to_le_bytes()],
+                    )
+                    .map(|_| ())
+                })?;
+                assert_eq!(w.trim_export_changes()?, 63);
+                assert_eq!(
+                    w.trim_occurrences(
+                        [2; 32],
+                        RetryKey {
+                            source_space: [1; 32],
+                            origin_gen: 0,
+                            source_pos: 63,
+                            ordinal: 0
+                        }
+                    )?,
+                    125
+                );
+                Ok(())
+            })
+            .unwrap();
+        store
+            .read(|s| {
+                assert!(s.derived_changes(key, 62)?.is_none());
+                assert_eq!(s.derived_changes(key, 63)?.unwrap().len(), 1);
+                let left = s.occurrences([1; 32], [2; 32], 0, None, 64)?;
+                assert_eq!(left.len(), 3);
+                assert_eq!(left[0].key.ordinal, 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn parked_snapshot_survives_writer_open_and_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("space");
+        let key = ExportKey {
+            instance: [1; 32],
+            export: 1,
+            params_digest: [0; 32],
+        };
+        Store::open(&path).unwrap().park().unwrap();
+        let reader = ParkedRead::open(&path).unwrap();
+        let mut writer = Store::open(&path).unwrap();
+        writer.write(|w| w.advance_export(key)).unwrap();
+        assert_eq!(reader.snapshot().export_rev(key).unwrap(), 0);
+        assert_eq!(
+            ParkedRead::open(&path)
+                .unwrap()
+                .snapshot()
+                .export_rev(key)
+                .unwrap(),
+            1
+        );
+        let work = reader.take_work();
+        assert_eq!((work.syncs, work.bytes_written), (0, 0));
+    }
+
+    #[test]
+    fn missing_restore_ancestry_is_a_gap() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .write(|w| {
+                w.fork_generation(1)?;
+                w.fork_generation(2)?;
+                w.write_op(|db| {
+                    db.execute(
+                        "UPDATE meta SET v=? WHERE k='generation_lineage'",
+                        [encode(&[(0u64, 0u64), (2, 0)])?],
+                    )
+                    .map(|_| ())
+                })
+            })
+            .unwrap();
+        assert!(matches!(
+            store.read(|s| s.generation_lineage()),
+            Err(Error::Format("restore-gap"))
+        ));
+        store
+            .write(|w| w.write_op(|db| db.batch("DELETE FROM meta WHERE k='generation_lineage'")))
+            .unwrap();
+        assert!(matches!(
+            store.read(|s| s.generation_lineage()),
+            Err(Error::Format("restore-gap"))
+        ));
+    }
 
     #[test]
     fn t_store_31_shared_probes_preserve_epochs_and_rollback_is_atomic() {
@@ -389,12 +631,19 @@ mod tests {
             0
         );
         let before = meta(probe.snapshot().db(), "writer_epoch").unwrap();
-        drop(other);
-        assert!(!wal.exists());
+
+        // SQLite may create an empty WAL to coordinate concurrent readers.
+        assert!(!wal.exists() || fs::metadata(&wal).unwrap().len() == 0);
         let w = probe.take_work();
         assert_eq!((w.syncs, w.transactions, w.bytes_written), (0, 0, 0));
         let (store, state) = probe.promote(Default::default()).unwrap();
         assert!(state.holds(&store).unwrap());
+        assert_eq!(meta(other.snapshot().db(), "writer_epoch").unwrap(), before);
+        let work = other.take_work();
+        assert_eq!(
+            (work.bytes_written, work.syncs, work.transactions),
+            (0, 0, 0)
+        );
         assert_eq!(
             store.read(|s| meta(s.db(), "writer_epoch")).unwrap(),
             before + 1

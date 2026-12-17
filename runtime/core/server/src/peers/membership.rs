@@ -76,14 +76,16 @@ impl RoleCheck {
         .map_err(invalid)?;
         let fact = store
             .read(|s| {
-                let generation = s.image_positions()?.generation;
+                let head = s.image_positions()?;
                 let (policy_pos, grant_pos) = s.authority_positions()?;
                 let reader_or_higher = s
                     .me(PrincipalId(p.principal))?
                     .is_some_and(|m| m.role.can_read());
                 Ok(Fact {
                     proof: self.proof,
-                    generation,
+                    generation: head.generation,
+                    confirmed_batch: head.batch,
+                    role_rev: s.role_revision(p.principal)?,
                     policy_pos,
                     grant_pos,
                     reader_or_higher,
@@ -104,6 +106,8 @@ impl RoleCheck {
 struct Fact {
     proof: Proof,
     generation: u64,
+    confirmed_batch: u64,
+    role_rev: u64,
     policy_pos: u64,
     grant_pos: u64,
     reader_or_higher: bool,
@@ -133,6 +137,58 @@ impl RoleLease {
         )
         .map_err(invalid)?;
         Ok(())
+    }
+}
+
+impl Fact {
+    fn positions(&self) -> (u64, u64, u64, u64) {
+        (
+            self.generation,
+            self.policy_pos,
+            self.grant_pos,
+            self.role_rev,
+        )
+    }
+}
+
+/// Signed authority confirmation tied to the display lease used at admission.
+#[derive(Serialize)]
+pub struct MembershipBasis {
+    confirmation: RoleLease,
+    admission_nonce: Key,
+}
+
+impl MembershipBasis {
+    pub fn point(&self) -> Point {
+        self.confirmation.fact.proof.point
+    }
+    pub fn positions(&self) -> (u64, u64, u64, u64) {
+        self.confirmation.fact.positions()
+    }
+    pub fn valid_until(&self) -> u64 {
+        self.confirmation.fact.valid_until
+    }
+
+    /// Recheck under the sequencer's commit guard and record the confirmed
+    /// durable batch in the log. Revocation invalidates outstanding bases.
+    pub fn recheck(
+        &self,
+        cache: &RoleCache,
+        now: u64,
+    ) -> Outcome<commonfabric_core_store::log::RemoteBasisEntry> {
+        let current = cache.current(self.point(), now).ok_or(Refusal)?;
+        if !current.reader_or_higher
+            || current.proof.nonce != self.admission_nonce
+            || current.positions() != self.positions()
+            || now.saturating_add(cache.skew_ms) >= self.valid_until()
+        {
+            return Err(Refusal);
+        }
+        Ok(commonfabric_core_store::log::RemoteBasisEntry {
+            space_id: self.point().space,
+            generation: current.generation,
+            position: self.confirmation.fact.confirmed_batch,
+        })
     }
 }
 
@@ -280,20 +336,29 @@ impl RoleCache {
 
     /// Obtain a fresh signed confirmation for the exact acting principal
     /// immediately before admission, including on grant-only changes.
-    pub fn fence(&self, peer: &Peer, q: &RoleCheck, now: impl Fn() -> u64) -> Outcome<()> {
+    pub fn fence(
+        &mut self,
+        peer: &Peer,
+        q: &RoleCheck,
+        now: impl Fn() -> u64,
+    ) -> Outcome<MembershipBasis> {
         let old = self
             .current(q.point(), now())
             .filter(|f| f.reader_or_higher)
             .ok_or(Refusal)?;
-        let fresh = peer.role_check(q)?.fact;
-        let latest = now().saturating_add(self.skew_ms);
-        if !fresh.reader_or_higher
-            || latest >= old.valid_until.min(fresh.valid_until)
-            || (fresh.generation, fresh.policy_pos, fresh.grant_pos)
-                != (old.generation, old.policy_pos, old.grant_pos)
+        let confirmation = peer.role_check(q)?;
+        if !confirmation.fact.reader_or_higher
+            || confirmation.fact.positions() != old.positions()
+            || confirmation.fact.confirmed_batch < old.confirmed_batch
         {
+            self.revoke(q.point());
             return Err(Refusal);
         }
-        Ok(())
+        let basis = MembershipBasis {
+            confirmation,
+            admission_nonce: old.proof.nonce,
+        };
+        basis.recheck(self, now())?;
+        Ok(basis)
     }
 }

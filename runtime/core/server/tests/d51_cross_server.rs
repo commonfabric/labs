@@ -105,7 +105,7 @@ fn subscribe(peer: &Peer, space: Key, path: Vec<Key>) -> RemoteMirror {
 fn receive(rx: &Receiver<Incoming>, mirror: &mut RemoteMirror, frames: &mut Coalescer, now: u64) {
     rx.recv_timeout(TIMEOUT)
         .unwrap()
-        .handle(|peer, request| {
+        .handle_chained(|peer, request| {
             let Request::Notice(notice) = request else {
                 panic!()
             };
@@ -173,12 +173,13 @@ fn branch(n: u8, peer: Peer, rx: Receiver<Incoming>) {
         })
         .unwrap();
     if let Some((_source, incoming, mut m)) = upstream {
-        for _ in 0..2 {
+        for _ in 0..3 {
             rx.recv_timeout(TIMEOUT)
                 .unwrap()
-                .handle(|_, r| match r {
+                .handle_chained(|_, r| match r {
                     Request::Control(Control::PathUpdate(path)) => {
-                        paths.attach(path.visited_path, [n; 32], &t).unwrap();
+                        assert_eq!(path.lease, terms.as_ref().unwrap().id);
+                        paths.attach(path.visited_path, [n; 32], &t)?;
                         assert_eq!(paths.forward([n; 32], C, m.topology()).unwrap().len(), 2);
                         Ok(Reply::Topology(t.clone()))
                     }
@@ -276,13 +277,18 @@ fn diamond(skew: u64) {
         .next(Kind::Push, false, proxy::Action::Hold);
     for (n, (_, _, peer, rx, m)) in (2..=3).zip(&mut connections) {
         frames.install([n; 32], m.topology().clone());
-        let path = PathUpdate {
-            lease: [n; 32],
-            target: [n; 32],
-            visited_path: vec![[8; 32]],
-        };
-        assert_eq!(peer.path_update(&path).unwrap(), *m.topology());
-        peer.path_release(&path).unwrap().acknowledged().unwrap();
+        assert_eq!(m.lease_id(), [n; 32]);
+        assert_eq!(
+            m.attach_path(peer, vec![[n; 32]]),
+            Err(PeerError::TopologyError)
+        );
+        // Only the remote authority knows that C is upstream of this mirror.
+        assert_eq!(m.attach_path(peer, vec![C]), Err(PeerError::TopologyError));
+        m.attach_path(peer, vec![[8; 32]]).unwrap();
+        m.release_path(peer, vec![A]).unwrap();
+        let mut released = topology(0);
+        released.upstream_origins[0].space = A;
+        m.retarget(released).unwrap();
         rx.recv_timeout(TIMEOUT)
             .unwrap()
             .handle(|_, r| {
@@ -308,7 +314,7 @@ fn diamond(skew: u64) {
     assert!(frames.tick(tick));
     assert!(!frames.tick(tick + 16));
     let mut cycle = topology(2);
-    cycle.upstream_origins[0].space = A;
+    cycle.upstream_origins[0].space = [8; 32];
     assert_eq!(m.retarget(cycle), Err(UnavailableReason::Error));
     assert_eq!(m.projection().retained_rows(), 0);
     for (mut child, relay, _, _, _) in connections {
@@ -424,7 +430,10 @@ fn role_source(peer: Peer, rx: Receiver<Incoming>, listener: &TcpListener) {
         }
     }
     store
-        .write(|w| w.retain_occurrence(WATCH, &occurrence(0, 1, 0)))
+        .write(|w| {
+            w.retain_occurrence(WATCH, &occurrence(0, 1, 0))?;
+            w.retain_occurrence(WATCH, &occurrence(0, 2, 1))
+        })
         .unwrap();
     store.park().unwrap();
     let mut wake = None;
@@ -438,21 +447,45 @@ fn role_source(peer: Peer, rx: Receiver<Incoming>, listener: &TcpListener) {
             let next = w
                 .reconcile(&ParkedRead::open(&path).unwrap().snapshot(), 1, 1, 0)
                 .unwrap();
-            wake = Some(next.clone());
+            wake = Some(
+                w.reconcile(&ParkedRead::open(&path).unwrap().snapshot(), 100, 100, 0)
+                    .unwrap(),
+            );
             Ok(Reply::RuleWake(next))
         })
         .unwrap();
-    peer.rule_wake(&wake.unwrap())
-        .unwrap()
-        .acknowledged()
-        .unwrap();
+    peer.push_watch(&db, &wake.unwrap()).unwrap();
+    drop(db);
+    let db = Catalog::open(root.path(), false).unwrap();
+    let ack = db.source_watches(C).unwrap().pop().unwrap().1;
+    assert_eq!(ack.acked_by_gen[&0].last, Some((2, 1)));
+    assert_eq!(ack.acked_by_gen[&0].verified_through_batch, 100);
+    assert!(
+        ack.reconcile(&ParkedRead::open(&path).unwrap().snapshot(), 100, 100, 100)
+            .unwrap()
+            .events
+            .is_empty()
+    );
     drop(peer);
     drop(rx);
     let mut source = Store::open(&path).unwrap();
     source
         .write(|tx| {
-            tx.retain_occurrence(WATCH, &occurrence(0, 2, 0))?;
-            tx.retain_occurrence(WATCH, &occurrence(0, 2, 1))
+            let (source_pos, ordinal) = ack.acked_by_gen[&0].last.unwrap();
+            assert_eq!(
+                tx.trim_occurrences(
+                    WATCH,
+                    RetryKey {
+                        source_space: C,
+                        origin_gen: 0,
+                        source_pos,
+                        ordinal
+                    }
+                )?,
+                2
+            );
+            tx.retain_occurrence(WATCH, &occurrence(0, 101, 0))?;
+            tx.retain_occurrence(WATCH, &occurrence(0, 101, 1))
         })
         .unwrap();
     source.park().unwrap();
@@ -463,10 +496,10 @@ fn role_source(peer: Peer, rx: Receiver<Incoming>, listener: &TcpListener) {
             let Request::Control(Control::RuleWatch(w)) = r else {
                 panic!()
             };
-            assert_eq!(w.acked_by_gen[&0].last, Some((1, 0)));
+            assert_eq!(w.acked_by_gen[&0].last, Some((2, 1)));
             db.register_consumer(p.remote().digest(), &w).unwrap();
             let response = w
-                .reconcile(&ParkedRead::open(&path).unwrap().snapshot(), 2, 2, 0)
+                .reconcile(&ParkedRead::open(&path).unwrap().snapshot(), 101, 101, 100)
                 .unwrap();
             Ok(Reply::RuleWake(response))
         })
@@ -496,8 +529,17 @@ fn t_xspace_18_signed_point_lease_revoke_fence_regrant_expire_and_parked_watch()
     for _ in 0..10 {
         assert!(cache.display(point, 10, || panic!("round trip")).unwrap());
     }
-    cache.fence(&peer, &q, || 10).unwrap();
+    let basis = cache.fence(&peer, &q, || 10).unwrap();
+    assert_eq!(basis.point(), point);
+    assert_eq!(basis.valid_until(), 110);
+    assert_eq!(basis.positions().0, 0);
+    assert!(basis.positions().3 > 0);
+    let record = basis.recheck(&cache, 104).unwrap();
+    assert_eq!(record.space_id, C);
+    assert_eq!(record.generation, basis.positions().0);
+    assert!(basis.recheck(&cache, 105).is_err());
     assert!(cache.fence(&peer, &q, || 10).is_err());
+    assert!(basis.recheck(&cache, 11).is_err());
     rx.recv_timeout(TIMEOUT)
         .unwrap()
         .handle(|_, r| {
@@ -506,12 +548,14 @@ fn t_xspace_18_signed_point_lease_revoke_fence_regrant_expire_and_parked_watch()
             Ok(Reply::Ack)
         })
         .unwrap();
+    assert!(basis.recheck(&cache, 11).is_err());
     assert!(cache.tick(11).contains(&point));
     let next = RoleCheck::sign(&peer, C, &signer(9), 200).unwrap();
     assert!(!cache.display(point, 11, || Ok(next.clone())).unwrap());
     cache
         .install(&peer, &next, peer.role_check(&next).unwrap(), 11)
         .unwrap();
+    assert!(basis.recheck(&cache, 11).is_err());
     cache.tick(11);
     assert!(cache.display(point, 104, || panic!()).unwrap());
     assert!(cache.tick(105).contains(&point));
@@ -536,9 +580,15 @@ fn t_xspace_18_signed_point_lease_revoke_fence_regrant_expire_and_parked_watch()
             let Request::Control(Control::RuleWake(wake)) = r else {
                 panic!()
             };
-            w.drain(&db, source, wake, |_, _| panic!("duplicate"))
+            let mut fired = vec![];
+            let ack = w
+                .drain(&db, source, wake, |events, _| {
+                    fired.extend_from_slice(events);
+                    Ok(())
+                })
                 .unwrap();
-            Ok(Reply::Ack)
+            assert_eq!(fired, [occurrence(0, 2, 1)]);
+            Ok(Reply::RuleAck(ack))
         })
         .unwrap();
     assert_eq!(db.watches(source).unwrap(), [w]);
@@ -554,7 +604,7 @@ fn t_xspace_18_signed_point_lease_revoke_fence_regrant_expire_and_parked_watch()
         Ok(())
     })
     .unwrap();
-    assert_eq!(received, [occurrence(0, 2, 0), occurrence(0, 2, 1)]);
+    assert_eq!(received, [occurrence(0, 101, 0), occurrence(0, 101, 1)]);
     assert!(db.recovery().unwrap().is_empty());
     assert!(child.wait().unwrap().success());
 }
@@ -655,8 +705,39 @@ fn t_xspace_18_latest_state_joins_both_trigger_labels_and_cancels_on_revocation(
     let revoked = RuleWake {
         cursor: w.clone(),
         events: vec![],
+        through: BTreeMap::new(),
         revoked: true,
     };
     w.drain(&db, C, revoked, |_, _| panic!("revoked")).unwrap();
     assert!(db.watches(C).unwrap().is_empty());
+}
+
+#[test]
+fn unrelated_origin_does_not_shorten_diamond_hold() {
+    let mut f = Coalescer::default();
+    let other = Origin {
+        space: [7; 32],
+        ..origin(1)
+    };
+    f.arrive([7; 32], Topology::root(other), Some(other), 0);
+    f.install([3; 32], topology(0));
+    f.arrive([2; 32], topology(1), Some(origin(1)), 15);
+    assert!(!f.tick(16));
+    f.arrive([3; 32], topology(1), Some(origin(1)), 20);
+    assert!(f.tick(32));
+}
+
+#[test]
+fn stale_renewal_cannot_rewind_source_ack() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Catalog::open(root.path(), false).unwrap();
+    let mut advanced = watch();
+    advanced
+        .acked_by_gen
+        .get_mut(&0)
+        .unwrap()
+        .verified_through_batch = 100;
+    db.register_consumer(A, &advanced).unwrap();
+    assert!(db.register_consumer(A, &watch()).is_err());
+    assert_eq!(db.source_watches(C).unwrap(), [(A, advanced)]);
 }

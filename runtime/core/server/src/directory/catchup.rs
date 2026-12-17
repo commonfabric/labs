@@ -11,12 +11,14 @@ use commonfabric_core_store::{
     binding::{self, ParkedRead, Row, Snapshot, Window, Work, Writer},
     log::history_floor,
     schema::{Index, RelationKey, Value},
-    sequencer::{ChangeWindow, read_change_range},
+    sequencer::ChangeWindow,
     watermarks::{Authority, ExportKey, Watermark},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -109,42 +111,65 @@ impl Refresh {
         derived: &BTreeMap<[u8; 32], bool>,
         delta: Option<&TransientExportDelta>,
         now: u64,
-    ) -> binding::Result<()> {
+        turns: Option<&Turns>,
+    ) -> HostResult<()> {
         let plan = self.invalidation;
         for range in ranges {
             let relation = range.relation;
             if plan.full {
-                for row in s.window(
-                    relation,
-                    Window {
-                        index: range.index,
-                        class: range.visibility,
-                        prefix: &range.prefix,
-                        limit: u32::MAX,
-                        reverse: false,
-                    },
-                )? {
-                    self.rows.insert(row.id, Some(row));
+                let mut cursor = None;
+                loop {
+                    let page = s.ordered_page(
+                        relation,
+                        Window {
+                            index: range.index,
+                            class: range.visibility,
+                            prefix: &range.prefix,
+                            limit: CHUNK as u32,
+                            reverse: false,
+                        },
+                        cursor.as_ref(),
+                    )?;
+                    let done = page.len() < CHUNK;
+                    for (_, next, row) in page {
+                        cursor = Some(next);
+                        self.rows.insert(row.id, Some(row));
+                    }
+                    checkpoint(turns)?;
+                    if done {
+                        break;
+                    }
                 }
             } else if let Some(after) = plan.changes_after {
-                let changes = read_change_range(
-                    s,
-                    relation,
-                    ChangeWindow {
-                        index: range.index,
-                        partition: 0,
-                        visibility: range.visibility,
-                        lower: &range.lower,
-                        upper: &range.upper,
-                        after,
-                    },
-                )?;
+                let mut cursor = None;
                 let mut latest = BTreeMap::new();
-                for change in changes {
-                    let stamp = latest.entry(change.id).or_insert((0, false));
-                    *stamp = (*stamp).max((change.position, change.present));
+                loop {
+                    let changes = s.change_page(
+                        relation,
+                        ChangeWindow {
+                            index: range.index,
+                            partition: 0,
+                            visibility: range.visibility,
+                            lower: &range.lower,
+                            upper: &range.upper,
+                            after,
+                        },
+                        &range.prefix,
+                        &mut cursor,
+                    )?;
+                    for change in changes {
+                        let stamp = latest.entry(change.id).or_insert((0, false));
+                        *stamp = (*stamp).max((change.position, change.present));
+                    }
+                    checkpoint(turns)?;
+                    if cursor.is_none() {
+                        break;
+                    }
                 }
-                for (id, (_, present)) in latest {
+                for (i, (id, (_, present))) in latest.into_iter().enumerate() {
+                    if i % CHUNK == 0 {
+                        checkpoint(turns)?;
+                    }
                     if present {
                         self.rows.insert(id, s.get(relation, &id)?);
                     } else {
@@ -153,7 +178,10 @@ impl Refresh {
                 }
             }
         }
-        for (&id, &present) in derived {
+        for (i, (&id, &present)) in derived.iter().enumerate() {
+            if i % CHUNK == 0 {
+                checkpoint(turns)?;
+            }
             let mut value = None;
             if present {
                 for range in ranges {
@@ -178,7 +206,10 @@ impl Refresh {
                 }
             }
         }
-        for row in self.rows.values_mut() {
+        for (i, row) in self.rows.values_mut().enumerate() {
+            if i % CHUNK == 0 {
+                checkpoint(turns)?;
+            }
             if let Some(current) = row {
                 let mut visible = false;
                 for r in ranges {
@@ -289,6 +320,59 @@ pub enum Demand {
     Sustained,
 }
 
+const CHUNK: usize = 16;
+type CatchupWork = BTreeMap<SpaceId, Work>;
+
+/// One permit advances the worker to its next page or transaction boundary.
+/// The worker owns the pinned snapshots and cursors. A slow SQLite operation
+/// can finish outside the scheduling turn, but cannot start another unit.
+pub struct CatchupStep<'scope> {
+    _worker: thread::ScopedJoinHandle<'scope, ()>,
+    permit: mpsc::Sender<()>,
+    result: mpsc::Receiver<HostResult<Option<CatchupWork>>>,
+    running: bool,
+}
+
+impl CatchupStep<'_> {
+    pub fn resume(
+        &mut self,
+        deadline: Instant,
+        idle: impl Fn() -> bool,
+    ) -> HostResult<Option<CatchupWork>> {
+        if !idle() || Instant::now() >= deadline {
+            return Ok(None);
+        }
+        if !self.running {
+            self.permit.send(())?;
+            self.running = true;
+        }
+        match self
+            .result
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(result) => {
+                self.running = false;
+                result
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("Catch-up worker stopped".into()),
+        }
+    }
+}
+
+struct Turns {
+    permits: mpsc::Receiver<()>,
+    results: mpsc::Sender<HostResult<Option<CatchupWork>>>,
+}
+
+fn checkpoint(turns: Option<&Turns>) -> HostResult<()> {
+    if let Some(t) = turns {
+        t.results.send(Ok(None))?;
+        t.permits.recv()?;
+    }
+    Ok(())
+}
+
 impl ColdCatchup {
     pub fn measure_consumers(
         &mut self,
@@ -311,6 +395,43 @@ impl ColdCatchup {
         now: u64,
         engine: &mut impl ColdEngine,
     ) -> HostResult<BTreeMap<SpaceId, Work>> {
+        self.execute(nodes, demand, now, engine, None)
+    }
+
+    /// Start on an idle worker. Dropping the continuation stops the worker at
+    /// its next boundary and releases all request-local state.
+    pub fn background<'scope>(
+        &'scope mut self,
+        scope: &'scope thread::Scope<'scope, '_>,
+        nodes: &'scope [Node],
+        now: u64,
+        engine: &'scope mut (impl ColdEngine + Send),
+    ) -> HostResult<CatchupStep<'scope>> {
+        let (permit, permits) = mpsc::channel();
+        let (results, result) = mpsc::channel();
+        let turns = Turns { permits, results };
+        let worker = thread::Builder::new().spawn_scoped(scope, move || {
+            if turns.permits.recv().is_ok() {
+                let work = self.execute(nodes, Demand::Sustained, now, engine, Some(&turns));
+                let _ = turns.results.send(work.map(Some));
+            }
+        })?;
+        Ok(CatchupStep {
+            _worker: worker,
+            permit,
+            result,
+            running: false,
+        })
+    }
+
+    fn execute(
+        &mut self,
+        nodes: &[Node],
+        demand: Demand,
+        now: u64,
+        engine: &mut impl ColdEngine,
+        turns: Option<&Turns>,
+    ) -> HostResult<CatchupWork> {
         let mut depth = BTreeMap::new();
         for n in nodes {
             let mut rank = 0;
@@ -328,16 +449,25 @@ impl ColdCatchup {
         if let Some(&d) = depth.values().max().filter(|&&d| d > 0) {
             self.depths[d - 1] += 1;
         }
-        let mut reads: BTreeMap<_, _> =
+        let mut reads: BTreeMap<_, _> = if turns.is_some() {
+            let mut reads = BTreeMap::new();
+            for n in nodes {
+                reads.insert(n.id, ParkedRead::open(&n.path)?);
+                checkpoint(turns)?;
+            }
+            reads
+        } else {
             parallel(nodes, |n| Ok((n.id, ParkedRead::open(&n.path)?)))?
                 .into_iter()
-                .collect();
+                .collect()
+        };
         let mut transient = BTreeMap::new();
         let mut work = BTreeMap::new();
         for node in nodes {
             let mut updates = vec![];
             let start = Instant::now();
             for input in &node.inputs {
+                checkpoint(turns)?;
                 let (source, key) = input.source;
                 let read = &reads[&source];
                 let snapshot = read.snapshot();
@@ -392,12 +522,14 @@ impl ColdCatchup {
                     rows: Rows::new(),
                     watermark: mark,
                 };
-                update.seek(&snapshot, &input.ranges, &derived, delta, now)?;
+                checkpoint(turns)?;
+                update.seek(&snapshot, &input.ranges, &derived, delta, now, turns)?;
                 updates.push(update);
             }
             if updates.is_empty() {
                 continue;
             }
+            checkpoint(turns)?;
             let outputs = engine.reevaluate(node.id, &reads[&node.id].snapshot(), &updates)?;
             match demand {
                 Demand::Once => {
@@ -406,10 +538,12 @@ impl ColdCatchup {
                     }
                 }
                 Demand::Sustained => {
+                    checkpoint(turns)?;
                     let read = reads.remove(&node.id).unwrap();
                     let mut total = read.take_work();
                     let writes = read.catch_up(|writer| {
                         engine.persist(node.id, writer, &updates)?;
+                        writer.trim_export_changes()?;
                         for u in &updates {
                             writer.absorb(u.input.1, &u.watermark)?;
                         }
@@ -428,6 +562,7 @@ impl ColdCatchup {
                     })?;
                     total += writes;
                     work.insert(node.id, total);
+                    checkpoint(turns)?;
                     reads.insert(node.id, ParkedRead::open(&node.path)?);
                 }
             }
@@ -438,6 +573,7 @@ impl ColdCatchup {
             }
         }
         for (id, read) in reads {
+            checkpoint(turns)?;
             let total = work.entry(id).or_default();
             *total += read.take_work();
             if engine.owes_skip_audit(id) {
@@ -464,6 +600,8 @@ pub struct IdleSweep {
     pub min_lag: u64,
     queue: VecDeque<SpaceId>,
     queued: BTreeSet<SpaceId>,
+    paused: BTreeSet<SpaceId>,
+    rerun: BTreeSet<SpaceId>,
 }
 
 impl IdleSweep {
@@ -482,6 +620,8 @@ impl IdleSweep {
             min_lag,
             queue: VecDeque::new(),
             queued: BTreeSet::new(),
+            paused: BTreeSet::new(),
+            rerun: BTreeSet::new(),
         }
     }
 
@@ -492,13 +632,16 @@ impl IdleSweep {
             && metrics.parked > 1
             && metrics.wakes >= self.min_wakes
             && lag >= self.min_lag
-            && self.queued.insert(hub)
         {
-            self.queue.push_back(hub);
+            if self.queued.insert(hub) {
+                self.queue.push_back(hub);
+            } else if self.paused.contains(&hub) {
+                self.rerun.insert(hub);
+            }
         }
     }
 
-    /// Each step runs a bounded unit and releases its space before returning.
+    /// Poll the saved continuation once per unit, checking live demand between polls.
     /// An incomplete hub goes to the back of the idle queue.
     pub fn turn(
         &mut self,
@@ -513,10 +656,15 @@ impl IdleSweep {
             let done = step(hub, deadline)?;
             self.queue.pop_front();
             if done {
-                self.queued.remove(&hub);
+                self.paused.remove(&hub);
+                if !self.rerun.remove(&hub) {
+                    self.queued.remove(&hub);
+                    continue;
+                }
             } else {
-                self.queue.push_back(hub);
+                self.paused.insert(hub);
             }
+            self.queue.push_back(hub);
         }
         Ok(())
     }

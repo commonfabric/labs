@@ -1,7 +1,7 @@
 //! Typed peer operations carried by the authenticated frame transport.
 
 use super::{
-    Peer, Pending, invalid,
+    Peer, PeerResult, Pending, invalid,
     membership::{RoleCheck, RoleLease},
     topology::{PathUpdate, Topology},
     watch::{RuleWake, RuleWatch},
@@ -36,7 +36,6 @@ impl Control {
         Ok(match kind {
             Kind::PathUpdate | Kind::PathRelease => {
                 let path: PathUpdate = decode(data)?;
-                path.validate()?;
                 if kind == Kind::PathUpdate {
                     Self::PathUpdate(path)
                 } else {
@@ -45,7 +44,6 @@ impl Control {
             }
             Kind::TopologyUpdate => {
                 let (id, t): (Key, Topology) = decode(data)?;
-                t.check(&[], [0; 32]).map_err(invalid)?;
                 Self::TopologyUpdate(id, t)
             }
             Kind::RuleWatch => Self::RuleWatch(decode(data)?),
@@ -57,27 +55,27 @@ impl Control {
 }
 
 impl PathUpdate {
-    fn validate(&self) -> Outcome<()> {
+    pub(super) fn validate(&self) -> PeerResult<()> {
         Topology::root(super::topology::Origin {
             space: self.target,
             generation: 0,
             position: 0,
         })
         .check(&self.visited_path, self.target)
-        .map_err(invalid)
+        .map_err(Into::into)
     }
 }
 
 impl Peer {
-    pub fn path_update(&self, path: &PathUpdate) -> Outcome<Topology> {
+    pub fn path_update(&self, path: &PathUpdate) -> PeerResult<Topology> {
         path.validate()?;
-        let t: Topology = decode(&self.send(Kind::PathUpdate, encode(path)?)?.wait()?)?;
-        t.check(&path.visited_path, path.target).map_err(invalid)?;
+        let t: Topology = decode(&self.send(Kind::PathUpdate, encode(path)?)?.wait_peer()?)?;
+        t.check(&path.visited_path, path.target)?;
         Ok(t)
     }
-    pub fn path_release(&self, path: &PathUpdate) -> Outcome<Pending> {
+    pub fn path_release(&self, path: &PathUpdate) -> PeerResult<Pending> {
         path.validate()?;
-        self.send(Kind::PathRelease, encode(path)?)
+        Ok(self.send(Kind::PathRelease, encode(path)?)?)
     }
     pub fn topology_update(&self, id: Key, t: &Topology) -> Outcome<Pending> {
         self.send(Kind::TopologyUpdate, encode(&(id, t))?)
@@ -85,8 +83,8 @@ impl Peer {
     pub fn rule_watch(&self, w: &RuleWatch) -> Outcome<RuleWake> {
         decode(&self.send(Kind::RuleWatch, encode(w)?)?.wait()?)
     }
-    pub fn rule_wake(&self, w: &RuleWake) -> Outcome<Pending> {
-        self.send(Kind::RuleWake, encode(w)?)
+    pub(super) fn rule_wake(&self, w: &RuleWake) -> Outcome<RuleWatch> {
+        decode(&self.send(Kind::RuleWake, encode(w)?)?.wait()?)
     }
     pub fn role_check(&self, q: &RoleCheck) -> Outcome<RoleLease> {
         let l: RoleLease = decode(&self.send(Kind::RoleCheck, encode(q)?)?.wait()?)?;

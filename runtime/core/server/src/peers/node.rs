@@ -33,7 +33,7 @@ use commonfabric_core_store::{
 };
 
 use super::{
-    Identity, Peer, invalid,
+    Identity, Peer, PeerResult, invalid,
     wire::{self, Kind, fields, fixed, number, pack},
 };
 
@@ -349,7 +349,6 @@ pub(super) fn verify_delta(
     let [bytes, sig, header] = fields(data)?;
     let delta = Delta::<Lease>::decode(bytes)?;
     let (t, o): (Topology, Option<Origin>) = decode(header)?;
-    t.check(&[], delta.lease.source_space).map_err(invalid)?;
     Ok((
         delta.lease.id,
         delta.verify(|l| authentic(peer, l, sig, header))?,
@@ -515,18 +514,30 @@ impl Incoming {
 
     /// Return an acknowledgment only after the receiver applies the operation.
     pub fn handle(self, run: impl FnOnce(&Peer, Request) -> Outcome<Reply>) -> Outcome<()> {
-        // Verify viewer proofs on the space worker so independent queries
-        // can proceed together. No handler sees an unverified viewer.
-        let verified = match &self.request {
-            Request::Stage(q) | Request::Subscribe(q) => q
-                .check_path()
-                .map_err(invalid)
-                .and_then(|_| self.peer.verify_viewer(q)),
-            _ => Ok(()),
-        };
-        let result = verified
-            .and_then(|()| run(&self.peer, self.request))
-            .and_then(|reply| reply.encode(&self.peer, self.kind));
+        self.handle_chained(|peer, request| Ok(run(peer, request)?))
+    }
+
+    /// Propagate topology failures through the authenticated response.
+    pub fn handle_chained(
+        self,
+        run: impl FnOnce(&Peer, Request) -> PeerResult<Reply>,
+    ) -> Outcome<()> {
+        let result = (|| -> PeerResult<Vec<u8>> {
+            match &self.request {
+                Request::Stage(q) | Request::Subscribe(q) => {
+                    q.check_path()?;
+                    self.peer.verify_viewer(q)?;
+                }
+                Request::Control(Control::PathUpdate(p) | Control::PathRelease(p)) => {
+                    p.validate()?
+                }
+                // A push or retarget must reach its mirror so a rejected
+                // topology also invalidates the previously visible rows.
+                _ => {}
+            }
+            let reply = run(&self.peer, self.request)?;
+            Ok(reply.encode(&self.peer, self.kind)?)
+        })();
         self.peer.respond(self.kind, self.id, result)
     }
 }
@@ -534,6 +545,7 @@ impl Incoming {
 pub enum Reply {
     Topology(Topology),
     RuleWake(RuleWake),
+    RuleAck(super::watch::RuleWatch),
     RoleLease(RoleLease),
     Chained(Lease, RemoteStageResponse, Topology),
     Releases(Vec<u8>),
@@ -587,7 +599,8 @@ impl Reply {
             (Kind::PathUpdate, Self::Topology(t)) => encode(&t),
             (Kind::RuleWatch, Self::RuleWake(w)) => encode(&w),
             (Kind::RoleCheck, Self::RoleLease(l)) => encode(&l),
-            (Kind::PathRelease | Kind::TopologyUpdate | Kind::RuleWake, Self::Ack) => Ok(vec![]),
+            (Kind::RuleWake, Self::RuleAck(cursor)) => encode(&cursor),
+            (Kind::PathRelease | Kind::TopologyUpdate, Self::Ack) => Ok(vec![]),
             (Kind::Releases, Self::Releases(bytes)) => Ok(bytes),
             (Kind::Material, Self::Material(response)) => response.encode().ok_or(Refusal),
             (Kind::Stage, Self::Rows(image)) => image.encode(),
