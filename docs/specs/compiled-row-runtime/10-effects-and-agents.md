@@ -76,11 +76,14 @@ leaves only from committed state.
 
 A request holds its sink, its payload and the payload's digest, the label of
 the payload, the principal it is issued for, an idempotency key, an expiry,
-and its state.
+its state, and—when enqueued by a session event carrying a retry key—that
+originating event's `(principal, target, client_event_id, created_at_ms)`
+retry record and settled outcome (`None` for a rule or system event).
 
-- **EFFECT-8.** A handler enqueues a request by writing a row to `outbox` in
-  the transaction that commits its other writes. A refused event enqueues
-  nothing.
+- **EFFECT-8.** A handler enqueues a request by writing a row to `outbox`
+  (including the originating session event's retry record and settled outcome
+  from that batch) in the transaction that commits its other writes. A
+  refused event enqueues nothing.
 - **EFFECT-9.** The payload's label includes the handler's branch label
   (LABEL-30). The commit check compares it with the sink's ceiling, and a
   request above the ceiling refuses the event.
@@ -96,9 +99,13 @@ and its state.
      still flows to the sink's ceiling, that the principal's authority and
      grants still hold, and that the request has not expired or been
      canceled.
-  3. **Reserve.** An attempt record is written and synced. It binds the
-     endpoint, the payload digest, the authorization, and the idempotency
-     key.
+  3. **Reserve.** An attempt record is written and synced (and journaled in
+     [SERVER-48](11-server-host.md#configuration-deployment-and-backup)
+     before step 4). It binds the endpoint, the payload digest, the
+     authorization, the idempotency key, and any originating session event
+     retry record and settled outcome carried on the `outbox` row so a backup
+     restore restores the caller's `events` retry row alongside the attempt
+     (SERVER-49).
   4. **Send.** The server host adds the credential and passes the request to
      the connector.
   5. **Record.** A create-only egress record is committed: what was sent,

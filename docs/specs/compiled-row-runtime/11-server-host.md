@@ -474,12 +474,15 @@ relies on are taken outside the code they measure:
   is append-only and holds the things a restored file must not forget: every
   change to the monotone plane of
   [LABEL-51](08-labels-and-policy.md#grants-and-revocation) (a grant, a
-  revocation, a change to the access-control list, a consumed claim), the
-  reservation and the egress record of every effect attempt
-  ([EFFECT-11](10-effects-and-agents.md)), the `(principal, target,
-  client_event_id)` retry record and settled outcome of each event in that
-  batch that made a monotone-plane change or reserved an effect attempt, and
-  the bound of every reserved block of ingress identifiers (STORE-13). An
+  revocation, a change to the access-control list, a consumed claim) together
+  with the `(principal, target, client_event_id)` retry record and settled
+  outcome of each session event in that batch that made one, the reservation
+  (including any originating session event retry record and settled outcome
+  carried from `outbox`, [EFFECT-8, EFFECT-11](10-effects-and-agents.md)) and
+  the egress record of every effect attempt, the bound of every reserved
+  block of ingress identifiers (STORE-13), and the space's monotonic highest
+  forced-restore gap generation `journal_gap_gen` preserved in the directory
+  across file replacements. An
   entry is written and synced after the space's own transaction is durable,
   and before the batch is acknowledged, any confirmed subscriber delta or
   cross-space head of the batch is released, an effect it reserved is sent,
@@ -489,18 +492,23 @@ relies on are taken outside the code they measure:
   it.
 - **SERVER-49.** Restoring a space raises its generation and then applies
   the journal to the restored file. Each plane entry and journaled `events`
-  retry record the file lacks is written, so a revocation made, a claim
-  consumed, and the settled outcome of any reviewed or effect-dispatching
-  event committed after the backup hold again (`outcome` under
-  [CALL-18](20-invocation-and-outcomes.md) returns that settled outcome in
-  the new generation). Each attempt the journal shows as reserved or
+  retry record the file lacks (from monotone-plane commits and from reserved
+  effect attempts, including ordinary verbs whose outbox request reached step
+  3 of EFFECT-11) is written, so a revocation made, a claim consumed, and the
+  settled outcome of any reviewed or dispatched-effect event committed after
+  the backup hold again (both a redelivery under STORE-15 and `outcome` under
+  [CALL-18](20-invocation-and-outcomes.md) return that settled outcome in
+  the new generation without minting a new ingress identifier or sending a
+  second effect). Each attempt the journal shows as reserved or
   recorded is handled as [EFFECT-12](10-effects-and-agents.md) handles an
   attempt it finds, so nothing that left is sent again. The ingress bound is
-  raised to the journal's. Only then does the space open. A space restored
-  with no journal, or with a journal older than its file, opens only by an
-  operator's decision, which is recorded in `meta` as `journal_gap_gen =
-  new_gen` so `outcome` queries for missing keys from `< journal_gap_gen`
-  report that non-execution cannot be proven (CALL-18).
+  raised to the journal's. A space restored with no journal, or with a
+  journal older than its file, opens only by an operator's decision, which
+  advances the directory's monotonic `journal_gap_gen = max(journal_gap_gen,
+  new_gen)` before opening; every restore writes the directory's current
+  `journal_gap_gen` (if any) into the restored file's `meta` before the space
+  opens, so restoring an older pre-gap backup again with a newer journal
+  still preserves the gap for `first` (CONN-16) and `outcome` (CALL-18).
 
 ## Failure modes this design rules out
 
@@ -584,16 +592,23 @@ relies on are taken outside the code they measure:
   this specification names, an end-to-end test through the socket exercises
   it. A build step lists public items of the core that no entry point
   reaches.
-- **T-SERVER-14. Restore.** A space is backed up. It then receives events,
+- **T-SERVER-14. Restore.** A space is backed up. It then receives events
+  (including an ordinary non-reviewed verb whose only write enqueues an
+  outbox request that dispatches before its acknowledgment is dropped),
   sends an effect, has a grant revoked, has a one-use claim consumed, and
   gives out a reference to a row created after the backup. It is restored.
   Its generation is higher and an old session is told to start again. No
   read and no event is accepted before the journal is applied. Afterward
-  the effect is not sent a second time, a new session of the revoked
+  the effect is not sent a second time (including when the caller reconnects
+  and retries the unacknowledged ordinary outbox verb, receiving the restored
+  outcome with one send recorded at the sink), a new session of the revoked
   principal is refused, the claim cannot be used again, and a row created
   at the same site does not get the identifier the earlier reference
   names. A restore with the journal removed does not open without an
-  operator's decision.
+  operator's decision; when opened by operator decision, `journal_gap_gen`
+  persists in the directory so a later journaled write followed by restoring
+  the original pre-gap backup a second time with the newer journal still
+  reports `journal_gap_gen` and keeps missing pre-gap keys `Unknowable`.
 - **T-SERVER-15. Kill.** The process is killed at random moments under load.
   After each restart every acknowledged event is present, no event is half
   applied, and no ingress identifier is reused.

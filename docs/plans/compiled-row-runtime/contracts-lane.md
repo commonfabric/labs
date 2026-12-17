@@ -166,8 +166,10 @@ same time.
   that decides compatibility reads a build identifier. C.2 runs with
   direct-principal sessions (including two distinct direct principals on one
   connection in T-CONN-16, and the person-session, session-number isolation,
-  and bound cases of T-CONN-14); T-CONN-6's reviewed-action restore case
-  completes in [M8.6](m8-client.md), and the delegation-chain expiry bound
+  and bound cases of T-CONN-14); T-CONN-6's sender-only `outcome`-first
+  restore case completes in C.8 and its reviewed-action effect-restore case
+  in [M8.6](m8-client.md) (with [M9.1 and M9.2](m9-effects-and-agents.md)),
+  and the delegation-chain expiry bound
   of T-CONN-7 and the second profile session with a control statement and
   chain-refusal sub-cases of T-CONN-14 complete in C.9.
 - **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12, T-CONN-14,
@@ -242,7 +244,8 @@ same time.
   T-CALL-11 in [M7.12](m7-compiler.md) and
   [M11.2](m11-lifecycle-and-rewrite.md) (argument-contract comparison on
   hand-written plans is tested here), the live reviewed-gesture and
-  speculative-burst cases of T-CALL-8 and T-CALL-11 in
+  speculative-burst cases (including effect-restore recovery with
+  [M9.1 and M9.2](m9-effects-and-agents.md)) of T-CALL-8 and T-CALL-11 in
   [M8.6](m8-client.md) (their outcome records and wire reason encodings are
   tested here), T-CALL-12's address-resolution cases with C.5, T-CALL-14's
   live two-server freshness-fence refusal and retry in
@@ -274,7 +277,8 @@ same time.
   pattern in [M7.12](m7-compiler.md) and C.11, terminal prompts in C.12, and
   point-in-time `LIFE-24` recovery (`recover`) in
   [M11.3](m11-lifecycle-and-rewrite.md).
-- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13, the authorized
+- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13, T-CONN-6's
+  sender-only `outcome`-first restore case, the authorized
   second-principal cases of T-CALL-2 and T-CALL-3, T-CALL-6's space
   member-removal case, and T-LABEL-43's 10,000-member `~space/grant` and
   `~space/revoke` wave cases.

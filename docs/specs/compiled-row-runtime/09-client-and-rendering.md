@@ -151,10 +151,14 @@ the lineage's revision (LIFE-63). An `event` may name a branch.
 - **CLIENT-17.** The client event identifier is the retry key of
   [Store and commit](06-store-and-commit.md#events). On the same session, a
   client resends an unacknowledged message as signed (CLIENT-24). Across a
-  reconnection (CONN-15), the client re-signs and sends its unacknowledged
-  ordinary events in order with the same identifiers and retained logical
-  invocations (CALL-10), while for any uncertain reviewed action it queries
-  `outcome` first (CALL-18) without re-signing old gesture evidence
+  reconnection (CONN-15, CONN-16), once the client has verified no
+  unjournaled restore gap could cover the retained `sent_generation` (from
+  the space's `first` on this session, or by querying `outcome` under
+  CALL-18 first when unsubscribed or when `sent_generation` cannot exclude a
+  gap), it re-signs and sends its unacknowledged ordinary events in order
+  with the same identifiers and retained logical invocations (CALL-10), while
+  for any uncertain reviewed action it always queries `outcome` first
+  (CALL-18) without re-signing old gesture evidence
   (CLIENT-112): applying the recorded outcome if settled, waiting if
   admitted and not yet synced, presenting the action on the refreshed
   confirmed surface for a fresh gesture only when `settled` proves the
@@ -423,11 +427,14 @@ the only source of confirmed state.
   confirmed or refused by the server's outcome, and it is never dropped
   without a report.
 - **CLIENT-82.** A client that has an editor on a text field is sent that
-  field's changes as edits with their versions, and not as the whole text
+  field's changes as edits with their versions and committed `span_token`
+  slice coordinates, and not as the whole text
   (including any `DATA-82` slice relocation `(old_child_start,
   new_child_start, len)` when a parent `span_token` commits after one or
   more anchored orphan children, together with translated `DATA-84` range
-  offsets under CLIENT-83). The editor maps them
+  offsets under CLIENT-83, and on a reconnect or `CONN-18` resync `first`
+  the committed `span_token` slice coordinate map since the subscription's
+  prior position or `HistoryUnavailable`, VIEW-93). The editor maps them
   over its own unconfirmed edits, by the mapping of DATA-82, which the core
   in the browser supplies. Every other reader of the field is sent its
   value.
@@ -703,9 +710,11 @@ collaboration were compared against the real-time targets:
   window for that space (a `busy` or `rejected` response before admission
   leaves `event_seq` unused for retry, while an admitted event consumes
   `event_seq` whether it commits or refuses). Across a reconnection to a
-  new session (`CONN-15`), an unsettled ordinary event or installing `save`
-  retains its complete logical invocation (CALL-10) and is re-signed under
-  the new `session_anchor` and fresh `event_seq`; for an uncertain reviewed
+  new session (`CONN-15`, `CONN-16`), an unsettled ordinary event or
+  installing `save` retains its complete logical invocation and
+  `sent_generation` (CALL-10), checks `outcome` first whenever needed to
+  exclude an unjournaled restore gap, and when safe to replay is re-signed
+  under the new `session_anchor` and fresh `event_seq`; for an uncertain reviewed
   action (CLIENT-65), the client first queries `outcome` (CALL-18, waiting
   if `Admitted`, applying if `Settled` including after a `SERVER-49`
   restore, moving to `Unknowable` if trimmed or across an unjournaled
@@ -755,20 +764,24 @@ collaboration were compared against the real-time targets:
 - **CLIENT-68.** The server session maps each confirmed delivery's
   `render_seq` for a space to the delivery's server timestamp
   `rendered_at_ms` (on SERVER-16's clock) and internal durable batch number
-  without exposing that batch number on the wire (STORE-44). Because
-  `STORE-64` and `STORE-65` retain `batch_log` by time window (`history_window_ms
-  >= render_validity_ms`, `CONN-9`) rather than by batch count, private
-  writes by other principals never shorten a confirmed render's lifetime. In
-  valid gesture evidence, `rendered_positions` is no later than the space's
-  current durable positions and `commit_time_ms - rendered_at_ms <=
-  render_validity_ms`, so the render state is guaranteed retrievable from
-  `batch_log` (STORE-31); if `commit_time_ms - rendered_at_ms >
-  render_validity_ms` while the surface sat open, the action settles as
-  `Refused` with reason class `stale-render`
+  $B_{\text{render}}$ without exposing that batch number on the wire
+  (STORE-44). Rebuilding the state after $B_{\text{render}}$ under STORE-31
+  reads only `Prior values` of batches $B > B_{\text{render}}$ (all committed
+  at or after `rendered_at_ms`), and STORE-64 and STORE-65 retain every batch
+  within `history_window_ms >= render_validity_ms` (`CONN-9`) and never trim
+  any batch $B > B_{\text{render}}$ of an open session's still-valid delivery,
+  even when $B_{\text{render}}$ itself committed before an idle span older
+  than `history_window_ms`. Private writes by other principals therefore
+  never shorten a confirmed render's lifetime. In valid gesture evidence,
+  `rendered_positions` is no later than the space's current durable positions
+  and `commit_time_ms - rendered_at_ms <= render_validity_ms` (with no
+  separate `history_floor` check on $B_{\text{render}}$); if `commit_time_ms -
+  rendered_at_ms > render_validity_ms` while the surface sat open, the action
+  settles as `Refused` with reason class `stale-render`
   ([CALL-14](20-invocation-and-outcomes.md))—identically whether other
-  principals were idle or active (CALL-13, T-CALL-1)—so the shell refreshes
-  the subscription's confirmed state at a new `render_seq` and asks for a
-  fresh gesture.
+  principals were idle or active before or after delivery (CALL-13,
+  T-CALL-1)—so the shell refreshes the subscription's confirmed state at a
+  new `render_seq` and asks for a fresh gesture.
 - **CLIENT-69.** The digest of the signed gesture evidence is consumed in
   the transaction that commits the handler, in the monotone plane of
   LABEL-51 (LABEL-77). A redelivery of the same `(principal, target,
@@ -782,8 +795,8 @@ collaboration were compared against the real-time targets:
   the action when no verifier for that proof is configured.
 - **CLIENT-72.** Authorization, grants, and labels are evaluated at commit
   against current state. Requiring `render_seq`'s delivery age to lie within
-  `render_validity_ms` so its resolved durable batch for
-  `rendered_positions` is retained under STORE-64 and STORE-65 (CLIENT-68),
+  `render_validity_ms` so every batch $B > B_{\text{render}}$ needed by
+  STORE-31 is retained under STORE-64 and STORE-65 (CLIENT-68),
   the core reconstructs the action's labeled render slice from
   `(template_hash, action_node, instance, owning_row)` in the memory image
   (retrieving historical values at that batch from retained `batch_log`
@@ -872,11 +885,21 @@ collaboration were compared against the real-time targets:
   on that field queued in FIFO order behind it) and is held locally until the
   awaited burst settles or reverts: once the awaited burst commits durably,
   the client maps `(span_token, coord_start, len)` to its confirmed range at
-  the new `confirmed_version` and sends the rebased edit(s), whereas if the
-  awaited burst settles as `Refused` or expires without recovery, the
-  provisional deletion portion collapses to a no-op (sending nothing when no
-  durable range and no replacement text remain, leaving confirmed text
-  intact). Under DATA-82 and STORE-88, that immutable `(span_token, coord,
+  the new `confirmed_version` and sends the rebased edit(s) followed by any
+  FIFO queued edits on that field, whereas if the awaited burst settles as
+  `Refused` or expires without recovery, the provisional deletion portion
+  collapses to a no-op (sending nothing for that edit when no durable range
+  and no replacement text remain, leaving confirmed text intact, and then
+  flushing any FIFO queued edits on that field); on a reconnect or `CONN-18`
+  resync `first`, the editor resolves each awaited `span_token` not still in
+  `provisional_snapshot` against `first`'s committed `span_token` slice map
+  since the subscription's prior position (VIEW-93, CLIENT-82: rebasing and
+  deleting when `span_token` committed, collapsing to a no-op without
+  deleting another writer's identical text when `span_token` is absent from
+  complete span history, and on `HistoryUnavailable` skipping the
+  unresolvable provisional deletion with an editor conflict report without
+  deleting confirmed text while proceeding with subsequent queued edits whose
+  base or anchor still resolves). Under DATA-82 and STORE-88, that immutable `(span_token, coord,
   side)` anchor preserves the exact observed character boundary across
   earlier-span, prefix, or interior deletions before or after observation,
   distinguishes equal retry keys across principals, and orders each connected
@@ -1509,7 +1532,10 @@ process, with the registered `cf-*` components.
   names another row than the signed gesture evidence is refused, a gesture
   signed on a session with an `acts-for` link is refused, and comparing a
   quiet space against a run in which another member commits 1,000 private
-  user-partition writes at the same render age gives equal outcome bytes
+  user-partition writes at the same render age—as well as delivering at the
+  end of an idle span older than `history_window_ms` versus after a recent
+  private write, followed in both runs by another private write and a trim
+  before acting within `render_validity_ms`—gives equal outcome bytes
   (apart from CALL-13 visible positions) both before `render_validity_ms`
   (both gestures commit) and after `render_validity_ms` (both gestures
   settle as `Refused` with class `stale-render`, after which refreshing the
@@ -1673,7 +1699,14 @@ process, with the registered `cf-*` components.
   presses Backspace to delete `"Z"` before confirmation, holding and
   rebasing the provisional deletion yields `"aXb"` after both live sealing
   and reconnect whereas refusing the `"XZ"` predecessor leaves `"ab"`
-  intact), and A expiring without replay yields live and confirmed `"ZaYb"`,
+  intact; and when B queues Backspace against A's provisional `"Z"` of `"XZ"`
+  plus a follow-up insertion `"!"` after `"b"`, stalls under CONN-18, and
+  resynchronizes via `first` showing confirmed `"aXZb"` at the same
+  `Text.version`, B deletes `"Z"` and applies `"!"` to yield `"aXb!"` when A
+  sealed `"XZ"`, leaves C's `"XZ"` intact and still applies `"!"` to yield
+  `"aXZb!"` when A's burst reverted and C committed identical `"XZ"`, and on
+  `HistoryUnavailable` after a `text_ops` trim reports the stale provisional
+  deletion without deleting confirmed text), and A expiring without replay yields live and confirmed `"ZaYb"`,
   with `Text.version` and
   occurrence rules matching an uninterrupted seal across an intervening
   durable write. When a slider burst ending at `10` loses its `seal` and

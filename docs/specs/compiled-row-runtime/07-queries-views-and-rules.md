@@ -539,12 +539,20 @@ read or return a short page.
   prediction.
 - **VIEW-93.** Every `first` response for a maintained subscription (an
   initial `subscribe` without `once` and a slow-session or gap resync,
-  CONN-18) delivers the subscription's confirmed baseline at the current
-  durable positions together with an optional `provisional_snapshot` tagged
-  with the subscription's current `provisional_rev` whenever the
-  speculative live root (STORE-88) differs in that window; a one-shot
-  `subscribe` with `once` (READ-10, VIEW-10) returns the confirmed baseline
-  alone with zero provisional overlay. Maintained subscriptions enter
+  CONN-15, SERVER-18, CONN-18) delivers the subscription's confirmed baseline
+  at the current durable positions together with an optional
+  `provisional_snapshot` tagged with the subscription's current
+  `provisional_rev` whenever the speculative live root (STORE-88) differs in
+  that window (and on a reconnect or `CONN-18` resync from a prior position,
+  for each cleared `Text` field in the window that changed since that prior
+  position, either the committed `span_token` slice coordinate map from
+  `STORE-79`'s retained `text_ops` for all versions since that position or a
+  `HistoryUnavailable` mark when `text_ops` no longer retains all versions of
+  that field since that position or `generation` changed; an unchanged field
+  in the same generation has an empty map and is never `HistoryUnavailable`,
+  CLIENT-82, CLIENT-114); a one-shot `subscribe` with
+  `once` (READ-10, VIEW-10) returns the confirmed baseline alone with zero
+  provisional overlay. Maintained subscriptions enter
   speculative updates through `apply_provisional`
   ([Core execution](04-core-execution.md#the-entry-points)) and release
   deltas on the frame tick of LABEL-54 marked `provisional` with

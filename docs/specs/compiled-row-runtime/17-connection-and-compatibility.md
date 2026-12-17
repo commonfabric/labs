@@ -264,11 +264,13 @@ struct Welcome {
 - **CONN-15.** A new connection is a new session with a new challenge.
   Nothing of an earlier session is restored by the server. The client
   subscribes again with the generation and the positions it last applied
-  ([SERVER-18](11-server-host.md#sessions)); it re-signs and resends its
+  ([SERVER-18](11-server-host.md#sessions)); once it has excluded an
+  unjournaled restore gap since `sent_generation` (from `first` or via
+  `outcome` under CALL-18), it re-signs and resends its
   unsettled ordinary events with the same identifiers and retained logical
   invocations ([CLIENT-17, CLIENT-112](09-client-and-rendering.md#the-protocol),
   [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)), and for
-  any uncertain reviewed action queries `outcome` first (CALL-18) without
+  any uncertain reviewed action always queries `outcome` first (CALL-18) without
   re-signing gesture evidence. The recorded outcomes are found because a
   retry key is scoped to the principal and not to the session
   ([CALL-20](20-invocation-and-outcomes.md#finding-an-outcome-again)).
@@ -292,16 +294,19 @@ struct Welcome {
   ([STORE-70](06-store-and-commit.md#positions)), and `first` also states any
   `journal_gap_gen` ([SERVER-49](11-server-host.md)). A client that holds
   rows of an earlier generation discards them and what it derived from them
-  and subscribes without positions; if `sent_generation < journal_gap_gen`,
-  its uncertain events from before the unjournaled restore gap enter
-  `Unknowable` (CALL-10) rather than replaying blindly, whereas across a
-  journaled restore it resends unsettled ordinary events (hitting any
-  effect-or-monotone retry record restored by `SERVER-49`) and queries
-  `outcome` first for any uncertain reviewed action without re-signing old
-  gesture evidence (CONN-15, CLIENT-112, CALL-10, CALL-18: receiving
-  `Settled` where `SERVER-49` restored the journaled retry record). A client
-  that holds rows at a later position than the server offers within one
-  generation treats the server as a different generation and reports it,
+  and subscribes without positions; if a pending key cannot exclude a
+  forced-restore gap (`journal_gap_gen` is set and either `sent_generation`
+  is unknown or `sent_generation < journal_gap_gen`, checked via `first` or—for
+  a sender-only session with no subscription—via `outcome` under CALL-18
+  before any resend), that uncertain event enters `Unknowable` (CALL-10)
+  rather than replaying blindly, whereas across a journaled restore with no
+  gap after `sent_generation` the client resends unsettled ordinary events
+  (hitting any effect-or-monotone retry record restored by `SERVER-49`) and
+  queries `outcome` first for any uncertain reviewed action without
+  re-signing old gesture evidence (CONN-15, CLIENT-112, CALL-10, CALL-18:
+  receiving `Settled` where `SERVER-49` restored the journaled retry record).
+  A client that holds rows at a later position than the server offers within
+  one generation treats the server as a different generation and reports it,
   because a store has been replaced without its generation being raised.
 
 ### Ending a session
@@ -319,13 +324,15 @@ struct Welcome {
 
   After `closing` the server admits no event from the session. An event
   the session sent that was not admitted gets no outcome: on its next
-  session the client re-signs and sends unsettled ordinary events, and for
-  an uncertain reviewed action queries `outcome` first as
+  session the client excludes any unjournaled restore gap since
+  `sent_generation` (via `first` or `outcome`) before re-signing and sending
+  unsettled ordinary events, and for an uncertain reviewed action always
+  queries `outcome` first as
   [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event) specifies
   (applying `Settled`, waiting on `Admitted`, entering `Unknowable` when
-  `NotRecorded` has `created_at_ms < trimmed_before_ms`, and presenting the
-  action for a fresh gesture only when `created_at_ms >= trimmed_before_ms`
-  proves it never ran, CONN-15, CLIENT-112).
+  `NotRecorded` falls before `trimmed_before_ms` or cannot exclude a
+  `journal_gap_gen`, and presenting the action for a fresh gesture only when
+  `NotRecorded` proves non-execution, CONN-15, CONN-16, CLIENT-112).
 - **CONN-18.** A session that does not read its messages is not ended for
   that. The server drops its queued deltas and marks its subscriptions
   for resynchronization
@@ -427,7 +434,11 @@ struct Welcome {
 - **T-CONN-6. A changed generation.** A space is restored from a backup
   while a client is connected and holds rows from after the backup. On
   its next session the client discards them, receives the restored rows,
-  and sends its unsettled ordinary events once; for a reviewed action that
+  and sends its unsettled ordinary events once; a sender-only session with no
+  subscription (such as `cf call`) queries `outcome` before resending on
+  reconnect, settling once across a journaled restore and entering
+  `Unknowable` without resending across an operator-forced restore with
+  `journal_gap_gen`; and for a reviewed action that
   committed and dispatched an effect after the backup and lost its
   acknowledgment before the restore, `SERVER-49` restores the journaled
   retry record so `outcome` returns `Settled` on the new generation with no

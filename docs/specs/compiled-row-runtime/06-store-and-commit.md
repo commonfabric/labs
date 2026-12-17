@@ -414,9 +414,13 @@ keeps.
 | Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. A large value is named by its hash (STORE-76). |
 | Plane records | Policy changes, grants, revocations, and consumed claims made in the batch |
 
-- **STORE-31.** The state at any retained earlier position is rebuilt by
-  applying prior values backward from the head. Undo, a rehearsal branch,
-  and recovery read prior values from here.
+- **STORE-31.** The state at any retained earlier position (that is, after a
+  batch $B_{\text{base}}$) is rebuilt by applying `Prior values` backward
+  from the head through only the batches $B > B_{\text{base}}$ (reading
+  nothing of $B_{\text{base}}$'s own record, and reading current tables
+  directly when no batch committed after $B_{\text{base}}$). Undo, a
+  rehearsal branch, reviewed-render reconstruction (CLIENT-72), and recovery
+  read prior values from here.
 - **STORE-32.** Running the logged events again from a retained position,
   with their recorded times and seeds, reproduces the rows and labels of the
   head. Only inputs are logged: a value that can be recomputed from earlier
@@ -765,8 +769,9 @@ around it.
   its cost grows with the file.
 
 - **STORE-79.** Each committed edit of a text field is a row of
-  `text_ops`, written in the batch's transaction with the row's new text
-  and version. The store keeps a field's edits for at least the retention
+  `text_ops`, written in the batch's transaction with the row's new text,
+  version, and `span_token` slice coordinates and tombstones (DATA-82,
+  STORE-88). The store keeps a field's edits for at least the retention
   window of the batch log, and an edit stated against an earlier version
   than the oldest kept is refused as stale. Recovery needs nothing of this
   table that the batch log does not hold.
@@ -780,14 +785,17 @@ Every table that only grows has a rule that shortens it.
 
 - **STORE-64.** The space has a _history floor_: the oldest batch whose
   record is kept. A trim advances the floor by age on SERVER-16's clock
-  (never by batch count alone, so another principal's private writes cannot
-  shorten the retained time window) and removes, in bounded transactions off
-  the commit path, the `batch_log` records, `change_index` entries, and
-  `events` rows older than the history window, the `blobs` rows nothing
-  holds any longer, and any `signers` rows referenced by no retained
-  `batch_log` record and no active session (never reusing a trimmed
-  `signer_id`). The database uses incremental vacuuming, and a trim returns
-  the pages it freed, so the file shrinks when its content does.
+  (never by batch count alone, and never past any batch $B > B_{\text{render}}$
+  needed under STORE-31 by an open session's still-valid `render_seq`
+  delivery within `render_validity_ms`, CLIENT-68, so another principal's
+  private writes cannot shorten a confirmed render's lifetime) and removes,
+  in bounded transactions off the commit path, the `batch_log` records,
+  `change_index` entries, and `events` rows older than the history window,
+  the `blobs` rows nothing holds any longer, and any `signers` rows
+  referenced by no retained `batch_log` record and no active session (never
+  reusing a trimmed `signer_id`). The database uses incremental vacuuming,
+  and a trim returns the pages it freed, so the file shrinks when its
+  content does.
 - **STORE-65.** Both the retry window and the reviewed-render validity
   window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
   no longer than the history window, so an outcome is kept for as long as

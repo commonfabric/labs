@@ -52,7 +52,8 @@ else.
 
 - **READ-4.** The `describe` message carries a request identifier, a
   space, and an instance the session was sent or resolved. The server
-  returns `described`, which carries the instance's lineage, the
+  returns `described`, which carries the space's current generation
+  ([STORE-70](06-store-and-commit.md#positions)), the instance's lineage, the
   hash of its plan, and its interface as the plan states it: for each
   export its present name, its permanent identifier, its kind, its row
   type or its event and result types, its parameters, its declared

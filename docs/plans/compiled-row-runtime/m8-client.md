@@ -103,8 +103,12 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - [ ] **Goal.** A trusted action's arguments are built by the server from
       what it showed, and its gesture evidence comes from something the
       server did not construct.
-- **Needs.** C.2 for the session handshake, M2 for the store, and M4 for
-  maintained views. The rulings on verifying a trusted action, on
+- **Needs.** [C.2, C.7, and C.8](contracts-lane.md) for the session
+  handshake, `outcome` queries, and space restore journals,
+  [M9.1 and M9.2](m9-effects-and-agents.md) for the test sink and outbox
+  dispatcher in the restore-and-effect cases of T-CONN-6 and T-CALL-11, M2
+  for the store, and M4 for maintained views. The rulings on verifying a
+  trusted action, on
   gesture evidence, and on the check in the browser are in
   [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
 - **Read first.** Client and rendering: "Trusted actions". Labels and

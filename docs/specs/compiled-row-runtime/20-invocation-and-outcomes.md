@@ -122,7 +122,7 @@ A client holds an event in one of these states:
 | --- | --- | --- |
 | Sent | The message left and no response has arrived | Waits |
 | Waiting | The last response was `busy` | Sends the same message after the stated time (CLIENT-24) |
-| Uncertain | The connection ended while the event was sent or waiting | For an ordinary event, re-signs under the new session's anchor and sends again, or queries `outcome` (CALL-18); for a reviewed action, queries `outcome` first without re-signing gesture evidence (CLIENT-112): applies if `Settled` (including after a `SERVER-49` restore), waits if `Admitted`, prompts for a fresh gesture only if `NotRecorded` proves non-execution (`created_at_ms >= trimmed_before_ms` with no unjournaled restore gap, CALL-18), and moves to `Unknowable` otherwise |
+| Uncertain | The connection ended while the event was sent or waiting | For an ordinary event, checks `outcome` (CALL-18) first whenever needed to exclude an unjournaled restore gap (such as on a sender-only session with no `first` or when `sent_generation` is unknown), moves to `Unknowable` if a gap cannot be excluded, and otherwise re-signs under the new session's anchor and sends again; for a reviewed action, always queries `outcome` first without re-signing gesture evidence (CLIENT-112): applies if `Settled` (including after a `SERVER-49` restore), waits if `Admitted`, prompts for a fresh gesture only if `NotRecorded` proves non-execution (`created_at_ms >= trimmed_before_ms` and no unjournaled restore gap since `sent_generation`, CALL-18), and moves to `Unknowable` otherwise |
 | Settled | An outcome arrived | Acts on it, and may forget the event |
 | Rejected | The response was `rejected` | Reports the reason. A corrected action is a new event with a new identifier. |
 | Unknowable | The event is uncertain and the retry window has passed | Reports that it cannot tell whether the action took effect, and reads the state the action would have changed |
@@ -131,33 +131,42 @@ A client holds an event in one of these states:
   on the same session after a `busy` or `expired-burst` response or after a
   reconnect or process restart) retains the complete logical invocation of
   CALL-2 until durable settlement: `client_event_id`, `target`,
-  `created_at_ms`, `plan` hash, `arguments`, any predicting-client
-  `dependencies` and `session-scope values`, and for any unsettled burst its
-  logical `(burst_id, after_burst_id, target_burst, plan_hash,
-  burst_created_at_ms, coalesced_argument)` (or reconstructible steps, kept
+  `created_at_ms`, `sent_generation: Option<u64>` (the space generation
+  last observed on `first`, `frame`, `described`, or `settled` before
+  sending, or `None` if none was observed), `plan` hash, `arguments`, any
+  predicting-client `dependencies` and `session-scope values`, and for any
+  unsettled burst its logical `(burst_id, after_burst_id, target_burst,
+  plan_hash, burst_created_at_ms, sent_generation, coalesced_argument)` (or
+  reconstructible steps, kept
   even on the same session because a signed `seal` or `LiveBurst` carries
   only the chain head digest $H_{\text{to\_seq}}$ and not
   `coalesced_argument`, together with any locally held deletion targeting an
   unconfirmed provisional `(span_token, coord_start, len)` slice until that
   target burst settles or reverts, CLIENT-114; an ordinary event may also
   cache its signed message bytes for same-session `busy` redelivery). On a
-  new session, ordinary events from before an unjournaled restore gap
-  (`sent_generation < journal_gap_gen`, CONN-16) enter `Unknowable` without
-  replaying, and all other unsettled ordinary
-  events regenerate `session_slot`, `event_seq`, any `ReplayBurst` encoding
-  (or standalone recovery `event` with `client_event_id = burst_id` and
-  `sealed_burst = None`), and the signature over the new `session_anchor`
+  new session, before replaying an uncertain ordinary event, a client that
+  has not already received a `first` on the new session proving no
+  `journal_gap_gen` occurred after `sent_generation` (for example, a
+  sender-only caller with no subscription or one whose `sent_generation` is
+  `None`) queries `outcome` (CALL-18) first: applying `Settled`, waiting on
+  `Admitted`, moving to `Unknowable` without replaying when `NotRecorded`
+  falls before `trimmed_before_ms` or cannot exclude a gap (`journal_gap_gen`
+  is set and `sent_generation` is `None` or `< journal_gap_gen`, CONN-16),
+  and otherwise regenerating `session_slot`, `event_seq`, any `ReplayBurst`
+  encoding (or standalone recovery `event` with `client_event_id = burst_id`
+  and `sealed_burst = None`), and the signature over the new `session_anchor`
   while keeping every logical field unchanged; for an uncertain reviewed
-  action (and any burst piggybacked on one), the client queries `outcome`
-  first for each key (CALL-18, CLIENT-112, CLIENT-116): applying `Settled`
-  (including a journaled outcome restored by `SERVER-49`), waiting until
-  settled when `Admitted`, moving that key to `Unknowable` without replaying
-  or re-prompting when `NotRecorded` reports `created_at_ms <
-  trimmed_before_ms` or an unjournaled restore gap (`sent_generation <
-  journal_gap_gen`, CALL-18), and when `NotRecorded` proves no live commit,
-  monotone-plane change, or effect reservation exists in `generation`
-  (`created_at_ms >= trimmed_before_ms` with no `journal_gap_gen >
-  sent_generation`), replaying an unrecorded `burst_id` as a standalone
+  action (and any burst piggybacked on one), the client always queries
+  `outcome` first for each key (CALL-18, CLIENT-112, CLIENT-116): applying
+  `Settled` (including a journaled outcome restored by `SERVER-49`), waiting
+  until settled when `Admitted`, moving that key to `Unknowable` without
+  replaying or re-prompting when `NotRecorded` reports `created_at_ms <
+  trimmed_before_ms` or cannot exclude a restore gap (`journal_gap_gen` is
+  set and `sent_generation` is `None` or `< journal_gap_gen`, CALL-18), and
+  when `NotRecorded` proves no live commit, monotone-plane change, or effect
+  reservation exists in `generation` (`created_at_ms >= trimmed_before_ms`
+  and either `journal_gap_gen == None` or `sent_generation >=
+  journal_gap_gen`), replaying an unrecorded `burst_id` as a standalone
   single `event` first and presenting an unrecorded reviewed action on the
   refreshed confirmed surface for a fresh gesture rather than re-signing old
   evidence. A client that sends an
@@ -216,7 +225,7 @@ enum Shown<T> { Value(T), Withheld }
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22) | The row | Refused |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66) | Which covered field | Refused |
-  | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (or its batch predates `history_floor` after a time-based batch-log trim), so the historical render slice is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68) | None | Refused |
+  | `stale-render` | A reviewed action's `render_seq` delivery age exceeds `render_validity_ms` (`commit_time_ms - rendered_at_ms > render_validity_ms`, with no separate `history_floor` check on the base batch), so the render is outside the validity window and the shell must refresh and ask for a fresh gesture (CLIENT-68) | None | Refused |
   | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
   | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34) | None | Refused |
 
@@ -309,15 +318,17 @@ may read is not withheld because another part is confidential.
   ([SERVER-49](11-server-host.md)), and the created time before which
   records have been trimmed. Because `SERVER-48` and `SERVER-49` restore the
   retry record and settled outcome of every committed event that changed the
-  monotone plane or reserved an effect attempt, an event created at or after
-  `trimmed_before_ms` and reported as not recorded with no `journal_gap_gen >
-  sent_generation` holds no surviving row write, monotone-plane change, or
-  effect reservation in `generation` (it never took effect in the current
-  generation, and any plain row write after an earlier backup was rolled back
-  by the restore); when `created_at_ms < trimmed_before_ms` or
-  `sent_generation < journal_gap_gen`, non-execution cannot be proven and an
-  uncertain reviewed action or recovery key is treated as `Unknowable`
-  (CALL-10).
+  monotone plane or reserved an effect attempt (and preserve the monotonic
+  `journal_gap_gen` in the directory across later restores), an event created
+  at or after `trimmed_before_ms` and reported as not recorded when
+  `journal_gap_gen` is unset—or when the client's retained `sent_generation`
+  is known and `sent_generation >= journal_gap_gen`—holds no surviving row
+  write, monotone-plane change, or effect reservation in `generation` (it
+  never took effect in the current generation, and any plain row write after
+  an earlier backup was rolled back by the restore); when `created_at_ms <
+  trimmed_before_ms`, or when `journal_gap_gen` is set and `sent_generation`
+  is `None` or `< journal_gap_gen`, non-execution cannot be proven and the
+  uncertain key is treated as `Unknowable` (CALL-10).
 - **CALL-20.** The retry key is scoped to the acting principal and the
   target (STORE-15), and not to a session or a connection. A redelivery or
   a query from another session of the same principal finds the event,
@@ -393,9 +404,11 @@ Each sequence below is what the named client does. In each, the bakery's
 it.
 
 **The command line.** A person runs `cf call` with an address and
-arguments. The command resolves the address, describes the verb, encodes
-the arguments, and writes the client event identifier and the message to a
-journal file before it sends.
+arguments. The command resolves the address, describes the verb (recording
+the space's `generation` from `described` as `sent_generation`, READ-4),
+encodes the arguments, and writes the client event identifier,
+`sent_generation`, and the logical invocation to a journal file before it
+sends.
 
 1. The command sends `event`. The server admits it, runs it, syncs, and
    sends a `frame` with a committed outcome whose result is the new order.
@@ -405,9 +418,13 @@ journal file before it sends.
    class. For `Undisclosed` it prints that the action was received and
    that its result is not available, and exits with a status of its own.
 3. If the connection ends before the frame arrives, the command opens a
-   new session and sends the journaled message again. The server returns
-   the recorded outcome, or runs the event if it had never been admitted.
-   One order exists in either case.
+   new session and queries `outcome` (CALL-18) first: if `Settled` or
+   `Admitted`, it reports or waits for that outcome; if `NotRecorded` cannot
+   exclude a `journal_gap_gen` after `sent_generation` or falls before
+   `trimmed_before_ms`, it reports `Unknowable` without resending (CONN-16,
+   CALL-10); and when `NotRecorded` proves non-execution, it re-signs and
+   sends the journaled invocation once. One order exists in every journaled
+   case.
 4. If the process is killed, the next run of `cf` finds the journal entry
    and reports it. `cf outcome` sends the query of CALL-18 for it.
 
@@ -422,8 +439,11 @@ dialog, so a response handled twice sends the same event.
    outcome is `Undisclosed`, it says that the action was received and
    nothing more. The harness does not send the action again in either
    case.
-3. After a restart, the harness sends each unsettled call again under its
-   derived identifier and continues from the recorded outcomes.
+3. After a restart, the harness queries `outcome` (CALL-18) first for each
+   unsettled call under its derived identifier (entering `Unknowable` if a
+   `journal_gap_gen` cannot be excluded, re-signing and sending once only
+   when `NotRecorded` proves non-execution) and continues from the recorded
+   outcomes.
 
 **A reviewed action.** The agent's tool call is stored as a proposal
 (EFFECT-45). A person confirms it on a trusted surface.
@@ -556,7 +576,9 @@ identifier and the step, and it keeps no journal.
   within the retry window, after commit and effect dispatch followed by
   restoring an earlier backup inside the retry window (both with a complete
   `SERVER-49` restore journal returning `Settled` with no second effect and
-  across an operator-forced `journal_gap_gen` entering `Unknowable`), and
+  across an operator-forced `journal_gap_gen`—including after a later
+  journaled write and a second restore of the original pre-gap backup—entering
+  `Unknowable`), and
   after commit followed by a retention trim past `created_at_ms`—the new
   session queries `outcome` first: it requires a fresh gesture only when
   `NotRecorded` proves non-execution (without accepting re-signed old
