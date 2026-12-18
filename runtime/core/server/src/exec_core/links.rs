@@ -14,7 +14,7 @@ type ReleasedRows = BTreeMap<Id, (views::Row, views::Row)>;
 /// Retains checked destinations for a single subscription.
 #[derive(Default)]
 pub struct LinkWindow {
-    recipient: Option<ActingSession>,
+    recipient: Option<(ActingSession, views::LinkAudience)>,
     // Store both sides of the release check. A replacement with equal bytes
     // but different provenance must pass through the kernel again.
     rows: BTreeMap<views::Slot, (Label, ReleasedRows)>,
@@ -26,6 +26,7 @@ impl LinkWindow {
         &mut self,
         plan: &ExecutablePlan,
         actor: ActingSession,
+        audience: views::LinkAudience,
         resolver: Option<&dyn LinkResolver>,
         image: &mut views::Image,
         targets: &mut BTreeSet<Target>,
@@ -33,6 +34,7 @@ impl LinkWindow {
         self.release_checked(
             plan,
             actor,
+            audience,
             resolver.is_some().then_some((
                 |handle| resolver?.inside(actor, handle),
                 |url: &str| resolver.is_some_and(|r| r.outside(url)),
@@ -46,12 +48,15 @@ impl LinkWindow {
         &mut self,
         plan: &ExecutablePlan,
         actor: ActingSession,
+        audience: views::LinkAudience,
         resolver: Option<(impl Fn([u8; 32]) -> Option<String>, impl Fn(&str) -> bool)>,
         image: &mut views::Image,
         targets: &mut BTreeSet<Target>,
     ) {
         let mut previous = std::mem::take(&mut self.rows);
-        if self.recipient.replace(actor) != Some(actor) || resolver.is_none() {
+        if self.recipient.replace((actor, audience)) != Some((actor, audience))
+            || resolver.is_none()
+        {
             previous.clear();
         }
         for (&slot, output) in image {
@@ -94,6 +99,7 @@ impl LinkWindow {
                 let mut delta = views::Image::from([(slot, delta)]);
                 views::release_links(
                     plan,
+                    audience,
                     &mut delta,
                     |handle| (resolver.as_ref()?.0)(handle),
                     |url| resolver.as_ref().is_some_and(|r| (r.1)(url)),

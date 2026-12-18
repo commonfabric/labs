@@ -1225,6 +1225,7 @@ impl Preview {
         let mut needs_address = false;
         views::release_links(
             plan,
+            views::LinkAudience::new(live.core.store().members()),
             &mut image,
             |_| {
                 needs_address = true;

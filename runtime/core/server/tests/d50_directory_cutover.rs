@@ -323,9 +323,10 @@ async fn windows(dir: &Path) {
             assert!(shown.contains(&Value::text(&text.into())), "Missing {text}");
         }
         assert!(shown.contains(&file), "{shown:?}");
-        // The enclosing row observes private Home/session inputs. The
-        // outside destination must stay withheld under LABEL-109.
-        assert!(shown.contains(&Value::Opaque(vec![])));
+        // The row observes the role in a members-only space, even for
+        // viewers with no Home. Only the inside links may carry addresses.
+        assert!(shown.contains(&Value::Opaque(vec![])), "viewer {person}");
+        assert!(!shown.contains(&Value::Opaque(b"https://example.com".to_vec())));
         assert_eq!(
             shown
                 .iter()

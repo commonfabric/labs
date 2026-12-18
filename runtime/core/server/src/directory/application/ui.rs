@@ -335,6 +335,7 @@ impl Live {
     ) {
         views::release_links(
             plan,
+            views::LinkAudience::new(self.core.store().members()),
             image,
             |id| self.link_address(peer, id, dependencies),
             outside_url,
@@ -930,8 +931,14 @@ impl Destinations {
             id: crate::session::SessionId(u64::from_le_bytes(peer.id[..8].try_into().ok()?)),
             principal: peer.session.principal,
         };
-        self.window
-            .release(plan, actor, Some(&next), image, &mut Default::default());
+        self.window.release(
+            plan,
+            actor,
+            views::LinkAudience::new(live.core.store().members()),
+            Some(&next),
+            image,
+            &mut Default::default(),
+        );
         self.batch = position.batch;
         self.authority = Some(authority);
         self.foreign = foreign;
@@ -2527,7 +2534,13 @@ export const Links=pattern((s:PatternState<State>)=>({
             let mut image =
                 view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display.clone(), &image, &mut labels).unwrap();
-            views::release_links(&plan, &mut image, |_| unreachable!(), outside_url);
+            views::release_links(
+                &plan,
+                Default::default(),
+                &mut image,
+                |_| unreachable!(),
+                outside_url,
+            );
             let mut actual = vec![];
             for output in image.values() {
                 for row in &output.rows {
@@ -2742,6 +2755,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             let mut resolved = vec![];
             views::release_links(
                 plan,
+                Default::default(),
                 &mut image,
                 |id| {
                     resolved.push(id);

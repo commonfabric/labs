@@ -1875,6 +1875,52 @@ export const Page = pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
+async fn outside_link_in_a_role_view_requires_public_read_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{}>) => ({
+    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    let url = b"https://example.com";
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut writer, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    assert_value(&first.rows, Value::text(&"Writer".into()));
+    assert_value(&first.rows, Value::Opaque(vec![]));
+    assert!(!first.rows.windows(url.len()).any(|bytes| bytes == url));
+
+    // The writer's own role stays the same across both changes.
+    for (nonce, change, expected) in [
+        (
+            11,
+            SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+            url.to_vec(),
+        ),
+        (12, SpaceVerb::Revoke(Subject::Everyone), vec![]),
+    ] {
+        commit(&mut owner, target, nonce, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        assert_value(&frame.deltas[0].delta, Value::Opaque(expected));
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_label_42_branch_and_main_withhold_a_composed_url_from_browser_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

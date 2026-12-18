@@ -448,10 +448,12 @@ impl Read<'_> {
             );
             views::check(evaluator, request, display, &result, dictionary)
                 .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
+            let audience = views::LinkAudience::new(self.store.members());
             if let Some(resolver) = self.host.directory_links.get(&self.actor.id) {
                 demand.links.release_checked(
                     plan,
                     self.actor,
+                    audience,
                     Some((
                         |handle| resolver.inside(self.store, handle),
                         |url: &str| resolver.outside(url),
@@ -466,6 +468,7 @@ impl Read<'_> {
                 demand.links.release(
                     plan,
                     self.actor,
+                    audience,
                     self.host.links.as_deref(),
                     &mut result,
                     &mut demand.targets_read,

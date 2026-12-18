@@ -240,9 +240,9 @@ struct State {
     /// Those that were waiting when their run was canceled, or that arrived
     /// before it ended. None is answered, and the harness closes each.
     stale: BTreeSet<usize>,
-    /// Whether a process of the harness has ended. One of its requests may
-    /// be read from the connection it left afterwards.
-    ended: bool,
+    /// Number of requests recorded at the last interruption. A release
+    /// after restart applies only to requests from the new process.
+    interrupted_at: Option<usize>,
     /// The requests of a process that ended, by their place in `recorded`,
     /// that the harness's store holds no attempt for, so that the harness
     /// may send them again. A failed attempt need not be durable before the
@@ -525,7 +525,7 @@ impl Handler for Shared {
         let waited = state.undecided || state.acting || state.stale.contains(&index);
         state.parked.remove(&index);
         state.arriving -= 1;
-        if state.ended && peer.closed() {
+        if state.interrupted_at.is_some() && peer.closed() {
             // A process that has ended sent it, and the harness sends it
             // again, or it is of a run that was canceled before the gateway
             // answered. It is at no step.
@@ -636,7 +636,10 @@ impl Handler for Shared {
         if expected.hold {
             state.waiting.insert(index);
             let mut check = Instant::now() + CLOSED_INTERVAL;
-            while !state.released.contains(&step) && !state.abandoned.contains(&index) {
+            while !state.abandoned.contains(&index)
+                && (!state.released.contains(&step)
+                    || state.interrupted_at.is_some_and(|end| index < end))
+            {
                 // The wait ends when a scenario releases or abandons the
                 // request. Between two looks at that, the handler looks at
                 // whether the harness is still there.
@@ -909,16 +912,13 @@ impl Gateway {
         self.shared.changed.notify_all();
     }
 
-    /// Takes the end of the harness's process into account: closes the
-    /// connection of each request that is held, with no response. A request
-    /// that arrives afterwards waits until [`Self::resumed`] says what the
-    /// harness's store holds.
+    /// Keeps held requests waiting for peer closure so `await_close` can
+    /// observe it even when the restart precedes the next socket check.
+    /// New requests wait for [`Self::resumed`] to report the stored attempts.
     pub fn interrupted(&self) {
         let mut state = self.shared.lock();
-        let held = state.waiting.clone();
-        state.abandoned.extend(held);
         state.undecided = true;
-        state.ended = true;
+        state.interrupted_at = Some(state.recorded.len());
         self.shared.changed.notify_all();
     }
 
@@ -951,7 +951,7 @@ impl Gateway {
     /// arrives before [`Self::run_ended`].
     pub fn canceled(&self) {
         let mut state = self.shared.lock();
-        if state.ended {
+        if state.interrupted_at.is_some() {
             let parked = state.parked.clone();
             state.stale.extend(parked);
             state.canceling = true;
@@ -1556,6 +1556,35 @@ mod tests {
         assert!(gateway.shared.lock().waiting.is_empty());
         // A later release cannot extend the closed peer's wait.
         assert_eq!(recorded[0].wait().to, recorded[0].closed);
+    }
+
+    #[test]
+    fn an_interruption_keeps_a_held_request_until_its_peer_closes() {
+        let step = Step {
+            hold: true,
+            ..message("too late")
+        };
+        let gateway = gateway(WireFormat::Responses, vec![step, message("next turn")]);
+        let asking = sent(&gateway, "wait");
+        assert!(gateway.wait_for_step(0, LIMIT));
+
+        gateway.interrupted();
+        gateway.resumed(0);
+        gateway.canceled();
+        gateway.run_ended();
+        // A release for the restarted process cannot answer the old request.
+        gateway.release(0);
+        assert!(!gateway.wait_for_close(0, Duration::ZERO));
+        drop(asking);
+        assert!(gateway.wait_for_close(0, LIMIT));
+        let request = &gateway.recorded()[0];
+        assert_eq!(request.dropped, None);
+        assert_eq!(request.left, None);
+
+        let body = json!({ "model": "m", "input": "continue" });
+        assert_eq!(post(&gateway, "/v1/responses", &body).status, 200);
+        assert_eq!(gateway.recorded_once()[1].step, Some(1));
+        assert!(gateway.problems().is_empty());
     }
 
     #[test]

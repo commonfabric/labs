@@ -381,16 +381,53 @@ fn has_nested_return(body: &Block) -> bool {
     false
 }
 
+/// The ambient space boundary at an outside destination (SPACE-21).
+/// A missing or fenced member relation grants no public access.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkAudience {
+    everyone_reads: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LinkAudience {
+    pub fn new(members: &commonfabric_core_store::members::Members) -> Self {
+        use commonfabric_core_store::members::Subject;
+        Self {
+            everyone_reads: members
+                .get(Subject::Everyone)
+                .is_some_and(|m| m.role.can_read()),
+        }
+    }
+
+    // Local membership reads rely on the space boundary during evaluation.
+    // At public egress the row must also fit that boundary. Check the
+    // producing query so unrelated views keep their own release decisions.
+    fn permits(self, plan: &ExecutablePlan, view: ViewId) -> bool {
+        self.everyone_reads
+            || !plan.queries[&plan.views[&view].query]
+                .dependencies(plan)
+                .1
+                .iter()
+                .any(|id| {
+                    let body = &plan.functions[id.0 as usize].body;
+                    body.reads_viewer_role() || body.reads_space_members()
+                })
+    }
+}
+
 /// Replaces link columns with the checked display values before diffing.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn release_links(
     plan: &ExecutablePlan,
+    audience: LinkAudience,
     image: &mut Image,
     mut address: impl FnMut([u8; 32]) -> Option<String>,
     valid: impl Fn(&str) -> bool,
 ) {
     for (&(view, _), output) in image {
         let mut released = PlanSet::new();
+        let mut permits_outside = None;
         for hole in plan
             .templates
             .values()
@@ -410,12 +447,13 @@ pub fn release_links(
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
                     (SinkClass::OutsideLink, Some(Stored::Text(bytes)))
-                        if commonfabric_core_kernel::links::can_release(
-                            &output.existence,
-                            &row.label,
-                            &field.labels,
-                            constant,
-                        ) =>
+                        if *permits_outside.get_or_insert_with(|| audience.permits(plan, view))
+                            && commonfabric_core_kernel::links::can_release(
+                                &output.existence,
+                                &row.label,
+                                &field.labels,
+                                constant,
+                            ) =>
                     {
                         std::str::from_utf8(bytes)
                             .ok()
