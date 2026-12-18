@@ -397,7 +397,11 @@ impl Snapshot<'_> {
         let rows_decoded = attempts.into_iter().sum();
         self.db.include_work(super::Work {
             rows_decoded,
-            hydration_rows: if observe.is_some() { rows_decoded } else { 0 },
+            hydration_rows: if self.observe.is_some() {
+                rows_decoded
+            } else {
+                0
+            },
             ..Default::default()
         });
         result
