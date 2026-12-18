@@ -71,8 +71,8 @@ impl Store {
         }
         let (done, reply) = oneshot::channel();
         {
-            // Appends and handle updates hold their tail lock through
-            // enqueue. Take every lock in session ID order so overlapping
+            // Appends, handle updates and file writes hold their tail lock
+            // through enqueue. Take locks in session ID order so overlapping
             // removals agree on the order and unrelated sessions can write.
             let tails = self
                 .inner

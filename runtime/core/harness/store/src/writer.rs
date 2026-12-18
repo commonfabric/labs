@@ -1,6 +1,7 @@
 //! The store's writer commits waiting writes in bounded batches (AGENT-46).
 
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::{Arc, Mutex, atomic::Ordering, mpsc},
     thread::JoinHandle,
@@ -240,10 +241,21 @@ impl Writer {
                         other => other.to_string(),
                     };
                     *lock(&self.shared.failure) = Some(detail);
-                    // Validation refusals made no writes to roll back.
+                    // Replies are in command order. A duplicate survives
+                    // rollback only if the ID predates this transaction.
+                    let mut inserted = HashSet::new();
                     for item in owed {
-                        if let Owed::Created(done, Some(Err(error))) = item {
-                            let _ = done.send(Err(error));
+                        let Owed::Created(done, Some(result)) = item else {
+                            continue;
+                        };
+                        match result {
+                            Ok((_, Some((id, _)))) => {
+                                inserted.insert(SessionId(id));
+                            }
+                            Err(StoreError::SessionExists(id)) if !inserted.contains(&id) => {
+                                let _ = done.send(Err(StoreError::SessionExists(id)));
+                            }
+                            _ => {}
                         }
                     }
                 }

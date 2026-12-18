@@ -1495,18 +1495,19 @@ impl Store {
         bytes: Vec<u8>,
         media_type: Option<String>,
     ) -> Result<FileRef, StoreError> {
-        let directory = self.directory(session)?;
         let reference = FileRef {
             digest: digest(&bytes),
             bytes: bytes.len() as u64,
             media_type,
         };
         let (done, reply) = oneshot::channel();
-        self.send(Command::File {
-            directory,
-            name: reference.digest.as_str().into(),
-            bytes,
-            done,
+        self.with_writable_tail(session, |_| {
+            self.send(Command::File {
+                directory: self.root().join(session.as_str()),
+                name: reference.digest.as_str().into(),
+                bytes,
+                done,
+            })
         })?;
         self.reply(reply).await?;
         Ok(reference)

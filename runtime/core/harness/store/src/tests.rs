@@ -1224,6 +1224,7 @@ async fn agent_46_a_late_insert_failure_rolls_back_every_session_in_the_batch() 
     drop(start);
     applying.send(()).unwrap();
     let accepted = enqueue(store.create(new_session("three", None)));
+    let duplicate = enqueue(store.create(new_session("three", None)));
     let rejected = enqueue(store.create(new_session("one", None)));
     store.record(&two, vec![outcome(10240)]).unwrap();
     let second = store.sync();
@@ -1231,7 +1232,9 @@ async fn agent_46_a_late_insert_failure_rolls_back_every_session_in_the_batch() 
 
     assert!(matches!(first.await, Err(StoreError::Failed(_))));
     assert!(matches!(second.await, Err(StoreError::Failed(_))));
-    assert!(matches!(accepted.await, Err(StoreError::Failed(_))));
+    let failure = accepted.await.unwrap_err();
+    assert!(matches!(failure, StoreError::Failed(_)));
+    assert_eq!(duplicate.await, Err(failure));
     assert_eq!(rejected.await, Err(StoreError::SessionExists(one.clone())));
     assert!(store.session(&"three".into()).unwrap().is_none());
     assert_eq!(*durable.borrow(), 1);
@@ -1332,6 +1335,31 @@ async fn a_queued_removal_fences_the_tree_and_commits_before_later_writes() {
     assert_eq!(store.commits() - before, 2);
     remove.await.unwrap();
     assert_eq!(store.events(&other, 1, 1).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn removal_discards_earlier_files_and_refuses_later_writes() {
+    let root = work_root();
+    let store = open(root.path());
+    let removal = closed_tree(&store).await;
+    let leaf = "leaf".into();
+    let directory = store.directory(&leaf).unwrap();
+
+    let release = store.hold();
+    let earlier = enqueue(store.put_file(&leaf, b"before".to_vec(), None));
+    let remove = enqueue(store.remove_closed(removal));
+    let later = std::pin::pin!(store.put_file(&leaf, b"after".to_vec(), None));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert_eq!(
+        later.poll(&mut context),
+        std::task::Poll::Ready(Err(StoreError::UnknownSession(leaf.clone())))
+    );
+    drop(release);
+
+    let file = earlier.await.unwrap();
+    assert!(directory.join(file.digest.as_str()).is_file());
+    remove.await.unwrap();
+    assert!(!directory.try_exists().unwrap());
 }
 
 #[tokio::test]
