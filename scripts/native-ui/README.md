@@ -28,11 +28,60 @@ The verification run drives both hosts through live subscriptions and signed
 writes. It checks restrictions on fields, row existence, session roles and
 verbs. A test fixture can tighten the transient provider projection before query
 evaluation. A subsequent write checks that the two streams close on loss of
-access. On three separate lights, the test drives a Ratatui activation, a
-SwiftUI activation and a web bridge request. It also checks that ordinary calls,
-changed disclosures, template replacements, switched providers, stale frames,
-other sessions, read-only access and restricted fields cannot complete the lock.
-The temporary directory and snapshots disappear on exit.
+access. On separate lights, the test drives a Ratatui activation, a SwiftUI
+activation, an Android template activation through the Rust host and a web
+bridge request. The mobile test follows a widget, opens an item, posts a reply
+and checks the widget update. It runs on the Mac without a simulator. It also
+checks that ordinary calls, changed disclosures, template replacements, switched
+providers, stale frames, other sessions, read-only access and restricted fields
+cannot complete the lock. The temporary directory and snapshots disappear on
+exit.
+
+## Mobile apps and home screen widgets
+
+The demo targets an arm64 Android emulator and an Apple Silicon iOS Simulator.
+Run `prepare.sh` first. Boot one local simulator or emulator before launching.
+Keep the terminal open for the lifetime of the disposable server. Press Return
+to stop it. Use only a trusted test image. The installer puts the disposable
+actor's key and target registrations inside the app sandbox. Neither installer
+reads a personal account key. The APK is a debuggable lab build.
+
+For iOS, select Xcode with the iOS Simulator SDK. The build script creates
+`target/FabricLab.app` with a WidgetKit extension for the simulator. The shared
+app group is `group.dev.commonfabric.lab`. Running on hardware would require
+provisioning the group, signing both targets and changing the transport setup.
+
+```sh
+rustup target add --toolchain 1.93.0 aarch64-apple-ios-sim
+bash scripts/native-ui/apple/build.sh
+bash scripts/native-ui/Demo.command --mobile ios
+```
+
+For Android, set `ANDROID_HOME` to the SDK with platform 36, build tools 36.0.0
+and platform tools. Set `ANDROID_NDK_HOME` to the macOS NDK (tested with r28c)
+and put a JDK on PATH. The script builds `target/android/fabric.apk` with JNI,
+Android Views and RemoteViews. The launcher uses an emulator-only adb reverse
+mapping to reach the host's loopback port.
+
+```sh
+rustup target add --toolchain 1.93.0 aarch64-linux-android
+bash scripts/native-ui/android/build.sh
+bash scripts/native-ui/Demo.command --mobile android
+```
+
+Select Topics or Studio light in the app. Add the Fabric widget from the system
+widget picker. The card presentation exports `[UIwidget]` separately from
+`[UIandroid]` and `[UIswift]`. The server checks the read-only grant and public
+provider inputs. The Rust host also checks the final delivery, including nested
+labels. Widget links open the selected discussion. The widget has no verb
+bindings or trusted controls.
+
+The iOS app follows the widget while active and writes a public snapshot to the
+app group. WidgetKit schedules a placeholder after one hour. Android requests a
+snapshot on update and resize, with a periodic refresh request every 30 minutes.
+The OS controls actual refresh timing and can retain stale content. The
+public-only restriction is essential even when the app can display confidential
+data.
 
 ## Try a local Topics snapshot
 
@@ -137,8 +186,12 @@ carries that SHA-256 digest. CSS belongs to the browser host.
   describes an internal record.
 - `runtime/core/server/src/directory/application/native.rs` evaluates provider
   queries under the caller and transfers labeled data into the presenter. A
-  provider change recomputes each subscribed root. The generic host transport in
-  `render.py` follows the target and sends signed calls.
+  provider change recomputes each subscribed root. The shared Rust library in
+  `host/` opens the signed client directly. Ratatui uses its Rust API. SwiftUI
+  uses the C interface and Android calls the same functions through JNI. The
+  library decodes deliveries and resolves opaque control handles against the
+  current frame. The browser experiment still uses `render.py` and `cf session`.
+  Python also launches the disposable server and installs fixtures.
 - Ordinary controls carry arguments for a new signed event. The server withholds
   those controls when the composition sees confidential data.
 
@@ -154,9 +207,11 @@ regular browser shell does not handle this experiment.
 The installer checks each template against the separately maintained SHA-256
 pins in `trusted/endorsements.json`. It registers the approved fixture provider
 and the presenter plans. The shell checks its own pin, reserves the control and
-binds activation to a single displayed frame. The experimental session operation
-`gesture` is available only to a host with `CF_NATIVE_SHELL` set to its local
-registration. Never expose this signing channel to patterns.
+binds activation to a single displayed frame. The native host keeps gesture
+receipts and template pins in Rust. The web bridge and protocol tests use the
+experimental session operation `gesture`, available only to a host with
+`CF_NATIVE_SHELL` set to its local registration. Never expose this signing
+channel to patterns.
 
 The outer signed review identifies the presenter subscription, view, delivery,
 platform template and provider. The inner gesture binds the provider contract,

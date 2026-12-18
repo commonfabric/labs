@@ -1591,8 +1591,22 @@ pub(super) fn view_image(
         .map(|p| constant_datum(p, &labels.public()))
         .collect::<Vec<_>>();
     with_arguments(
-        plan, request, eval, display, labels, directory, &params, None,
+        plan,
+        request,
+        eval,
+        display,
+        labels,
+        directory,
+        Arguments {
+            params: &params,
+            floor: None,
+        },
     )
+}
+
+pub(super) struct Arguments<'a> {
+    pub params: &'a [commonfabric_core_exec::Datum],
+    pub floor: Option<&'a commonfabric_core_kernel::TimedLabel>,
 }
 
 pub(super) fn with_arguments(
@@ -1602,8 +1616,7 @@ pub(super) fn with_arguments(
     display: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
     directory: bool,
-    params: &[commonfabric_core_exec::Datum],
-    floor: Option<&commonfabric_core_kernel::TimedLabel>,
+    Arguments { params, floor }: Arguments<'_>,
 ) -> Result<views::Image, ReadFailure> {
     let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
     let mut image = views::Image::new();

@@ -251,7 +251,7 @@ fn compose(
     let name = String::from_utf16(&output.name.current.to_utf16()).ok()?;
     if !matches!(
         name.as_str(),
-        "[UIterminal]" | "[UIswift]" | "[UIgpu]" | "webPanel"
+        "[UIterminal]" | "[UIswift]" | "[UIgpu]" | "[UIandroid]" | "[UIwidget]" | "webPanel"
     ) {
         return Some(None);
     }
@@ -305,12 +305,7 @@ fn compose(
                 integrity: vec![],
             })
             .ok()?;
-        let keys = nested
-            .world
-            .rows
-            .iter()
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
+        let keys = nested.world.rows.keys().cloned().collect::<Vec<_>>();
         if keys.is_empty() {
             return None;
         }
@@ -487,6 +482,13 @@ fn compose(
         .confidentiality()
         .is_empty()
         && p.labels.resolve(&edge).ok()?.confidentiality().is_empty();
+    // A launcher can retain a widget after the caller loses access. Only
+    // public projections from a read-only installation may cross this boundary.
+    let widget = name == "[UIwidget]";
+    if widget && (!public || !cfg["verbs"].as_array()?.is_empty() || !g["mounts"][&name].is_null())
+    {
+        return None;
+    }
     let mut adjustable = true;
     if let Some(raw) = g["mounts"][&name].as_str() {
         use commonfabric_core_exec::cfc::ReviewTarget;
@@ -581,13 +583,13 @@ fn compose(
         view.insert(
             "bind_select".into(),
             Datum::new(
-                Value::Text(Text::from(if public { "select" } else { "" })),
+                Value::Text(Text::from(if public && !widget { "select" } else { "" })),
                 scope.mark.clone(),
             ),
         );
     }
     for (key, b) in g["actions"].as_object()? {
-        let descriptor = if public && adjustable {
+        let descriptor = if public && adjustable && !widget {
             json!({"action":key,"verb":b["verb"],"args":event(&vars,&b["payload"],b,base)?})
                 .to_string()
         } else {

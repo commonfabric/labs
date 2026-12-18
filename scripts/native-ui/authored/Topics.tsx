@@ -4,6 +4,7 @@ import {
   type InstanceRef,
   pattern,
   type PatternState,
+  UIandroid,
   UIgpu,
   UIswift,
   UIterminal,
@@ -219,6 +220,45 @@ export default pattern(
             />
           </swift-vstack>
         </swift-scroll>
+      ),
+      [UIandroid]: (
+        <android-column text="Topics">
+          <android-picker
+            text={"Browse " + String(view.items.length) + " discussions"}
+          >
+            {view.items.map((item) => (
+              <android-button
+                action={select}
+                value={item.number}
+                text={"#" + String(item.number) + "  " + item.title}
+              />
+            ))}
+          </android-picker>
+          <android-title text={view.title} />
+          <android-text
+            style="accent"
+            text={"#" + String(view.selected) + "   ·   " + view.author}
+          />
+          <android-text text={view.body} />
+          {view.continuation.map((part) => <android-text text={part} />)}
+          <android-text
+            style="accent"
+            text={"Replies · " + String(view.replies.length)}
+          />
+          {view.replies.map((reply) => (
+            <android-column style="card">
+              <android-text style="accent" text={reply.value.author} />
+              <android-text
+                text={reply.value.text + reply.value.continuation.join("")}
+              />
+            </android-column>
+          ))}
+          <android-input
+            action={post}
+            value={view.selected}
+            text="Write a reply…"
+          />
+        </android-column>
       ),
       [UIgpu]: constellation(view),
       webPanel: (

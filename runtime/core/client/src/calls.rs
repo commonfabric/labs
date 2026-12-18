@@ -365,7 +365,7 @@ impl Client {
             || spec["action"] != shown["action"]
             || spec["verb"] != t.export.name
             || pin["verbs"][&t.export.name] != address.to_string()
-            || shown["verb"] != t.export.id.to_string()
+            || shown["verb"].as_str() != Some(t.export.id.to_string().as_str())
             || shown["provider"] != provider
             || shown["plan"] != hex::encode(plan)
             || grant["providerPlan"] != shown["plan"]

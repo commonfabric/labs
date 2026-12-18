@@ -83,14 +83,14 @@ def revoke():
         clients = [
             stack.enter_context(
                 sp.Popen(
-                    [sys.executable, "render.py", "topics", t],
+                    [t, "topics", "--watch", out / "revoked"],
                     stdin=sp.PIPE,
                     stdout=sp.PIPE,
                     stderr=sp.DEVNULL,
                     text=True,
                 )
             )
-            for t in ["terminal", "swiftUI"]
+            for t in [term,swift]
         ]
         try:
             for c in clients:
@@ -182,5 +182,6 @@ for app, level in [("studio", 20), ("desk", 90), ("office", 20)]:
 print("All three locks persisted and rejected subsequent writes")
 assert initial == hashes()
 print("Ratatui and SwiftUI SHA-256", *initial)
+sp.run([D / "build/debug/examples/mobile"],check=True,timeout=60)
 revoke()
 print("PASS")

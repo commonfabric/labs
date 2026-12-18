@@ -28,6 +28,8 @@ catalog = {
     "trusted": {},
     "external": {
         target["board"]: {
+            "android": [adapters["presentation"]],
+            "widget": [adapters["card"]],
             "terminal": [adapters["presentation"]],
             "swiftUI": [adapters["presentation"]],
             "gpu": [adapters["presentation"]],
@@ -35,6 +37,8 @@ catalog = {
         }
     },
     "names": {
+        "android": "You (local)",
+        "widget": "",
         "terminal": "Noor",
         "swiftUI": "Eli",
         "web": "You (local)",
@@ -43,7 +47,7 @@ catalog = {
 }
 apps = [("topics", "presentation"), ("card", "card"), ("studio", "control")]
 if "--verify" in sys.argv:
-    for alias in ("desk", "office"):
+    for alias in ("desk", "office", "mobile"):
         providers[alias] = create(lamp, {"level": 20, "presenter": adapters["control"]})
         apps.append((alias, "control"))
 for alias, app in apps:

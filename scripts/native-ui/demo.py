@@ -6,6 +6,7 @@ import argparse, os, shutil, subprocess as sp, sys, tempfile, time
 parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--verify", action="store_true")
+mode.add_argument("--mobile", choices=["ios", "android"])
 mode.add_argument("--test", action="store_true")
 mode.add_argument("--gpu", action="store_true")
 mode.add_argument("--verify-gpu", action="store_true")
@@ -143,7 +144,12 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
                     raise RuntimeError("Server did not start")
                 time.sleep(0.1)
             sp.run(
-                [sys.executable, "lab.py", *seed, *(["--gpu"] if gpu else [])],
+                [
+                    sys.executable,
+                    "lab.py",
+                    *seed,
+                    *(["--gpu"] if gpu or (options.mobile and not seed) else []),
+                ],
                 check=True,
                 stdout=None if seed else sp.DEVNULL,
             )
@@ -151,7 +157,11 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
             sp.run(
                 [sys.executable, "install.py", *verify], check=True, stdout=sp.DEVNULL
             )
-            if gpu:
+            if options.mobile:
+                from mobile import launch as launch_mobile
+
+                launch_mobile(options.mobile, fresh, base / "target")
+            elif gpu:
                 constellation()
             elif options.verify:
                 if seed:

@@ -562,7 +562,7 @@ impl<'a> Checker<'a, '_> {
             && let T::Author(n) = self.identifier(id)?
             && matches!(
                 n.as_str(),
-                "UI" | "TITLE" | "UIterminal" | "UIswift" | "UIgpu"
+                "UI" | "TITLE" | "UIterminal" | "UIswift" | "UIgpu" | "UIandroid" | "UIwidget"
             )
         {
             return Ok(format!("[{n}]"));

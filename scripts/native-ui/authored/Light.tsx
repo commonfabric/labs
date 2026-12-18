@@ -4,6 +4,7 @@ import {
   type InstanceRef,
   pattern,
   type PatternState,
+  UIandroid,
   UIswift,
   UIterminal,
   type Verb,
@@ -50,6 +51,14 @@ export default pattern(
           </swift-hstack>
           <TrustedLock />
         </swift-vstack>
+      ),
+      [UIandroid]: (
+        <android-column text="Studio light">
+          <android-title text={String(page.level) + "% brightness"} />
+          <android-button action={set} value={20} text="Low" />
+          <android-button action={set} value={90} text="High" />
+          <TrustedLock />
+        </android-column>
       ),
       webPanel: (
         <web-stack>

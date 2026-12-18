@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "slot": "[UIandroid]",
+  "kind": "android-button",
+  "verb": "lock",
+  "action": "Lock",
+  "field": "level",
+  "title": "Studio light",
+  "text": "Keep {level}% until restart",
+  "label": "Lock this level",
+  "key": "",
+  "disabledBy": "locked",
+  "completed": "Locked at {level}%",
+  "minimum": 0,
+  "maximum": 100
+}

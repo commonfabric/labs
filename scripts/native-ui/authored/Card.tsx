@@ -4,6 +4,7 @@ import {
   type InstanceRef,
   pattern,
   type PatternState,
+  UIwidget,
 } from "@commonfabric/pattern-language";
 
 import { constellation } from "./Constellation.tsx";
@@ -31,6 +32,20 @@ export default pattern(
     const view: View = { stars, selected };
     return {
       ...page,
+      [UIwidget]: (
+        <widget-stack text="Recent discussions" value={page.revision}>
+          {view.stars.map((item) => (
+            <widget-link
+              value={item.number}
+              size={item.count}
+              text={item.title}
+              key={item.count === 1
+                ? "1 reply"
+                : String(item.count) + " replies"}
+            />
+          ))}
+        </widget-stack>
+      ),
       webPanel: (
         <web-page
           style="digest"

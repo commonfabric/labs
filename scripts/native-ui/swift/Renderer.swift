@@ -1,5 +1,7 @@
 import SwiftUI
+#if os(macOS)
 import AppKit
+#endif
 
 struct Node: Decodable, Sendable {
     let action, kind, style, text, key: String
@@ -41,32 +43,31 @@ enum Delivery: Sendable {
     case closed
 }
 
+// The reader retains the allocation until ui_next returns after cancellation.
+final class Channel: @unchecked Sendable {
+    let handle: OpaquePointer
+    init(_ app: String, target: String = "swiftUI", directory:String = "..", focus:UInt64 = 0) throws {
+        guard let h = ui_open(directory, app, target, focus) else { throw CocoaError(.fileReadUnknown) }
+        handle = h
+    }
+    deinit { ui_close(handle) }
+    func next() -> Screen? {
+        guard let raw = ui_next(handle) else { return nil }
+        defer { ui_release(raw) }
+        return try? JSONDecoder().decode(Screen.self, from: Data(bytes: raw, count: strlen(raw)))
+    }
+}
+
 final class Feed: Sendable {
-    let process = Process()
-    let input = Pipe()
+    let channel: Channel
     let messages: AsyncStream<Delivery>
-    init(commands: Bool = false) throws {
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", "render.py", CommandLine.arguments[1], "swiftUI"]
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardInput = input
-        let (stream, continuation) = AsyncStream<Delivery>.makeStream()
+    init(app:String, directory:String="..", focus:UInt64=0, commands: Bool = false) throws {
+        channel = try Channel(app, directory: directory, focus: focus)
+        let (stream, continuation) = AsyncStream<Delivery>.makeStream(bufferingPolicy: .bufferingNewest(8))
         messages = stream
-        try process.run()
-        DispatchQueue.global().async {
+        DispatchQueue.global().async { [channel] in
             defer { continuation.yield(.closed); continuation.finish() }
-            var buffer = Data()
-            while true {
-                let bytes = output.fileHandleForReading.availableData
-                if bytes.isEmpty { return }
-                buffer.append(bytes)
-                while let line = buffer.firstIndex(of: 10) {
-                    guard let next = try? JSONDecoder().decode(Screen.self, from: buffer[..<line]) else { return }
-                    continuation.yield(.frame(next))
-                    buffer.removeSubrange(...line)
-                }
-            }
+            while let screen = channel.next() { continuation.yield(.frame(screen)) }
         }
         if commands {
             DispatchQueue.global().async {
@@ -75,11 +76,13 @@ final class Feed: Sendable {
         }
     }
     func send(_ event: Event) throws {
-        var data = try JSONEncoder().encode(event)
-        data.append(10)
-        try input.fileHandleForWriting.write(contentsOf: data)
+        let data = try JSONEncoder().encode(event)
+        let accepted = data.withUnsafeBytes { buffer in
+            ui_event(channel.handle, buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count)
+        }
+        if !accepted { throw CocoaError(.fileWriteUnknown) }
     }
-    func stop() { try? input.fileHandleForWriting.close() }
+    func stop() { ui_stop(channel.handle) }
 }
 
 let accent = Color(red: 0.06, green: 0.35, blue: 0.31)
@@ -89,6 +92,7 @@ struct Input: View {
     let snapshot: Bool
     let send: (Event) -> Void
     @State private var draft = ""
+    var valid: Bool { !draft.isEmpty && draft.unicodeScalars.count <= 500 }
     var body: some View {
         HStack {
             if snapshot {
@@ -97,11 +101,11 @@ struct Input: View {
                 Spacer()
             } else {
                 TextField(node.text, text: $draft).textFieldStyle(.plain)
-                    .onSubmit { if !draft.isEmpty { send(Event(node, draft)); draft = "" } }
+                    .onSubmit { if valid { send(Event(node, draft)); draft = "" } }
             }
             Button { send(Event(node, draft)); draft = "" } label: {
                 Image(systemName: "arrow.up.circle.fill").font(.title).foregroundStyle(accent)
-            }.disabled(draft.isEmpty).accessibilityLabel("Submit")
+            }.disabled(!valid).accessibilityLabel("Submit")
         }.padding(12).background(accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 14))
     }
 }
@@ -216,6 +220,9 @@ struct Surface: View {
 }
 
 struct Reader: View {
+    let app: String
+    var directory = ".."
+    var focus: UInt64 = 0
     @StateObject private var mode=SceneMode()
     @State private var screen: Screen?
     @State private var problem = false
@@ -235,7 +242,7 @@ struct Reader: View {
             } else { ProgressView() }
         }.environmentObject(mode).task {
             do {
-                let source = try Feed()
+                let source = try Feed(app:app,directory:directory,focus:focus)
                 feed = source
                 defer { source.stop() }
                 for await update in source.messages {
@@ -244,10 +251,11 @@ struct Reader: View {
             } catch { }
             screen = nil
             problem = true
-        }.frame(minWidth: 380, minHeight: 300)
+        }.frame(minHeight: 300)
     }
 }
 
+#if os(macOS)
 // A CLI executable has no application bundle to create the initial window.
 @MainActor private func desktop() {
     let app = NSApplication.shared
@@ -259,7 +267,7 @@ struct Reader: View {
     )
     window.isReleasedWhenClosed = false
     window.title = "Common Fabric · SwiftUI"
-    let host = NSHostingView(rootView: Reader())
+    let host = NSHostingView(rootView: Reader(app:CommandLine.arguments[1]))
     host.sizingOptions = []
     window.contentView = host
     window.contentMinSize = NSSize(width: 380, height: 320)
@@ -280,7 +288,7 @@ struct Reader: View {
         if args.count == 2 { desktop(); return }
         NSApplication.shared.setActivationPolicy(.prohibited)
         let watch = args[2] == "--watch"
-        let source = try Feed(commands: watch)
+        let source = try Feed(app:args[1],commands: watch)
         defer { source.stop() }
         var current: Screen?
         var number = 0
@@ -323,3 +331,4 @@ struct Reader: View {
         try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(text(screen.root)) + Data([10]))
     }
 }
+#endif

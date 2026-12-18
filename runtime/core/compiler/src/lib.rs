@@ -36,6 +36,8 @@ pub mod table {
             ("TITLE", "const", &[0][..]),
             ("UIterminal", "const", &[0][..]),
             ("UIswift", "const", &[0][..]),
+            ("UIandroid", "const", &[0][..]),
+            ("UIwidget", "const", &[0][..]),
             ("UIgpu", "const", &[0][..]),
             ("open", "function", &[1][..]),
             ("Opened", "type", &[1][..]),

@@ -1067,8 +1067,10 @@ impl Read {
                 &display,
                 &mut labels,
                 template,
-                &args,
-                Some(&args.first()?.label),
+                super::ui::Arguments {
+                    params: &args,
+                    floor: Some(&args.first()?.label),
+                },
             )
         } else {
             mounted.image(live, &subscription, &eval, &display, &mut labels, template)?

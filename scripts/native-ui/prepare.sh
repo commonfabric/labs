@@ -9,5 +9,9 @@ deno check --frozen --config ../../deno.jsonc ../../patterns/apps/topics/ui.tsx 
   cd ../../runtime/core
   cargo build --locked "$@" -p commonfabric-core-server -p commonfabric-core-cf
 )
-(cd terminal && cargo build --locked "$@")
-swiftc -parse-as-library swift/*.swift -o target/fabric-swift
+cargo +1.93.0 build --locked --workspace --lib --bins --examples "$@"
+profile=debug
+for opt in "$@"; do
+  if [[ "$opt" == --release ]]; then profile=release; fi
+done
+swiftc -parse-as-library -import-objc-header host/ui.h swift/*.swift "target/$profile/libfabric_ui_host.a" -o target/fabric-swift

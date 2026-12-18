@@ -557,7 +557,8 @@ impl FollowHandle {
             .map_err(ClientError::classify)
     }
 
-    async fn labeled(&mut self) -> Result<Delivery> {
+    /// Receive one labeled delivery with its subscription and review metadata.
+    pub async fn labeled(&mut self) -> Result<Delivery> {
         let packet = self.packet().await?;
         let mut result = delivery(
             &self.address,

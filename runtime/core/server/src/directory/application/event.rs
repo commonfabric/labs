@@ -2106,11 +2106,13 @@ impl Execution<'_> {
                         None
                     };
                 let id = crate::directory::gesture::verify_gesture(
-                    mounted,
                     &mut self.reader.borrow_mut(),
                     peer,
                     message,
-                    surface.as_ref(),
+                    crate::directory::gesture::ReviewSurfaces {
+                        mounted,
+                        installed: surface.as_ref(),
+                    },
                     &mut caller,
                     target,
                     template

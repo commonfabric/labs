@@ -1,4 +1,16 @@
+#if os(macOS)
 import AppKit
+private typealias DrawOptions = NSString.DrawingOptions
+private typealias LabelFont = NSFont
+private typealias LabelColor = NSColor
+private typealias CanvasHost = NSViewRepresentable
+#else
+import UIKit
+private typealias DrawOptions = NSStringDrawingOptions
+private typealias LabelFont = UIFont
+private typealias LabelColor = UIColor
+private typealias CanvasHost = UIViewRepresentable
+#endif
 import CryptoKit
 import MetalKit
 import SwiftUI
@@ -92,7 +104,12 @@ private struct Params {
   private var labels: [Int: (String, MTLTexture)] = [:]
 
   init(_ digest: String) throws {
-    let bytes = try Data(contentsOf: URL(fileURLWithPath: "scene.assets"))
+    #if os(macOS)
+    let url = URL(fileURLWithPath: "scene.assets")
+    #else
+    let url = Bundle.main.bundleURL.appendingPathComponent("scene.assets")
+    #endif
+    let bytes = try Data(contentsOf: url)
     guard SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest,
       let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue()
     else { throw CocoaError(.fileReadCorruptFile) }
@@ -146,12 +163,16 @@ private struct Params {
     let w = CGFloat(extent.x)
     let h = CGFloat(extent.y)
     let active = node.style == "active"
-    func color(_ hex: String?) -> NSColor {
+    func color(_ hex: String?) -> LabelColor {
       let c = UInt32((hex ?? "").dropFirst(), radix: 16) ?? 0xffffff
-      return NSColor(
-        srgbRed: CGFloat(c >> 16) / 255, green: CGFloat(c >> 8 & 255) / 255,
-        blue: CGFloat(c & 255) / 255, alpha: 1)
+      let red = CGFloat(c >> 16) / 255, green = CGFloat(c >> 8 & 255) / 255, blue = CGFloat(c & 255) / 255
+      #if os(macOS)
+      return NSColor(srgbRed:red,green:green,blue:blue,alpha:1)
+      #else
+      return UIColor(red:red,green:green,blue:blue,alpha:1)
+      #endif
     }
+    #if os(macOS)
     guard
       let bitmap = NSBitmapImageRep(
         bitmapDataPlanes: nil, pixelsWide: Int(w * 2), pixelsHigh: Int(h * 2),
@@ -162,6 +183,14 @@ private struct Params {
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = context
     context.cgContext.scaleBy(x: 2, y: 2)
+    func top(_ y: CGFloat, _ height: CGFloat) -> CGFloat { h - y - height }
+    #else
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 2
+    let renderer = UIGraphicsImageRenderer(size: CGSize(width:w,height:h),format:format)
+    func top(_ y: CGFloat, _ height: CGFloat) -> CGFloat { y }
+    #endif
+    func drawText() {
     let paragraph = NSMutableParagraphStyle()
     paragraph.alignment = .center
     let step = CGFloat((small ? pass.smallLine : pass.line) ?? 15)
@@ -169,27 +198,33 @@ private struct Params {
     paragraph.maximumLineHeight = step
     paragraph.minimumLineHeight = step
     let attributes: [NSAttributedString.Key: Any] = [
-      .font: NSFont.systemFont(ofSize: small ? 11 : 14, weight: .medium),
+      .font: LabelFont.systemFont(ofSize: small ? 11 : 14, weight: .medium),
       .foregroundColor: color(active ? pass.highlight : pass.color), .paragraphStyle: paragraph,
     ]
     let title = node.text as NSString
-    let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
-    let box = NSSize(width: w - 6, height: CGFloat(lines) * step)
+    let options: DrawOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
+    let box = CGSize(width: w - 6, height: CGFloat(lines) * step)
     let used = min(
       box.height,
-      ceil(title.boundingRect(with: box, options: options, attributes: attributes).height))
+      ceil(title.boundingRect(with: box, options: options, attributes: attributes, context: nil).height))
     title.draw(
-      with: NSRect(x: 3, y: h - box.height, width: box.width, height: box.height), options: options,
-      attributes: attributes)
+      with: CGRect(x: 3, y: top(0,box.height), width: box.width, height: box.height), options: options,
+      attributes: attributes, context: nil)
     paragraph.lineBreakMode = .byTruncatingTail
     (node.key as NSString).draw(
-      in: NSRect(x: 2, y: h - used - step - 2, width: w - 4, height: step + 1),
+      in: CGRect(x: 2, y: top(used+1,step+1), width: w - 4, height: step + 1),
       withAttributes: [
         .foregroundColor: color(pass.muted),
-        .font: NSFont.monospacedSystemFont(ofSize: small ? 9 : 11, weight: .regular),
+        .font: LabelFont.monospacedSystemFont(ofSize: small ? 9 : 11, weight: .regular),
         .paragraphStyle: paragraph,
       ])
+    }
+    #if os(macOS)
+    drawText()
     NSGraphicsContext.restoreGraphicsState()
+    #else
+    let bitmap = renderer.image { _ in drawText() }
+    #endif
     guard let image = bitmap.cgImage else { throw CocoaError(.fileReadUnknown) }
     let texture = try MTKTextureLoader(device: device).newTexture(
       cgImage: image, options: [.SRGB: false])
@@ -292,7 +327,7 @@ private final class CanvasView: MTKView {
   var painter: Painter?
   var node: Node?
   var expanded = false
-  override func draw(_ dirtyRect: NSRect) {
+  override func draw(_ dirtyRect: CGRect) {
     guard let painter, let node, bounds.width > 0, bounds.height > 0, let drawable = currentDrawable
     else { return }
     do {
@@ -307,23 +342,34 @@ private final class CanvasView: MTKView {
   }
 }
 
-private struct LiveCanvas: NSViewRepresentable {
+private struct LiveCanvas: CanvasHost {
   let painter: Painter
   let node: Node
   let expanded: Bool
   @Environment(\.accessibilityReduceMotion) var reduced
-  func makeNSView(context: Context) -> CanvasView {
+  #if os(iOS)
+  func makeUIView(context: Context) -> CanvasView { make() }
+  func updateUIView(_ view: CanvasView, context: Context) { update(view) }
+  #else
+  func makeNSView(context: Context) -> CanvasView { make() }
+  func updateNSView(_ view: CanvasView, context: Context) { update(view) }
+  #endif
+  func make() -> CanvasView {
     let view = CanvasView(frame: .zero, device: painter.device)
     view.preferredFramesPerSecond = 30
     return view
   }
-  func updateNSView(_ view: CanvasView, context: Context) {
+  func update(_ view: CanvasView) {
     view.painter = painter
     view.node = node
     view.expanded = expanded
     view.isPaused = reduced
     view.enableSetNeedsDisplay = reduced
+    #if os(macOS)
     view.needsDisplay = true
+    #else
+    view.setNeedsDisplay()
+    #endif
   }
 }
 

@@ -41,6 +41,12 @@ export const UIterminal: unique symbol = Symbol("UIterminal");
 /** The SwiftUI view supplied by a presentation. */
 export const UIswift: unique symbol = Symbol("UIswift");
 
+/** A presentation for the Android host. */
+export const UIandroid: unique symbol = Symbol("UIandroid");
+
+/** A read-only presentation for a system widget. */
+export const UIwidget: unique symbol = Symbol("UIwidget");
+
 /** A presentation for a programmable GPU surface. */
 export const UIgpu: unique symbol = Symbol("UIgpu");
 

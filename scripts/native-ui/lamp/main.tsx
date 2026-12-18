@@ -40,6 +40,7 @@ export default pattern((s: PatternState<Light>) => {
     lock: lock(s),
     setLevel: set,
     presentations: {
+      android: s.presenter,
       terminal: s.presenter,
       swiftUI: s.presenter,
       web: s.presenter,

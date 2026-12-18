@@ -6,3 +6,4 @@ edition="2024"
 ratatui="0.30"
 crossterm="0.29"
 serde_json="1"
+fabric-ui-host = { path = "../host" }

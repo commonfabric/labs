@@ -489,12 +489,19 @@ pub(super) fn mounted(
     Some(Mounted(surface, proof, record))
 }
 
+pub(super) struct ReviewSurfaces<'a> {
+    pub mounted: Option<Mounted>,
+    pub installed: Option<&'a EndorsedSurface<'a>>,
+}
+
 pub(super) fn verify_gesture(
-    mounted: Option<Mounted>,
     reader: &mut commonfabric_core_store::binding::Reader,
     peer: &Peer,
     m: &EventMessage,
-    surface: Option<&EndorsedSurface<'_>>,
+    ReviewSurfaces {
+        mounted,
+        installed: surface,
+    }: ReviewSurfaces<'_>,
     session: &mut commonfabric_core_exec::cfc::Session,
     target: Option<ReviewTarget>,
     template: Option<(

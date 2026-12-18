@@ -3,6 +3,15 @@
 import ts from "typescript";
 
 const targets: Record<string, [string, string[]]> = {
+  "[UIandroid]": ["[UIandroid]", [
+    "android-column",
+    "android-title",
+    "android-text",
+    "android-picker",
+    "android-button",
+    "android-input",
+  ]],
+  "[UIwidget]": ["[UIwidget]", ["widget-stack", "widget-link"]],
   "[UIgpu]": ["[UIgpu]", []],
   webPanel: ["webPanel", [
     "web-stack",
@@ -124,7 +133,8 @@ function emit(n: ts.Node, tags?: string[]): string {
     tags && ts.isCallExpression(n) && components.has(n.expression.getText())
   ) {
     if (
-      active === "[UIterminal]" || tags === sceneTags ||
+      !["[UIswift]", "[UIgpu]", "webPanel"].includes(active) ||
+      tags === sceneTags ||
       n.arguments.length !== 1 || n.arguments[0].getText() !== "view"
     ) throw Error("Invalid scene mount");
     return emit(components.get(n.expression.getText())!, sceneTags);
@@ -134,7 +144,8 @@ function emit(n: ts.Node, tags?: string[]): string {
     const kind = tag.tagName.getText(file);
     if (kind === "TrustedLock") {
       if (
-        active === "[UIgpu]" || !ts.isJsxSelfClosingElement(n) ||
+        ["[UIgpu]", "[UIwidget]"].includes(active) ||
+        !ts.isJsxSelfClosingElement(n) ||
         tag.attributes.properties.length ||
         n.parent !== root || mounts[active] || actions.review
       ) throw Error("Expected one direct, unmodified trusted mount");
@@ -142,6 +153,8 @@ function emit(n: ts.Node, tags?: string[]): string {
         ? "terminal"
         : active === "[UIswift]"
         ? "swiftUI"
+        : active === "[UIandroid]"
+        ? "android"
         : "web";
       const raw = Deno.readTextFileSync("trusted/" + platform + ".json");
       const spec = JSON.parse(raw);
@@ -169,6 +182,9 @@ function emit(n: ts.Node, tags?: string[]): string {
       }
       const name = a.name.getText(file);
       if (!Object.hasOwn(attrs, name)) throw Error("Unknown prop " + name);
+      if (active === "[UIwidget]" && name === "action") {
+        throw Error("Widget controls must be links");
+      }
       const init = a.initializer;
       if (ts.isStringLiteral(init)) attrs[name] = JSON.stringify(init.text);
       else if (ts.isJsxExpression(init) && init.expression) {
@@ -447,7 +463,7 @@ const types = view
 Deno.writeTextFileSync(
   dst,
   input.slice(0, file.statements[0].getStart(file)) +
-    'import { type InstanceRef, pattern, type PatternState, UI, UIgpu, UIswift, UIterminal } from "@commonfabric/pattern-language";\n' +
+    'import { type InstanceRef, pattern, type PatternState, UI, UIgpu, UIswift, UIterminal, UIandroid, UIwidget } from "@commonfabric/pattern-language";\n' +
     types +
     "\ninterface Input {page: InstanceRef<{" + scalars.join(" ") + "}>}\n" +
     "export default pattern((s: PatternState<Input>)=>{ const {page}=s; return { [UI]:page, owner:page, composition:" +

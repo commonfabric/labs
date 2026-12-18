@@ -1,4 +1,5 @@
 use crossterm::event::{self, Event, KeyCode as K, KeyEventKind};
+use fabric_ui_host::Stream;
 use ratatui::{
     backend::TestBackend,
     prelude::*,
@@ -6,60 +7,12 @@ use ratatui::{
 };
 use serde_json::{Value, json};
 use std::{
-    io::{self, Write},
-    process::{Command, Stdio},
-};
-
-use std::{
-    io::{BufRead, BufReader},
+    io::{self, BufRead, Write},
+    path::Path,
     sync::mpsc,
     thread,
     time::Duration,
 };
-struct Stream {
-    process: std::process::Child,
-    frames: mpsc::Receiver<Value>,
-}
-impl Stream {
-    fn open(app: &str) -> io::Result<Self> {
-        let mut process = Command::new("python3")
-            .args(["render.py", app, "terminal"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let output = process.stdout.take().unwrap();
-        let (tx, frames) = mpsc::sync_channel(4);
-        thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
-                let Ok(frame) = serde_json::from_str(&line) else {
-                    break;
-                };
-                if tx.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(Self { process, frames })
-    }
-    fn send(&mut self, n: &Value, text: &str) -> io::Result<()> {
-        writeln!(
-            self.process.stdin.as_mut().unwrap(),
-            "{}",
-            json!({"action":n["action"],"value":n["value"],"text":text})
-        )
-    }
-    fn next(&self) -> io::Result<Value> {
-        self.frames
-            .recv()
-            .map_err(|_| io::Error::other("Subscription closed"))
-    }
-}
-impl Drop for Stream {
-    fn drop(&mut self) {
-        self.process.stdin.take();
-        let _ = self.process.wait();
-    }
-}
 fn string<'a>(n: &'a Value, k: &str) -> &'a str {
     n[k].as_str().unwrap_or("")
 }
@@ -71,6 +24,9 @@ fn binding<'a>(n: &'a Value, key: &str) -> Option<&'a Value> {
         return Some(n);
     }
     children(n).iter().find_map(|c| binding(c, key))
+}
+fn enabled(node: &Value) -> bool {
+    node["kind"] == "tui-button" && !string(node, "action").is_empty()
 }
 fn clean(s: &str) -> String {
     s.chars()
@@ -230,7 +186,7 @@ fn draw(f: &mut Frame, area: Rect, n: &Value, draft: &Draft, scroll: u16, nav: &
 fn main() -> io::Result<()> {
     let a: Vec<_> = std::env::args().collect();
     let app = a.get(1).expect("Pass a registered source");
-    let mut stream = Stream::open(app)?;
+    let stream = Stream::open(Path::new(".."), app, "terminal")?;
     let mut screen = stream.next()?;
     if a.len() > 2 {
         if a[2] == "--press" {
@@ -366,7 +322,7 @@ fn main() -> io::Result<()> {
                         K::Enter => {
                             if let Some(item) = items
                                 .iter()
-                                .find(|n| n["key"] == digits.as_str() && n["action"] == "select")
+                                .find(|n| n["key"] == digits.as_str() && enabled(n))
                             {
                                 stream.send(item, "")?;
                                 nav = Navigation::default();
@@ -389,7 +345,7 @@ fn main() -> io::Result<()> {
                         nav.focus = Some(string(&items[j], "key").to_owned());
                         continue;
                     }
-                    K::Enter if items[i]["action"] == "select" => {
+                    K::Enter if enabled(&items[i]) => {
                         stream.send(&items[i], "")?;
                         nav.focus = None;
                         scroll = 0;

@@ -34,8 +34,8 @@ def controls(n):
 
 
 def restrict():
-    check_presentation("topics", ["terminal", "swiftUI", "gpu", "web"])
-    check_presentation("card", ["web"])
+    check_presentation("topics", ["terminal", "swiftUI", "android", "gpu", "web"])
+    check_presentation("card", ["web", "widget"])
 
 
 def check_presentation(alias, targets):
@@ -74,6 +74,9 @@ def check_presentation(alias, targets):
             assert r["status"] == "first"
             update = next(e for e in r["edits"] if e["op"] == "update")
             tree = decode(next(iter(update["fields"].values())))
+            if target == "widget":
+                assert set(controls(tree)) == {""}
+                continue
             if target == "gpu" or alias == "card":
                 assert set(controls(tree)) == {"", "select"}
                 continue
@@ -97,9 +100,9 @@ def check_presentation(alias, targets):
                 file.write_text(
                     json.dumps(dict(cfg, test_reader=who, test_shape=shape))
                 )
-                for addr in addrs:
+                for target, addr in zip(targets, addrs):
                     r = response(addr, env)
-                    if who == owner:
+                    if who == owner and target != "widget":
                         assert r["status"] == "first" and "draft" in str(r)
                         for e in r["edits"]:
                             if e["op"] == "update":
