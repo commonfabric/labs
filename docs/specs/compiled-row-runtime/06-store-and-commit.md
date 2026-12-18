@@ -1104,10 +1104,9 @@ after the database is closed and reopened.
   space share the lineage's tables (D8, LIFE-15). STORE-6 gives a declared
   index the key of visibility class, order key, and row identifier, so a
   window of one instance would pass over the index entries of every other
-  instance of the lineage. The implementation builds a second form of
-  each declared index, led by the visibility class and then the owner,
-  for rows of the space partition. That form is not specified. It also
-  decides what a registered key range holds (VIEW-35): a range on the
-  owner-led form names its instance, and a range on the other form is
-  matched by writes to every instance. Which forms a plan declares, and
+  instance of the lineage. A second form of a declared index, led by the
+  visibility class and then the owner, would let that window seek. The
+  form also decides what a registered key range holds (VIEW-35): a range
+  on the owner-led form names its instance, and a range on the other form
+  is matched by writes to every instance. Which forms a plan declares, and
   for which partitions, is to be stated in STORE-6 and PLAN-101.

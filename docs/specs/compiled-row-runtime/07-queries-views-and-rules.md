@@ -1111,6 +1111,21 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   rule, have no chosen values.
 - **A held firing.** VIEW-69 holds a firing that is over budget. Whether a
   rule may instead declare that such a firing is dropped is not decided.
+- **What is shared on a screen of mixed scopes.** VIEW-44 keys view state
+  by viewer class, and a screen commonly reads space-scope, user-scope,
+  and session-scope rows together. The unit that is shared is not stated.
+  A candidate is the view: its scope is the widest scope among its inputs,
+  and a space-scope view is evaluated once per viewer class, a user-scope
+  view once per person, and a session-scope view once per session. The
+  plan decides that scope only when every input is a relation of the same
+  plan. Where a view reads through a reference to an instance of another
+  plan, in a collection of mixed patterns (DATA-44), through a link, or
+  through a wish, a candidate is to take the scope from what an
+  evaluation read: the evaluation records the scope of each relation it
+  read, its result is stored under the widest one, and a lookup tries the
+  session's key, then the person's, then the viewer class's.
+  [Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md#1-share-what-does-not-depend-on-the-viewer)
+  gives the reasoning. Neither rule is decided.
 - **A short page from a one-shot read.** A one-shot read whose walk
   reaches a bound is refused (VIEW-17, CALL-29). A reader that pages with
   a cursor could instead be returned the rows found, a cursor at the last

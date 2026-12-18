@@ -122,7 +122,7 @@ These documents sit beside the specification:
   the work into milestones and work packages that an agent with subagents can
   execute.
 - [Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md)
-  compares this design and its implementation with the commits,
+  compares this design with the commits,
   invalidation, query cache, limits, and storage of one production
   reactive backend, and says which of its mechanisms to adopt.
 - [Lessons from the compiled relational runtime prototype](../../history/development/2026-12-09-compiled-relational-runtime-prototype/lessons.md)

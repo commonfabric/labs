@@ -6,13 +6,12 @@ and reruns queries, limits work, pages, schedules, syncs, and stores data.
 This document calls it the _reference system_ and does not name it. The
 reference system keeps no incremental form of any query: it runs a query
 again whenever a write touches what the query read. The comparison is with
-this specification and with the implementation on `compiled-row/v2`, and it
-gives a verdict for each mechanism: adopt, adapt, or reject.
+this specification, and it gives a verdict for each mechanism: adopt,
+adapt, or reject.
 
 This document states no requirement. Where a lesson changes the
 specification, the change is a clause or an open question in the module it
-concerns, and this document points to it. Changes to the implementation are
-proposed here and made nowhere.
+concerns, and this document points to it.
 
 Client caching is out of scope. A separate design covers a persistent
 client cache, and the reference system's client appears here only where it
@@ -26,9 +25,7 @@ Numbers are the defaults in its source. Its operator can change each one,
 so a number is confirmed for its hosted service only where its
 documentation states it.
 
-Statements about this runtime cite a requirement of this specification and
-a path on `compiled-row/v2` at commit `c78c7898ce` of 2026-12-18, given
-from `runtime/core/`.
+Statements about this runtime cite a requirement of this specification.
 
 ## How the reference system works
 
@@ -199,7 +196,7 @@ documentation gives none, how many deployments share one database, and how
 the hosted service places the committer and the subscription managers of
 one deployment across machines.
 
-## This runtime, and three places where the code differs from it
+## This runtime
 
 A space has one sequencer. It runs the handlers of a batch one after
 another against current state, so a commit has no read set to validate and
@@ -211,41 +208,6 @@ need (VIEW-55). A maintained view registers the key ranges it reads
 (VIEW-44). A subscriber is sent deltas (VIEW-46). Labels decide what a
 viewer reads, and every index is led by a visibility class so that a viewer
 seeks once per class it may read (STORE-6, VIEW-14).
-
-On three points that matter for this comparison, the implementation does
-less than the specification requires.
-
-**View state is per principal.** The server has two read paths.
-
-- On the engine path, each viewer has a `Projection`, keyed by lineage,
-  instance, and principal, which holds that viewer's own copy of the rows
-  (`server/src/exec_core/world.rs`). At most 8 are cached. Each
-  subscription owns its view cache, made by `Views::new(0, 0)` with no
-  grace period and no parked cache (`server/src/exec_core/demand.rs`), and
-  the cache key's class is the principal
-  (`server/src/exec_core/projection.rs`).
-- On the directory path, `release_with` in
-  `server/src/directory/application/read.rs` shares one evaluation among
-  the subscriptions of one publication through `Fanout`. Its key, `Group`,
-  holds the principal. Nothing is kept from one publication to the next.
-
-**Invalidation is by instance and by whole input.** After a commit,
-`release_frames` in `server/src/directory/routing.rs` visits every
-subscription of the space. For `Publication::Application` it skips a
-subscription whose instance and dependencies do not include the written
-instance. Each remaining one is evaluated again whole and compared with
-what it last released. The engine path registers each input of a view as a
-whole (`Interest::Input`) and passes no key range. The registry in
-`exec/src/eval/invalidation.rs` supports key ranges, and no server path
-registers one.
-
-**A bound is reached without notice.** The bounds of CALL-29 are the enum
-`Limit` in `store/src/schema/outcome.rs`. A read that passes one is refused
-and the bound is disclosed. Operators charge fuel per row
-(`exec/src/eval/query.rs`). The `rows` bound applies when an array input of
-a function holds 65,536 rows (`MAX_INPUT_NODES` in
-`exec/src/eval/types.rs`). Nothing reports a read that comes close to a
-bound.
 
 ## Lessons
 
@@ -259,39 +221,30 @@ query that many clients hold and that does not depend on the caller is
 computed once per invalidation. Clients that ask while it is being computed
 wait for that one computation.
 
-**This runtime.** The specification already requires more. VIEW-44 keys
-view state by viewer class. A viewer class (VIEW-52) is finer than the
-reference system's two cases, because two people who may read the same
-label classes are one class even where the rows carry labels. VIEW-53 gives
-a new viewer of a served class the state that exists, and STORE-41 holds
-rows once. The implementation keys by principal on both paths, so a commit
-to an instance that a thousand people have open evaluates its view a
-thousand times, and the engine path holds a copy of the rows per person.
+**This runtime.** The specification requires more. VIEW-44 keys view state
+by viewer class. A viewer class (VIEW-52) is finer than the reference
+system's two cases, because two people who may read the same label classes
+are one class even where the rows carry labels. VIEW-53 gives a new viewer
+of a served class the state that exists, and STORE-41 holds rows once.
 
-**Verdict: adopt, in the code.** No clause changes. Of everything the
+**Verdict: already required, with one part to specify.** Of everything the
 reference system does, this is what makes rerunning whole queries
-affordable, and Lesson 6 depends on it.
+affordable, and Lesson 6 depends on it. The specification does not yet say
+what is shared on a screen that mixes scopes.
 
 **A screen that mixes scopes.** A typical screen reads space-scope rows,
 `PerUser` rows, and `PerSession` rows together, so a rule that shares a
-screen only when all of it is shared would share almost nothing. That is
-the implementation's rule today: `session_independent` in
-`server/src/directory/application/reads.rs` is false for a whole plan when
-any of its relations or fields is `PerSession`, when it has a sub-plan, or
-when it binds a wish. The unit that is shared has to be smaller than the
-screen. The specification names the smaller units, and each is a step of
-its own.
+screen only when all of it is shared would share almost nothing. The unit
+that is shared has to be smaller than the screen.
 
-- **Per view.** A screen is already evaluated as separate views: the image
-  of a subscription is a table from a view and its window to that view's
-  rows (`Image` in `exec/src/client/views.rs`), and each view's query lists
-  its inputs (VIEW-31). The scope of a view is the widest scope among the
-  relations and fields its inputs name: space, user, or session, with
-  `viewer_dependent` (PLAN-29) and a read of presence counting as user and
-  session. A space-scope view is evaluated once per viewer class, a
+- **Per view.** A screen is evaluated as separate views, and each view's
+  query lists its inputs (VIEW-31). The scope of a view is the widest scope
+  among the relations and fields its inputs name: space, user, or session,
+  with `viewer_dependent` (PLAN-29) and a read of presence counting as user
+  and session. A space-scope view is evaluated once per viewer class, a
   user-scope view once per person, and a session-scope view once per
   session. A screen with a shared list and a draft field then shares the
-  list. This step changes the cache key from one per image to one per view.
+  list.
 - **Where the plan does not decide the scope.** The plan states a view's
   scope only when every input is a relation of that plan. It does not when
   the view reads through a reference whose target has another plan: a
@@ -301,17 +254,8 @@ its own.
   the next, and a member can be replaced by one of another plan. For these
   views the scope is taken from what an evaluation read, which is the
   reference system's rule: it stores a result without the identity when the
-  run did not read it. The implementation has part of what this needs.
-  `Observations` in `exec/src/runtime/mod.rs` records the rows, key ranges,
-  and scanned relations a run read, each by relation, and holds no
-  partition. A relation's scope is fixed in its plan
-  (`RelationDef::scope`), so the scope of a read follows from its relation
-  once the plan is known, and an observation does not name the plan. The
-  evaluator fills `Observations` only for a query that a handler calls, to
-  rebase a predicted event, and not when the server evaluates a view for
-  release. Two changes are needed: record observations on the release path,
-  and record with each one the plan its relation belongs to or the scope
-  directly. A result is stored under the widest scope the run read, and a
+  run did not read it. An evaluation records the scope of each relation it
+  read. A result is stored under the widest scope the run read, and a
   lookup tries the session's key, then the person's, then the viewer
   class's. This is sound because a run reads only shared rows until its
   first read of a user or session row, so whether it makes that read is the
@@ -328,12 +272,9 @@ its own.
   so the view is a shared window joined to at most one state row per item.
   The window is computed once per viewer class, and each viewer adds a
   lookup by key for each row of the window, which is 50 lookups for a
-  window of 50. VIEW-91 states this layering for user-partition bindings.
-  It needs the compiler to emit the window and the join as two queries,
-  which PLAN-29 requires ("the part of it that does not read the viewer is
-  a separate query"). Whether the compiler on `compiled-row/v2` splits a
-  query this way was not checked. It sets `viewer_dependent` on a whole
-  query from its inputs (`compiler/src/lower/view.rs`).
+  window of 50. VIEW-91 states this layering for user-partition bindings,
+  and PLAN-29 has the compiler emit the part that does not read the viewer
+  as a separate query.
 - **What stays per viewer.** A view that orders, filters, or aggregates on
   a user-scope or session-scope value has a different result for each
   viewer and is not shared, as VIEW-86 says for collections of instances. A
@@ -348,60 +289,34 @@ sharing table of
 [module 07](07-queries-views-and-rules.md#sharing-across-viewers)). The key
 of a shared result is therefore the view, its parameters, its window, and
 the set of visibility classes among its inputs that the viewer may read.
-The store keeps the classes present per relation (VIEW-13), and the
-clearance decisions are memoized (LABEL-5).
 
 **Where.**
 
-- `Group` in `server/src/directory/application/read.rs` and the `Key` built
-  in `server/src/exec_core/projection.rs` become keys per view, with the
-  principal present only for a user-scope view and the session only for a
-  session-scope view.
-- The result is kept across publications, with the lifetime rules
-  `exec/src/demand/mod.rs` already implements.
-- The per-view step is the first, and is the smallest. Splitting a view
-  into a shared window and a per-viewer join is compiler work and is the
-  second.
-- T-VIEW-8 in module 07 now says that the second viewer is another
-  principal and that a commit evaluates the view once for both. The earlier
-  text allowed a test with two sessions of one person.
+- T-VIEW-8 in module 07 says that the second viewer is another principal
+  and that a commit evaluates the view once for both.
+- An open question in
+  [module 07](07-queries-views-and-rules.md#open-questions) asks for the
+  unit of sharing on a screen of mixed scopes, and for the rule where the
+  plan does not decide a view's scope.
 
-### 2. Invalidate by key range on the server's paths
+### 2. Invalidate by key range
 
 **The reference system.** A write invalidates only the queries whose
-intervals hold the old or the new key of an index entry it changed.
+intervals hold the old or the new key of an index entry it changed. Its
+interval map stores each interval once, so memory is linear in the ranges
+held.
 
-**This runtime.** VIEW-35 and VIEW-36 require the same. The implementation
-evaluates every held view of the written instance after every commit to it,
-and then drops the deltas that come out empty (VIEW-50). Two things it
-needs already exist: the registry, which finds the views for a changed key
-by one predecessor search, and the key ranges a run read, which the
-evaluator records as `Observations::ranges` in `exec/src/runtime/mod.rs`
-for rebasing predicted events.
+**This runtime.** VIEW-35 and VIEW-36 require the same.
 
-**Verdict: adopt, in the code.** No clause changes.
+**Verdict: already required, with one part to specify.** Instances of one
+lineage in a space share the lineage's tables. A registered range therefore
+has to hold the owner, or a write to one instance falls in the ranges of
+every other instance's views. STORE-6 gives a declared index no form led by
+the owner.
 
-**Where.** The ranges an evaluation read are registered as `Interest::Keys`
-under the view's key of Lesson 1, and a commit passes its changed index
-keys to `Registry::affected`. The instance test in `release_frames` stays
-as a first filter.
-
-This lesson changes one earlier finding. A previous session concluded that
-ranges need no owner prefix, because a write to one instance sends nothing
-to a view of another instance of the same lineage. The wire test
-`two_instances_of_one_lineage_are_independent` in
-`server/tests/space_admin_wire.rs`, in pull request #10651 against
-`compiled-row/v2`, shows that behavior. The code's reason is the instance
-test in `release_frames`, which runs before any range would be consulted.
-Instances of one lineage share the lineage's tables, so once ranges are
-registered, a range has to hold the owner, or a write to one instance falls
-in the ranges of every other instance's views. The implementation builds
-each declared index in a second form led by the visibility class and then
-the owner (`{name}_scoped` in `store/src/binding/rows.rs`), and a range
-registered on that form holds the owner. STORE-6 does not describe that
-form. An open question in
-[module 06](06-store-and-commit.md#open-questions) asks for it to be
-specified.
+**Where.** An open question in
+[module 06](06-store-and-commit.md#open-questions) asks for that index form
+to be specified.
 
 ### 3. Warn before a bound
 
@@ -479,7 +394,7 @@ and what it gives up.
 **Where.** The open question on the cost of a maintained text search in
 module 15 now states this candidate.
 
-### 6. Do Lessons 1 and 2 before any new incremental form
+### 6. Share and invalidate by range before any new incremental form
 
 **The reference system.** It serves its workloads with no incremental
 maintenance. Three properties together keep rerunning affordable: a write
@@ -493,13 +408,11 @@ reason for both: a window is a seek per visibility class (VIEW-14), and an
 aggregate is kept as partials per contribution class (VIEW-26).
 
 **Verdict: no change to the specification.** The reference system is
-evidence for D11 and VIEW-55 as written. For the implementation it sets an
-order of work. The directory path reruns each view and compares outputs,
-which VIEW-48 permits. What makes that expensive today is that it does so
-for every held view of the instance and once per principal. Counts that
-would justify a new incremental form under VIEW-55 should be taken after
-Lessons 1 and 2, since before them the counts measure the missing sharing
-and the missing ranges.
+evidence for D11 and VIEW-55 as written. Rerunning a view and comparing
+outputs is permitted (VIEW-48). A count that justifies a new incremental
+form under VIEW-55 is one taken with sharing per viewer class and
+invalidation by key range in place, since without them the count measures
+their absence.
 
 ### 7. One shared table as a data point for small relations
 
@@ -525,26 +438,7 @@ relations.
 **Where.** The open question in
 [module 06](06-store-and-commit.md#open-questions) now cites this.
 
-### 8. Keep the registry's memory linear in the ranges it holds
-
-**The reference system.** The interval map stores each interval once.
-
-**This runtime.** `Registry` in `exec/src/eval/invalidation.rs` cuts each
-stream's keys into disjoint segments and stores on each segment a copy of
-the set of views that cover it. A lookup is one predecessor search. For _n_
-ranges that overlap one another there are about 2_n_ segments with sets of
-up to _n_ views each, so memory grows with the square of _n_, and
-registering one range edits every segment it covers.
-
-**Verdict: adapt, after Lesson 2.** No server path registers ranges today,
-so this cost is not yet paid. After Lesson 2, many viewer classes holding
-windows at the head of one index are the overlapping case. An interval tree
-with the largest end per subtree, as the reference system uses, has
-logarithmic lookups and linear memory.
-
-**Where.** `exec/src/eval/invalidation.rs` only.
-
-### 9. A short page with a cursor when a one-shot read spends its budget
+### 8. A short page with a cursor when a one-shot read spends its budget
 
 **The reference system.** A paginated query that reaches a read limit
 returns the rows read so far, a cursor, and a status that tells the caller
@@ -608,9 +502,9 @@ depends on nothing the reader may not read.
 - **Spreading invalidations over time.** The reference system delays
   notifications when one commit invalidates more than 200 subscriptions,
   because each one causes a rerun. Here deltas are released on a frame tick
-  (LABEL-54), and after Lesson 1 a commit causes one evaluation per viewer
-  class and not one per subscriber. Reject until a count shows a commit
-  that wakes hundreds of classes.
+  (LABEL-54), and a commit causes one evaluation per viewer class (VIEW-44)
+  and not one per subscriber. Reject until a count shows a commit that
+  wakes hundreds of classes.
 - **Scheduled functions.** A rule's firing is written in the transaction of
   the commit that caused it (VIEW-65), an effect request is a row written
   in the handler's commit (EFFECT-8), and an attempt is reserved durably
@@ -623,27 +517,13 @@ depends on nothing the reader may not read.
 
 ## Order
 
-| Lesson                                          | Value                                                                      | Cost                                                                                                              | What changes              |
-| ----------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| 1. Share what does not depend on the viewer     | High. A commit's view work stops growing with the number of people viewing | Medium for a key per view and results kept across publications. More for splitting a view, which is compiler work | Code. T-VIEW-8            |
-| 2. Invalidate by key range                      | High. A commit stops evaluating views it does not touch                    | Medium. Register the ranges a run read, pass the changed keys                                                     | Code. Open question in 06 |
-| 3. Warn before a bound                          | Medium. Growth is reported before viewers see errors                       | Low                                                                                                               | VIEW-94, T-VIEW-29        |
-| 4. Bound the spaces one query reads             | Medium. Search across many spaces is planned                               | Low to state, medium to enforce across servers                                                                    | Open question in 12       |
-| 5. Wake a text search by its terms              | Medium. It depends on how often searched collections change                | Medium, and a ruling                                                                                              | Open question in 15       |
-| 6. Lessons 1 and 2 before new incremental forms | Sets the order of work                                                     | None                                                                                                              | Nothing                   |
-| 7. A shared table for small relations           | Low to medium. It depends on the unmeasured cost per relation              | None now                                                                                                          | Open question in 06       |
-| 8. An interval tree for the registry            | Low before Lesson 2, medium after                                          | Low                                                                                                               | Code                      |
-| 9. Short pages for one-shot reads               | Low to medium. Tools and agents that page                                  | Medium                                                                                                            | Open question in 07       |
-
-## Earlier findings, checked
-
-- **"A loud limit per view on rows scanned looks applicable."** Partly. The
-  failure is already loud: CALL-29's bounds refuse a read and name the
-  bound. The warning before the bound is missing. Lesson 3.
-- **"Sharing one computed result across sessions of one viewer class looks
-  applicable."** Yes. The specification requires it, and the implementation
-  keys by principal. Lesson 1.
-- **"Owner-prefixed ranges are unnecessary on the directory path."** True
-  today, because the directory tests the instance and consults no range. It
-  stops being true with Lesson 2, and the owner-scoped index form the
-  implementation already builds supplies the prefix.
+| Lesson                                                        | Value                                                                      | What changes                  |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------- |
+| 1. Share what does not depend on the viewer                   | High. A commit's view work does not grow with the number of people viewing | T-VIEW-8. Open question in 07 |
+| 2. Invalidate by key range                                    | High. A commit evaluates only the views it touches                         | Open question in 06           |
+| 3. Warn before a bound                                        | Medium. Growth is reported before viewers see errors                       | VIEW-94, T-VIEW-29            |
+| 4. Bound the spaces one query reads                           | Medium. Search across many spaces is planned                               | Open question in 12           |
+| 5. Wake a text search by its terms                            | Medium. It depends on how often searched collections change                | Open question in 15           |
+| 6. Share and invalidate by range before new incremental forms | Sets what a count under VIEW-55 measures                                   | Nothing                       |
+| 7. A shared table for small relations                         | Low to medium. It depends on the unmeasured cost per relation              | Open question in 06           |
+| 8. Short pages for one-shot reads                             | Low to medium. Tools and agents that page                                  | Open question in 07           |
