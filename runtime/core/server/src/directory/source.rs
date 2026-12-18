@@ -1009,16 +1009,35 @@ impl Live {
                     .map_err(|_| "Invalid system lock".into())
             })
             .transpose()?;
-        let compiled = if request.lock.is_some() {
+        let compiled = if let Some(lock) = &request.lock {
             request.lock_mode = LockMode::Update;
-            let CompileResponse::Analyzed {
-                executable: Some(compiled),
-                ..
-            } = commonfabric_core_compiler::compile_in_process(&request)
-            else {
-                return Err("Cannot extend the deployment's system lock".into());
-            };
-            compiled
+            request.edits = pattern.edits_for(lock);
+            match commonfabric_core_compiler::compile_in_process(&request) {
+                CompileResponse::Analyzed {
+                    executable: Some(compiled),
+                    ..
+                } => compiled,
+                CompileResponse::Rejected(diagnostics) => {
+                    let detail = diagnostics
+                        .iter()
+                        .map(|d| {
+                            format!(
+                                "{}:{}:{} [{}] {}",
+                                d.file, d.line, d.column, d.rule, d.message
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(
+                        format!("Cannot extend the deployment's system lock: {detail}").into(),
+                    );
+                }
+                CompileResponse::Analyzed {
+                    executable: None, ..
+                } => {
+                    return Err("Cannot extend the deployment's system lock: no executable".into());
+                }
+            }
         } else {
             Box::new(pattern.compiled.clone())
         };
