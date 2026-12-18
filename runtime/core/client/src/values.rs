@@ -451,7 +451,7 @@ fn binding(v: &Json, base: Option<&Address>, references: &mut Vec<Address>) -> R
         Json::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| binding(item).map(Some))
+                .map(|item| binding(item, base, references).map(Some))
                 .collect::<Result<_>>()?,
         ),
         _ => return Err(usage("Expected a scalar or array binding").into()),
@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn bindings_preserve_nested_arrays_and_reject_unknown_objects() {
         assert_eq!(
-            binding(&json!([[true, false], []])).unwrap(),
+            binding(&json!([[true, false], []]), None, &mut Vec::new()).unwrap(),
             Value::Array(vec![
                 Some(Value::Array(vec![
                     Some(Value::Bool(true)),
@@ -545,7 +545,7 @@ mod tests {
                 Some(Value::Array(vec![])),
             ])
         );
-        assert!(binding(&json!([{"unknown":1}])).is_err());
+        assert!(binding(&json!([{"unknown":1}]), None, &mut Vec::new()).is_err());
     }
 
     #[test]
