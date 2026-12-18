@@ -1909,6 +1909,65 @@ export const check = test("share the set across rows", t => {
     }
 }
 
+#[cfg(test)]
+fn check_first_item_page(body: &str) {
+    let pattern = r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+interface State { items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  BODY
+});"#;
+    let scenario = r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("return only the first item", t => {
+  const ada = t.owner("Ada");
+  const app = App({ items: [{ title: "x" }, { title: "z" }] });
+  return [ada.sees(app.page, [{ title: "x" }])];
+});"#;
+    let plan = compile_scenario(&pattern.replace("BODY", body), scenario);
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    runner.step(&test.steps[0].action).unwrap();
+}
+
+#[test]
+fn collection_replay_preserves_slice_bound_writes_before_filtering() {
+    check_first_item_page(
+        r#"const seen = new Set<string>();
+  seen.add("y");
+  return { page: s.items.slice(0, seen.add("x").size).filter(r => seen.has(r.title)) };"#,
+    );
+}
+
+#[test]
+fn collection_replay_preserves_a_bound_that_reads_rows_and_writes_a_capture() {
+    check_first_item_page(
+        r#"const seen = new Set<string>();
+  return { page: s.items.slice(0, seen.add(s.items.length === 2 ? "x" : "z").size).filter(r => seen.has(r.title)) };"#,
+    );
+}
+
+#[test]
+fn collection_replay_preserves_guard_writes_before_slicing() {
+    check_first_item_page(
+        r#"const seen = new Set<string>();
+  return { page: seen.add("x").size === 1 ? s.items.slice(0, seen.size) : [] };"#,
+    );
+}
+
+#[test]
+fn collection_replay_preserves_a_named_filter_returned_by_alias() {
+    check_first_item_page(
+        r#"const match = (r: { title: string }) => r.title === "x";
+  const page = s.items.filter(match);
+  return { page };"#,
+    );
+}
+
+#[test]
+fn collection_replay_preserves_an_indexed_filter_returned_by_alias() {
+    check_first_item_page("const page = s.items.filter((r, i) => i === 0); return { page };");
+}
+
 #[test]
 fn collection_replay_renders_a_keyed_filter_after_an_earlier_add() {
     let plan = compile_scenario(

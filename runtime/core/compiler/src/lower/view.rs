@@ -8,6 +8,14 @@ mod list;
 mod selection;
 mod style;
 
+const COLLECTION_MUTATION: &str =
+    "A keyed JSX list cannot replay a source across a collection mutation.";
+
+pub(super) enum ComputedBound {
+    Query(QueryArgument, Option<Parameter>, Trace),
+    Snapshot(&'static str),
+}
+
 struct Projection {
     item: bool,
     view: ViewId,
@@ -964,6 +972,7 @@ impl<'a> Lower<'a, '_> {
             inner.branch.extend(condition.trace.iter().cloned());
             self.narrow_wish(&mut inner, test, index == 1)?;
             let root = build(self, &mut inner, &mut arm, index)?;
+            f.merge_bindings(&inner);
             self.install_template(Some(&inner), id, root, &mut arm)?;
             // The renderer refreshes the active arm through its selector,
             // including when only a value inside that arm changes.
@@ -1465,13 +1474,15 @@ impl<'a> Lower<'a, '_> {
         mut f: Frame,
         e: &'a Expression<'a>,
         next: Option<ParameterId>,
-    ) -> Result<(QueryArgument, Option<Parameter>, Trace)> {
+    ) -> Result<ComputedBound> {
         self.graph.budget.charge(
             &f.file,
             64 * (1 + f.types.len() + f.env.len() + f.block.instructions.len()),
         )?;
         self.fork_projection(&mut f);
+        let start = f.callback_start();
         let value = self.expr(&mut f, e)?;
+        let wrote_capture = f.wrote_capture(start);
         if self.plan.types[value.ty.0 as usize] != TypeDef::Number {
             return Err(f.fail("use a numeric slice bound"));
         }
@@ -1479,36 +1490,29 @@ impl<'a> Lower<'a, '_> {
             value: Some(value.id),
         };
         let live = compact_block(&self.plan.functions, &mut f.block, None)?;
-        let parameter =
-            match f.block.parameters.len() {
-                0 => None,
-                1 => {
-                    let (name, slot) = f
-                        .slots
-                        .iter()
-                        .find(|(_, v)| live.contains_key(&v.id))
-                        .ok_or_else(|| f.fail("use a scalar input for the slice bound"))?;
-                    let state = self
-                        .state
-                        .get(name)
-                        .filter(|s| s.field.is_some())
-                        .ok_or_else(|| f.fail("use a scalar input for the slice bound"))?;
-                    Some(Parameter {
-                        id: next.unwrap_or(ParameterId(slot.id.0)),
-                        ty: slot.ty,
-                        source: ParameterSource::Input { input: state.input },
-                    })
-                }
-                _ => return Err(f.fail(
-                    "use at most one scalar input per list slice bound, or slice an array snapshot",
-                )),
-            };
+        let count = f.block.parameters.len();
+        let parameter = f.slots.iter().find_map(|(name, slot)| {
+            let state = self.state.get(name)?;
+            (state.field.is_some() && live.contains_key(&slot.id)).then_some(Parameter {
+                id: next.unwrap_or(ParameterId(slot.id.0)),
+                ty: slot.ty,
+                source: ParameterSource::Input { input: state.input },
+            })
+        });
         let function = self.finish(f, value.ty, false)?;
+        if wrote_capture {
+            return Ok(ComputedBound::Snapshot(COLLECTION_MUTATION));
+        }
+        if count > 1 || count == 1 && parameter.is_none() {
+            return Ok(ComputedBound::Snapshot(
+                "Use at most one scalar input per list slice bound, or slice an array snapshot.",
+            ));
+        }
         let argument = match &parameter {
             Some(p) => QueryArgument::ComputeWithParameter { id: p.id, function },
             None => QueryArgument::Compute { function },
         };
-        Ok((argument, parameter, value.trace))
+        Ok(ComputedBound::Query(argument, parameter, value.trace))
     }
 
     pub(super) fn member_inputs(&mut self, root: &str) -> Result<()> {

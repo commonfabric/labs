@@ -233,8 +233,11 @@ impl<'a> Lower<'a, '_> {
                         });
                     } else {
                         let id = ParameterId(parameters.len() as u32);
-                        let (arg, param, trace) =
-                            self.computed_bound(frame.clone(), bound, Some(id))?;
+                        let view::ComputedBound::Query(arg, param, trace) =
+                            self.computed_bound(frame.clone(), bound, Some(id))?
+                        else {
+                            return Ok(false);
+                        };
                         if let Some(p) = param {
                             if let ParameterSource::Input { input } = p.source {
                                 inputs.insert(ViewInput::Binding { input });

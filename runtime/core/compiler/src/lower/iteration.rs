@@ -1781,8 +1781,8 @@ impl<'a> Lower<'a, '_> {
                         let bindings = params
                             .into_iter()
                             .take(body.params.items.len())
-                            .map(Binding::Local)
-                            .collect();
+                            .map(|value| this.helper_argument(inner, value))
+                            .collect::<Result<_>>()?;
                         let result =
                             this.invoke_helper(inner, helper, key, body, bindings, &signature)?;
                         if name == "forEach" {

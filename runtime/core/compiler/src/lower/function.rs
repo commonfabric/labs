@@ -1802,13 +1802,22 @@ impl<'a> Lower<'a, '_> {
         } else {
             None
         };
-        let mut branch_value = |index, branch: &'a Expression<'a>| -> Result<_> {
+        let mut branch_value = |index,
+                                branch: &'a Expression<'a>,
+                                other: Option<TypeId>|
+         -> Result<_> {
             let mut inner = self.branch_frame(f, index)?;
             inner.branch.extend(condition.trace.iter().cloned());
             self.narrow_wish(&mut inner, test, index == 0)?;
             let value = if self.undefined(f, branch) {
                 let ty = optional.ok_or_else(|| f.fail("expected an optional result"))?;
                 inner.push(ty, Operation::OptionalNone, Trace::new())
+            } else if let Some(ty) = other
+                && matches!(self.plan.types[ty.0 as usize], TypeDef::Array { .. })
+                && matches!(branch.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty())
+            {
+                // A stored collection can retain row references through a slice.
+                self.expected(&mut inner, branch.get_inner_expression(), ty)?
             } else if f.path.is_empty()
                 && let Expression::CallExpression(call) = branch.get_inner_expression()
                 && let Ty::Author(name) = self.graph.operation(&f.file, call)?.clone()
@@ -1848,8 +1857,8 @@ impl<'a> Lower<'a, '_> {
             };
             Ok((inner, value))
         };
-        let (mut yes, mut a) = branch_value(0, branches[0])?;
-        let (mut no, mut b) = branch_value(1, branches[1])?;
+        let (mut yes, mut a) = branch_value(0, branches[0], None)?;
+        let (mut no, mut b) = branch_value(1, branches[1], Some(a.ty))?;
         if a.ty != b.ty {
             let checked = self.graph.checked(&f.file, span)?;
             if !checked.printable() {
@@ -2280,21 +2289,26 @@ impl<'a> Lower<'a, '_> {
                     values.push(Binding::Field(n))
                 }
                 _ => {
-                    let mut v = self.expr(f, arg)?;
-                    if matches!(
-                        self.plan.types[v.ty.0 as usize],
-                        TypeDef::Reference {
-                            kind: RefKind::RowRef { .. }
-                        }
-                    ) {
-                        v = self.resolve_row(f, v)?.1;
-                    }
-                    values.push(Binding::Local(v))
+                    let v = self.expr(f, arg)?;
+                    values.push(self.helper_argument(f, v)?)
                 }
             }
         }
         let ret = self.graph.operation(&f.file, c)?.clone();
         self.invoke_helper(f, inner, key, body, values, &ret)
+    }
+
+    // Resolve row references in the caller so the helper receives their origin.
+    pub(super) fn helper_argument(&self, f: &mut Frame, mut v: Value) -> Result<Binding> {
+        if matches!(
+            self.plan.types[v.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::RowRef { .. }
+            }
+        ) {
+            v = self.resolve_row(f, v)?.1;
+        }
+        Ok(Binding::Local(v))
     }
 
     pub(super) fn helper_frame(&mut self, f: &Frame, key: &Key, span: Span) -> Result<Frame> {

@@ -10,7 +10,7 @@ pub(super) struct CollectionRows {
 
 #[derive(Default)]
 struct Pipeline {
-    unsafe_replay: Option<Span>,
+    unsafe_replay: Option<(Span, &'static str)>,
     skip: Option<NodeId>,
     nodes: Vec<QueryNode>,
     inputs: Set<ViewInput>,
@@ -232,20 +232,27 @@ impl<'a> Lower<'a, '_> {
         &mut self,
         pipe: &mut Pipeline,
         bound: &'a Expression<'a>,
-    ) -> Result<QueryArgument> {
+    ) -> Result<Option<QueryArgument>> {
         if let Ok(argument) = self.list_argument(pipe, bound) {
-            return Ok(argument);
+            return Ok(Some(argument));
         }
         let (base, _) = self.projection.as_ref().unwrap();
-        let (argument, param, trace) = self.computed_bound(base.clone(), bound, None)?;
-        if let Some(p) = param {
-            if let ParameterSource::Input { input } = p.source {
-                pipe.inputs.insert(ViewInput::Binding { input });
+        match self.computed_bound(base.clone(), bound, None)? {
+            ComputedBound::Snapshot(reason) => {
+                pipe.unsafe_replay = Some((bound.span(), reason));
+                Ok(None)
             }
-            pipe.parameter(&p);
+            ComputedBound::Query(argument, param, trace) => {
+                if let Some(p) = param {
+                    if let ParameterSource::Input { input } = p.source {
+                        pipe.inputs.insert(ViewInput::Binding { input });
+                    }
+                    pipe.parameter(&p);
+                }
+                pipe.trace.extend(trace);
+                Ok(Some(argument))
+            }
         }
-        pipe.trace.extend(trace);
-        Ok(argument)
     }
 
     fn pipeline_labels(&mut self, query: QueryId, pipe: &mut Pipeline) -> Option<InstructionSite> {
@@ -494,6 +501,35 @@ impl<'a> Lower<'a, '_> {
         Ok((hit, self.finish(f, hit, false)?))
     }
 
+    // A row projection supplies a single item to an inline callback.
+    // Named callbacks and callbacks that need an index or array run on the snapshot.
+    fn row_callback(call: &'a CallExpression<'a>) -> Option<Body<'a>> {
+        let [arg] = call.arguments.as_slice() else {
+            return None;
+        };
+        let Expression::ArrowFunctionExpression(cb) = arg.as_expression()?.get_inner_expression()
+        else {
+            return None;
+        };
+        let body = Body::arrow(cb);
+        if body.params.items.len() > 1
+            || body.params.rest.is_some()
+            || body
+                .params
+                .items
+                .iter()
+                .any(|p| p.initializer.is_some() || p.optional)
+        {
+            return None;
+        }
+        body.returned()?;
+        Some(body)
+    }
+
+    fn takes_one_row(call: &'a CallExpression<'a>) -> bool {
+        Self::row_callback(call).is_some_and(|body| body.params.items.len() == 1)
+    }
+
     // Array snapshots and indexed callbacks keep their array semantics.
     // Only an expression rooted in keyed inputs can become a union query.
     fn keyed_source(
@@ -557,8 +593,7 @@ impl<'a> Lower<'a, '_> {
                         true
                     }
                     "filter" | "map" => {
-                        if !matches!(c.arguments.as_slice(), [Argument::ArrowFunctionExpression(cb)] if cb.params.items.len() == 1)
-                        {
+                        if !Self::takes_one_row(c) {
                             return Ok(None);
                         }
                         false
@@ -670,11 +705,16 @@ impl<'a> Lower<'a, '_> {
         )?;
         let (mut f, params) = self.projection.clone().unwrap();
         self.fork_projection(&mut f);
+        let start = f.callback_start();
         let test = self.expr(&mut f, guard)?;
         let test = self.truthy(&mut f, test)?;
         let mut yes = self.branch_frame(&f, 0)?;
         let mut no = self.branch_frame(&f, 1)?;
         let value = self.expr(&mut yes, source)?;
+        // The bound runs separately and cannot observe writes by the guard or source.
+        if yes.wrote_capture(start) {
+            pipe.unsafe_replay = Some((source.span(), COLLECTION_MUTATION));
+        }
         let TypeDef::Array { element } = self.plan.types[value.ty.0 as usize] else {
             return Err(f.fail("expected an array"));
         };
@@ -774,7 +814,7 @@ impl<'a> Lower<'a, '_> {
         // Use the same named record layout for a bare row and a mapped record.
         edge = self.materialize_record(pipe, &f.file, edge, source.span())?;
         let count = self.slice_argument(pipe, end)?;
-        let mut spec = self.window(None, Some(count));
+        let mut spec = self.window(None, count);
         if let Some(compare) = compare {
             let (compare, trace) = self.comparator(&f.file, compare, edge.row_type, None)?;
             pipe.trace.extend(trace);
@@ -843,8 +883,7 @@ impl<'a> Lower<'a, '_> {
                     );
                 }
                 Ty::Method(_, name) if name == "filter" || name == "map" => {
-                    if !matches!(stage.arguments.as_slice(),[Argument::ArrowFunctionExpression(cb)] if cb.params.items.len()==1)
-                    {
+                    if !Self::takes_one_row(stage) {
                         return Ok(false);
                     }
                 }
@@ -905,12 +944,13 @@ impl<'a> Lower<'a, '_> {
             };
             match method.as_str() {
                 "filter" => {
+                    let Some(body) = Self::row_callback(call) else {
+                        return Ok(None);
+                    };
                     // Preserve the field IDs until verification can prove
                     // the exact comparison from the lowered function.
-                    equality = self.graph.callback(&f.file, call).is_ok_and(|body| {
-                        let Some(BindingPattern::BindingIdentifier(param)) =
-                            body.params.items.first().map(|item| &item.pattern)
-                        else {
+                    equality = body.params.items.first().is_some_and(|item| {
+                        let BindingPattern::BindingIdentifier(param) = &item.pattern else {
                             return false;
                         };
                         let Some(Expression::BinaryExpression(test)) =
@@ -1239,7 +1279,7 @@ impl<'a> Lower<'a, '_> {
                 })
                 .collect::<Result<Vec<_>>>()?
                 .into_iter();
-            let spec = self.window(args.next(), args.next());
+            let spec = self.window(args.next().flatten(), args.next().flatten());
             edge = pipe.add(ty, Operator::Window { from: edge, spec });
         }
         Ok(Some(edge))
@@ -1283,20 +1323,18 @@ impl<'a> Lower<'a, '_> {
         } else {
             (grouped, None)
         };
+        if let Some(c) = map
+            && !Self::takes_one_row(c)
+        {
+            return Ok(None);
+        }
         let mut mapped = map.is_some();
         let mut tail = None;
         let mut collection_type = None;
         // A local collection retains its stored field IDs through the sort.
         // A supplied collection can require the provider's record layout.
         let collection = self.collection_rows(f, window)?.filter(|source| {
-            (!count || source.search)
-                && map.is_none_or(|c| {
-                    (source.equality || source.search)
-                        && self
-                            .graph
-                            .callback(&f.file, c)
-                            .is_ok_and(|body| body.params.items.len() == 1)
-                })
+            (!count || source.search) && (map.is_none() || source.equality || source.search)
         });
         let local = collection
             .as_ref()
@@ -1317,12 +1355,7 @@ impl<'a> Lower<'a, '_> {
             edge
         } else if let Some(edge) = self.vector_window(&mut pipe, window)? {
             edge
-        } else if map.is_none_or(|c| {
-            self.graph
-                .callback(&f.file, c)
-                .is_ok_and(|body| body.params.items.len() == 1)
-        }) && self.keyed_source(f, window, 0)? == Some(true)
-        {
+        } else if self.keyed_source(f, window, 0)? == Some(true) {
             // A bare union exports one value per row just like an identity map.
             mapped = !count;
             self.list_source(&mut pipe, window, window.span(), 0)?
@@ -1708,7 +1741,7 @@ impl<'a> Lower<'a, '_> {
             };
             self.graph.budget.charge(&base.file, 64)?;
             if !base.replay_safe(&mut self.graph, &key, init.span())? {
-                pipe.unsafe_replay = Some(init.span());
+                pipe.unsafe_replay = Some((init.span(), COLLECTION_MUTATION));
             }
             e = init;
         }
@@ -1716,12 +1749,8 @@ impl<'a> Lower<'a, '_> {
     }
 
     fn check_list_replay(&self, file: &str, pipe: &Pipeline) -> Result<()> {
-        if let Some(span) = pipe.unsafe_replay {
-            return Err(self.plan_error(
-                file,
-                span,
-                "A keyed JSX list cannot replay a source across a collection mutation.",
-            ));
+        if let Some((span, reason)) = pipe.unsafe_replay {
+            return Err(self.plan_error(file, span, reason));
         }
         Ok(())
     }
@@ -1874,7 +1903,7 @@ impl<'a> Lower<'a, '_> {
                             .map(|e| self.slice_argument(pipe, e))
                             .collect::<Result<Vec<_>>>()?
                             .into_iter();
-                        let spec = self.window(bounds.next(), bounds.next());
+                        let spec = self.window(bounds.next().flatten(), bounds.next().flatten());
                         Ok(pipe.add(from.row_type, Operator::Window { from, spec }))
                     }
                     "toSorted" => {
@@ -2114,7 +2143,7 @@ impl<'a> Lower<'a, '_> {
             self.callback_value(&mut f, arg, row.clone())?
         };
         if f.wrote_capture(start) {
-            pipe.unsafe_replay = Some(arg.span());
+            pipe.unsafe_replay = Some((arg.span(), COLLECTION_MUTATION));
         }
         pipe.trace.extend(value.trace);
         f.block.exit = Exit::Return {
