@@ -33,6 +33,10 @@ import { harnessCfcModelContextReads } from "@commonfabric/cf-harness/contracts/
 import type { HarnessInlineImageAttachment } from "@commonfabric/cf-harness/contracts/image";
 import type { PromptSlotRole } from "@commonfabric/cf-harness/contracts/prompt-slot";
 import type { HarnessRunDepth } from "@commonfabric/cf-harness/contracts/run-depth";
+import {
+  type HarnessRunManifest,
+  LOOM_RUN_MANIFEST_TYPE,
+} from "@commonfabric/cf-harness/contracts/run-manifest";
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { createHarnessHandleTable } from "@commonfabric/cf-harness/handle-table";
 import {
@@ -68,6 +72,7 @@ import {
   PROVIDER_FAILURE,
 } from "@commonfabric/runner/agent-run";
 import {
+  type CfcConfClause,
   type CfcObservationMaxConfidentiality,
   CfcReadCeilingError,
   type IFCLabel,
@@ -164,6 +169,18 @@ export interface HarnessJobSpec extends HarnessModelLimits {
    * the task text can.
    */
   taskRole: PromptSlotRole;
+
+  /**
+   * The confidentiality of what the host put in the job's prompt: its task,
+   * quoted context and instructions, and every message it adds. The runner
+   * hands it to the harness in a run manifest, where it lets a write the
+   * job's command catalog gives a `sink` be admitted by its label from a task
+   * that is not a direct command. Absent, the job declares nothing: the
+   * harness then knows no label for the run and refuses those writes, which
+   * no default would make safe. `[]` says the prompt holds nothing
+   * confidential.
+   */
+  promptConfidentiality?: readonly CfcConfClause[];
 
   /** The submitted result schema; absent when the answer is final assistant text. */
   resultSchema?: JSONSchema;
@@ -619,6 +636,29 @@ const argvOf = (
 ];
 
 /**
+ * Helper for the job, which writes the run manifest declaring the label of
+ * its prompt beside its artifacts and returns its path. The manifest says
+ * nothing else: the job's ceiling and enforcement mode are the flags
+ * `argvOf` pins, and its source, `agent-runner`, leaves its model
+ * credentials to the harness as they are without one.
+ */
+const writeRunManifest = async (
+  spec: HarnessJobSpec,
+  runRoot: string,
+): Promise<string> => {
+  const manifest: HarnessRunManifest = {
+    type: LOOM_RUN_MANIFEST_TYPE,
+    version: 1,
+    source: "agent-runner",
+    cfc: { promptConfidentiality: spec.promptConfidentiality },
+  };
+  const path = join(runRoot, "run-manifest.json");
+  await Deno.mkdir(runRoot, { recursive: true });
+  await Deno.writeTextFile(path, JSON.stringify(manifest));
+  return path;
+};
+
+/**
  * What every job is started with that decides its sandbox runtime. The
  * argument list is written here, so whoever runs a job selects the runtime
  * through the environment and never by a flag.
@@ -720,6 +760,9 @@ export const runHarnessJob = async (
     join(options.runRoot, "artifacts"),
     resultPath,
   );
+  if (spec.promptConfidentiality !== undefined) {
+    argv.push("--run-manifest", await writeRunManifest(spec, options.runRoot));
+  }
 
   for (const image of spec.imageAttachments ?? []) {
     const snapshot = await createHarnessImageAttachmentFromBase64({

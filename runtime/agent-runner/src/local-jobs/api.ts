@@ -10,11 +10,16 @@
  *   instructions?, context?, quotedContext?, resultSchema?, tools?, maxModelTurns?,
  *   maxInputBytes?, maxOutputTokens?, imageAttachments?, depth?, tags?,
  *   domains?, reasoningEffort?, browserHost?, inputs?, foreignSpaces?,
- *   interactive?, hostMounts?}`,
+ *   interactive?, hostMounts?, promptConfidentiality?}`,
  *   where `inputs` maps a name to a piece address and `foreignSpaces` a
  *   space DID an input names to the origin serving it;
  *   answers `201` with the new job, or `200` with the one the key already
  *   names for the same request.
+ *   `promptConfidentiality` is a list of CFC confidentiality clauses, the
+ *   label of what the caller put in the prompt; the runner hands it to the
+ *   harness in a run manifest. A job that declares none runs with no prompt
+ *   label, and a write its catalog gives a `sink` is refused unless its task
+ *   is a direct command. `[]` declares the prompt holds nothing confidential.
  *   `interactive` is a boolean: these jobs are ordered first and may use
  *   the slot held for them when the lane has at least two slots.
  *   `quotedContext` is a JSON object the model receives in a user message
@@ -46,11 +51,14 @@
  *   These are read filters on the private socket, not authority grants.
  * - `GET /jobs/<id>` — one job.
  * - `POST /jobs/<id>/messages` — accept `{caller, idempotencyKey, message,
- *   instructions?, quotedContext?, imageAttachments?, inputs?, foreignSpaces?, context?}` on
- *   the conversation's head, where `context.directCommand.person` says that
+ *   instructions?, quotedContext?, imageAttachments?, inputs?, foreignSpaces?, context?,
+ *   promptConfidentiality?}` on the conversation's head, where `context.directCommand.person` says that
  *   `message` is exactly what that person typed, so a runner whose jobs may browse
  *   in sessions mints an intent over it; returns `{message, job}`,
  *   `201` on acceptance or `200` on replay.
+ *   A message's `promptConfidentiality` must be the one the conversation's
+ *   first job declared, and absent when it declared none:
+ *   `409 prompt_label_mismatch` otherwise.
  * - `POST /jobs/<id>/cancel` — ask a job to stop.
  * - `POST /wants/<id>/changed` — exactly `{person, live, grant}`, which the
  *   command host sends whenever a want that has had a job changes status or
@@ -117,6 +125,8 @@ import {
 } from "@commonfabric/cf-harness/task-classification";
 import type { HarnessInlineImageAttachment } from "@commonfabric/cf-harness/contracts/image";
 import { decodeHarnessInlineImage } from "@commonfabric/cf-harness/image-attachments";
+import { normalizeLoomRunManifest } from "@commonfabric/cf-harness/contracts/run-manifest";
+import type { CfcConfClause } from "@commonfabric/runner/cfc";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
@@ -263,6 +273,28 @@ const listOf = <T extends string>(
     : undefined;
 };
 
+/**
+ * Reads a declared prompt label with the harness's own parser, so what the
+ * runner accepts is what the harness will. `undefined` when none is given.
+ */
+const promptLabelOf = (
+  value: unknown,
+): { label?: CfcConfClause[] } | { error: string } => {
+  if (value === undefined) return {};
+  try {
+    const label = normalizeLoomRunManifest({
+      source: "agent-runner",
+      cfc: { promptConfidentiality: value },
+    }).cfc?.promptConfidentiality;
+    return { label: label === undefined ? undefined : [...label] };
+  } catch {
+    return {
+      error:
+        "`promptConfidentiality` must be a list of CFC confidentiality clauses.",
+    };
+  }
+};
+
 /** Reads attachments with the same bounds and shapes on both routes. */
 const attachmentsOf = (
   { quotedContext, imageAttachments, inputs, foreignSpaces }: Record<
@@ -340,6 +372,7 @@ const enqueueRequestOf = (
     browserHost,
     interactive,
     hostMounts,
+    promptConfidentiality,
   } = value as Record<string, unknown>;
   if (!isName(caller) || !isName(profile) || !isName(idempotencyKey)) {
     return {
@@ -483,12 +516,17 @@ const enqueueRequestOf = (
   }
   const attachments = attachmentsOf(value);
   if ("error" in attachments) return attachments;
+  const prompt = promptLabelOf(promptConfidentiality);
+  if ("error" in prompt) return prompt;
   return {
     caller: caller as string,
     profile: profile as string,
     idempotencyKey: idempotencyKey as string,
     request: {
       task,
+      ...(prompt.label !== undefined
+        ? { promptConfidentiality: prompt.label }
+        : {}),
       ...(interactive !== undefined ? { interactive } : {}),
       ...(mounts !== undefined ? { hostMounts: mounts } : {}),
       ...attachments,
@@ -515,8 +553,14 @@ const messageRequestOf = (value: unknown, reads: boolean):
   | LocalJobMessageRequest
   | { error: string } => {
   if (!isObjectNotArray(value)) return { error: "The body must be an object." };
-  const { caller, idempotencyKey, message, instructions, context: given } =
-    value as Record<string, unknown>;
+  const {
+    caller,
+    idempotencyKey,
+    message,
+    instructions,
+    context: given,
+    promptConfidentiality,
+  } = value as Record<string, unknown>;
   const context = reads ? given : undefined;
   if (
     typeof caller !== "string" || caller.length === 0 ||
@@ -533,6 +577,8 @@ const messageRequestOf = (value: unknown, reads: boolean):
   }
   const attachments = attachmentsOf(value);
   if ("error" in attachments) return attachments;
+  const prompt = promptLabelOf(promptConfidentiality);
+  if ("error" in prompt) return prompt;
   // The command host's word that the message is exactly what the person
   // typed, over which the runner mints an intent: consent for what follows
   // it, so a malformed one is refused, not dropped. A message's context
@@ -555,6 +601,9 @@ const messageRequestOf = (value: unknown, reads: boolean):
     message,
     ...attachments,
     ...(instructions !== undefined ? { instructions } : {}),
+    ...(prompt.label !== undefined
+      ? { promptConfidentiality: prompt.label }
+      : {}),
     ...(person !== undefined ? { directCommand: { person } } : {}),
   };
 };

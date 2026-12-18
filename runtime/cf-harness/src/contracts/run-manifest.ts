@@ -101,10 +101,22 @@ export const harnessCredentialOwnersEqual = (
   left.type === right.type && left.version === right.version &&
   left.ownerKey === right.ownerKey && left.tenantKey === right.tenantKey;
 
+/**
+ * Who wrote a run manifest. `loom` is the CFS host, whose runs bind a model
+ * credential to an owner it names, so an `openai-codex` run under a `loom`
+ * manifest needs that owner. `agent-runner` is the Labs agent runner, which
+ * writes a manifest only to declare what it put in the prompt
+ * (`cfc.promptConfidentiality`) and whose model credentials are its own.
+ */
+export const HARNESS_RUN_MANIFEST_SOURCES = ["loom", "agent-runner"] as const;
+export type HarnessRunManifestSource =
+  typeof HARNESS_RUN_MANIFEST_SOURCES[number];
+
 export interface LoomRunManifest {
   type: typeof LOOM_RUN_MANIFEST_TYPE;
   version: 1;
-  source: "loom";
+  /** `loom` when the manifest names none. */
+  source: HarnessRunManifestSource;
   instanceId?: string;
   wishId?: string;
   parentWishId?: string;
@@ -300,7 +312,10 @@ export const normalizeLoomRunManifest = (
       `unsupported run manifest version: ${String(input.version)}`,
     );
   }
-  if (input.source !== undefined && input.source !== "loom") {
+  const source = input.source === undefined
+    ? "loom"
+    : HARNESS_RUN_MANIFEST_SOURCES.find((known) => known === input.source);
+  if (source === undefined) {
     throw new Error(
       `unsupported run manifest source: ${String(input.source)}`,
     );
@@ -342,7 +357,7 @@ export const normalizeLoomRunManifest = (
     ...input,
     type: LOOM_RUN_MANIFEST_TYPE,
     version: 1,
-    source: "loom",
+    source,
     ...(promptSlot !== undefined ? { promptSlot } : {}),
     ...(cfc !== undefined ? { cfc } : {}),
     ...(credentialOwner !== undefined ? { credentialOwner } : {}),

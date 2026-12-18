@@ -69,7 +69,26 @@ test("parseLoomRunManifestJson rejects malformed prompt-slot evidence", () => {
   );
 });
 
-test("parseLoomRunManifestJson rejects a non-Loom source", () => {
+test("parseLoomRunManifestJson keeps an agent runner's source, and reads none as Loom", () => {
+  assertEquals(
+    parseLoomRunManifestJson(JSON.stringify({
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+      source: "agent-runner",
+      cfc: { promptConfidentiality: [] },
+    })).source,
+    "agent-runner",
+  );
+  assertEquals(
+    parseLoomRunManifestJson(JSON.stringify({
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+    })).source,
+    "loom",
+  );
+});
+
+test("parseLoomRunManifestJson rejects an unknown source", () => {
   assertThrows(
     () =>
       parseLoomRunManifestJson(

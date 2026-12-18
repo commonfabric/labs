@@ -4093,12 +4093,14 @@ export const runCfHarnessCli = async (
       }
       // The prompt's declared label is part of the label every write the run
       // makes carries, so a resume under another one is refused as one under
-      // another ceiling is.
+      // another ceiling is. A run recorded with no manifest declared none, so
+      // a manifest declaring one is another label too: taken, it would vouch
+      // for prompts the run was given before anyone declared what they held.
       if (
-        runManifest !== undefined && recordedRunManifest !== undefined &&
+        runManifest !== undefined &&
         !readCeilingsEqual(
           runManifest.cfc?.promptConfidentiality,
-          recordedRunManifest.cfc?.promptConfidentiality,
+          recordedRunManifest?.cfc?.promptConfidentiality,
         )
       ) {
         throw refuse(

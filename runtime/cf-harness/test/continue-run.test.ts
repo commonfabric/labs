@@ -1367,6 +1367,30 @@ describe("continue-run", () => {
       expect(requests).toHaveLength(0);
     }
   });
+  it("refuses a declared prompt label for a run recorded with no manifest, and continues one that declares none", async () => {
+    expect(state.runManifest).toBeUndefined();
+    await save();
+    const manifest = join(workspace, "manifest.json");
+    const declaring = (cfc: Record<string, unknown>) =>
+      Deno.writeTextFile(
+        manifest,
+        JSON.stringify({
+          type: "cf-harness.loom-run-manifest",
+          version: 1,
+          source: "agent-runner",
+          cfc,
+        }),
+      );
+    await declaring({ promptConfidentiality: [] });
+    expect(await run(["--run-manifest", manifest])).toBe(1);
+    expect(errors.join("")).toContain("prompt label mismatch");
+    expect(requests).toHaveLength(0);
+
+    errors.length = 0;
+    await declaring({});
+    expect(await run(["--run-manifest", manifest])).toBe(0);
+    expect(errors.join("")).not.toContain("prompt label mismatch");
+  });
   it("uses its own default result path", async () => {
     const oldPath = join(priorRoot, "result.json");
     await Deno.writeTextFile(oldPath, '"old"');
