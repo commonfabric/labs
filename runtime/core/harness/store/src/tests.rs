@@ -818,10 +818,11 @@ async fn agent_45_a_step_writes_the_same_bytes_among_30_sessions_and_among_600()
         store.sync().await.unwrap();
     };
     open_others(30).await;
-    let among_few = log_growth(&store, &first, 60).await;
+    // Average across multiple index leaf splits even for compressed rows.
+    let among_few = log_growth(&store, &first, 360).await;
     open_others(570).await;
 
-    let among_many = log_growth(&store, &first, 60).await;
+    let among_many = log_growth(&store, &first, 360).await;
 
     let average = |steps: &[u64]| steps.iter().sum::<u64>() as f64 / steps.len() as f64;
     let (few, many) = (average(&among_few[10..]), average(&among_many[10..]));
@@ -1146,7 +1147,8 @@ async fn t_htest_4_waiting_sessions_share_a_durable_commit() {
     let root = work_root();
     let store = Store::open(root.path(), StoreOptions::default()).unwrap();
     let mut sessions = Vec::new();
-    for n in 0..100 {
+    // More than 256 late commands, including a barrier per session.
+    for n in 0..200 {
         sessions.push(opened(&store, &format!("job-{n}")).await);
     }
     // Stop inside the transaction, after SQLite has inserted one row.
@@ -1390,7 +1392,7 @@ async fn removal_evicts_the_tree_even_if_the_caller_drops_its_future() {
 }
 
 #[tokio::test]
-async fn a_waiting_sync_commits_after_at_most_256_late_commands() {
+async fn a_waiting_sync_commits_after_one_refill_even_if_writers_keep_arriving() {
     let root = work_root();
     let store = open(root.path());
     let session = opened(&store, "one").await;
@@ -1402,8 +1404,7 @@ async fn a_waiting_sync_commits_after_at_most_256_late_commands() {
     drop(start);
     applying.send(()).unwrap();
 
-    // Refill the queue as the writer works. The halfway hold is late
-    // command 128, so another 128 appends fit in the first transaction.
+    // The first refill ends at the halfway hold.
     for _ in 0..127 {
         store.record(&session, vec![message(10)]).unwrap();
     }
@@ -1418,10 +1419,10 @@ async fn a_waiting_sync_commits_after_at_most_256_late_commands() {
     drop(halfway);
     next.send(()).unwrap();
 
-    // The reader sees the initial append and 255 late appends while
+    // The reader sees the initial append and 127 late appends while
     // the writer is still applying the next transaction.
     assert_eq!(store.commits() - before, 1);
-    assert_eq!(store.events(&session, 1, 257).unwrap().len(), 256);
+    assert_eq!(store.events(&session, 1, 257).unwrap().len(), 128);
     waiting.await.unwrap();
     drop(next);
     last.await.unwrap();

@@ -91,6 +91,9 @@ pub enum ProviderState {
 /// its trust kind, is in the snapshot's profile under the same name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ProviderSnapshot {
+    /// Host commitments fixed at opening, never part of a model description.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sinks: BTreeMap<String, crate::Sink>,
     /// The provider's name in the profile.
     pub name: ProviderName,
     /// Whether it opened.
@@ -257,4 +260,28 @@ pub struct Snapshot {
     /// (RUN-13).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub child_profiles: BTreeMap<ProfileName, SnapshotProfile>,
+}
+
+impl Snapshot {
+    /// Configured local reads do not contribute a writing sink.
+    pub fn loop_read(&self, name: &str) -> bool {
+        self.profile
+            .loop_tools
+            .iter()
+            .any(|tool| tool.name() == name && tool.descriptor().effect == crate::ToolEffect::Read)
+    }
+
+    /// The catalog row from the provider whose entry lists this name.
+    pub fn command(&self, name: &str) -> Option<(&ToolDescriptor, Option<&crate::Sink>)> {
+        self.providers
+            .iter()
+            .zip(&self.profile.providers)
+            .find_map(|(provider, entry)| {
+                if entry.name != provider.name || !entry.tools.iter().any(|t| t.as_str() == name) {
+                    return None;
+                }
+                let tool = provider.tools.iter().find(|t| t.name.as_str() == name)?;
+                Some((tool, provider.sinks.get(tool.name.as_str())))
+            })
+    }
 }

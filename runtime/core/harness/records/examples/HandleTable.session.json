@@ -1,7 +1,7 @@
 {
   "schema": {
     "name": "HandleTable",
-    "revision": 1
+    "revision": 2
   },
   "session": "ses_7f3a",
   "entries": [
@@ -55,6 +55,7 @@
         "outcome": "run_1:resp_2:1"
       },
       "held": {
+        "label_assumed": true,
         "label": {
           "confidentiality": [
             [

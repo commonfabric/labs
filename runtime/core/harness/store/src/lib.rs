@@ -26,6 +26,7 @@
 #[cfg(all(feature = "faults", not(debug_assertions)))]
 compile_error!("The feature `faults` is for tests, and no release has it.");
 
+mod block;
 mod files;
 
 mod removal;
@@ -104,7 +105,9 @@ impl Default for StoreOptions {
     fn default() -> Self {
         Self {
             sync: true,
-            checkpoint_pages: 1000,
+            // A busy writer can append several MiB in a burst. Amortize
+            // the database sync and WAL restart over multiple bursts.
+            checkpoint_pages: 3072,
             #[cfg(any(test, feature = "faults"))]
             faults: Faults::default(),
         }
@@ -473,7 +476,7 @@ CREATE INDEX IF NOT EXISTS event_prompts ON event (key)
 -- the same predicate in the indexed context query.
 CREATE INDEX IF NOT EXISTS event_releases ON event (key)
     WHERE kind = 'model-message'
-      AND CASE WHEN json_valid(CAST(body AS TEXT))
+      AND substr(body, 1, 3) != x'004c5a' AND CASE WHEN json_valid(CAST(body AS TEXT))
                THEN json_extract(CAST(body AS TEXT), '$.body.raw.through') IS NOT NULL
                ELSE 1 END;
 CREATE INDEX IF NOT EXISTS event_described ON event (key) WHERE kind = 'tool-described';
@@ -566,11 +569,18 @@ impl Store {
         )?;
         // The writer checkpoints after it has told the sessions that wait.
         connection.pragma_update(None, "wal_autocheckpoint", 0)?;
+        // Keep the allocated pages for reuse. A restarted WAL shrinks to
+        // this limit, below the threshold for the next checkpoint.
+        connection.pragma_update(
+            None,
+            "journal_size_limit",
+            i64::from(options.checkpoint_pages) * 2060,
+        )?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         // An unguarded index cannot serve the guarded INDEXED BY query.
         if connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index'
-             AND name = 'event_releases' AND instr(sql, 'json_valid(') = 0)",
+             AND name = 'event_releases' AND (instr(sql, 'json_valid(') = 0 OR instr(sql, '004c5a') = 0))",
             [],
             |row| row.get::<_, bool>(0),
         )? {
@@ -1224,7 +1234,7 @@ impl Store {
                  UNION ALL
                  SELECT key, body FROM event INDEXED BY event_releases
                  WHERE key >= ?1 AND key < ?2 AND kind = 'model-message'
-                   AND CASE WHEN json_valid(CAST(body AS TEXT))
+                   AND substr(body, 1, 3) != x'004c5a' AND CASE WHEN json_valid(CAST(body AS TEXT))
                             THEN json_extract(CAST(body AS TEXT), '$.body.raw.through') IS NOT NULL
                             ELSE 1 END
                  ORDER BY key",
@@ -1612,6 +1622,14 @@ fn decode_event(session: &SessionId, position: u64, body: &[u8]) -> Result<Event
     let corrupt = |what: String| StoreError::Corrupt {
         session: session.clone(),
         what,
+    };
+    let decoded;
+    let body = if let Some(block) = body.strip_prefix(block::PREFIX) {
+        decoded = block::decode(block)
+            .ok_or_else(|| corrupt(format!("invalid event block at {position}")))?;
+        &decoded[..]
+    } else {
+        body
     };
     let event: Event = serde_json::from_slice(body)
         .map_err(|error| corrupt(format!("the event at position {position}: {error}")))?;

@@ -633,6 +633,26 @@ fn t_run_8_a_reader_skips_an_unknown_field_wherever_the_schemas_allow_one() {
             object.insert("x_not_in_any_schema".into(), json!({ "n": 1 }));
             let valid = validator.check(&schema, &changed);
             let decoded = decodes(&schema, &changed.to_string());
+            // A bad catalog promise is dropped, while the command remains
+            // usable under the ordinary direct-command gate.
+            if schema == "ToolList"
+                && pointer.split('/').any(|part| part == "sink")
+                && valid.is_err()
+            {
+                let normalized: Value =
+                    serde_json::from_str(&reencode(&schema, &changed.to_string()).unwrap())
+                        .unwrap();
+                let mut expected = document.clone();
+                let (row, _) = pointer.split_once("/sink").unwrap();
+                expected
+                    .pointer_mut(row)
+                    .unwrap()
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("sink");
+                assert_eq!(normalized, expected);
+                continue;
+            }
             assert_eq!(
                 valid.is_ok(),
                 decoded.is_ok(),
@@ -1392,7 +1412,7 @@ fn t_run_8_what_a_profile_also_holds_tolerates_a_new_member_outside_one() {
         .collect();
     let mut visited = BTreeSet::new();
     while let Some(name) = pending.pop() {
-        let inside = ["Profile", "SnapshotProfile"].contains(&name.as_str())
+        let inside = ["Profile", "SnapshotProfile", "Sink"].contains(&name.as_str())
             || KERNEL_FORMS.contains(&name.as_str());
         if inside || visited.contains(&name) {
             continue;
@@ -2329,4 +2349,55 @@ fn tool_8_an_origin_an_example_states_is_one_the_kernel_labels() {
         assert!(label.is_some(), "{file}: the kernel refuses the origin");
     }
     assert_eq!(kinds.len(), 4, "the examples state every kind of origin");
+}
+
+#[test]
+fn only_writes_can_declare_a_well_formed_sink() {
+    let mut row = example("ToolList.notes.json")["tools"][0].clone();
+    let parse = |row: &Value| {
+        serde_json::from_value::<harness_records::DescribedTool>(row.clone()).unwrap()
+    };
+    for (effect, admitted) in [
+        ("read", false),
+        ("external", false),
+        ("write", true),
+        ("change", true),
+    ] {
+        row["effect"] = effect.into();
+        let tool = parse(&row);
+        assert_eq!(tool.sink.is_some(), admitted);
+        assert!(
+            serde_json::to_value(tool.descriptor)
+                .unwrap()
+                .get("sink")
+                .is_none()
+        );
+    }
+    assert!(serde_json::from_value::<harness_records::Sink>(json!([[]])).is_err());
+    assert!(serde_json::from_value::<Label>(json!([[], []])).is_err());
+    for invalid in [
+        json!([[]]),
+        json!(false),
+        json!({}),
+        json!({"confidentiality":[[]]}),
+        json!({"confidentiality":[["nonsense"]]}),
+        json!({"confidentiality":[],"integrity":null}),
+    ] {
+        row["sink"] = invalid;
+        assert!(parse(&row).sink.is_none());
+    }
+}
+
+#[test]
+fn a_malformed_prompt_declaration_refuses_the_profile() {
+    let mut p = example("Profile.assistant.json");
+    for invalid in [
+        Value::Null,
+        json!("public"),
+        json!([[]]),
+        json!([[{"other":"ada"}]]),
+    ] {
+        p["prompt_confidentiality"] = invalid;
+        assert!(serde_json::from_value::<Profile>(p.clone()).is_err());
+    }
 }

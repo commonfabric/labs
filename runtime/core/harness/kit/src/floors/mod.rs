@@ -13,7 +13,7 @@ use std::{
     net::{TcpListener, TcpStream},
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
-    process::Command,
+    process::{Command, ExitCode},
     time::{Duration, Instant},
 };
 
@@ -52,8 +52,17 @@ impl Report {
             .iter()
             .find(|r| r["name"] == floor)
             .map(|r| r["median"].as_f64().unwrap());
+        // A missing p95 can establish a miss on the median alone, but
+        // cannot establish a pass for both targets.
+        let pass = target.and_then(|(m, p)| {
+            if median > m {
+                Some(false)
+            } else {
+                p95.map(|v| v <= p)
+            }
+        });
         self.0.push(
-            json!({"name":name,"unit":"ms","n":n,"median":median,"p95":p95,
+            json!({"name":name,"pass":pass,"unit":"ms","n":n,"median":median,"p95":p95,
             "floor":floor,"floor_ms":reference,"over_5x":reference.map(|r|median>5.*r),
             "target":target.map(|(m,p)|format!("{m} / {p} ms"))}),
         );
@@ -62,7 +71,14 @@ impl Report {
         self.0
             .push(json!({"name":name,"value":value,"unit":unit,"target":target}));
     }
-    fn print(self, quick: bool) {
+    /// T-HTEST-4 reports the observed resident set and the numeric limit
+    /// together so a consumer need not parse the table's units.
+    fn memory(&mut self, name: &str, value: f64, unit: &str, limit: f64) {
+        self.0.push(json!({"name":name,"value":value,"unit":unit,
+            "target":format!("≤{limit:.1}"),"limit":limit,"pass":value <= limit}));
+    }
+
+    fn print(self, quick: bool) -> ExitCode {
         let host = String::from_utf8(Command::new("hostname").output().unwrap().stdout).unwrap();
         let host = host.trim();
         let reference = cfg!(target_os = "linux") && host.split('.').next() == Some("watershed");
@@ -101,7 +117,14 @@ impl Report {
                 row["target"].as_str().unwrap_or("—")
             );
         }
+        let missed = self.0.iter().any(|row| row["pass"] == false);
         println!("{}",serde_json::to_string_pretty(&json!({"host":host,"os":os,"hardware":hardware,"build":build,"quick":quick,"figures":self.0})).unwrap());
+        if missed {
+            eprintln!("Harness measurements exceeded one or more targets.");
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -231,11 +254,11 @@ fn cold(r: &mut Report, n: usize) {
         .unwrap()
         .parse()
         .unwrap();
-    r.count(
+    r.memory(
         "describe peak",
         peak / if mac { 1048576. } else { 1024. },
         "MiB",
-        "≤10",
+        10.,
     );
     let mut starts = Vec::new();
     for _ in 0..n {
@@ -323,13 +346,13 @@ fn steps(r: &mut Report, n: usize, sync: bool) {
     }
 }
 
-pub fn run() {
+pub fn run() -> ExitCode {
     let mut args = env::args().skip(2);
     let mut n = None;
     let mut quick = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--exit" => return,
+            "--exit" => return ExitCode::SUCCESS,
             "--quick" => quick = true,
             "--samples" => n = Some(args.next().unwrap().parse::<usize>().unwrap()),
             _ => panic!("Usage: harness-kit floors [--samples N] [--quick]"),
@@ -351,7 +374,7 @@ pub fn run() {
     replay(&mut r, if quick { 1 } else { n });
     startup(&mut r, if quick { 1 } else { n });
     concurrent(&mut r, n);
-    r.print(quick);
+    r.print(quick)
 }
 
 struct Trace {
@@ -615,12 +638,12 @@ fn startup(r: &mut Report, n: usize) {
                 .session,
         );
     }
-    r.count("serve empty", baseline / 1024., "MiB", "≤20");
-    r.count(
+    r.memory("serve empty", baseline / 1024., "MiB", 20.);
+    r.memory(
         "idle session delta",
         (rss(&serving) - baseline) / 1000.,
         "KiB",
-        "≤64",
+        64.,
     );
     for id in &sessions[..10] {
         serving.client.say(id, "Resume.").unwrap();
@@ -737,8 +760,9 @@ fn concurrent(r: &mut Report, n: usize) {
         assert_eq!(calls.len() + JOBS, requests.len());
         let mut per_job: [Vec<_>; JOBS] = std::array::from_fn(|_| Vec::new());
         for req in &requests {
-            let view = req.view(world.gateway.names()).unwrap();
-            per_job[job_id(&view).unwrap()].push(req);
+            // The router already decoded the wire body and identified
+            // the job. Every round reserves one slot per job.
+            per_job[req.step.unwrap() % JOBS].push(req);
         }
         let last_sample = per_job.iter().map(|job| job[STEPS].arrived).max().unwrap();
         for (id, job) in per_job.iter().enumerate() {
@@ -763,13 +787,44 @@ fn concurrent(r: &mut Report, n: usize) {
         "WAL row",
         Some((8., 20.)),
     );
-    r.count(
+    r.memory(
         "in-flight session delta",
         memory.into_iter().reduce(f64::max).unwrap(),
         "KiB",
-        &format!(
-            "≤{:.1} (4096 + 2× request KiB)",
-            4096. + 2. * largest_request as f64 / 1024.
-        ),
+        4096. + 2. * largest_request as f64 / 1024.,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_and_timing_misses_fail_verification() {
+        for (median, tail, memory) in [
+            (8., 20., 64.),
+            (9., 20., 64.),
+            (8., 21., 64.),
+            (8., 20., 65.),
+        ] {
+            let mut report = Report::default();
+            let mut samples = vec![median; 300];
+            samples[284..].fill(tail);
+            report.time("step", samples, "", Some((8., 20.)));
+            report.memory("idle", memory, "KiB", 64.);
+            let expected = if median > 8. || tail > 20. || memory > 64. {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+            assert_eq!(report.print(false), expected);
+        }
+    }
+
+    #[test]
+    fn a_short_run_cannot_certify_a_percentile() {
+        let mut report = Report::default();
+        report.time("step", vec![8.; 299], "", Some((8., 20.)));
+        assert!(report.0[0]["pass"].is_null());
+    }
 }

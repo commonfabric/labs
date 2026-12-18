@@ -61,11 +61,26 @@ async fn agent_46_waiting_sessions_share_one_wal_sync_and_all_wait_for_it() {
     let first = arrived
         .recv_timeout(GATE_TIMEOUT)
         .expect("writer did not reach the first WAL sync");
-    let mut waits = Vec::new();
-    for session in &sessions {
-        store.record(session, vec![events::message(100)]).unwrap();
-        waits.push(Box::pin(store.sync()));
-    }
+    let mut waits = std::thread::scope(|scope| {
+        let writers: Vec<_> = sessions
+            .chunks(10)
+            .map(|group| {
+                scope.spawn(|| {
+                    group
+                        .iter()
+                        .map(|session| {
+                            store.record(session, vec![events::message(100)]).unwrap();
+                            Box::pin(store.sync())
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .flat_map(|writer| writer.join().unwrap())
+            .collect::<Vec<_>>()
+    });
     sqlite::take();
     drop(first);
     let batch = arrived

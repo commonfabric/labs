@@ -180,6 +180,7 @@ async fn agent_18_a_call_canceled_before_the_driver_runs_returns_a_fault() {
     canceled.cancel();
     let result = sandbox
         .invoke(Call {
+            ifc: None,
             context: &serde_json::from_str(include_str!(
                 "../../records/examples/CallContext.read.json"
             ))
@@ -203,6 +204,7 @@ async fn a_sandbox_never_receives_an_input_above_the_run_bound() {
     context.conversation = std::mem::take(&mut context.ceiling);
     let result = sandbox
         .invoke(Call {
+            ifc: None,
             context: &context,
             tool: &ToolName::new("bash").unwrap(),
             input: &json!({"command":"pwd"}),

@@ -471,3 +471,368 @@ fn zero_age_removal_finishes_before_the_local_run_returns() {
         0
     );
 }
+
+#[test]
+fn a_context_write_carries_its_input_label_and_the_audit_checks_the_sink() {
+    let mut script = bakery();
+    script.tools[1].sink = Some(serde_json::from_value(json!({"confidentiality":[]})).unwrap());
+    let mut world = World::with_endpoint(
+        vec![calls("place_order", json!({"loaves":2})), says("Ordered.")],
+        script,
+        0,
+    );
+    world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+    world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+    world.write_profiles();
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "Order two loaves.").unwrap();
+    client.after_runs(&session, 1);
+    let call = world
+        .endpoint
+        .as_ref()
+        .unwrap()
+        .received()
+        .iter()
+        .find_map(|hit| hit.call())
+        .unwrap();
+    assert_eq!(call.ifc.unwrap().label, harness_records::Label::default());
+    for request in world.gateway.recorded() {
+        assert!(!String::from_utf8_lossy(&request.body).contains("\"sink\""));
+    }
+    let path = world.export_directory("sink");
+    client.export(&session, &path);
+    harness_audit::audit(&path, None).unwrap();
+}
+
+#[test]
+fn export_and_audit_reopen_the_previous_store_revisions() {
+    // The old writer had no assumption marker on an unvouched read.
+    let mut script = bakery();
+    script.calls[0].outcome.label = None;
+    let mut world = World::with_endpoint(
+        vec![calls("list_flavors", json!({})), says("Done.")],
+        script,
+        0,
+    );
+    world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+    let provider = &mut world.profile.providers[0];
+    provider.trust = harness_records::TrustKind::Unvouched;
+    provider.default_label = Some(Default::default());
+    provider.mediator = Some("bakery".into());
+    world.write_profiles();
+    let mut serving = world.serve();
+    let id = serving.client.open(None).unwrap().session;
+    serving.client.say(&id, "List breads.").unwrap();
+    serving.client.after_runs(&id, 1);
+    assert!(serving.end().success());
+    let store =
+        harness_store::Store::open(world.store().parent().unwrap(), Default::default()).unwrap();
+    let events = store.events(&id, 0, 100).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.labels.as_ref().unwrap().label_assumed)
+    );
+    let mut snapshot = store.session(&id).unwrap().unwrap().snapshot;
+    snapshot.schema.revision = 2;
+    drop(store);
+    let db = Connection::open(world.store()).unwrap();
+    db.execute(
+        "UPDATE session SET snapshot=?1",
+        [serde_json::to_vec(&snapshot).unwrap()],
+    )
+    .unwrap();
+    for mut event in events {
+        event.schema.revision = 3;
+        event.labels.as_mut().unwrap().label_assumed = false;
+        let updated = db.execute(
+            "UPDATE event SET body=?1 WHERE row=(SELECT row FROM event ORDER BY key LIMIT 1 OFFSET ?2)",
+            rusqlite::params![serde_json::to_vec(&event).unwrap(),event.position],
+        ).unwrap();
+        assert_eq!(updated, 1);
+    }
+    drop(db);
+    let path = world.export_directory("previous");
+    export(&world, id.as_str(), &path);
+    let snapshot: Value =
+        serde_json::from_slice(&fs::read(path.join("snapshot.json")).unwrap()).unwrap();
+    assert_eq!(snapshot["schema"]["revision"], 2);
+    assert!(
+        event_lines(&fs::read(path.join("events.jsonl")).unwrap())
+            .iter()
+            .all(|e| e["schema"]["revision"] == 3)
+    );
+    harness_audit::audit(&path, None).unwrap();
+}
+
+#[test]
+fn bound_context_and_quote_influence_a_write_without_authorizing_it() {
+    for role in ["context", "quote"] {
+        let mut script = bakery();
+        script.tools[1].sink = Some(serde_json::from_value(json!({"confidentiality":[]})).unwrap());
+        let mut world = World::with_endpoint(
+            vec![calls("place_order", json!({})), says("Done.")],
+            script,
+            0,
+        );
+        world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+        world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+        world.write_profiles();
+        let mut serving = world.serve();
+        let client = &mut serving.client;
+        let session = client.open(None).unwrap().session;
+        let text = "Order two loaves.";
+        let mut evidence = json!(Captures::default().evidence(SURFACE, SUBJECT, None, false, text));
+        evidence["influence"]["role"] = json!(role);
+        let reply = client.raw(
+            "order",
+            "turn.start",
+            json!({"session":session,"parts":[{"role":role,"text":text,"evidence":evidence}]}),
+        );
+        assert!(reply["result"].is_object(), "{reply}");
+        client.after_runs(&session, 1);
+        let call = world
+            .endpoint
+            .as_ref()
+            .unwrap()
+            .received()
+            .iter()
+            .find_map(|hit| hit.call())
+            .unwrap();
+        let integrity = json!([{"prompt_slot_influence":evidence["influence"]}]);
+        assert_eq!(json!(call.ifc.unwrap())["integrity"], integrity);
+        let path = world.export_directory("bound");
+        let files = client.export(&session, &path);
+        let events = event_lines(&files["events.jsonl"]);
+        let gate = &events
+            .iter()
+            .find(|e| e["body"]["check"] == "gate")
+            .unwrap()["body"];
+        assert_eq!(gate["reason"], harness_records::write_reason::FITS);
+        assert_eq!(gate["raw"]["labels"][0]["label"]["integrity"], integrity);
+        harness_audit::audit(&path, None).unwrap();
+    }
+}
+
+#[test]
+fn an_assumed_label_on_a_withheld_handle_refuses_a_fitting_write() {
+    assumed_read_before_write(true);
+}
+
+#[test]
+fn a_provider_withheld_view_still_marks_the_model_context_assumed() {
+    assumed_read_before_write(false);
+}
+
+fn assumed_read_before_write(above_ceiling: bool) {
+    let mut script = bakery();
+    let mut write = calls("place_order", json!({}));
+    let read = &mut script.calls[0].outcome;
+    read.label_assumed = true;
+    let confidentiality = if above_ceiling {
+        let alice = json!([[{"user":"alice"}]]);
+        read.label =
+            Some(serde_json::from_value(json!({"confidentiality":alice,"integrity":[]})).unwrap());
+        script.tools[1]
+            .descriptor
+            .references
+            .push(harness_records::ReferencePosition {
+                pointer: "/value".into(),
+                kind: None,
+            });
+        write = calls("place_order", json!({"value":"{{capture.note}}"}));
+        write["capture"] = json!([{"name":"note","output_of":0,"withheld":true}]);
+        alice
+    } else {
+        read.disposition = harness_records::Disposition::Withheld {
+            class: harness_records::LoopClass::Ceiling.into(),
+        };
+        json!([])
+    };
+    script.tools[1].sink =
+        Some(serde_json::from_value(json!({"confidentiality":confidentiality})).unwrap());
+    let mut world = World::with_endpoint(
+        vec![calls("list_flavors", json!({})), write, says("Done.")],
+        script,
+        0,
+    );
+    world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+    world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+    world.profile.ceiling = Default::default();
+    world.write_profiles();
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "Order bread.").unwrap();
+    client.after_runs(&session, 1);
+    let path = world.export_directory("assumed");
+    let files = client.export(&session, &path);
+    let events = event_lines(&files["events.jsonl"]);
+    assert_eq!(
+        String::from_utf8_lossy(&world.gateway.recorded()[1].body).contains("rye, spelt"),
+        !above_ceiling
+    );
+    let gate = &events
+        .iter()
+        .find(|e| e["body"]["check"] == "gate")
+        .unwrap()["body"];
+    assert_eq!(gate["reason"], harness_records::write_reason::UNKNOWN);
+    assert_eq!(gate["verdict"], "refused");
+    assert_eq!(world.endpoint.as_ref().unwrap().calls().len(), 1);
+    let response = events
+        .iter()
+        .filter(|e| e["kind"] == "model-message")
+        .nth(1)
+        .unwrap();
+    assert_eq!(response["labels"]["label_assumed"] == true, !above_ceiling);
+    harness_audit::audit(&path, None).unwrap();
+
+    // Replay must catch a missing marker before checking the export seal.
+    if above_ceiling {
+        let mut handles: Value = serde_json::from_slice(&files["handles.json"]).unwrap();
+        let held = &mut handles["entries"][0]["held"];
+        assert_eq!(held["label_assumed"], true);
+        held.as_object_mut().unwrap().remove("label_assumed");
+        fs::write(
+            path.join("handles.json"),
+            serde_json::to_vec(&handles).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            harness_audit::audit(&path, None).unwrap_err(),
+            "AUD-8: held label assumption"
+        );
+    } else {
+        let mut events = events;
+        for event in &mut events {
+            event["labels"]
+                .as_object_mut()
+                .unwrap()
+                .remove("label_assumed");
+        }
+        fs::write(path.join("events.jsonl"), json_lines(&events)).unwrap();
+        let decisions: Vec<_> = events
+            .into_iter()
+            .filter(|e| e["kind"] == "decision")
+            .collect();
+        fs::write(path.join("decisions.jsonl"), json_lines(&decisions)).unwrap();
+        assert_eq!(
+            harness_audit::audit(&path, None).unwrap_err(),
+            "AUD-8: missing assumed label"
+        );
+    }
+}
+
+#[test]
+fn an_unvouched_read_preserves_an_assumed_label_on_a_withheld_handle() {
+    let mut script = bakery();
+    // The second read states a public label. Only its input is assumed.
+    script.calls.push(script.calls[0].clone());
+    let alice = json!([[{"user":"alice"}]]);
+    script.calls[0].outcome.label_assumed = true;
+    script.calls[0].outcome.label =
+        Some(serde_json::from_value(json!({"confidentiality":alice,"integrity":[]})).unwrap());
+    for tool in &mut script.tools {
+        tool.descriptor
+            .references
+            .push(harness_records::ReferencePosition {
+                pointer: "/value".into(),
+                kind: None,
+            });
+    }
+    script.tools[1].sink = Some(serde_json::from_value(json!({"confidentiality":alice})).unwrap());
+    let pass = |tool, output| {
+        let mut step = calls(tool, json!({"value":"{{capture.note}}"}));
+        step["capture"] = json!([{"name":"note","output_of":output,"withheld":true}]);
+        step
+    };
+    let mut world = World::with_endpoint(
+        vec![
+            calls("list_flavors", json!({})),
+            pass("list_flavors", 0),
+            pass("place_order", 1),
+            says("Done."),
+        ],
+        script,
+        0,
+    );
+    world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+    world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+    world.profile.ceiling = Default::default();
+    let provider = &mut world.profile.providers[0];
+    provider.trust = harness_records::TrustKind::Unvouched;
+    provider.default_label = Some(Default::default());
+    provider.mediator = Some("bakery".into());
+    world.write_profiles();
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "Order bread.").unwrap();
+    client.after_runs(&session, 1);
+    let path = world.export_directory("indirect");
+    let files = client.export(&session, &path);
+    let events = event_lines(&files["events.jsonl"]);
+    let gate = &events
+        .iter()
+        .find(|e| e["body"]["check"] == "gate")
+        .unwrap()["body"];
+    assert_eq!(gate["reason"], harness_records::write_reason::UNKNOWN);
+    assert_eq!(gate["verdict"], "refused");
+    assert_eq!(world.endpoint.as_ref().unwrap().calls().len(), 2);
+    harness_audit::audit(&path, None).unwrap();
+}
+
+#[test]
+fn audit_accepts_a_repeated_prompt_binding_only_in_its_own_turn() {
+    let world = World::with_bakery(vec![
+        held(calls("list_flavors", json!({}))),
+        says("Rye."),
+        says("Spelt."),
+    ]);
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    let text = "Available breads";
+    let mut evidence = json!(Captures::default().evidence(SURFACE, SUBJECT, None, false, text));
+    evidence["influence"]["role"] = json!("context");
+    let params =
+        json!({"session":session,"parts":[{"role":"context","text":text,"evidence":evidence}]});
+    let reply = client.raw("start", "turn.start", params.clone());
+    assert!(reply["result"].is_object(), "{reply}");
+    assert!(world.gateway.wait_for_step(0, LIMIT));
+    let reply = client.raw("again", "turn.message", params);
+    assert!(reply["result"].is_object(), "{reply}");
+    world.gateway.release(0);
+    client.after_runs(&session, 1);
+    client.say(&session, text).unwrap();
+    client.after_runs(&session, 2);
+    let path = world.export_directory("repeated");
+    let files = client.export(&session, &path);
+    let events = event_lines(&files["events.jsonl"]);
+    let parts: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e["kind"].as_str(), Some("turn-started" | "turn-message")))
+        .map(|e| e["position"].as_u64().unwrap() as usize)
+        .collect();
+    let [start, message, next] = parts[..] else {
+        panic!("unexpected prompts")
+    };
+    for i in [start, message] {
+        assert_eq!(events[i]["body"]["parts"][0]["raw"]["evidence"], evidence);
+    }
+    harness_audit::audit(&path, None).unwrap();
+
+    let mut conflicting = evidence.clone();
+    conflicting["source"] = json!("another-source");
+    for (i, binding) in [(message, conflicting), (next, evidence)] {
+        let mut changed = events.clone();
+        changed[i]["body"]["parts"][0]["raw"]["evidence"] = binding;
+        fs::write(path.join("events.jsonl"), json_lines(&changed)).unwrap();
+        assert_eq!(
+            harness_audit::audit(&path, None).unwrap_err(),
+            "AUD-22: prompt binding"
+        );
+    }
+}

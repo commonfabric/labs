@@ -859,16 +859,19 @@ impl ModelGateway {
         let (headers, secrets, guard) = self.headers(&request, stream, &affinity, wait).await?;
         // Leave room for the envelope so a large prompt need not be
         // copied again as the serializer writes the closing fields.
-        let prompt_bytes: usize = request
+        let context_bytes: usize = request
             .context
             .iter()
             .map(|item| match item {
-                ContextItem::Prompt { text, .. } => text.len(),
-                _ => 0,
+                ContextItem::Prompt { text, .. } | ContextItem::Summary { text } => text.len(),
+                ContextItem::Model { text, .. } => text.as_ref().map_or(0, String::len),
+                ContextItem::Outcome { outcome, .. } => {
+                    outcome.view.as_ref().map_or(0, |v| v.text.len())
+                }
             })
             .sum();
-        let mut encoded = Vec::with_capacity(prompt_bytes + 4096);
-        serde_json::to_writer(&mut encoded, &body).expect("a JSON value serializes");
+        let mut encoded = Vec::with_capacity(context_bytes + 4096);
+        render::encode(&body, &mut encoded);
         drop(body);
         let sent = secrets.first().cloned();
         *redactor = Redactor::new(secrets);

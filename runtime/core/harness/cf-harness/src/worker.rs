@@ -1454,6 +1454,7 @@ mod tests {
                 ending: harness_records::Ending::Completed,
             };
             let labels = harness_records::EventLabels {
+                label_assumed: false,
                 event: None,
                 conversation: conversation.clone(),
             };

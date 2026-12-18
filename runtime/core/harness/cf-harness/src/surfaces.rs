@@ -63,8 +63,11 @@ impl HeldCaptures {
     pub fn hold(&self, may_give: &Commands, session: &SessionId, parts: &[PromptPart]) -> Held<'_> {
         let captures: Vec<(SessionId, PromptSlotBound)> = parts
             .iter()
-            .filter(|part| part.role == PromptRole::DirectCommand)
-            .filter_map(|part| part.evidence.as_ref())
+            .filter_map(|part| {
+                part.evidence
+                    .as_ref()
+                    .filter(|e| e.influence.0.role == part.role.into())
+            })
             .filter(|evidence| {
                 let influence = &evidence.influence.0;
                 may_give.admit(&influence.surface, &influence.subject)
