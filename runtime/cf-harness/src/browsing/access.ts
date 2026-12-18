@@ -321,14 +321,12 @@ const asShown = (text: string, wanted: string): string =>
 
 /**
  * `url` without its fragment, which never reached the network, and without
- * a user name or password, which a display must not show.
+ * a user name or password, which a display must not show; or none, where
+ * `url` does not parse, since what it holds cannot then be told apart.
  */
-const addressOf = (url: string): string => {
+const addressOf = (url: string): string | undefined => {
   const parsed = URL.parse(url);
-  if (parsed === null) {
-    const at = url.indexOf("#");
-    return at === -1 ? url : url.slice(0, at);
-  }
+  if (parsed === null) return undefined;
   parsed.hash = "";
   parsed.username = "";
   parsed.password = "";

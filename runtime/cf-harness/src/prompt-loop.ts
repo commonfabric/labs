@@ -7626,6 +7626,20 @@ export class CfHarnessPromptLoop {
   }
 
   /**
+   * `labelAssumed` where this run's model context holds an assumed label
+   * (`harnessCfcModelContextLabelAssumed`), for the first observation of a
+   * child that starts from what this run gives it, labelled by what this run
+   * knows of its own label, rather than from this run's context.
+   */
+  #labelAssumedMark(): { labelAssumed?: true } {
+    return harnessCfcModelContextLabelAssumed(
+        this.engine.getRunState().cfcModelContext,
+      )
+      ? { labelAssumed: true }
+      : {};
+  }
+
+  /**
    * Records in the run's model context that a child of agent browsing it
    * ran observed something under an assumed label, where it did: what the
    * child hands back was derived from it, so this run's label is assumed
@@ -7794,12 +7808,15 @@ export class CfHarnessPromptLoop {
       loomCommands: true,
     });
     starter.noteMain(() => childEngine.getRunState().cfcModelContext?.label);
+    // The run starts from what the job's agent gives it, labelled by what
+    // that agent knows of its own label, so it carries that agent's mark.
     await childEngine.recordCfcModelContextObservations([{
       toolCallId: parentToolCallId,
       toolId: "start_browsing",
       outputId: childEngine.nextToolOutputId("start_browsing"),
       channels: ["output"],
       label: { confidentiality: [...spec.confidentiality] },
+      ...this.#labelAssumedMark(),
     }]);
     const profileConfig = getHarnessSubagentProfileConfig(
       BROWSING_RUN_PROFILE,
@@ -8017,6 +8034,7 @@ export class CfHarnessPromptLoop {
         outputId: childEngine.nextToolOutputId(READING_RUN_PROFILE),
         channels: ["output"],
         label: { confidentiality: [...told] },
+        ...this.#labelAssumedMark(),
       }]);
       const profileConfig = getHarnessSubagentProfileConfig(
         READING_RUN_PROFILE,
@@ -8214,15 +8232,19 @@ export class CfHarnessPromptLoop {
         : {}),
     });
     // What the question shows beyond the asker's context, the child observes
-    // on its first turn.
+    // on its first turn. A child given `context` in place of the asker's
+    // context carries the asker's mark, since `context` is labelled by what
+    // the asker knows of its label.
     const shown = [...options.context ?? [], ...spec.shown ?? []];
-    if (shown.length > 0) {
+    const mark = options.context !== undefined ? this.#labelAssumedMark() : {};
+    if (shown.length > 0 || mark.labelAssumed === true) {
       await childEngine.recordCfcModelContextObservations([{
         toolCallId: parentToolCallId,
         toolId: spec.role,
         outputId: childEngine.nextToolOutputId(spec.role),
         channels: ["output"],
         label: { confidentiality: shown },
+        ...mark,
       }]);
     }
     const now = () => new Date().toISOString();

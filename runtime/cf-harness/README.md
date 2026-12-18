@@ -4152,8 +4152,9 @@ from it too, when it browsed for the same person in the same browsing scope and
 its transcript is all labeled. The run state of a browsing run records whose
 browsing it does and in which scope (`browses`), and the harness refuses to
 continue or resume such a run as a job. A job's report keeps the label of all
-its run read, as `resultLabel`, and the runner stores each turn's text and each
-receipt with its label.
+its run read, as `resultLabel`, with whether it is assumed, as
+`resultLabelAssumed`, and the runner stores each turn's text and each receipt
+with its label.
 
 A job that may browse holds each payment card number the person wrote as a
 reference that no model reads (`src/browsing/card-numbers.ts`): 13 to 19 digits
@@ -4461,10 +4462,12 @@ securely, and when it was read, unless, before the read, an agent of the run had
 run a script in the session, given it input or handed it to the person, or the
 run had taken it over from an earlier job (`BrowsingSessions.wroteInto()`), and
 the page's address under its `url-address` clause, which only the person's
-display admits (`src/tools/answer.ts`). The agent runner keeps the passages a
-completed answer cites, with their labels and addresses, for the person's
-display, and for a later job of theirs whose ceiling admits a passage's label
-(CFC BD35).
+display admits (`src/tools/answer.ts`). A passage read by an agent whose context
+holds an assumed label is marked `labelAssumed`, and a browsing run, a checker
+given `context` and a reading run carry the mark of the agent that starts them.
+The agent runner keeps the passages a completed answer cites, with their labels,
+addresses and whether each label is assumed, for the person's display, and for a
+later job of theirs whose ceiling admits a passage's label (CFC BD35).
 
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question

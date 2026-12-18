@@ -29,7 +29,10 @@ import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/acces
 import { describeCardNumbers } from "@commonfabric/cf-harness/browsing/card-numbers";
 import type { HarnessModelProviderId } from "@commonfabric/cf-harness/config";
 import type { HarnessBrowserHost } from "@commonfabric/cf-harness/contracts/browser-host";
-import { harnessCfcModelContextReads } from "@commonfabric/cf-harness/contracts/cfc-model-context";
+import {
+  harnessCfcModelContextLabelAssumed,
+  harnessCfcModelContextReads,
+} from "@commonfabric/cf-harness/contracts/cfc-model-context";
 import type { HarnessInlineImageAttachment } from "@commonfabric/cf-harness/contracts/image";
 import type { PromptSlotRole } from "@commonfabric/cf-harness/contracts/prompt-slot";
 import type { HarnessRunDepth } from "@commonfabric/cf-harness/contracts/run-depth";
@@ -372,11 +375,14 @@ export interface HarnessJobOptions {
  * with its line breaks, and its label: the confidentiality of what its
  * subagent had read, and as integrity the `BrowserObserved` atom that says
  * what a reader may believe of where the text came from, which is absent
- * where an agent of the run may have put the text into the page. `address`
- * is the page's address, without its fragment, under its own label, which
- * only the person's display admits (CFC BD24, BD34), so that it can link to
- * the page; it is absent where the host reported the page by its origin
- * alone. A later job of the same person reads the text where its ceiling
+ * where an agent of the run may have put the text into the page.
+ * `labelAssumed` is present where the subagent's own label was assumed
+ * (`harnessCfcModelContextLabelAssumed`), so that `label`, and the address's
+ * label, are only what is known of the label. `address` is the page's
+ * address, without its fragment or any user name or password, under its own
+ * label, which only the person's display admits (CFC BD24, BD34), so that it
+ * can link to the page; it is absent where the host reported the page by its
+ * origin alone or the harness could not parse it. A later job of the same person reads the text where its ceiling
  * admits its label (CFC BD35), and the atom, which names neither the address
  * nor a digest of it.
  */
@@ -385,6 +391,7 @@ export interface HarnessJobPassage {
   site: string;
   text: string;
   label: IFCLabel;
+  labelAssumed?: true;
   address?: { url: string; label: IFCLabel };
 }
 
@@ -405,6 +412,13 @@ export type HarnessJobResult =
 
       /** The label of all the run read, and so of its result. */
       label?: IFCLabel;
+
+      /**
+       * Present where something reached the run's model under an assumed
+       * label (`harnessCfcModelContextLabelAssumed`): `label` is then only
+       * what is known of the label.
+       */
+      labelAssumed?: true;
 
       /**
        * The passages the result cites, in the order first cited, for the
@@ -836,6 +850,9 @@ export const runHarnessJob = async (
                 ? { integrity: [passage.observed] }
                 : {}),
             },
+            ...(passage.labelAssumed === true
+              ? { labelAssumed: true as const }
+              : {}),
             ...(passage.address !== undefined
               ? {
                 address: {
@@ -1035,6 +1052,9 @@ export const runHarnessJob = async (
     structuredResult,
     ...(loopResult.runState.cfcModelContext !== undefined
       ? { label: loopResult.runState.cfcModelContext.label }
+      : {}),
+    ...(harnessCfcModelContextLabelAssumed(loopResult.runState.cfcModelContext)
+      ? { labelAssumed: true as const }
       : {}),
     ...(passages.length > 0 ? { passages } : {}),
     handleTable: loopResult.runState.handleTable ??

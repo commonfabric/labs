@@ -189,8 +189,9 @@ const answerResolvers = (
   return {
     site: (site) => answer.sawSite(site),
     // A passage is text a page showed the agent, shown beside that page's
-    // site, and carries what the agent had read and that page's label. What
-    // it claims of the page is the harness's record of the read, and it
+    // site, and carries what the agent had read and that page's label, which
+    // is marked where what the agent had read was labelled by assumption.
+    // What it claims of the page is the harness's record of the read, and it
     // claims nothing where the run may have put the text there itself.
     passage: async (text) => {
       const source = answer.passageSource(text);
@@ -201,6 +202,9 @@ const answerResolvers = (
         text: source.passage,
         site: source.site,
         confidentiality,
+        ...(context.cfcLabelAssumed?.() === true
+          ? { labelAssumed: true as const }
+          : {}),
         ...(!source.written
           ? {
             observed: {

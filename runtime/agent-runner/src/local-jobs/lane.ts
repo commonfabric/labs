@@ -1026,17 +1026,25 @@ export class LocalJobLane {
     await this.#removeOutbox(job.id, narrowed.profile.outboxes);
     // The passages the result cites are kept with the job, with their labels
     // and their pages' addresses, for the person's display, and for a later
-    // job of theirs whose ceiling admits a passage's label.
+    // job of theirs whose ceiling admits a passage's label. Each says whether
+    // its label is assumed, `true` or `false`, so that one without the field
+    // was stored before it.
     if (result.outcome === "completed") {
       for (const passage of result.passages ?? []) {
-        store.report(job.id, "passage", { ...passage });
+        store.report(job.id, "passage", {
+          ...passage,
+          labelAssumed: passage.labelAssumed === true,
+        });
       }
     }
     // The result carries the label of all the run read (CFC §13.13.19.14),
-    // even when the harness supplied no other report fields.
+    // even when the harness supplied no other report fields, and whether that
+    // label is assumed, as a passage does.
     const resultLabel = result.outcome === "completed"
       ? result.label
       : undefined;
+    const resultLabelAssumed = result.outcome === "completed" &&
+      result.labelAssumed === true;
     store.finish(job.id, {
       state: result.outcome,
       recordedRun: result.recordedRun,
@@ -1055,7 +1063,9 @@ export class LocalJobLane {
         ? {
           report: {
             ...result.report,
-            ...(resultLabel !== undefined ? { resultLabel } : {}),
+            ...(resultLabel !== undefined
+              ? { resultLabel, resultLabelAssumed }
+              : {}),
           },
         }
         : {}),

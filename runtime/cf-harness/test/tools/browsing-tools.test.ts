@@ -4,6 +4,7 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { createToolOutputId } from "../../src/contracts/tool-result.ts";
 import { expect } from "@std/expect";
 import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import { type CfcConfClause, normalizeClause } from "@commonfabric/runner/cfc";
@@ -150,10 +151,12 @@ describe("browsing tools", () => {
             label: { confidentiality: options.holding ?? [] },
             observations: options.assumed === true
               ? [{
+                type: "cf-harness.cfc-model-context-observation",
+                sequence: 1,
                 at: "2026-11-19T00:00:00.000Z",
                 toolCallId: "call-search",
                 toolId: "loom_commands",
-                outputId: "loom_commands-1",
+                outputId: createToolOutputId("job", "loom_commands", 1),
                 channels: ["output"],
                 policy: "observed",
                 label: { confidentiality: [] },

@@ -181,6 +181,14 @@ export interface BrowsingPassageRef {
   confidentiality: readonly CfcConfClause[];
 
   /**
+   * Present where the subagent's context held an assumed label
+   * (`harnessCfcModelContextLabelAssumed`) when it selected the text:
+   * `confidentiality`, and so the address's, is then only what is known of
+   * the label, not the label.
+   */
+  labelAssumed?: true;
+
+  /**
    * What the text lets a reader believe of where it came from: absent where,
    * before the read, an agent of the run had run a script in the session,
    * given it input or handed it to the person, or the run had taken it over
@@ -190,10 +198,11 @@ export interface BrowsingPassageRef {
 
   /**
    * The address of the page the text was read on, without its fragment or
-   * any user name or password, under `confidentiality` and the address's own clause, which the person's
-   * display admits and no other reader does (CFC BD24, BD34). Absent where
-   * the host reported the page by its origin alone, as it does a document
-   * opened from a handle's value.
+   * any user name or password, under `confidentiality` and the address's own
+   * clause, which the person's display admits and no other reader does (CFC
+   * BD24, BD34). Absent where the host reported the page by its origin
+   * alone, as it does a document opened from a handle's value, and where
+   * the harness could not parse the address.
    */
   address?: { url: string; confidentiality: readonly CfcConfClause[] };
 }

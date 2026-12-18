@@ -397,10 +397,12 @@ export interface LocalJob {
 
   /**
    * The passages the job's result cites, `{ ref, site, text, label,
-   * address }`, for the person's display and for a later job of theirs whose
-   * ceiling admits each one's label (CFC BD34, BD35). A passage stored before
-   * passages carried their page's address has neither `address` nor
-   * integrity in its label.
+   * labelAssumed, address }`, for the person's display and for a later job of
+   * theirs whose ceiling admits each one's label (CFC BD34, BD35). A passage
+   * stored before passages carried their page's address has neither
+   * `address` nor integrity in its label, and one stored before they said
+   * whether their label is assumed has no `labelAssumed`: nothing then marked
+   * an assumed label, so a reader takes its label as assumed.
    */
   passages?: Record<string, unknown>[];
 

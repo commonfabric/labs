@@ -363,7 +363,7 @@ gains a source that a declassifier reports as missing today.
    came from. A typed answer carries the labels of everything its subagent
    read. Whatever the runner stores of what an agent wrote is stored with its
    label, clause by clause (§13.13.19.14): a job's result with the label of all
-   the run read (`report.resultLabel`), the text and the tool steps of each
+   the run read (`report.resultLabel`, and `report.resultLabelAssumed`), the text and the tool steps of each
    turn with the label of the model context they were written in, and each receipt with the label of
    what decided it and of the main agent's context. Whatever reads them again
    gets the label with them: the job API's views and events, and a follow-up
@@ -1595,7 +1595,18 @@ person, and a locked-down session the run took over from an earlier job.
 operation, and a session stays recorded for the rest of its life, since a
 page can bring back what was entered from its history or from the
 session's storage. A run that needs a read the atom can vouch for opens a
-new session. Such a passage keeps its text and label.
+new session. Such a passage keeps its text, label and site, but a reader
+must not present the site as where the text came from.
+
+A passage read by an agent whose context holds an assumed label (CFC
+§14.2.2) is marked `labelAssumed`: its label is then only what is known of
+the label. A browsing run a job's agent starts, a checker given the asker's
+`context`, and a reading run each start with the starting agent's mark,
+since what they are given is labelled by what that agent knows of its own
+label. The runner stores each passage, and each result's label, with
+whether it is assumed, `true` or `false`; a record without the field was
+stored before it, when nothing marked an assumed label, and a reader takes
+its label as assumed.
 
 The passage also keeps the page's address, without its fragment or any user
 name or password, labeled
@@ -1604,8 +1615,8 @@ since an address can hold an account's identifier or a signed query. The
 person's display admits that clause, so it can link to the page; no other
 reader does. It is the address the host reported, which a page's script can
 set by `history.pushState`. Where the host reported only the page's origin,
-as it does for a document opened from a handle's value, the passage keeps no
-address.
+as it does for a document opened from a handle's value, or where the harness
+cannot parse the address, the passage keeps no address.
 The main agent asks for one with a `{ "type": "passage" }` leaf. The main agent holds the token and never the text: its
 own label takes the presence of the token, as with any typed answer.
 

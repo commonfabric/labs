@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { createToolOutputId } from "../src/contracts/tool-result.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
 import { type CfcConfClause, normalizeClause } from "@commonfabric/runner/cfc";
@@ -1359,10 +1360,12 @@ describe("prompt-loop with browser sessions", () => {
                   updatedAt: "2026-12-17T00:00:00Z",
                   label: { confidentiality: [] },
                   observations: [{
+                    type: "cf-harness.cfc-model-context-observation" as const,
+                    sequence: 1,
                     at: "2026-12-17T00:00:00Z",
                     toolCallId: "call-search",
                     toolId: "loom_commands",
-                    outputId: "loom_commands-1",
+                    outputId: createToolOutputId("job", "loom_commands", 1),
                     channels: ["output" as const],
                     policy: "observed" as const,
                     label: { confidentiality: [] },
