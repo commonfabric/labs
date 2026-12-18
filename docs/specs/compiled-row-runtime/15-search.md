@@ -781,6 +781,17 @@ which the owner has ruled.
   search again at each commit that changes a readable class. Whether
   statistics may be taken at a coarser position, such as once per time
   bucket, changes what the search means, and LANG-2 would have to say so.
+  A second candidate is a rule one production backend uses
+  ([Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md#5-wake-a-text-search-only-for-a-write-that-holds-one-of-its-terms)):
+  a held search is computed again only at a commit that writes a row
+  holding one of its terms, or a prefix of its last term under `prefix`,
+  in a part the view reads. The store would keep the terms of held
+  searches and look each written row's tokens up in them. Between such
+  commits the held scores use statistics from an earlier position, so the
+  order of the held rows can differ from a fresh search's, and the rows
+  themselves cannot, because a row enters or leaves the matches only by a
+  write that holds a term. This too changes what a search means and needs
+  the same statement in LANG-2.
 - **The label of a score.** SEARCH-13 gives a score the join of every
   counted row. Whether a pattern may show the order without the score, at a
   lower label, would need a ruling.

@@ -813,6 +813,19 @@ milestone on two servers and the work on changes of access.
   mirrors handle multi-server derived chains under XSPACE-62). Whether any
   existing pattern needs an unmirrored three-server one-shot query is a
   question for the census.
+- **A bound on the spaces one query reads.** XSPACE-8 issues the reads of
+  a query over many spaces together, and a search over many spaces sums
+  each space's statistics and merges each space's rows (SEARCH-37). Each
+  space costs a seek for each class the reader may read, a wake where the
+  space is parked, and a message where it is on another server. Nothing
+  bounds the number of spaces, which grows with a person's data and not
+  with what the query asks for. A bound needs a value, a report below it
+  as VIEW-94 gives for the bounds of CALL-29, and a rule for a query past
+  it: refused whole, or returned for the spaces read with a mark that the
+  result is partial, which XSPACE-2 allows only for an input declared as
+  optional enrichment. None of these is decided.
+  [Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md#4-bound-the-number-of-spaces-one-query-reads)
+  gives the comparison.
 - **A cascade of rules across spaces.** Rules that fire across three spaces
   take three syncs in sequence. Whether any workload needs that to be
   faster is a question for measurement, and XSPACE-14 would have to be

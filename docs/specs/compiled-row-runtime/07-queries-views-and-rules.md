@@ -780,6 +780,16 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   relevant write, the read by a new viewer, and the repeated read, are
   asserted at 100, 1,000, and 10,000 rows of the relation and of unrelated
   history (TGT-21).
+- **VIEW-94.** A read, or an evaluation of a maintained view, that uses
+  more than a stated share of a bound of
+  [CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds) completes
+  and is reported: the plan, the view, the bound, its value, and the
+  amount used. The share is a constant of the deployment, proposed at
+  80%. The report goes to the operator's telemetry and to whoever may
+  read the plan's diagnostics. It is a count of work, so it carries the
+  label of the rows it counted and is delivered as LABEL-34 says. A view
+  is reported once for each bound until its use falls below the share
+  again, and not once for each evaluation.
 
 ## Failure modes this design rules out
 
@@ -828,6 +838,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A latest-state rule that counts gives different totals when the same writes arrive in one batch or in two | VIEW-64 | T-VIEW-23 | D-010 |
 | A view that reads a wish, a link, a file reference, membership, or a dynamic instance disables its demand cache or falls back to a full-relation scan, or evicts active viewer classes at a small fixed slot cap | VIEW-31, VIEW-91, VIEW-92 | T-VIEW-28 | |
 | Discovering foreign references scans every row of a loaded relation on each turn, or link projection withholds confirmed base rows from predicting clients | VIEW-92 | T-VIEW-28 | |
+| A view's work grows with its data until it reaches a bound, and the first report anyone receives is the error every viewer sees | VIEW-11, VIEW-94 | T-VIEW-29 | [Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md#3-warn-before-a-bound) |
 | An unsealed speculative micro-frame triggers a durable rule or writes a durable derived relation before its batch signature arrives | VIEW-93, STORE-88 | T-VIEW-28 | |
 
 ## Tests
@@ -869,9 +880,11 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   value. 10,000 rows with other key values are written to the same
   relation, and 50 rows with its key. Reading the view reads a number of
   rows proportional to 50. With no relevant change it reads none.
-- **T-VIEW-8. A new viewer.** A second viewer of a served class subscribes.
-  No relation is scanned and no state is built. One hundred connected
-  displays with different ceilings add no viewer class.
+- **T-VIEW-8. A new viewer.** A second viewer of a served class subscribes,
+  as another principal on another session. No relation is scanned and no
+  state is built. A commit that changes the view then evaluates it once
+  for both viewers, by count. One hundred connected displays with
+  different ceilings add no viewer class.
 - **T-VIEW-9. Deltas.** A subscriber that applies every delta holds what a
   fresh read returns, after each event of T-VIEW-1's sequences. Bytes sent
   for a one-row change do not grow with the window's count or the
@@ -1025,6 +1038,15 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   `seal` or `reverted` follows; an armed rule over the edited relation
   fires zero times until the seal arrives; and an unsealed chain whose
   deadline passes emits a `reverted` delta that restores the durable output.
+- **T-VIEW-29. A warning before a bound.** A maintained view whose
+  predicate is not a key range walks a relation that grows by generated
+  writes. Below the share of VIEW-94 nothing is reported. The first
+  evaluation past the share completes, returns the rows the recomputing
+  evaluator returns, and is reported once with the bound and the amount
+  used. Later evaluations past the share add no report. After rows are
+  removed and the use falls below the share, a new crossing is reported
+  again. A viewer who may not read the counted rows' label receives no
+  report. Past the bound the read is refused as CALL-29 says.
 
 ## Interfaces to other modules
 
@@ -1089,6 +1111,18 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   rule, have no chosen values.
 - **A held firing.** VIEW-69 holds a firing that is over budget. Whether a
   rule may instead declare that such a firing is dropped is not decided.
+- **A short page from a one-shot read.** A one-shot read whose walk
+  reaches a bound is refused (VIEW-17, CALL-29). A reader that pages with
+  a cursor could instead be returned the rows found, a cursor at the last
+  row the walk passed, and a mark that the page is short, and could state
+  a smaller number of rows a page may read. The walk visits only classes
+  the reader may read (VIEW-14), so the place it stops reveals nothing a
+  full read would not. A maintained window cannot do this, because it
+  returns what the recomputing evaluator returns (VIEW-9). Whether a
+  one-shot read may, and how READ-10 would state the mark, is not
+  decided.
+  [Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md)
+  describes one existing form.
 - **Offsets.** VIEW-16 walks an offset. A jump to a far position in a large
   list, such as from a scroll bar, would need a count per class and a way to
   seek by rank. No index here provides one, and none is planned. If a
