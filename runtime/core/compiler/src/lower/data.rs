@@ -837,7 +837,7 @@ impl<'a> Lower<'a, '_> {
             let mut trace = Trace::new();
             let mut arrays = vec![];
             let mut children = Allocations::empty();
-            for el in &a.elements {
+            for (i, el) in a.elements.iter().enumerate() {
                 if let ArrayExpressionElement::SpreadElement(spread) = el {
                     if !elements.is_empty() {
                         arrays.push(
@@ -851,17 +851,30 @@ impl<'a> Lower<'a, '_> {
                             .id,
                         );
                     }
-                    let v = if matches!(
+                    let is_set = matches!(
                         self.graph.checked(&f.file, spread.argument.span())?,
                         Ty::Set(_)
-                    ) {
+                    );
+                    let v = if is_set {
                         let set = self.expr(f, &spread.argument)?;
                         f.push(ty, Operation::SetValues { set: set.id }, set.trace)
                     } else {
                         self.expected(f, &spread.argument, ty)?
                     };
-                    trace.extend(v.trace);
                     children.merge(&f.project(&v.allocations, Projection::Element));
+                    // Later elements can mutate the source before concatenation.
+                    let v = if !is_set && i + 1 < a.elements.len() {
+                        let start = self.literal(f, TypeDef::Int, Literal::Int { value: 0 }).id;
+                        let slice = Operation::ArraySlice {
+                            array: v.id,
+                            start,
+                            end: None,
+                        };
+                        f.push(ty, slice, v.trace)
+                    } else {
+                        v
+                    };
+                    trace.extend(v.trace);
                     arrays.push(v.id);
                     continue;
                 }

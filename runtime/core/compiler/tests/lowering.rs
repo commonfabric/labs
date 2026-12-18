@@ -6611,6 +6611,26 @@ fn collection_flow_concat_observes_later_argument_writes() {
 }
 
 #[test]
+fn collection_flow_spread_keeps_only_writes_to_shared_elements() {
+    for (result, inputs) in [("snapshot", &[][..]), ("copy.at(0) ?? []", &["mode"][..])] {
+        check_found_write(
+            inputs,
+            "{ titles: string[] }",
+            &r#"const insert = (xs: string[], key: string): string => {
+    xs.push(key);
+    return "closed";
+  };
+  let titles: string[] = [];
+  const groups = [titles];
+  const copy = [...groups, ["last"]];
+  const snapshot = [...titles, insert(titles, draft.mode)];
+  s.found.push({ titles: RESULT });"#
+                .replace("RESULT", result),
+        );
+    }
+}
+
+#[test]
 fn collection_flow_nested_concat_observes_later_argument_writes() {
     check_insert_flow(
         "{ groups: string[][] }",

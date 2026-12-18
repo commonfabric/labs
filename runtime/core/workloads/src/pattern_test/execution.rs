@@ -1758,6 +1758,40 @@ fn array_at_preserves_the_selected_array_for_push() {
 }
 
 #[test]
+fn array_spread_snapshots_membership_and_shares_nested_arrays() {
+    let plan = compile_scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { found: { titles: string[]; groups: string[][] }[] };
+const add = handler<{ mode: string }, State>((draft, s) => {
+  const insert = (xs: string[], key: string): string => {
+    xs.push(key);
+    return "closed";
+  };
+  let titles: string[] = [];
+  const groups = [titles];
+  const copy = [...groups, ["last"]];
+  s.found.push({ titles: [...titles, insert(titles, draft.mode)], groups: copy });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), found: s.found }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("shallow array spread", t => {
+  const ada = t.owner("Ada");
+  const app = List({ found: [] });
+  return [
+    ada.sends(app.add, { mode: "open" }),
+    ada.sees(app.found, [{ titles: ["closed"], groups: [["open"], ["last"]] }]),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+}
+
+#[test]
 fn local_and_inline_rows_commit_the_same_values_and_field_labels() {
     let pattern = r#"import {Confidential, Default, handler, MaxConfidentiality, pattern, PatternState, Principal, UserRole} from "@commonfabric/pattern-language";
 type State = {
