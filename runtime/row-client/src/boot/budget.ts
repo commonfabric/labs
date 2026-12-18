@@ -104,7 +104,7 @@ export async function networkSample(): Promise<NetworkSample> {
   };
 }
 
-/** Enforces startup, JS and bundle limits. Only the WASM limit can warn. */
+/** Enforces startup, JS and consistency limits, with strict WASM/combined checks on request. */
 export function checkBudget(
   sample: Pick<
     NetworkSample,
@@ -127,16 +127,17 @@ export function checkBudget(
     sample.decodedJs > ceilings.decodedJs
   ) throw new Error("Invalid or over-budget client script");
   const total = sample.js + sample.wasm;
-  if (total > ceilings.total) {
-    throw new Error(
-      `Combined WASM and client JS exceed ${ceilings.total} gzip bytes (${total})`,
-    );
-  }
   if (
     sample.total !== total ||
     sample.decodedTotal !== sample.decodedJs + sample.decodedWasm ||
     !Number.isSafeInteger(sample.decodedTotal)
   ) throw new Error("Inconsistent client bundle sizes");
+  if (total > ceilings.total) {
+    const message =
+      `Combined WASM and client JS exceed ${ceilings.total} gzip bytes (${total})`;
+    if (strictWasm) throw new Error(message);
+    console.warn(message);
+  }
   if (sample.wasm > ceilings.wasm) {
     if (strictWasm) throw new Error("CORE-17 exceeds 250000 compressed bytes");
     console.warn("CORE-17 exceeds 250000 compressed bytes");

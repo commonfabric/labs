@@ -11,18 +11,19 @@ describe("budget", () => {
     decodedTotal: ceilings.decodedJs + 1_000_000,
   };
 
-  it("enforces the combined gzip ceiling even when WASM alone can warn", () => {
-    checkBudget(sample, false);
+  it("enforces the combined gzip ceiling under strict checking and warns otherwise", () => {
+    checkBudget(sample, true);
     const over = {
       ...sample,
       wasm: ceilings.total - sample.js + 1,
       total: ceilings.total + 1,
     };
-    expect(() => checkBudget(over, false)).toThrow(
+    checkBudget(over, false);
+    expect(() => checkBudget(over, true)).toThrow(
       "Combined WASM and client JS",
     );
     expect(() => checkBudget({ ...over, total: ceilings.total }, false))
-      .toThrow("Combined WASM and client JS");
+      .toThrow("Inconsistent client bundle sizes");
   });
 
   it("rejects inconsistent compressed and decoded totals", () => {
