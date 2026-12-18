@@ -132,6 +132,23 @@ pub struct Me {
 }
 
 impl Members {
+    /// Reconstructs the display entries immediately before an authority change.
+    pub(crate) fn before(db: &Database, position: u64) -> Result<Self> {
+        let changes = db
+            .query(
+                "SELECT detail FROM authority_log WHERE position IN
+                 (SELECT max(position) FROM member_changes WHERE position < ? GROUP BY subject)",
+                [position],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?
+            .iter()
+            .map(|bytes| decode(bytes))
+            .collect::<Result<_>>()?;
+        let members = Self::default();
+        members.stage(changes)?.finish(&Ok(()));
+        Ok(members)
+    }
+
     /// Reads live entries and their stable identifiers under a single lock.
     pub fn snapshot(&self) -> Option<Vec<MemberEntry>> {
         let state = self.0.read().expect("member relation");

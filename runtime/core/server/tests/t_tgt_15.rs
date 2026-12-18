@@ -2249,6 +2249,54 @@ async fn reviewed_slice_after_search_result_deletion() -> HostResult<()> {
 }
 
 #[tokio::test]
+async fn reviewed_slice_after_space_member_departure() -> HostResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let source = BOARD
+        .replace("UI,myRole", "UI,myRole,members")
+        .replace(
+            "State>)=>({\n retitle:",
+            r#"State>)=>{
+ const status = members().length > 1 ? "Shared" : "Solo";
+ return { retitle:"#,
+        )
+        .replace(
+            "{s.title}<cf-input discloses={[s.title]}",
+            "{status}<cf-input discloses={[status]}",
+        )
+        .replace(" </div>\n}));", " </div>\n};});");
+    let (lock, plan, hash) = setup_source(dir, 100, &[1, 2], 1, &source).await;
+    let instance = installed::root(dir, 7, &key(1), &plan);
+    let db = Store::open(installed::path(dir, 7))?;
+    let space = *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes();
+    db.park()?;
+    let server = Server::start(dir, 99).await;
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        id(7).to_vec(),
+        instance.to_vec(),
+        false,
+        lock.views.active["entry#default.[UI]"],
+    )
+    .await;
+    let stale = reviewed(&first, &session, instance, &plan, hash.0, 79, None);
+    let mut peer = server.connect(2).await;
+    commit(&mut peer, (id(7), space), 55, SpaceVerb::Leave).await;
+    let frame = FrameMessage::decode_batch(&receive(&mut browser).await)?.0;
+    assert_eq!(titles(&frame.deltas[0].delta, true), ["Solo"]);
+    browser.send(Message::Binary(stale.into())).await?;
+    let outcome = socket::outcome(&mut browser, &[79; 32]).await;
+    assert!(
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == call::ReasonClass::Evidence),
+        "{outcome:?}"
+    );
+    drop((browser, peer));
+    server.stop().await;
+    assert_original_disclosure(dir, 7, 79, 0, b"Shared")
+}
+
+#[tokio::test]
 async fn reviewed_slice_after_configured_member_rename() -> HostResult<()> {
     let source = BOARD
         .replace("<cf-input discloses={[s.title]} oncf-submit={send(s)}/>", "")

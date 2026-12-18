@@ -1098,17 +1098,25 @@ impl Execution<'_> {
             position: store.position(),
             ..Default::default()
         };
-        if plan.reads_space_members()
-            && policy.viewer_role.is_some_and(|role| role.can_read())
+        // Current authority gates the read. Only the signed display uses
+        // the role and ordered entries from the render batch.
+        if policy.viewer_role.is_some_and(|role| role.can_read())
             && peer.is_none_or(|p| p.verified.cap().can_read())
         {
-            let core = self.core?;
-            policy.space_members = core
-                .members(actor)
-                .ok()?
-                .into_iter()
-                .map(|member| core.store().members().entry(member.subject).map(Into::into))
-                .collect::<Option<_>>()?;
+            let prior = historical
+                .as_ref()
+                .and_then(|r| r.state.prior_members.as_ref());
+            if let Some(members) = prior {
+                let role = members.me(actor)?.role;
+                if !role.can_read() {
+                    return None;
+                }
+                policy.viewer_role = Some(role);
+            }
+            if plan.reads_space_members() {
+                let members = prior.unwrap_or(self.core?.store().members());
+                policy.space_members = members.snapshot()?.into_iter().map(Into::into).collect();
+            }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time);
         // Skip queries operate on the visible set before windowing. Keep

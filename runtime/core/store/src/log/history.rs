@@ -260,6 +260,8 @@ pub fn rebuild_at_positions(
 pub struct RenderState {
     pub batch: u64,
     pub rows: RebuiltState,
+    /// Display only. Absent when membership has not changed since the render.
+    pub prior_members: Option<crate::members::Members>,
     generation: u64,
 }
 
@@ -275,8 +277,14 @@ impl RenderState {
         if !self.rows.contains_key(&key) {
             let db = snapshot.db();
             check_generation(db, self.generation)?;
-            self.rows
-                .extend(rewind(snapshot, head_batch(db)?, self.batch, &[key], None)?);
+            self.rows.extend(rewind(
+                snapshot,
+                head_batch(db)?,
+                self.batch,
+                &[key],
+                None,
+                |_| Ok(()),
+            )?);
         }
         Ok(self.rows[&key].get(id).cloned())
     }
@@ -317,10 +325,26 @@ pub fn rebuild_render(
             ));
         }
     }
+    // Membership positions run independently of batch numbers. The reverse
+    // walk ends with the first transition after the signed render.
+    let mut boundary = None;
+    let rows = rewind(snapshot, head, batch, relations, None, |record| {
+        for plane in &record.plane_records {
+            if let super::PlaneRecord::Space { record, .. } = plane
+                && let Some(position) = crate::space::replay::Changes::first_member_change(record)?
+            {
+                boundary = Some(position);
+            }
+        }
+        Ok(())
+    })?;
     Ok(RenderState {
         batch,
         generation,
-        rows: rewind(snapshot, head, batch, relations, None)?,
+        rows,
+        prior_members: boundary
+            .map(|p| crate::members::Members::before(db, p))
+            .transpose()?,
     })
 }
 
@@ -349,7 +373,7 @@ pub(crate) fn rebuild_with_senders(
         return Err(Error::Format("Target batch is outside retained history"));
     }
 
-    rewind(snapshot, head, target_batch, relations, origins)
+    rewind(snapshot, head, target_batch, relations, origins, |_| Ok(()))
 }
 
 fn rewind(
@@ -358,6 +382,7 @@ fn rewind(
     target_batch: u64,
     relations: &[RelationKey],
     mut origins: Option<&mut crate::binding::sender::Origins>,
+    mut visit: impl FnMut(&BatchRecord) -> Result<()>,
 ) -> Result<RebuiltState> {
     let db = snapshot.db();
     let mut state = RebuiltState::new();
@@ -382,7 +407,9 @@ fn rewind(
                 return Err(Error::Format("Batch log has a gap in retained history"));
             }
             let bytes = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
-            for change in decode_at(batch, bytes)?.0.prior_rows {
+            let record = decode_at(batch, bytes)?.0;
+            visit(&record)?;
+            for change in record.prior_rows {
                 if let Some(rows) = state.get_mut(&change.relation) {
                     if let (Some(origins), Some(sender)) = (origins.as_deref_mut(), change.sender) {
                         origins.insert((change.relation, change.id), sender.before);

@@ -83,6 +83,20 @@ impl Writer<'_> {
 }
 
 impl Changes {
+    /// The first membership transition in a space turn bounds the relation
+    /// visible before the turn, even when it changed several subjects.
+    pub(crate) fn first_member_change(record: &[u8]) -> Result<Option<u64>> {
+        let changes: Self = rmp_serde::from_slice(record)
+            .map_err(|_| Error::Format("Invalid space replay record"))?;
+        Ok(changes
+            .mutations
+            .iter()
+            .find_map(|mutation| match mutation {
+                Mutation::Authority(position, Some(_), _) => Some(*position),
+                _ => None,
+            }))
+    }
+
     pub(super) fn new(event: &SpaceEvent<'_>, applied: bool) -> Self {
         Self {
             space: event.space,
