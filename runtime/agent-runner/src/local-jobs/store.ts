@@ -2219,11 +2219,13 @@ const keptBy = (tree: KeptTree): KeptFields => (field) => {
 const KEPT_AS_WRITTEN = {
   /**
    * Of a job's request, or a message's attachments: the addresses of the
-   * pieces it holds, the spaces' routes, the mounts, image bytes, and the
-   * command host's ids for the job's scope, wants and person.
+   * pieces it holds, the spaces' routes, the mounts, image bytes, the label
+   * its caller declared for its prompt, and the command host's ids for the
+   * job's scope, wants and person.
    */
   request: keptBy({
     inputs: true,
+    promptConfidentiality: true,
     foreignSpaces: true,
     hostMounts: true,
     imageAttachments: true,

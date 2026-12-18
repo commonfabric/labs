@@ -124,6 +124,7 @@ describe("harness-job continuation", () => {
       { first: undefined, next: undefined, continues: true },
       { first: [OWNER], next: [], continues: false },
       { first: undefined, next: [OWNER], continues: false },
+      { first: [OWNER], next: undefined, continues: false },
     ];
     for (
       const [i, { first: firstLabel, next: nextLabel, continues }] of cases

@@ -476,16 +476,20 @@ placeholders resolve only at the SQLite query boundary.
    (`runtime/agent-runner`) takes a job's prompt label as the request's
    `promptConfidentiality` and writes it into a run manifest beside the job's
    artifacts (source `agent-runner`, which leaves the job's model credentials as
-   they are without a manifest); a job that declares none gets no manifest, so
-   its writes stay refused as unknown. A conversation's label is fixed at its
-   first job, and a message declaring another, or none where it declared one, is
-   refused, as the harness refuses a resume under another label, a run recorded
-   with no manifest included. `run_pattern` is the exception and shows the shape
-   the rest want: a named sink, an explicit ceiling, and the runner's commit
-   boundary deciding. Owner: `cf-harness` and the CFC runtime. Retirement: each
-   side-effecting tool's effect is declared as a named sink whose ceiling the
-   runner's boundary commit evaluates, so that a refusal comes back as
-   structured evidence rather than as an allow recorded in advance.
+   they are without a manifest). The label is the submitter's claim, which the
+   harness cannot check. A job that declares none declares no prompt label, so
+   under the `enforce-explicit` mode every runner job runs at, its sinked writes
+   from a task that is not a direct command stay refused as unknown; a
+   direct-command task's writes run and post their label marked incomplete. A
+   conversation's label is fixed at its first job, and a message declaring
+   another, or none where it declared one, is refused, as the harness refuses a
+   resume under another label, a run recorded with no manifest included.
+   `run_pattern` is the exception and shows the shape the rest want: a named
+   sink, an explicit ceiling, and the runner's commit boundary deciding. Owner:
+   `cf-harness` and the CFC runtime. Retirement: each side-effecting tool's
+   effect is declared as a named sink whose ceiling the runner's boundary commit
+   evaluates, so that a refusal comes back as structured evidence rather than as
+   an allow recorded in advance.
 7. **Direct-command bindings not bound to a subject or a submitted value.** Both
    minting surfaces produce a binding from constants: the console's is a
    module-level value reused for every turn of every session, and the CLI's

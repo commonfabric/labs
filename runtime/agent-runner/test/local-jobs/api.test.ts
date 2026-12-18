@@ -641,6 +641,16 @@ describe("local-jobs/api", () => {
           expect(store.get(job.id)?.request.promptConfidentiality).toEqual([
             OWNER,
           ]);
+          // An atom shaped like a card number is kept as declared: a label
+          // the store rewrote would not be the one the caller claimed.
+          const carded = [{ anyOf: ["urn:test:4111111111111111", OWNER] }];
+          const { job: cardedJob } = await (await post("/jobs", {
+            ...BODY,
+            idempotencyKey: "weaver-ask:carded",
+            promptConfidentiality: carded,
+          })).json();
+          expect(store.get(cardedJob.id)?.request.promptConfidentiality)
+            .toEqual(carded);
           const { job: unlabelled } = await (await post("/jobs", {
             ...BODY,
             idempotencyKey: "weaver-ask:unlabelled",

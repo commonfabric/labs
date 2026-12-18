@@ -313,6 +313,10 @@ test("bindLoomLocalRunManifest rejects every conflicting caller binding", () => 
       },
     },
     {
+      label: "source",
+      manifest: { ...baseManifest, source: "agent-runner" },
+    },
+    {
       label: "auth source",
       manifest: { ...baseManifest, modelAuthSource: "none" },
     },

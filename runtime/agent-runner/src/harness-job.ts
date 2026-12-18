@@ -165,8 +165,10 @@ export interface HarnessJobSpec extends HarnessModelLimits {
   /**
    * The prompt-slot role the task binds as. It is the job's authority: a
    * `direct-command` task may use write-class tools under the enforcing CFC
-   * modes, and a `context` task may not. Only the spec sets it; nothing in
-   * the task text can.
+   * modes, and a `context` task may not, except a `run_command` write whose
+   * command declares a `sink` its run's label fits, under `enforce-explicit`
+   * (see {@link promptConfidentiality}); `enforce-strict` refuses that too.
+   * Only the spec sets it; nothing in the task text can.
    */
   taskRole: PromptSlotRole;
 
@@ -644,8 +646,8 @@ const argvOf = (
 
 /**
  * Helper for the job, which writes the run manifest declaring the label of
- * its prompt beside its artifacts and returns its path. The manifest says
- * nothing else: the job's ceiling and enforcement mode are the flags
+ * its prompt, or no label, beside its artifacts and returns its path. The
+ * manifest says nothing else: the job's ceiling and enforcement mode are the flags
  * `argvOf` pins, and its source, `agent-runner`, leaves its model
  * credentials to the harness as they are without one.
  */
@@ -657,7 +659,9 @@ const writeRunManifest = async (
     type: LOOM_RUN_MANIFEST_TYPE,
     version: 1,
     source: "agent-runner",
-    cfc: { promptConfidentiality: spec.promptConfidentiality },
+    ...(spec.promptConfidentiality !== undefined
+      ? { cfc: { promptConfidentiality: spec.promptConfidentiality } }
+      : {}),
   };
   const path = join(runRoot, "run-manifest.json");
   await Deno.mkdir(runRoot, { recursive: true });
@@ -767,7 +771,12 @@ export const runHarnessJob = async (
     join(options.runRoot, "artifacts"),
     resultPath,
   );
-  if (spec.promptConfidentiality !== undefined) {
+  // A follow-up passes one even when it declares no label, so the harness
+  // compares its declaration with the run it continues: given none, the
+  // harness would take the recorded run's label for the new prompt.
+  if (
+    spec.promptConfidentiality !== undefined || spec.continueFrom !== undefined
+  ) {
     argv.push("--run-manifest", await writeRunManifest(spec, options.runRoot));
   }
 

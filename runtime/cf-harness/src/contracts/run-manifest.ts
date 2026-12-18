@@ -178,6 +178,9 @@ export const bindLoomLocalRunManifest = (
   binding: LoomLocalHostBinding,
   model?: string,
 ): HarnessRunManifest => {
+  // A manifest another source wrote is not the Loom host's to bind: its
+  // source would be rewritten and its run read under the Loom rules.
+  assertOptionalBindingField("source", input?.source, binding.source);
   assertOptionalBindingField(
     "provider",
     input?.modelProvider,
