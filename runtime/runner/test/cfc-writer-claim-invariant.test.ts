@@ -29,7 +29,8 @@ import type { JSONSchema } from "../src/builder/types.ts";
 //   absent claimed slot, an item of a claimed container, a link slot, or a
 //   branch of an every-branch union;
 // - base and head commit alike, by a member: pre-existing gaps the PR body
-//   lists as follow-ups (a value on no branch of an every-branch union, a
+//   lists as follow-ups (a value on no branch of an every-branch union
+//   written to a position that holds nothing of a claimed branch, a
 //   claim inside each item of a defaultless container, wildcard positions).
 //
 // Every write the named writer makes that committed on the base commits
@@ -440,17 +441,18 @@ describe("writer claims: no weaker than the base", () => {
       "refused",
     );
     // Off-branch values: a branch's claim applies to the values it admits,
-    // so none applies to `null`. Pre-existing; a follow-up, not this PR's.
+    // and to a position that held one of them, so a member's write of `null`
+    // over the writer's value answers to the claim of the value it replaces.
     for (const off of [null, 0, "false"]) {
       const fresh = await create(`inv-union-off-${String(off)}`, schema, {});
       await as(W, (tx) => {
         fresh.withTx(tx).key("everyoneIsAdmin").set(false as never);
       });
       row(
-        `union (follow-up): member sets ${JSON.stringify(off)} off-branch`,
+        `union: member sets ${JSON.stringify(off)} off-branch`,
         "member",
         outcomeOf(await asMember(bareSet(fresh, ["everyoneIsAdmin"], off))),
-        "committed",
+        "refused",
       );
     }
   });
@@ -531,10 +533,10 @@ describe("writer claims: no weaker than the base", () => {
       "refused",
     );
     row(
-      "T3 (follow-up): member sets null",
+      "T3: member sets null over the writer's value",
       "member",
       outcomeOf(await asMember(bareSet(t3, ["flag"], null))),
-      "committed",
+      "refused",
     );
 
     // T4: a direct claim beside a partially claimed union: null is a valid
