@@ -1032,6 +1032,11 @@ export class LocalJobLane {
         store.report(job.id, "passage", { ...passage });
       }
     }
+    // The result carries the label of all the run read (CFC §13.13.19.14),
+    // even when the harness supplied no other report fields.
+    const resultLabel = result.outcome === "completed"
+      ? result.label
+      : undefined;
     store.finish(job.id, {
       state: result.outcome,
       recordedRun: result.recordedRun,
@@ -1046,15 +1051,11 @@ export class LocalJobLane {
             : {}),
         }
         : {}),
-      ...(result.report !== undefined
+      ...(result.report !== undefined || resultLabel !== undefined
         ? {
           report: {
             ...result.report,
-            // The result is stored with the label of all the run read
-            // (CFC §13.13.19.14).
-            ...(result.outcome === "completed" && result.label !== undefined
-              ? { resultLabel: result.label }
-              : {}),
+            ...(resultLabel !== undefined ? { resultLabel } : {}),
           },
         }
         : {}),

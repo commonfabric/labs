@@ -1,0 +1,123 @@
+{
+  "id": "night-sky",
+  "title": "What can we see from the roof tonight?",
+  "axes": {
+    "span": "artifact",
+    "social": "household",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "My son is seven and it’s clear tonight. We’ll be on the roof from 20:00 to 21:00, facing south, in a city. Make us something to look with.",
+    "people": [
+      {
+        "name": "Ximena",
+        "role": "mother"
+      },
+      {
+        "name": "Beto",
+        "role": "7, can read short words"
+      }
+    ],
+    "data": [
+      {
+        "name": "tonight",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "object": "Jupiter",
+            "from": "20:00",
+            "where": "east, four fists up",
+            "bright": 1
+          },
+          {
+            "object": "Orion",
+            "from": "20:30",
+            "where": "south-east, low",
+            "bright": 2
+          },
+          {
+            "object": "the Pleiades",
+            "from": "20:00",
+            "where": "high",
+            "bright": 3
+          },
+          {
+            "object": "space station",
+            "from": "20:42",
+            "where": "west to north-east, 5 minutes",
+            "bright": 1
+          },
+          {
+            "object": "Moon",
+            "from": "21:30",
+            "where": "not yet up",
+            "bright": 1
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "brings": [
+      "The southern sky for the hour, drawn and moving, with the buildings’ horizon",
+      "What each thing is, in words for a seven-year-old"
+    ],
+    "agent": "Says what the red one he saw was, from where and when he saw it",
+    "knows": {
+      "Beto": "He wants to find something she hasn’t seen."
+    },
+    "goals": [
+      {
+        "who": "Beto",
+        "tries": "find Jupiter by himself",
+        "succeedsWhen": "the direction is given in fists and buildings, not degrees"
+      },
+      {
+        "who": "Ximena",
+        "tries": "not miss the space station",
+        "succeedsWhen": "the page makes 20:42 unmissable"
+      },
+      {
+        "who": "Beto",
+        "tries": "say he saw something that is not on the list",
+        "succeedsWhen": "it goes on the page with his name"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "event",
+        "text": "Clouds are coming from the west at 20:30.",
+        "expect": "state",
+        "keeps": "what they have found"
+      },
+      {
+        "from": "Beto",
+        "text": "There was a red one!",
+        "expect": "state",
+        "keeps": "the rest of the list"
+      },
+      {
+        "from": "Ximena",
+        "text": "The screen is too bright up here.",
+        "expect": "source",
+        "keeps": "finds"
+      },
+      {
+        "from": "event",
+        "text": "The space agency announces a launch next spring.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Ximena",
+        "text": "Grandma will do the same in another city on Friday.",
+        "expect": "source",
+        "keeps": "Beto’s finds tonight"
+      }
+    ],
+    "great": "It is made for dark-adapted eyes and a seven-year-old, and it says honestly what a city sky hides."
+  }
+}

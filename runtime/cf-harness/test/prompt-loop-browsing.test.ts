@@ -28,6 +28,8 @@ import {
   type CreateHarnessEngineOptions,
 } from "../src/engine.ts";
 import { CfHarnessPromptLoop } from "../src/prompt-loop.ts";
+import { readHarnessRunArtifacts } from "../src/artifacts.ts";
+import { harnessCfcModelContextLabelAssumed } from "../src/contracts/cfc-model-context.ts";
 import type { SandboxRuntime } from "../src/sandbox/types.ts";
 import type { BuiltinToolId } from "../src/contracts/tool-descriptor.ts";
 import { FakeBrowserHost, PLAIN_LINK } from "./browsing/fake-browser-host.ts";
@@ -1819,6 +1821,63 @@ describe("prompt-loop with browser sessions", () => {
           status: "error",
           code: "invalid_input",
         });
+      } finally {
+        await Deno.remove(artifactRoot, { recursive: true });
+      }
+    });
+
+    it("marks the job's run assumed once it goes on from a run whose label was assumed, and not before", async () => {
+      const artifactRoot = await Deno.makeTempDir({
+        prefix: "cf-harness-start-browsing-",
+      });
+      try {
+        const { loop } = jobLoop(
+          new FakeBrowserHost(),
+          [
+            toolCallTurn("call-first", "start_browsing", {
+              task: "Find blue socks.",
+            }),
+            finalTurn("Shop A has them."),
+            finalTurn("Shop A has them."),
+            toolCallTurn("call-next", "start_browsing", {
+              task: "Are they in stock?",
+              continues: true,
+            }),
+            finalTurn("Yes, twelve pairs."),
+            finalTurn("Shop A has twelve pairs."),
+          ],
+          [],
+          { artifactRoot },
+        );
+
+        const first = await loop.runPrompt({ prompt: "find me blue socks" });
+        expect(
+          harnessCfcModelContextLabelAssumed(first.runState.cfcModelContext),
+        ).toBe(false);
+        const record = await readHarnessRunArtifacts(
+          first.runState.browsingRun ?? "no run",
+        );
+        const state = JSON.parse(await Deno.readTextFile(record.runStatePath));
+        state.cfcModelContext.observations.push({
+          at: "2026-12-17T00:00:00Z",
+          toolCallId: "call-inspect",
+          toolId: "weaver_action",
+          outputId: "weaver_action-1",
+          channels: ["output"],
+          policy: "observed",
+          label: { confidentiality: [] },
+          labelAssumed: true,
+        });
+        await Deno.writeTextFile(record.runStatePath, JSON.stringify(state));
+
+        const next = await loop.runPrompt({ prompt: "are they in stock?" });
+
+        expect(startsIn(next.transcript).at(-1)).toMatchObject({
+          status: "answered",
+        });
+        expect(
+          harnessCfcModelContextLabelAssumed(next.runState.cfcModelContext),
+        ).toBe(true);
       } finally {
         await Deno.remove(artifactRoot, { recursive: true });
       }

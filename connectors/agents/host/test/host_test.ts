@@ -1605,6 +1605,78 @@ describe("AgentsHost", () => {
           await Deno.remove(directory, { recursive: true });
         }
       });
+
+      it("reports a source whose driver lists only what it started as degraded and its collection as incomplete, and publishes the sessions the driver listed", async () => {
+        const directory = await Deno.makeTempDir();
+        const target = new FakeTarget();
+        const driver = new FakeDriver("acp");
+        driver.source.capabilities.inventory = false;
+        const host = new AgentsHost({
+          sources: [sourceConfig("acp")],
+          target,
+          targetDescription: TARGET_DESCRIPTION,
+          ledger: await openLedger(directory),
+          createDriver: () => driver,
+          clock: clock(),
+        });
+        try {
+          await host.start({ acceptCommands: false });
+          await host.synchronize("no-inventory");
+          const published = target.publications.at(-1)![0];
+          expect(published.complete).toBe(false);
+          expect(published.errors).toEqual([]);
+          expect(
+            published.sessions.map((session) =>
+              session.summary.nativeSessionId
+            ),
+          ).toEqual(["acp-session"]);
+          const health = host.health().sources[0];
+          expect(health.status).toBe("degraded");
+          expect(health.complete).toBe(false);
+          expect(health.sessionCount).toBe(1);
+        } finally {
+          await host.stop();
+          await Deno.remove(directory, { recursive: true });
+        }
+      });
+
+      it("publishes a session the driver returns without its events as incomplete, and reads it again at the next synchronization", async () => {
+        const directory = await Deno.makeTempDir();
+        const target = new FakeTarget();
+        const driver = new FakeDriver("acp");
+        driver.snapshot.events = [];
+        driver.snapshot.normalizedMessages = [];
+        driver.snapshot.complete = false;
+        target.published.set("acp/acp-session", {
+          driver: driver.source.driver,
+          updatedAt: driver.snapshot.summary.updatedAt,
+          archived: driver.snapshot.summary.archived,
+          active: driver.snapshot.summary.active,
+          syncStatus: "partial",
+        });
+        const host = new AgentsHost({
+          sources: [sourceConfig("acp")],
+          target,
+          targetDescription: TARGET_DESCRIPTION,
+          ledger: await openLedger(directory),
+          createDriver: () => driver,
+          clock: clock(),
+        });
+        try {
+          await host.start({ acceptCommands: false });
+          const reads = driver.readCount;
+          await host.synchronize("no-load");
+          const published = target.publications.at(-1)![0];
+          expect(published.sessions.map((session) => session.complete))
+            .toEqual([false]);
+          expect(published.retained ?? []).toEqual([]);
+          expect(driver.readCount).toBe(reads + 1);
+          expect(host.health().sources[0].status).toBe("degraded");
+        } finally {
+          await host.stop();
+          await Deno.remove(directory, { recursive: true });
+        }
+      });
     });
   });
 

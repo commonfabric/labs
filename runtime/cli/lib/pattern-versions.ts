@@ -10,11 +10,13 @@
  * their sharing setting says to. The deploy's line says which.
  * `cf pattern share` shares one at once.
  *
- * A version is kept with every file its pattern reads with `dataFile()`. One
- * holding a data file that may be the person's own data
- * (`personalDataFiles`) is never shared by the setting: the index is asked to
- * keep it private, and `cf pattern share`, which runs the privacy check over
- * every file, is how it is shared.
+ * A version is kept with every file its pattern reads with `dataFile()`, but
+ * a data file that may hold what the person keeps there (a record or a
+ * picture, not the HTML, CSS or JS an interface is written in) goes to the
+ * index as its hash alone: its contents stay on this machine
+ * (`@commonfabric/pattern-index/data-files`). The index cannot share such a
+ * version by the setting; `cf pattern share`, which runs the privacy check
+ * over every file, sends the contents and shares it.
  *
  * The index is never in the deploy's way. The version is recorded after the
  * deploy commits, a failure is reported in one line and never changes the
@@ -44,6 +46,7 @@ import {
   type PatternIndexLineage,
   type PatternIndexPublishResponse,
 } from "@commonfabric/pattern-index/client";
+import { withheldDataFiles } from "@commonfabric/pattern-index/data-files";
 import { personalDataFiles } from "@commonfabric/pattern-index/privacy";
 import {
   normalizeHashtags,
@@ -245,6 +248,9 @@ export type VersionOutcome =
     /** How many data files the version was sent with. */
     dataFileCount: number;
 
+    /** How many of them went as their hash, their contents kept here. */
+    keptHere: number;
+
     /**
      * The data files the index was asked to keep the version private for
      * (`personalDataFiles`), by their names in the program; empty for none.
@@ -388,6 +394,7 @@ export async function recordDeployedVersion(
       created: response.created,
       response,
       dataFileCount: deployed.program.dataFiles?.length ?? 0,
+      keptHere: withheldDataFiles(deployed.program).length,
       personalDataFiles: personal,
     };
   } catch (error) {
@@ -476,23 +483,37 @@ export function versionLine(outcome: VersionOutcome): string | undefined {
     case "failed":
       return `Version not kept: ${outcome.reason}. The deploy itself succeeded.`;
     case "recorded": {
-      const { response, dataFileCount, personalDataFiles: personal } = outcome;
+      const { response, dataFileCount, keptHere, personalDataFiles: personal } =
+        outcome;
       const files = dataFileCount === 0
         ? ""
         : ` (with ${dataFileCount} data file${dataFileCount === 1 ? "" : "s"})`;
+      // The contents also reach the person's fabric space with the deploy,
+      // so this says where they are not, rather than where they are.
+      const here = keptHere === 0
+        ? ""
+        : keptHere === dataFileCount
+        ? ` The pattern index holds only ${
+          keptHere === 1 ? "its hash" : "their hashes"
+        }, not the contents, unless you share it.`
+        : ` For ${keptHere} of them the pattern index holds only ${
+          keptHere === 1 ? "a hash" : "hashes"
+        }, not the contents, unless you share it.`;
       const kept = outcome.created
         ? `Kept as private version ${
           response.seq ?? "?"
-        }${files}; cf pattern history lists them.`
+        }${files}; cf pattern history lists them.${here}`
         : "No new version: your newest one already has this source.";
       // What the index says it will do, never what it was asked to.
       switch (response.autoShare) {
         case "kept_private":
-          return personal.length === 0
-            ? `${kept} It is not shared automatically; cf pattern share shares it.`
-            : `${kept} It is not shared automatically, since ${
+          return personal.length > 0
+            ? `${kept} It is not shared automatically, since ${
               someOf(personal)
-            } may hold your own data; cf pattern share runs the privacy check and shares it.`;
+            } may hold your own data; cf pattern share runs the privacy check and shares it.`
+            : keptHere > 0
+            ? `${kept} It is not shared automatically; cf pattern share runs the privacy check and shares it with them.`
+            : `${kept} It is not shared automatically; cf pattern share shares it.`;
         case "already_shared":
           return personal.length === 0
             ? kept
@@ -536,6 +557,9 @@ export function versionJson(outcome: VersionOutcome): Record<string, unknown> {
       return {
         status: outcome.created ? "recorded" : "unchanged",
         ...(response.seq === undefined ? {} : { version: response.seq }),
+        ...(response.versionId === undefined
+          ? {}
+          : { versionId: response.versionId }),
         ...(response.visibility === undefined
           ? {}
           : { visibility: response.visibility }),
@@ -548,6 +572,9 @@ export function versionJson(outcome: VersionOutcome): Record<string, unknown> {
         ...(outcome.personalDataFiles.length === 0
           ? {}
           : { personalDataFiles: outcome.personalDataFiles }),
+        ...(outcome.keptHere === 0
+          ? {}
+          : { dataFilesKeptHere: outcome.keptHere }),
       };
     }
     case "not-joined":

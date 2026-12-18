@@ -293,6 +293,7 @@ describe("runners-page", () => {
         "board",
         "chart",
         "chrome",
+        "controller",
         "effects",
         "failures",
         "latency",

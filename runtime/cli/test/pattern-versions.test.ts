@@ -244,9 +244,10 @@ describe("pattern-versions", () => {
       expect(published[0].program.files).toEqual(WITH_NOTES.files);
       expect(versionLine(outcome)).toBe(
         "Kept as private version 3 (with 2 data files); cf pattern history " +
-          "lists them. It is not shared automatically, since notes.json may " +
-          "hold your own data; cf pattern share runs the privacy check and " +
-          "shares it.",
+          "lists them. For 1 of them the pattern index holds only a hash, " +
+          "not the contents, unless you share it. It is not shared " +
+          "automatically, since notes.json may hold your own data; cf " +
+          "pattern share runs the privacy check and shares it.",
       );
     });
 
@@ -731,12 +732,17 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
   describe("versionLine()", () => {
     const recorded = (
       response: Partial<PatternIndexPublishResponse>,
-      data: { dataFileCount?: number; personalDataFiles?: string[] } = {},
+      data: {
+        dataFileCount?: number;
+        keptHere?: number;
+        personalDataFiles?: string[];
+      } = {},
     ): VersionOutcome => ({
       status: "recorded",
       created: response.created ?? true,
       response: { ...RECORDED, ...response },
       dataFileCount: data.dataFileCount ?? 0,
+      keptHere: data.keptHere ?? 0,
       personalDataFiles: data.personalDataFiles ?? [],
     });
 
@@ -828,24 +834,28 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
             lineageId: "lin-1",
           },
           dataFileCount: 0,
+          keptHere: 0,
           personalDataFiles: [],
         }),
-      ).toEqual({ status: "unchanged" });
+      ).toEqual({ status: "unchanged", versionId: "ver-1" });
       expect(
         versionJson({
           status: "recorded",
           created: true,
           response: RECORDED,
           dataFileCount: 2,
+          keptHere: 1,
           personalDataFiles: ["/notes.json"],
         }),
       ).toEqual({
         status: "recorded",
         version: 3,
+        versionId: RECORDED.versionId,
         visibility: "private",
         autoShare: "sharing_off",
         dataFileCount: 2,
         personalDataFiles: ["/notes.json"],
+        dataFilesKeptHere: 1,
       });
     });
   });
@@ -914,6 +924,7 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
           status: "recorded",
           created: true,
           dataFileCount: 0,
+          keptHere: 0,
           personalDataFiles: [],
           response: RECORDED,
         });
@@ -929,6 +940,73 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
             hashtags: ["chores"],
           },
         });
+      } finally {
+        restore("CF_PATTERN_INDEX_URL", before.url);
+        restore("CF_PATTERN_INDEX_HOME", before.home);
+        await server.shutdown();
+      }
+    });
+
+    it("sends a deploy's data files to the index as hashes, keeping their contents on this machine", async () => {
+      const key = await Identity.generateKeyFile();
+      const keyFile = join(dir, "identity.key");
+      await Deno.writeFile(keyFile, key);
+      const bodies: string[] = [];
+      const server = Deno.serve(
+        { hostname: "127.0.0.1", port: 0, onListen() {} },
+        async (request) => {
+          const fn = new URL(request.url).pathname.split("/").at(-1)!;
+          bodies.push(await request.text());
+          return Response.json(
+            fn === "getSharingSettings"
+              ? {
+                enabled: true,
+                selfBuilt: true,
+                receivesAnonymous: true,
+                updatedAt: null,
+              }
+              : { ...RECORDED, autoShare: "kept_private" },
+          );
+        },
+      );
+      const baseUrl = `http://127.0.0.1:${server.addr.port}/index`;
+      const before = {
+        url: Deno.env.get("CF_PATTERN_INDEX_URL"),
+        home: Deno.env.get("CF_PATTERN_INDEX_HOME"),
+      };
+      const restore = (name: string, value: string | undefined) =>
+        value === undefined ? Deno.env.delete(name) : Deno.env.set(name, value);
+      Deno.env.set("CF_PATTERN_INDEX_URL", baseUrl);
+      Deno.env.set("CF_PATTERN_INDEX_HOME", join(dir, "home"));
+      try {
+        const store = new PatternIndexStore(patternIndexStoreDir(baseUrl));
+        await store.recordMembership({
+          handle: "quiet-fox",
+          role: "user",
+          root: ROOT,
+        });
+
+        const outcome = await recordVersionInIndexLib(
+          keyFile,
+          deployed({ program: WITH_NOTES }),
+        );
+
+        expect(outcome.status).toBe("recorded");
+        const sent = bodies.at(-1)!;
+        expect(sent).not.toContain("12 Elm Row");
+        const files = JSON.parse(sent).program.files;
+        const notes = files.find((file: { name: string }) =>
+          file.name === "/notes.json"
+        );
+        expect(Object.keys(notes)).toEqual(["name", "sha256"]);
+        expect(files).toContainEqual({
+          name: "/guest.html",
+          contents: "<p>bins</p>",
+        });
+        expect(files).toContainEqual({ name: "/bins.tsx", contents: SOURCE });
+        expect(await store.readDataFile(notes.sha256)).toBe(
+          '{"street":"12 Elm Row"}',
+        );
       } finally {
         restore("CF_PATTERN_INDEX_URL", before.url);
         restore("CF_PATTERN_INDEX_HOME", before.home);
@@ -1240,6 +1318,7 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
                 created: true,
                 response: RECORDED,
                 dataFileCount: 1,
+                keptHere: 1,
                 personalDataFiles: ["/notes.json"],
               }),
             render: (value) => printed.push(value),
@@ -1253,10 +1332,12 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
         version: {
           status: "recorded",
           version: 3,
+          versionId: "ver-1",
           visibility: "private",
           autoShare: "sharing_off",
           dataFileCount: 1,
           personalDataFiles: ["/notes.json"],
+          dataFilesKeptHere: 1,
         },
       }]);
     });
@@ -1363,6 +1444,7 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
                 created: true,
                 response: RECORDED,
                 dataFileCount: 0,
+                keptHere: 0,
                 personalDataFiles: [],
               });
             },

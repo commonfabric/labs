@@ -461,6 +461,8 @@ describe("loom-retrieval tools", () => {
         outputId: output.outputId,
         channels: ["output"],
         label: { confidentiality: [OWNER, WORK] },
+        // m-3 carries no `ifc`, so its label is the query's, assumed.
+        labelAssumed: true,
       });
       expect(JSON.stringify(observation)).not.toContain(HEALTH);
       expect(JSON.stringify(observation)).not.toContain(
@@ -468,7 +470,31 @@ describe("loom-retrieval tools", () => {
       );
     });
 
-    it("yields no observation when nothing was admitted", async () => {
+    it("marks the observation assumed when a row without `ifc` was admitted, even a public one, and not when every row carried its label", async () => {
+      const observe = async (rows: unknown[]) => {
+        const output = ok(
+          await loomSearchTool.invoke(
+            contextWith({ ceiling, stdout: searchPayload(rows) }).context,
+            { query: "donuts" },
+          ),
+        );
+        return loomRetrievalModelContextObservation(
+          output,
+          { toolId: "loom_search", outputId: output.outputId },
+          "call-1",
+        );
+      };
+      const unlabelled = await observe([hit("m-3", undefined)]);
+      expect(unlabelled?.labelAssumed).toBe(true);
+      expect(unlabelled?.label).toEqual({ confidentiality: [] });
+      const labelled = await observe([
+        hit("m-1", { confidentiality: [OWNER] }),
+      ]);
+      expect(labelled?.labelAssumed).toBeUndefined();
+      expect(labelled?.label).toEqual({ confidentiality: [OWNER] });
+    });
+
+    it("yields a public observation when nothing was admitted", async () => {
       const { context } = contextWith({
         ceiling,
         stdout: searchPayload([hit("m-3", { confidentiality: "not-a-list" })]),
@@ -482,7 +508,13 @@ describe("loom-retrieval tools", () => {
           { toolId: "loom_search", outputId: output.outputId },
           "call-1",
         ),
-      ).toBeUndefined();
+      ).toEqual({
+        toolCallId: "call-1",
+        toolId: "loom_search",
+        outputId: output.outputId,
+        channels: ["output"],
+        label: { confidentiality: [] },
+      });
     });
 
     it("withholds a row without `ifc` when the query's label is above the ceiling, and records the query's label when it fits", async () => {

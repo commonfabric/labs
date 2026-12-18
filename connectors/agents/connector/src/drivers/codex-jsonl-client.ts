@@ -17,10 +17,21 @@ interface NotificationWaiter {
   reject: (reason: unknown) => void;
 }
 
+/**
+ * Answers one request the server sends. `answered` resolves once the answer
+ * has been written to the server, or as soon as the server that asked is gone,
+ * whether or not the handler has returned; it never rejects.
+ */
 export type CodexServerRequestHandler = (
   method: string,
   params: unknown,
+  answered: Promise<void>,
 ) => unknown | Promise<unknown>;
+
+/** Receives each notification the server sends, in arrival order. */
+export type CodexNotificationListener = (
+  notification: Record<string, unknown>,
+) => void;
 
 export interface CodexJsonlClientOptions {
   env?: Record<string, string>;
@@ -53,6 +64,9 @@ async function* lines(
   }
 }
 
+/** The error of a request the server answered with a JSON-RPC error. */
+export class CodexServerError extends Error {}
+
 export class CodexJsonlClient {
   readonly #command: string[];
   readonly #cwd?: string;
@@ -63,7 +77,10 @@ export class CodexJsonlClient {
   #nextId = 1;
   #pending = new Map<number, PendingRequest>();
   #waiters = new Set<NotificationWaiter>();
+  /** Resolves `answered` for each server request not yet answered. */
+  #unanswered = new Set<() => void>();
   #notifications: Record<string, unknown>[] = [];
+  #listeners = new Set<CodexNotificationListener>();
   #readTask?: Promise<void>;
   #stderrTask?: Promise<void>;
   #running = false;
@@ -160,6 +177,9 @@ export class CodexJsonlClient {
     this.#rejectAll(reason);
     const writer = this.#writer;
     this.#writer = undefined;
+    // No answer reaches this server now, whatever a handler still decides.
+    for (const dropped of this.#unanswered) dropped();
+    this.#unanswered.clear();
     const stderrTask = this.#stderrTask;
     this.#stderrTask = undefined;
     const closeTask = writer?.close().catch(() => undefined);
@@ -195,6 +215,19 @@ export class CodexJsonlClient {
       method,
       ...(params === undefined ? {} : { params }),
     });
+  }
+
+  /**
+   * Registers `listener` for every notification the server sends, and returns
+   * the function that removes it. A listener hears a notification before a
+   * `waitForNotification()` promise it satisfies resolves, and a listener
+   * that throws is ignored.
+   */
+  onNotification(listener: CodexNotificationListener): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
   }
 
   waitForNotification(
@@ -239,7 +272,9 @@ export class CodexJsonlClient {
           typeof message.method === "string" &&
           (typeof message.id === "number" || typeof message.id === "string")
         ) {
-          await this.#answerServerRequest(message);
+          // An answer can wait on a person, and the server keeps talking
+          // meanwhile.
+          void this.#answerServerRequest(message);
           continue;
         }
         if (typeof message.id === "number") {
@@ -264,7 +299,9 @@ export class CodexJsonlClient {
           this.#pending.delete(message.id);
           if (hasError) {
             const error = message.error as JsonRpcError;
-            pending.reject(new Error(error.message || JSON.stringify(error)));
+            pending.reject(
+              new CodexServerError(error.message || JSON.stringify(error)),
+            );
           } else {
             pending.resolve(message.result);
           }
@@ -288,26 +325,54 @@ export class CodexJsonlClient {
   async #answerServerRequest(message: Record<string, unknown>): Promise<void> {
     const id = message.id as number | string;
     const method = String(message.method);
+    // The answer belongs to the server that asked, which this writer reaches.
+    const writer = this.#writer;
+    const answered = Promise.withResolvers<void>();
+    this.#unanswered.add(answered.resolve);
+    let answer: Record<string, unknown>;
     if (!this.#handleServerRequest) {
-      await this.#send({
-        jsonrpc: "2.0",
-        id,
+      answer = {
         error: {
           code: -32601,
           message: `Unsupported server request: ${method}`,
         },
-      });
-      return;
+      };
+    } else {
+      try {
+        answer = {
+          result: await this.#handleServerRequest(
+            method,
+            message.params,
+            answered.promise,
+          ),
+        };
+      } catch (error) {
+        answer = { error: { code: -32603, message: String(error) } };
+      }
     }
     try {
-      const result = await this.#handleServerRequest(method, message.params);
-      await this.#send({ jsonrpc: "2.0", id, result });
-    } catch (error) {
-      await this.#send({
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32603, message: String(error) },
-      });
+      // A server that has exited no longer waits for the answer, and a server
+      // started since never asked.
+      if (!writer || this.#writer !== writer) return;
+      let line: string;
+      try {
+        line = JSON.stringify({ jsonrpc: "2.0", id, ...answer });
+      } catch (error) {
+        line = JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32603, message: String(error) },
+        });
+      }
+      try {
+        await writer.write(new TextEncoder().encode(`${line}\n`));
+      } catch (error) {
+        // A running server that cannot be answered waits forever.
+        if (this.#writer === writer) await this.#terminate(error);
+      }
+    } finally {
+      this.#unanswered.delete(answered.resolve);
+      answered.resolve();
     }
   }
 
@@ -320,6 +385,13 @@ export class CodexJsonlClient {
   #publishNotification(message: Record<string, unknown>): void {
     this.#notifications.push(message);
     if (this.#notifications.length > 500) this.#notifications.shift();
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener(message);
+      } catch {
+        // A listener's failure does not reach the read loop.
+      }
+    }
     for (const waiter of this.#waiters) {
       if (!waiter.predicate(message)) continue;
       this.#waiters.delete(waiter);

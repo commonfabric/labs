@@ -86,6 +86,7 @@ import {
   type HarnessRunState,
 } from "../src/run-state.ts";
 import { SandboxPathEscapeError } from "../src/sandbox/errors.ts";
+import { PreviewService } from "../src/sandbox/preview-service.ts";
 import { cfcResultFromRunscSidecar } from "../src/sandbox/runsc-cfc-result.ts";
 import { ProcessTimeoutError } from "../src/sandbox/process-runner.ts";
 import type {
@@ -12764,6 +12765,96 @@ describe("CfHarnessPromptLoop sandbox output disposition", () => {
     }
   });
 
+  it("keeps both web caveats on a preview observation and its saved artifact", async () => {
+    const page = cfcAtom.resource("WebPage", "http://localhost:8080");
+    const kinds = [
+      CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
+      CFC_CONCEPT_KIND.PromptInfluence,
+    ];
+    const label = {
+      confidentiality: kinds.map((kind) => cfcAtom.caveat(kind, page)),
+    };
+    // The workspace also holds material from a page the model has not read.
+    const source = cfcAtom.resource("WebPage", "https://example.org");
+    const combined = {
+      confidentiality: [
+        ...label.confidentiality,
+        ...kinds.map((kind) => cfcAtom.caveat(kind, source)),
+      ],
+    };
+    const reply = {
+      text: "Verified",
+      artifacts: { "pattern/.previewed": "ok" },
+    };
+    const service = new PreviewService(
+      new WritableStream(),
+      ReadableStream.from([
+        new TextEncoder().encode(
+          '{"ready":true}\n' + JSON.stringify(reply) + "\n",
+        ),
+      ]),
+      () => Promise.resolve(true),
+      () => Promise.resolve(),
+    );
+
+    /** Supplies the root job's offline worker over in-memory pipes. */
+    class PreviewEngine extends CfHarnessEngine {
+      /** @inheritDoc */
+      override get previewService() {
+        return Promise.resolve(service);
+      }
+    }
+
+    const sandbox = new FakeSandboxRuntime([
+      mediatedResult(0, { label: combined, stdout: '["verify"]' }),
+      mediatedResult(0, { label: combined }),
+    ]);
+    const loop = new CfHarnessPromptLoop({
+      engine: new PreviewEngine({
+        sandboxRuntime: sandbox,
+        model: "gpt-test",
+        cfcEnforcementMode: "enforce-explicit",
+        fabricSession: {
+          apiUrl: "https://toolshed.example/",
+          identityKeyPath: "/keys/agent.pkcs8",
+          space: "my-space",
+          cfcReadMaxConfidentiality: [],
+          cfcReadCaveatKinds: kinds,
+        },
+      }),
+      allowedToolIds: ["web_fetch", "pattern_preview"],
+      modelClient: scriptedModelClient([
+        toolCallsTurn([["web_fetch", { url: "http://localhost:8080/page" }]]),
+        toolCallsTurn([["pattern_preview", { steps: ["verify"] }]]),
+      ]),
+    });
+    try {
+      const { transcript, runState } = await loop.runPrompt({
+        prompt: "Fetch and verify.",
+        promptSlotBinding: directPromptSlotBinding,
+      });
+      const preview = transcript.find((message) =>
+        message.role === "tool" && message.toolName === "pattern_preview"
+      );
+      expect(preview?.content).toContain("Verified");
+      expect(preview?.content).not.toContain("confidentiality");
+      expect(runState.cfcModelContext?.observations).toMatchObject([
+        { toolId: "web_fetch", label },
+        { toolId: "pattern_preview", channels: ["output"], label: combined },
+      ]);
+      expect(runState.cfcModelContext?.label).toEqual(combined);
+      const transfers = runState.cfcInvocationContexts?.filter((invocation) =>
+        invocation.toolId === "pattern_preview"
+      );
+      expect(transfers?.map((call) => call.cfcInputLabels?.entries)).toEqual([
+        [{ path: ["stdin"], label }],
+        [{ path: ["stdin"], label: combined }],
+      ]);
+    } finally {
+      await service.close();
+    }
+  });
+
   it("shows bash output whose caveat the run's observation policy admits, and withholds it under a policy that admits none", async () => {
     const caveat = cfcAtom.caveat(
       CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened,
@@ -13098,6 +13189,12 @@ describe("CfHarnessPromptLoop sandboxed writes' exit status", () => {
       detail: WITHHELD_EXIT_STATUS_DETAIL,
     }));
     expect(withheld.observations).toEqual([]);
+
+    // A write the sandbox released public was measured: nothing is recorded,
+    // and in particular it is not taken for an unlabelled output.
+    const unlabelled = await runCalls([mediatedResult(0, {})], WRITE);
+    expect(unlabelled.content).toMatchObject({ path: "/workspace/notes.txt" });
+    expect(unlabelled.observations).toEqual([]);
   });
 
   it("adds the labels of every step of a successful edit to the model's context", async () => {

@@ -1,9 +1,14 @@
 import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
 
+import {
+  CFC_ATOM_TYPE,
+  CFC_CONCEPT_KIND,
+  cfcAtom,
+} from "@commonfabric/api/cfc";
 import type { BrowsingReceipt } from "@commonfabric/cf-harness/contracts/browsing-receipt";
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
-import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
+import { createHarnessHandleTable } from "@commonfabric/cf-harness/handle-table";
 import { Identity, legacySpaceDid } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -1252,6 +1257,72 @@ describe("local-jobs/lane", () => {
         result: { answer: "Saturn" },
         report: { modelTurns: 3 },
       });
+    });
+
+    it("keeps a non-browsing build's web caveats with or without a run report", async () => {
+      const profiles = new Map<string, LocalJobProfile>([["pattern-build", {
+        ...ASK,
+        tools: ["web_fetch"],
+      }]]);
+      const { store, lane, nextRun, enqueue } = laneWith({ profiles });
+      const page = cfcAtom.resource("WebPage", "https://example.org");
+      const label = {
+        confidentiality: [
+          cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened, page),
+          cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInfluence, page),
+        ],
+      };
+      await lane.start();
+      try {
+        for (
+          const [index, report] of [undefined, { modelTurns: 3 }].entries()
+        ) {
+          const id = enqueue(String(index), REQUEST, "pattern-build");
+          const run = await nextRun(index);
+          run.settle({
+            outcome: "completed",
+            structuredResult: { built: true },
+            handleTable: createHarnessHandleTable(id),
+            label,
+            report,
+          });
+          const job = await reached(store, id, "completed");
+          expect(job.browses).toBeUndefined();
+          expect(job.report).toEqual({ ...report, resultLabel: label });
+        }
+      } finally {
+        await lane.stop();
+      }
+    });
+
+    it("keeps a supplied empty label and leaves a failed run's report unlabeled", async () => {
+      const { store, lane, nextRun, enqueue } = laneWith();
+      await lane.start();
+      try {
+        const id = enqueue("a");
+        const report = { modelTurns: 1 };
+        (await nextRun(0)).settle({
+          outcome: "completed",
+          structuredResult: {},
+          handleTable: createHarnessHandleTable(id),
+          label: { confidentiality: [] },
+          report,
+        });
+        expect((await reached(store, id, "completed")).report).toEqual({
+          ...report,
+          resultLabel: { confidentiality: [] },
+        });
+
+        const failed = enqueue("b");
+        (await nextRun(1)).settle({
+          outcome: "failed",
+          errorCode: "LIMIT_REACHED",
+          report,
+        });
+        expect((await reached(store, failed, "failed")).report).toEqual(report);
+      } finally {
+        await lane.stop();
+      }
     });
 
     it("runs a job on its profile's model provider, whatever provider its request names", async () => {

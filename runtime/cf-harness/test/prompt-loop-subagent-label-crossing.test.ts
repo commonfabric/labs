@@ -18,6 +18,12 @@ import {
   type HarnessDelegableSubagentProfile,
 } from "../src/contracts/subagent.ts";
 import type { HarnessRunState } from "../src/run-state.ts";
+import {
+  appendHarnessCfcModelContextObservations,
+  type HarnessCfcModelContext,
+  harnessCfcModelContextLabelAssumed,
+} from "../src/contracts/cfc-model-context.ts";
+import { createToolOutputId } from "../src/contracts/tool-result.ts";
 import { CAPABILITY_PROBE_SENTINEL } from "../src/diagnostics.ts";
 import type {
   HarnessModelClient,
@@ -208,6 +214,8 @@ interface DelegationScenario {
   /** Overrides the child's final answer. */
   childFinal?: string;
   returnSchema?: unknown;
+  /** The model context the parent starts with, as a chat's next turn does. */
+  inherited?: HarnessCfcModelContext;
 }
 
 interface DelegationOutcome {
@@ -239,6 +247,9 @@ const runDelegation = async (
       runId: `run-label-crossing-${scenario.profile}`,
       model: "gpt-5.4",
       cfcEnforcementMode: "enforce-strict",
+      ...(scenario.inherited !== undefined
+        ? { inheritedCfcModelContext: scenario.inherited }
+        : {}),
     }),
     allowedToolIds: ["bash", "delegate_task"],
     allowedSubagentProfiles: [scenario.profile],
@@ -412,6 +423,37 @@ describe("prompt-loop", () => {
         );
       });
     }
+
+    it("hands a child a context whose label is assumed, and the child's return carries that back to the parent", async () => {
+      const inherited = appendHarnessCfcModelContextObservations(
+        undefined,
+        [{
+          toolCallId: "call-earlier-turn",
+          toolId: "loom_inspect",
+          outputId: createToolOutputId("run", "loom_inspect", 1),
+          channels: ["output"],
+          label: { confidentiality: [] },
+          labelAssumed: true,
+        }],
+        "2026-12-17T10:00:00.000Z",
+      );
+      const outcome = await runDelegation({
+        profile: "default",
+        child: [{ stdout: "child public", label: PUBLIC_LABEL }],
+        ...(inherited !== undefined ? { inherited } : {}),
+      });
+      const [crossed] = delegateObservations(outcome.runState);
+      expect(crossed.labelAssumed).toBe(true);
+      expect(
+        harnessCfcModelContextLabelAssumed(outcome.runState.cfcModelContext),
+      ).toBe(true);
+      const known = await runDelegation({
+        profile: "default",
+        child: [{ stdout: "child public", label: PUBLIC_LABEL }],
+      });
+      expect(delegateObservations(known.runState)[0].labelAssumed)
+        .toBeUndefined();
+    });
 
     it("carries the label of a child whose return reaches the parent only as a sealed link", async () => {
       const returnSchema = {

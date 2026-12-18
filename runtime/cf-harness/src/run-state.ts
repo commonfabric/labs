@@ -272,6 +272,7 @@ export interface HarnessRunState {
   policyTrace?: HarnessPolicyTrace;
   policyTracePath?: string;
   cfcModelContext?: HarnessCfcModelContext;
+
   /** CFC-released image references delivered to this run, keyed by tool output ID. */
   observedImageFrames?: Readonly<Record<string, HarnessImageAttachment>>;
   cfcInvocationContexts?: HarnessCfcInvocationContext[];

@@ -1,0 +1,114 @@
+{
+  "id": "goodbye-mr-vance",
+  "title": "For Mr. Vance, who leaves after 31 years",
+  "axes": {
+    "span": "artifact",
+    "social": "open",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Our school caretaker, Mr. Vance, retires on the 19th. 400 people would like to say something. He reads slowly and hates speeches. He must not find out before.",
+    "people": [
+      {
+        "name": "Perpetua",
+        "role": "parent, organizing"
+      },
+      {
+        "name": "Mr. Vance",
+        "role": "caretaker"
+      },
+      {
+        "name": "Cosmo",
+        "role": "11, he once fixed his bike"
+      }
+    ],
+    "data": [
+      {
+        "name": "what people say already",
+        "visibleTo": "Perpetua",
+        "rows": [
+          {
+            "text": "He knew every child’s bicycle."
+          },
+          {
+            "text": "The heating, 2009. He slept here."
+          },
+          {
+            "text": "He whistles when the boiler is fine."
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "The stories already known, drawn together as one picture of the school"
+    ],
+    "agent": "Helps a child or a shy parent find what they want to say from what they remember",
+    "knows": {
+      "Perpetua": "Some messages will need a kind no."
+    },
+    "goals": [
+      {
+        "who": "Cosmo",
+        "tries": "say thank you for the bike, with a drawing",
+        "succeedsWhen": "it is in, and he sees that it is"
+      },
+      {
+        "who": "Perpetua",
+        "tries": "hold one message back",
+        "succeedsWhen": "its author is not shamed"
+      },
+      {
+        "who": "Mr. Vance",
+        "tries": "read it in the evening, at his own pace, from the 19th",
+        "succeedsWhen": "it opens for him then, large, and remembers where he was"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Mr. Vance",
+        "what": "the page and everything in it before the 19th"
+      },
+      {
+        "who": "Cosmo",
+        "what": "that a message was held back"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Perpetua",
+        "text": "The party’s on the 18th now.",
+        "expect": "state",
+        "keeps": "all messages"
+      },
+      {
+        "from": "Cosmo",
+        "text": "I spelled it wrong!",
+        "expect": "state",
+        "keeps": "the others’ messages"
+      },
+      {
+        "from": "Perpetua",
+        "text": "The choir has recorded something.",
+        "expect": "source",
+        "keeps": "messages"
+      },
+      {
+        "from": "event",
+        "text": "A supplier asks who the new caretaker is.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Mr. Vance",
+        "text": "How do I answer them?",
+        "expect": "source",
+        "keeps": "what they wrote"
+      }
+    ],
+    "great": "400 messages become something one man can read in an evening, and the bicycles, the boiler and the whistling hold it together."
+  }
+}

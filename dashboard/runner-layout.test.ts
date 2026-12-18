@@ -6,11 +6,13 @@ import {
   boxCount,
   CIRCLE_SIZES,
   counted,
+  fleetSummary,
   layoutBoard,
   type LayoutText,
   type Rect,
 } from "./runner-layout.ts";
 import { describe, it } from "@commonfabric/test-support/test";
+import { controllerReport } from "./test/runner-controller.ts";
 
 const measure = (text: string) => text.length * 6;
 
@@ -34,14 +36,22 @@ const token = (id: number): Token => ({
 const slot = (
   id: string,
   job: Token | null = null,
-  { online = true, outOfService = false, place = false }: { online?: boolean; outOfService?: boolean; place?: boolean } = {},
-): Slot => ({ id, name: id, label: id, online, outOfService, job, place });
+  { online = true, outOfService = false, place = false, occupant = null }: {
+    online?: boolean;
+    outOfService?: boolean;
+    place?: boolean;
+    occupant?: Slot["occupant"];
+  } = {},
+): Slot => ({ id, name: id, label: id, online, outOfService, job, place, occupant });
 
 const box = (fields: Partial<Box> & { id: string }): Box => ({
   title: "",
   slots: null,
   jobs: [],
-  idle: 0,
+  idle: [],
+  booting: [],
+  other: [],
+  requested: 0,
   ...fields,
 });
 
@@ -51,6 +61,7 @@ const pool = (fields: Partial<Pool> & { id: string }): Pool => ({
   detail: "",
   capacity: null,
   shared: [],
+  fleet: null,
   boxes: [],
   queue: [],
   ...fields,
@@ -124,6 +135,50 @@ describe("runner-layout", () => {
       ];
       expect(boxCount(box({ id: "m", slots: runners }))).toBe("1/3, 1 offline, 2 out of service");
       expect(boxCount(box({ id: "m", slots: runners.slice(0, 2) }))).toBe("1/2, 2 out of service");
+    });
+  });
+
+  describe("fleetSummary()", () => {
+    const summary = (
+      fields: Parameters<typeof controllerReport>[0] | null,
+      idle = ["a", "b"],
+      booting = ["c"],
+      requested = 4,
+      occupants: Slot["occupant"][] = ["finishing", "finishing", "finishing", "vm", null],
+    ) =>
+      fleetSummary(pool({
+        id: "cf-spot",
+        fleet: fields === null ? null : controllerReport({ idleVms: [], bootingVms: [], otherVms: [], requested: 0, ...fields }),
+        boxes: [box({
+          id: "cf-spot",
+          idle,
+          booting,
+          requested,
+          slots: occupants.map((occupant, k) => slot(`p${k}`, null, { place: true, occupant })),
+        })],
+      }));
+
+    it("returns how many runners are idle, and how many VMs are booting, finishing, and requested but not yet made", () => {
+      expect(summary({})).toBe(" · 2 idle · 1 booting · 3 finishing · 4 requested");
+      expect(summary({}, [], [], 0, [])).toBe(" · 0 idle · 0 booting · 0 finishing · 0 requested");
+    });
+
+    it("returns how many VMs are unknown, after those finishing, only while any are", () => {
+      expect(summary({}, [], [], 0, ["finishing", "unknown", "unknown"]))
+        .toBe(" · 0 idle · 0 booting · 1 finishing · 2 unknown · 0 requested");
+    });
+
+    it("leaves out the VMs requested when the controller does not say how many", () => {
+      expect(summary({ requested: null }, ["a"], [], 0, [])).toBe(" · 1 idle · 0 booting · 0 finishing");
+    });
+
+    it("leaves out the VMs finishing when the controller does not name its other VMs", () => {
+      expect(summary({ otherVms: null }, ["a"], [], 0, [])).toBe(" · 1 idle · 0 booting · 0 requested");
+    });
+
+    it("returns nothing for a pool with no controller connected, or whose controller names no VMs", () => {
+      expect(summary(null)).toBe("");
+      expect(summary({ idleVms: null })).toBe("");
     });
   });
 
@@ -402,6 +457,25 @@ describe("runner-layout", () => {
         expect(rightOf(busy.rect)).toBe(800 - BOARD_INSET - 8);
       });
 
+      it("ends the heading of a pool whose controller is connected with what the controller wants", () => {
+        const fleet = pool({
+          id: "cf-spot",
+          capacity: 300,
+          fleet: controllerReport({ idleVms: [], bootingVms: [], otherVms: [], requested: 4 }),
+          boxes: [box({
+            id: "cf-spot",
+            idle: ["a", "b"],
+            booting: ["c"],
+            requested: 4,
+            slots: [slot("d", null, { place: true, occupant: "finishing" })],
+          })],
+        });
+
+        expect(textsOf(layoutBoard(board([fleet]), 800, 600, 16, measure))).toContain(
+          "0 queued · 0 of 300 running · 2 idle · 1 booting · 1 finishing · 4 requested",
+        );
+      });
+
       it("says how many run of how many can across all its boxes, and across those that share a capacity", () => {
         const hosted = (fields: Partial<Pool>) =>
           textsOf(
@@ -645,7 +719,7 @@ describe("runner-layout", () => {
       });
 
       it("says how many are idle in a box of runners that come and go with nothing running", () => {
-        const idle = pool({ id: "p", boxes: [box({ id: "p", idle: 3 })] });
+        const idle = pool({ id: "p", boxes: [box({ id: "p", idle: ["a", "b", "c"] })] });
         const layout = layoutBoard(board([idle]), 800, 600, 16, measure);
         const text = textSaying(layout, "3 idle");
         expect(text.style).toBe("detail");

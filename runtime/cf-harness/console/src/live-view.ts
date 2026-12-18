@@ -1191,6 +1191,10 @@ const WHY =
 const EVEN_LOOKING =
   "In this run, that holds even for a step that only looks at information.";
 
+/** A write that the labels allow, whoever asked for it. */
+const WRITE_FITS =
+  "This step writes only what the place it writes to may hold, though text the run read may have asked for it.";
+
 /** A step whose effect is only to read. */
 const LOOKING = "This step only looks at information.";
 
@@ -1220,12 +1224,17 @@ const REASONS: ReadonlyMap<string, Reason> = new Map(Object.entries(
     cfc_disabled: () => CHECKS_OFF,
     cfc_observe_read: () => `${LOOKING} ${ONLY_NOTING}`,
     cfc_observe_direct_command: (task) => `${task} ${ONLY_NOTING}`,
+    cfc_observe_write_fits_sink: () => `${WRITE_FITS} ${ONLY_NOTING}`,
     cfc_observe_requires_direct_command: (task) =>
       `${task} ${WHY} ${ONLY_NOTING} So this step went ahead.`,
     cfc_enforce_explicit_read: () =>
       `${LOOKING} That is always allowed in this run.`,
     cfc_enforce_explicit_direct_command: (task) => `${task} ${WHY}`,
     cfc_enforce_explicit_requires_direct_command: (task) => `${task} ${WHY}`,
+    cfc_enforce_explicit_write_fits_sink: () => WRITE_FITS,
+    cfc_enforce_explicit_write_exceeds_sink: () =>
+      "This step would write what the run has read where others may see it.",
+    cfc_enforce_explicit_write_label_unknown: (task) => `${task} ${WHY}`,
     cfc_enforce_strict_direct_command: (task) => `${task} ${WHY}`,
     cfc_enforce_strict_requires_direct_command: (task) =>
       `${task} ${WHY} ${EVEN_LOOKING}`,

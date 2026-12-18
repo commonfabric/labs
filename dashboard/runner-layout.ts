@@ -95,6 +95,29 @@ export function boxCount(box: Box): string {
 }
 
 /**
+ * Returns what the controller that sizes `pool`'s runners reported, as the
+ * end of the pool's heading: how many of the pool's runners are idle, how
+ * many of its VMs are booting, with no runner online yet, how many are
+ * finishing, and how many VMs the controller has asked for that the cloud
+ * provider has not yet made, as `· 2 idle · 6 booting · 3 finishing · 4
+ * requested`, the finishing and the requested each left out when the
+ * controller does not say, and with how many VMs are unknown after those
+ * finishing, while any are. Returns nothing for a pool with no controller the
+ * dashboard is connected to, or whose controller does not name its VMs.
+ */
+export function fleetSummary({ fleet, boxes }: Pool): string {
+  if (fleet === null || fleet.idleVms === null) return "";
+  const sum = (count: (box: Box) => number) => boxes.reduce((total, box) => total + count(box), 0);
+  const occupied = (occupant: Slot["occupant"]) =>
+    sum((box) => (box.slots ?? []).filter((slot) => slot.occupant === occupant).length);
+  const unknown = occupied("unknown");
+  return ` · ${sum((box) => box.idle.length)} idle · ${sum((box) => box.booting.length)} booting` +
+    (fleet.otherVms === null ? "" : ` · ${occupied("finishing")} finishing`) +
+    (unknown === 0 ? "" : ` · ${unknown} unknown`) +
+    (fleet.requested === null ? "" : ` · ${sum((box) => box.requested ?? 0)} requested`);
+}
+
+/**
  * Lays out `board` in an area `width` by `height`, with circles no bigger
  * than `largest`. Each pool is a band across the board: its heading at the
  * top, its queue's heap on the left, as tall as the pool, and its boxes on
@@ -208,7 +231,7 @@ export function layoutBoard(
           const boxes = pool.boxes.filter((box) => box.id.split(", ").some((label) => label.startsWith(prefix)));
           return boxes.length === 0 ? [] : [`including ${runningIn(boxes)}${outOf(capacity)} on ${prefix}*`];
         }),
-      ].join(", ");
+      ].join(", ") + fleetSummary(pool);
       const busyWidth = measured(busy, "count");
       const titleWidth = Math.max(
         0,
@@ -346,7 +369,7 @@ export function layoutBoard(
           });
           if (box.jobs.length === 0) {
             layout.texts.push({
-              text: box.idle > 0 ? `${box.idle} idle` : "none running",
+              text: box.idle.length > 0 ? `${box.idle.length} idle` : "none running",
               rect: rect(contentX, contentY + (size - 12) / 2, Math.max(0, frame.width - inner), 12),
               style: "detail",
             });

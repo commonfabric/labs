@@ -273,6 +273,10 @@ describe("piece-source", () => {
       // An unlabeled piece reports an empty list, which is a different answer
       // from a run that could not read labels at all.
       expect(Array.isArray(output.labels)).toBe(true);
+      // The run's model context is told the labels' join, for the prompt loop
+      // to observe: none here, so the read is observed as public rather than
+      // taken for an unlabelled output.
+      expect(output.cfc).toEqual({ version: 1 });
     });
 
     it("verifies through the piece's bound arguments without exposing their values in the source read", async () => {

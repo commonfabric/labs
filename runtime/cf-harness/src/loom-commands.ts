@@ -12,7 +12,15 @@
  */
 
 import type { JSONObject, JSONValue } from "@commonfabric/api";
+import type { CfcAtom } from "@commonfabric/api/cfc";
+import type { CfcConfClause, IFCLabel } from "@commonfabric/runner/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+
+import {
+  parseCfcAtom,
+  parseCfcClause,
+  parseCfcList,
+} from "./cfc-label-shape.ts";
 
 import type {
   HarnessCallableDescriptor,
@@ -63,7 +71,79 @@ export interface LoomCommandEntry extends HarnessCallableDescriptor {
    * schema), which a call may leave out though the schema requires them.
    */
   hostFilled?: string[];
+
+  /**
+   * The label of what the command writes into, as the host declares it on
+   * the row (`sink`): `confidentiality` is the most a value written there
+   * may carry, the readers of the place it lands, and `integrity` is what a
+   * value must carry to be written there. Kept only on a row that declares
+   * its effect a write (`write` or `change`). A row that declares none, or
+   * one that cannot be read, has no sink, and its writes are authorized by
+   * the prompt slot alone.
+   *
+   * Declaring a sink is the host's promise for every call to the command:
+   * each one is sent the label of what it writes (`ifc` on the call, see
+   * `runLoomCommand`), and the host checks that label against the place
+   * the call really writes (the loom and record its arguments name, which
+   * the static sink cannot know), stores it with the written value, and
+   * gives it back as that row's `ifc` when the value is read again. Where
+   * the run cannot know the whole label (the host declared no label for the
+   * run's prompt, or the run read an output that carried none), the call is
+   * sent the confidentiality the run does know, marked `complete: false`
+   * with no integrity ({@link LoomCommandIncompleteLabel}), and the host
+   * stores the label it declares for the place written joined with it, so
+   * nothing the run knows it read is dropped.
+   *
+   * A command whose write grants lasting authority (CFC §7.1: sharing, a
+   * consent, a standing instruction an agent acts on later) declares an
+   * integrity floor on its sink, so that no write from a prompt slot that
+   * is not a direct command is admitted to it.
+   */
+  sink?: LoomCommandSink;
 }
+
+/**
+ * The part of a write's label a run knows, where it cannot know the whole
+ * (see {@link LoomCommandEntry.sink}): the confidentiality of what it knows it
+ * holds, and no integrity, since a label that is not whole vouches for
+ * nothing. The host stores the place's declared label joined with it.
+ */
+export type LoomCommandIncompleteLabel = {
+  confidentiality: CfcConfClause[];
+  integrity: [];
+  complete: false;
+};
+
+/** The label a command's writes land under (see {@link LoomCommandEntry}). */
+export interface LoomCommandSink {
+  confidentiality: readonly CfcConfClause[];
+  integrity: readonly CfcAtom[];
+}
+
+/**
+ * A row's `sink` as a {@link LoomCommandSink}, or `undefined` when the row
+ * declares none or one that cannot be read. Its confidentiality must be a
+ * list: a sink with no ceiling would admit a write of anything the run has
+ * read, and a row says that only by listing no clause the run's reads exceed.
+ */
+const loomCommandSinkOf = (value: unknown): LoomCommandSink | undefined => {
+  if (!isRecord(value)) return undefined;
+  if (
+    !Object.keys(value).every((key) =>
+      key === "confidentiality" || key === "integrity"
+    )
+  ) {
+    return undefined;
+  }
+  const confidentiality = parseCfcList(value.confidentiality, parseCfcClause);
+  const integrity = value.integrity === undefined
+    ? []
+    : parseCfcList(value.integrity, parseCfcAtom);
+  if (confidentiality === undefined || integrity === undefined) {
+    return undefined;
+  }
+  return { confidentiality, integrity };
+};
 
 /** A host's command manifest, read as the entries an agent may call. */
 export interface LoomCommandCatalog {
@@ -77,6 +157,15 @@ export interface LoomCommandCatalog {
 export interface LoomCommandInvocation {
   command: string;
   args: JSONObject;
+
+  /**
+   * The label of what the call writes, sent to a command that declares a
+   * sink (`LoomCommandEntry.sink`) so the host can check it against the
+   * place written and store it there; the known part of it, marked
+   * incomplete, where the run cannot know the whole of it, which the host
+   * joins with the place's own label.
+   */
+  ifc?: IFCLabel | LoomCommandIncompleteLabel;
 
   /** The loom it acts on, passed to the command layer as its context. */
   loomId?: string;
@@ -180,7 +269,7 @@ const boundedText = (value: unknown, max: number): string | undefined =>
 export const loomCommandEntryOfRow = (
   row: Record<string, unknown>,
 ): LoomCommandEntry | undefined => {
-  const { id, inputs, scope, outputs, effect } = row;
+  const { id, inputs, scope, outputs, effect, sink } = row;
   if (
     typeof id !== "string" || id.length > HARNESS_COMMAND_ID_MAX_LENGTH ||
     !HARNESS_COMMAND_ID_PATTERN.test(id)
@@ -216,6 +305,9 @@ export const loomCommandEntryOfRow = (
       )
       .map(([name]) => name)
     : [];
+  const declaredSink = effect === "write" || effect === "change"
+    ? loomCommandSinkOf(sink)
+    : undefined;
   return {
     name: id,
     ...(title !== undefined ? { title } : {}),
@@ -231,10 +323,16 @@ export const loomCommandEntryOfRow = (
       : "global",
     ...(outputNames.length > 0 ? { outputs: outputNames } : {}),
     ...(hostFilled.length > 0 && inputSchema !== true ? { hostFilled } : {}),
+    ...(declaredSink !== undefined ? { sink: declaredSink } : {}),
   };
 };
 
 /**
+ * The catalog is the host's description of its commands and holds no owner
+ * data: `list_commands` shows it to the model with no label and records no
+ * observation (`SELF_LABELLED_OUTPUT_TOOL_IDS` in the prompt loop), so a host
+ * that put the owner's data in a row would have it read as public.
+ *
  * Reads a manifest's command rows as the catalog an agent sees: every row
  * the host listed, in its order, but those that cannot be read as a command,
  * which are left out and counted.
@@ -396,6 +494,7 @@ export const runLoomCommand = async (
       args: invocation.args,
       ...(Object.keys(context).length > 0 ? { context } : {}),
       actor: config.actor,
+      ...(invocation.ifc !== undefined ? { ifc: invocation.ifc } : {}),
       reads: true,
     }, signal));
   } catch {

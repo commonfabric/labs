@@ -6,7 +6,11 @@ import { Database } from "@db/sqlite";
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { describe, it } from "@commonfabric/test-support/test";
-import type { HarnessCfcModelContext } from "../src/contracts/cfc-model-context.ts";
+import {
+  appendHarnessCfcModelContextObservations,
+  type HarnessCfcModelContext,
+  harnessCfcModelContextLabelAssumed,
+} from "../src/contracts/cfc-model-context.ts";
 import type { HarnessResearchRunSummary } from "../src/contracts/research.ts";
 import { createToolOutputId } from "../src/contracts/tool-result.ts";
 import {
@@ -166,6 +170,89 @@ describe("research session context", () => {
       expect(store.getSession("session")?.researchContext?.researchGoal).toBe(
         "Find the data contract",
       );
+    } finally {
+      store.close();
+      await Deno.remove(root, { recursive: true });
+    }
+  });
+
+  it("hands a chat's next turn, after a restart, a context whose label was assumed in an earlier turn", async () => {
+    const assumed = appendHarnessCfcModelContextObservations(undefined, [{
+      toolCallId: "call-inspect",
+      toolId: "loom_inspect",
+      outputId: createToolOutputId("run", "loom_inspect", 1),
+      channels: ["output"],
+      label: { confidentiality: [] },
+      labelAssumed: true,
+    }], "2026-09-16T00:00:00Z");
+    const root = await Deno.makeTempDir();
+    let store = await openSqliteHarnessChatSessionStore({
+      url: toFileUrl(join(root, "chat.sqlite")),
+    });
+    const optionsSeen: CreateHarnessPromptLoopOptions[] = [];
+    const createPromptLoop: HarnessInteractivePromptLoopFactory = (options) => {
+      optionsSeen.push(options);
+      return {
+        runTranscript: (request) =>
+          Promise.resolve({
+            model: "gpt-test",
+            modelTurns: 1,
+            finalAssistantText: "Done",
+            transcript: [...request.transcript, {
+              role: "assistant",
+              content: "Done",
+            }],
+            runState: createHarnessRunState({
+              runId: options.runId,
+              currentDir: "/workspace",
+              cfcEnforcementMode: "enforce-explicit",
+              researchRuns: [resultRecord],
+              ...(optionsSeen.length === 1 && assumed !== undefined
+                ? { cfcModelContext: assumed }
+                : options.inheritedCfcModelContext !== undefined
+                ? { cfcModelContext: options.inheritedCfcModelContext }
+                : {}),
+            }),
+          }),
+      };
+    };
+    try {
+      let service = new HarnessInteractiveChatService({
+        sessionStore: store,
+        createPromptLoop,
+      });
+      await service.startSession("start", {
+        sessionId: "session",
+        workspace: { hostPath: "/workspace" },
+        model: "gpt-test",
+      });
+      await service.startTurn("first", {
+        sessionId: "session",
+        turnId: "first",
+        input: { text: "Look at the Loom" },
+      });
+      await service.waitForTurn("session", "first");
+      store.close();
+      store = await openSqliteHarnessChatSessionStore({
+        url: toFileUrl(join(root, "chat.sqlite")),
+      });
+      service = new HarnessInteractiveChatService({
+        sessionStore: store,
+        createPromptLoop,
+      });
+      await service.initializeFromStore();
+      await service.startTurn("second", {
+        sessionId: "session",
+        turnId: "second",
+        input: { text: "Now write it down" },
+      });
+      await service.waitForTurn("session", "second");
+      expect(optionsSeen[0].inheritedCfcModelContext).toBeUndefined();
+      expect(
+        harnessCfcModelContextLabelAssumed(
+          optionsSeen[1].inheritedCfcModelContext,
+        ),
+      ).toBe(true);
     } finally {
       store.close();
       await Deno.remove(root, { recursive: true });

@@ -26,7 +26,9 @@ import {
   type PatternIndexProgramFile,
   type PatternIndexPublishResponse,
   type PatternIndexVersionSummary,
+  type PatternIndexWithheldFile,
 } from "@commonfabric/pattern-index/client";
+import { dataFileSha256 } from "@commonfabric/pattern-index/data-files";
 import { keepPrivateFor } from "@commonfabric/pattern-index/privacy";
 import { decodeDataFile, encodeDataFile } from "@commonfabric/text/data-file";
 import { lineageForEntry, type SlotSources } from "./pattern-versions.ts";
@@ -272,16 +274,31 @@ const readIfThere = async (
   }
 };
 
+/** A version's file, its contents or, withheld, their hash. */
+type VersionFile = PatternIndexProgramFile | PatternIndexWithheldFile;
+
+/**
+ * Whether `now`, a file as read from disk, is `file` as a version holds it:
+ * by contents, or for a data file withheld from the index, by their hash.
+ */
+const holds = (
+  file: VersionFile,
+  now: Awaited<ReturnType<typeof readIfThere>>,
+): boolean =>
+  "contents" in file
+    ? now === file.contents
+    : typeof now === "string" && dataFileSha256(now) === file.sha256;
+
 /** The files of `files` whose contents on disk under `root` differ. */
 const differing = async (
-  files: readonly PatternIndexProgramFile[],
+  files: readonly VersionFile[],
   root: string,
   read: (path: string) => Promise<Uint8Array>,
-): Promise<PatternIndexProgramFile[]> => {
-  const out: PatternIndexProgramFile[] = [];
+): Promise<VersionFile[]> => {
+  const out: VersionFile[] = [];
   for (const file of files) {
     const now = await readIfThere(read, diskPath(root, file.name), file.name);
-    if (now !== file.contents) out.push(file);
+    if (!holds(file, now)) out.push(file);
   }
   return out;
 };
@@ -293,17 +310,18 @@ const differing = async (
  * A file the restore leaves alone is never counted.
  */
 const unkept = async (
-  current: readonly PatternIndexProgramFile[],
-  writing: readonly PatternIndexProgramFile[],
+  current: readonly VersionFile[],
+  writing: readonly VersionFile[],
   root: string,
   read: (path: string) => Promise<Uint8Array>,
 ): Promise<string[]> => {
-  const kept = new Map(current.map((file) => [file.name, file.contents]));
+  const kept = new Map(current.map((file) => [file.name, file]));
   const lost: string[] = [];
   for (const file of writing) {
     const path = diskPath(root, file.name);
     const now = await readIfThere(read, path, file.name);
-    if (now !== undefined && now !== kept.get(file.name)) {
+    const was = kept.get(file.name);
+    if (now !== undefined && (was === undefined || !holds(was, now))) {
       lost.push(relative(Deno.cwd(), path));
     }
   }
@@ -376,6 +394,18 @@ export async function rollbackEntry(
       `v${target.seq} is already the current version of ${entry}, and the files match it.`,
     );
   }
+  // A data file the version kept on the machine that made it, which is not
+  // this one: nothing is restored rather than a mix of versions.
+  const elsewhere = changed.flatMap((file) =>
+    "contents" in file ? [] : [file.name.replace(/^\//, "")]
+  );
+  if (elsewhere.length > 0) {
+    throw new PatternHistoryError(
+      `v${target.seq}'s ${elsewhere.join(", ")} ${
+        elsewhere.length === 1 ? "was" : "were"
+      } kept only on the machine that deployed it, not this one; nothing was restored.`,
+    );
+  }
   if (!options.force) {
     const head = versions.find((v) => v.head);
     const current = head === undefined || head.versionId === target.versionId
@@ -403,9 +433,10 @@ export async function rollbackEntry(
       );
     }
   }
+  const writes = changed.flatMap((file) => "contents" in file ? [file] : []);
   // Every file is encoded before the first is written, so a version holding a
   // binary file whose contents are not a `data:` URL writes nothing.
-  const bytes = changed.map((file) => {
+  const bytes = writes.map((file) => {
     try {
       return encodeDataFile(file.contents, file.name);
     } catch (error) {
@@ -416,13 +447,13 @@ export async function rollbackEntry(
       );
     }
   });
-  for (const file of changed) {
+  for (const file of writes) {
     const path = diskPath(root, file.name);
     await Deno.mkdir(dirname(path), { recursive: true });
     await requireInside(root, path);
   }
   const written: string[] = [];
-  for (const [i, file] of changed.entries()) {
+  for (const [i, file] of writes.entries()) {
     const path = diskPath(root, file.name);
     await deps.writeFile(path, bytes[i]);
     written.push(relative(Deno.cwd(), path));
@@ -605,7 +636,7 @@ export async function deleteKept(
   const target = findVersion(versions, request.version);
   const gone = await client.deleteVersion({ versionId: target.versionId })
     .catch(changedMeanwhile);
-  const newest = gone.head === undefined
+  const newest = gone.head === undefined || !target.head
     ? undefined
     : versions.find((version) => version.versionId === gone.head)?.seq;
   return {

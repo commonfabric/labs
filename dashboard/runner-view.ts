@@ -4,7 +4,7 @@
  * board changes, and the jobs' balls on two more, one for the balls of jobs
  * on the board and one over it for those leaving it, moved and drawn every
  * frame while any moves. `followRunners()` connects the page to the server's
- * socket and feeds what it hears to a `RunnersView`.
+ * socket and feeds what it receives to a `RunnersView`.
  *
  * Everything here runs in the browser, handed to it by name by
  * runners-page.ts, so each declaration uses only the others, those of the
@@ -12,9 +12,11 @@
  */
 
 import {
+  copySteadiness,
   type Board,
   boardTokens,
   buildBoard,
+  type ControllerState,
   FAILURE_WINDOW_MS,
   type LargerRunner,
   newSteadiness,
@@ -39,7 +41,7 @@ import {
   type Rect,
   type TextStyle,
 } from "./runner-layout.ts";
-import { RUNNER_MAXIMUMS } from "./runner-maximums.ts";
+import { CONTROLLED_POOL, RUNNER_MAXIMUMS } from "./runner-maximums.ts";
 import {
   FLIGHT_STEP,
   heapDiameter,
@@ -63,14 +65,15 @@ export interface RunnersElements {
   readonly effects: HTMLCanvasElement;
   readonly legend: HTMLElement;
   readonly tooltip: HTMLElement;
-  /** The badge that says, as on the dashboard's other live pages, whether the page hears the server. */
+  /** The badge that says, as on the dashboard's other live pages, whether the page is connected to the server. */
   readonly badge: HTMLElement;
   /**
-   * The line that says how the relay and GitHub's API are doing, which
-   * holds `relay`, `chart`, `latency` and `failures`.
+   * The line that says how the relay, GitHub's API and the controller of
+   * `CONTROLLED_POOL` are doing, which holds `controller`, `relay`, `chart`,
+   * `latency` and `failures`.
    */
   readonly status: HTMLElement;
-  /** Whether the relay is heard. */
+  /** Whether the relay is connected. */
   readonly relay: HTMLElement;
   /** The chart of how late each recent delivery arrived, as a bar for each. */
   readonly chart: HTMLElement;
@@ -78,6 +81,8 @@ export interface RunnersElements {
   readonly latency: HTMLElement;
   /** How many requests to GitHub's API failed lately. */
   readonly failures: HTMLElement;
+  /** How the controller of `CONTROLLED_POOL` is. */
+  readonly controller: HTMLElement;
 }
 
 /**
@@ -101,6 +106,15 @@ export const LATENCY_LATE_MS = 5_000;
 
 /** How late a delivery arrived, in milliseconds, whose bar is as tall as the chart. */
 export const LATENCY_TOP_MS = 8_000;
+
+/**
+ * How few requests may be left of the GitHub allowance of the controller of
+ * `CONTROLLED_POOL` before the status line says so: a tenth of the 15,000 an
+ * hour that GitHub gives its App's installation. The controller keeps a
+ * twentieth for the requests that never wait, and once it is down to that,
+ * its counts of the queue wait for the allowance to refill.
+ */
+export const CONTROLLER_REQUESTS_LOW = 1_500;
 
 /** A job's ball while its job is on the board. */
 interface Ball {
@@ -227,9 +241,18 @@ export class RunnersView {
    * leaves, pools are set out in order, and queues drop into their heaps from
    * just above. Shown to `regrow`, the board lets its circles grow again; a
    * queue's heap still sizes its balls as `HeapWorld.plan()` says. While the system
-   * asks for less motion, the board changes without moving anything.
+   * asks for less motion, the board changes without moving anything. A board
+   * not to `remember`, as one shown while the page knows nothing, is shown
+   * without changing where the boards after it put their pools, boxes and
+   * machines.
    */
-  show(board: Board, outcome: (id: number) => Outcome | undefined, afresh: boolean, regrow = false): void {
+  show(
+    board: Board,
+    outcome: (id: number) => Outcome | undefined,
+    afresh: boolean,
+    regrow = false,
+    remember = true,
+  ): void {
     const still = this.#still();
     const animate = !afresh && !still;
     if (!animate) this.#gone = [];
@@ -243,7 +266,7 @@ export class RunnersView {
     }
     const now = this.#now();
     const { width, height } = this.#size();
-    const steadied = steadyBoard(board, this.#steadiness);
+    const steadied = steadyBoard(board, remember ? this.#steadiness : copySteadiness(this.#steadiness));
     const present = new Set(boardTokens(board).map((token) => token.id));
     const ending = [...this.#balls.values()].filter((ball) =>
       !present.has(ball.token.id) && outcome(ball.token.id) !== undefined
@@ -686,10 +709,20 @@ export class RunnersView {
       context.arc(rect.x + rect.width / 2, rect.y + rect.height / 2, rect.width / 2 - 0.5, 0, 2 * Math.PI);
       context.lineWidth = 1;
       // A runner out of service is dashed, and an offline one in service red
-      // and crossed out.
+      // and crossed out. A place holding an idle runner is outlined most
+      // strongly, one holding a VM with no runner online yet less so, in
+      // dashes around a dot, one holding a VM finishing or unknown as
+      // strongly, solid, around a cross or a dash, and one held for a VM
+      // requested least, in dashes.
       const offline = !slot.online && !slot.outOfService;
-      context.strokeStyle = offline ? OUTCOME_COLORS.failed : color("text-faint");
-      context.setLineDash(slot.outOfService ? [2, 2] : []);
+      context.strokeStyle = offline
+        ? OUTCOME_COLORS.failed
+        : slot.occupant === "runner"
+        ? text
+        : slot.occupant === "vm" || slot.occupant === "finishing" || slot.occupant === "unknown"
+        ? color("text-muted")
+        : color("text-faint");
+      context.setLineDash(slot.outOfService || slot.occupant === "vm" || slot.occupant === "requested" ? [2, 2] : []);
       context.stroke();
       context.setLineDash([]);
       if (offline) {
@@ -697,6 +730,25 @@ export class RunnersView {
         context.moveTo(rect.x + 4, rect.y + 4);
         context.lineTo(rect.x + rect.width - 4, rect.y + rect.height - 4);
         context.stroke();
+      } else if (slot.occupant === "finishing") {
+        const inset = rect.width / 3;
+        context.beginPath();
+        context.moveTo(rect.x + inset, rect.y + inset);
+        context.lineTo(rect.x + rect.width - inset, rect.y + rect.height - inset);
+        context.moveTo(rect.x + rect.width - inset, rect.y + inset);
+        context.lineTo(rect.x + inset, rect.y + rect.height - inset);
+        context.stroke();
+      } else if (slot.occupant === "unknown") {
+        const inset = rect.width / 3;
+        context.beginPath();
+        context.moveTo(rect.x + inset, rect.y + rect.height / 2);
+        context.lineTo(rect.x + rect.width - inset, rect.y + rect.height / 2);
+        context.stroke();
+      } else if (slot.occupant === "vm") {
+        context.beginPath();
+        context.arc(rect.x + rect.width / 2, rect.y + rect.height / 2, Math.max(1, rect.width / 8), 0, 2 * Math.PI);
+        context.fillStyle = color("text-muted");
+        context.fill();
       } else if (slot.job === null && layout.size >= 12) {
         context.font = RunnersView.#font("slot");
         const fits = context.measureText(slot.label).width <= layout.size;
@@ -907,7 +959,11 @@ export class RunnersView {
     }
     if (!slot.online) return "offline";
     if (slot.job !== null) return "running a job";
-    return slot.place ? "free" : "idle";
+    if (slot.occupant === "vm") return "VM starting up";
+    if (slot.occupant === "finishing") return "VM finishing";
+    if (slot.occupant === "unknown") return "job status unknown";
+    if (slot.occupant === "requested") return "VM requested";
+    return slot.place && slot.occupant === null ? "free" : "idle";
   }
 
   /** Helper for the drawing methods, which returns the font of `style`. */
@@ -928,7 +984,7 @@ export class RunnersView {
 
 /**
  * Shows `trouble` on the status line of `elements`: whether the relay is
- * heard, and, when any requests to GitHub's API failed recently, how many,
+ * connected, and, when any requests to GitHub's API failed recently, how many,
  * with what the latest was when pointed at.
  */
 export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
@@ -937,7 +993,7 @@ export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
   elements.relay.textContent = trouble.silent ? "relay silent" : "relay";
   elements.relay.title = trouble.silent
     ? "The GitHub webhook relay has fallen silent, so jobs may have started or ended unseen."
-    : "The GitHub webhook relay is heard. Each bar is a recent delivery, as tall as it was late after GitHub " +
+    : "Connected to the GitHub webhook relay. Each bar is a recent delivery, as tall as it was late after GitHub " +
       "made it, and the time beside them is how late the latest was. GitHub or the relay may be delivering " +
       "slowly, or the dashboard's clock may be wrong.";
   elements.failures.hidden = trouble.failures === 0;
@@ -945,6 +1001,82 @@ export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
     FAILURE_WINDOW_MS / 60_000
   } minutes`;
   elements.failures.title = trouble.latest === null ? "" : `The latest: ${trouble.latest}`;
+}
+
+/**
+ * Shows on the status line of `elements` how the controller of
+ * `CONTROLLED_POOL` is, as `state` says: nothing when the dashboard follows
+ * none, its name behind a green dot while all is well, and otherwise what is
+ * wrong, behind a red dot, marked `bad`, when the dashboard is not connected to
+ * the controller, its latest pass failed, or runners it did not register take
+ * the fleet's jobs, and behind an orange one, marked `warn`, when it is not
+ * connected to the relay, only observes, or has fewer than
+ * `CONTROLLER_REQUESTS_LOW` GitHub requests left. Pointed at, it says more.
+ */
+export function showController(elements: RunnersElements, state: ControllerState | null): void {
+  const shown = elements.controller;
+  shown.hidden = state === null;
+  if (state === null) return;
+  const { latest } = state;
+  const time = latest?.at ?? null;
+  const clock = time === null ? null : new Date(time).toLocaleTimeString();
+  const stamp = clock === null ? "" : `${clock}: `;
+  // A failure names the step the pass had reached, a colon and a space, and
+  // why it failed.
+  const failure = latest?.failure ?? null;
+  const step = failure?.match(/^(.*?): (.*)$/s) ?? null;
+  const failed = stamp + (step === null ? `${failure}` : `${step[1]} failed, ${step[2]}`);
+  const rogue = latest?.rogue ?? 0;
+  const left = latest?.requestsLeft ?? Infinity;
+  // Each thing that can be wrong, whether it is, whether it is serious, a
+  // few words for the line, and a sentence for when the line is pointed at.
+  const wrong = (state.connected
+    ? [
+      {
+        is: failure !== null,
+        serious: true,
+        words: "failed",
+        sentence: failed,
+      },
+      {
+        is: rogue > 0,
+        serious: true,
+        words: `${counted(rogue, "rogue runner")} detected`,
+        sentence: `${counted(rogue, "runner")} not registered by the controller can take the fleet's jobs.`,
+      },
+      {
+        is: latest?.relay === false,
+        serious: false,
+        words: "GitHub stream lost",
+        sentence: "The stream of GitHub's webhook deliveries is lost.",
+      },
+      {
+        is: latest?.observing === true,
+        serious: false,
+        words: "observe-only mode",
+        sentence: "Controller is in observe-only mode.",
+      },
+      {
+        is: left < CONTROLLER_REQUESTS_LOW,
+        serious: false,
+        words: `${counted(left, "GitHub request")} left`,
+        sentence: `${counted(left, "request")} ${left === 1 ? "is" : "are"} left of the GitHub allowance for this hour.`,
+      },
+    ]
+    : [{
+      is: true,
+      serious: true,
+      words: "not connected",
+      sentence: `Not connected.${clock === null ? "" : `\n${stamp}Last report`}`,
+    }]).filter((item) => item.is);
+  const bad = wrong.some((item) => item.serious);
+  const notes = latest === null ? "" : latest.notes.map((note) => `\n${note}`).join("");
+  shown.classList.toggle("bad", bad);
+  shown.classList.toggle("warn", wrong.length > 0 && !bad);
+  shown.textContent = wrong.length === 0
+    ? `${CONTROLLED_POOL} controller`
+    : `${CONTROLLED_POOL} controller: ${wrong.map((item) => item.words).join(", ")}`;
+  shown.title = (wrong.length === 0 ? `${stamp}Success` : wrong.map((item) => item.sentence).join("\n")) + notes;
 }
 
 /**
@@ -1015,19 +1147,22 @@ export function openedSocket(url: string): Promise<WebSocket> {
 export const SOCKET_CHECK_MS = 15_000;
 
 /**
- * Connects the runners page to the server's socket at `url`, each socket
- * opened by `openSocket`, which resolves once the socket is open, and shows the board in `elements` as what it hears
- * changes it, starting afresh with the first snapshot. A page served by
- * another version of the server than `version` reloads. While no socket is
- * open, the badge says OFFLINE, the status line is hidden, and the board
- * shows no jobs, as nothing says which are queued or running.
- * A socket that closes after carrying something is opened again at once.
- * Every `SOCKET_CHECK_MS`, as the main dashboard page checks its stream, the
- * page opens a socket if it has none, and gives up on one that has carried
- * nothing for three times that, as one left open after the computer slept or
- * the network moved does, or that has not finished opening in that time.
- * `every` runs those checks, and `now` tells the time in milliseconds.
- * Throws for a message it does not understand.
+ * Connects the runners page to the server's socket at `url`, each socket opened
+ * by `openSocket`, which resolves once the socket is open, and shows the board
+ * in `elements` as each message it receives changes it, starting afresh with
+ * the first snapshot. A page served by another version of the server than
+ * `version` reloads. While no socket is open, the badge says OFFLINE, the
+ * status line is hidden, and the board shows no jobs and no runners, as nothing
+ * says which jobs are queued or running or which runners are idle, and nothing
+ * of what the controller of `CONTROLLED_POOL` reported; the next socket's
+ * snapshot shows the board's pools, boxes and machines where they were before.
+ * A socket that closes after carrying something is opened again at once. Every
+ * `SOCKET_CHECK_MS`, as the main dashboard page checks its stream, the page
+ * opens a socket if it has none, and gives up on one that has carried nothing
+ * for three times that, as one left open after the computer slept or the
+ * network moved does, or that has not finished opening in that time. `every`
+ * runs those checks, and `now` tells the time in milliseconds. Throws for a
+ * message it does not understand.
  */
 export function followRunners(
   url: string,
@@ -1041,16 +1176,19 @@ export function followRunners(
   const tracker = new JobTracker(now);
   let runners: readonly Runner[] = [];
   let larger: readonly LargerRunner[] = [];
+  let controller: ControllerState | null = null;
   let shown = false;
   // How many kinds of job that ran lately the board last showed.
   let kinds = 0;
   let snapshotShown = false;
+  // Whether the page holds a snapshot from the socket open now.
+  let current = false;
   let pending = 0;
   // The socket open or opening, and when it last carried anything or started
   // opening; each attempt to open one is numbered, so that one given up on
   // that opens later is closed.
   let socket: PageSocket | "opening" | null = null;
-  let heardAt = 0;
+  let receivedAt = 0;
   let attempts = 0;
   // What a delivery changes is shown with the next frame, so that many
   // deliveries arriving together are laid out once.
@@ -1073,25 +1211,36 @@ export function followRunners(
       RUNNER_MAXIMUMS,
       (runId) => tracker.pullRequest(runId),
       recent,
+      // What the controller reported counts only while the dashboard is
+      // connected to it: the latest pass that succeeded, so that one that
+      // failed moves nothing.
+      controller?.connected && controller.pass !== null ? { [CONTROLLED_POOL]: controller.pass } : {},
     );
-    view.show(board, (id) => tracker.outcome(id), afresh, regrow);
+    view.show(board, (id) => tracker.outcome(id), afresh, regrow, current);
     shown = true;
   };
-  // The badge says LIVE while the page hears the server, as the page that
-  // arrived over a working connection does at first, and OFFLINE otherwise.
-  const live = (hearing: boolean) => {
-    elements.badge.textContent = hearing ? "● LIVE" : "● OFFLINE";
-    elements.badge.classList.toggle("offline", !hearing);
+  // The badge says LIVE while the page is connected to the server, as the page
+  // that arrived over a working connection does at first, and OFFLINE
+  // otherwise.
+  const live = (connected: boolean) => {
+    elements.badge.textContent = connected ? "● LIVE" : "● OFFLINE";
+    elements.badge.classList.toggle("offline", !connected);
   };
-  const lost = (heard: boolean) => {
+  // Without a socket the page knows nothing of the jobs, the runners or the
+  // controller, so it shows none of them.
+  const lost = (received: boolean) => {
     socket = null;
+    current = false;
     tracker.forget();
+    runners = [];
+    larger = [];
+    controller = null;
     elements.status.hidden = true;
     live(false);
     show(false);
-    if (heard) void connect();
+    if (received) void connect();
   };
-  const hear = (message: RunnersMessage) => {
+  const receive = (message: RunnersMessage) => {
     if (message.type === "snapshot") {
       if (message.version !== version) {
         location.reload();
@@ -1100,7 +1249,10 @@ export function followRunners(
       tracker.restore(message.tracker);
       runners = message.runners;
       larger = message.larger;
+      controller = message.controller;
+      current = true;
       showTrouble(elements, message.trouble);
+      showController(elements, controller);
       show(!snapshotShown, true);
       snapshotShown = true;
     } else if (message.type === "news") {
@@ -1111,6 +1263,10 @@ export function followRunners(
       showSoon();
     } else if (message.type === "trouble") {
       showTrouble(elements, message.trouble);
+    } else if (message.type === "controller") {
+      controller = message.controller;
+      showController(elements, controller);
+      showSoon();
     } else if (message.type === "delivery") {
       // A hidden page draws no frames, so its bars would not cross the chart.
       if (!document.hidden) showLatency(elements, message.latency);
@@ -1133,7 +1289,7 @@ export function followRunners(
   const connect = async () => {
     const attempt = ++attempts;
     socket = "opening";
-    heardAt = now();
+    receivedAt = now();
     let opened: PageSocket;
     try {
       opened = await openSocket(url);
@@ -1146,24 +1302,24 @@ export function followRunners(
       return;
     }
     socket = opened;
-    heardAt = now();
+    receivedAt = now();
     tellVisible(opened);
-    let heard = false;
+    let received = false;
     opened.addEventListener("message", (event) => {
       if (socket !== opened) return;
-      heard = true;
-      heardAt = now();
+      received = true;
+      receivedAt = now();
       live(true);
-      hear(JSON.parse(String(event.data)));
+      receive(JSON.parse(String(event.data)));
     });
     opened.addEventListener("close", () => {
-      if (socket === opened) lost(heard);
+      if (socket === opened) lost(received);
     });
   };
   every(() => {
     if (socket === null) {
       void connect();
-    } else if (now() - heardAt > 3 * SOCKET_CHECK_MS) {
+    } else if (now() - receivedAt > 3 * SOCKET_CHECK_MS) {
       const dead = socket;
       attempts++;
       lost(false);

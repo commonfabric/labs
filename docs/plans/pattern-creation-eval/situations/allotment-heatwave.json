@@ -1,0 +1,167 @@
+{
+  "id": "allotment-heatwave",
+  "title": "Keeping the allotments alive in a heatwave",
+  "axes": {
+    "span": "tailored",
+    "social": "group",
+    "origin": "suggestion",
+    "data": "much"
+  },
+  "brief": {
+    "request": "Five plots on the east path share one tap, and the forecast is 34 °C or more from Thursday to Monday. Three of the five holders are away for part of it. Make something the five of us can use to get every plot watered.",
+    "people": [
+      {
+        "name": "Oona",
+        "role": "plot 3, home all week"
+      },
+      {
+        "name": "Teo",
+        "role": "plot 1, away Friday to Sunday"
+      },
+      {
+        "name": "Maud",
+        "role": "plot 5, away from Saturday"
+      },
+      {
+        "name": "Idris",
+        "role": "plot 2, home, works nights"
+      },
+      {
+        "name": "Pell",
+        "role": "plot 4, away all week"
+      }
+    ],
+    "data": [
+      {
+        "name": "plots",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "plot": 1,
+            "holder": "Teo",
+            "grows": "beans, squash",
+            "needs": "every evening"
+          },
+          {
+            "plot": 2,
+            "holder": "Idris",
+            "grows": "herbs",
+            "needs": "every second day"
+          },
+          {
+            "plot": 3,
+            "holder": "Oona",
+            "grows": "potatoes",
+            "needs": "every second day"
+          },
+          {
+            "plot": 4,
+            "holder": "Pell",
+            "grows": "dahlias",
+            "needs": "every evening"
+          },
+          {
+            "plot": 5,
+            "holder": "Maud",
+            "grows": "tomatoes",
+            "needs": "morning and evening"
+          }
+        ]
+      },
+      {
+        "name": "forecast",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "day": "Thu",
+            "high": 34
+          },
+          {
+            "day": "Fri",
+            "high": 36
+          },
+          {
+            "day": "Sat",
+            "high": 37
+          },
+          {
+            "day": "Sun",
+            "high": 35
+          },
+          {
+            "day": "Mon",
+            "high": 34
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "A drawn plan of the plots with the thirstiest first",
+      "How much water each crop needs in this heat"
+    ],
+    "agent": "Looks up the forecast again and rearranges the week around it",
+    "knows": {
+      "Oona": "Her back is bad: she can carry water to plots 2, 3 and 4 only.",
+      "Maud": "Her tomatoes are for her daughter’s wedding lunch."
+    },
+    "goals": [
+      {
+        "who": "Oona",
+        "tries": "take the waterings she can manage",
+        "succeedsWhen": "her turns are recorded and everyone sees them"
+      },
+      {
+        "who": "Maud",
+        "tries": "find out whether Sunday morning is covered for her plot",
+        "succeedsWhen": "she can tell at a glance that it is not, and who could be asked"
+      },
+      {
+        "who": "Idris",
+        "tries": "record that he watered plot 4 at 07:10 after his shift",
+        "succeedsWhen": "the evening turn still shows as needed"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "everyone",
+        "what": "Oona’s back trouble, unless she chose to write it"
+      }
+    ],
+    "changes": [
+      {
+        "from": "event",
+        "text": "The forecast for Sunday moves from 35 to 29, with rain from noon.",
+        "expect": "state",
+        "keeps": "turns already taken"
+      },
+      {
+        "from": "Maud",
+        "text": "Can it show the last time each plot was watered, not only who is next?",
+        "expect": "source",
+        "keeps": "every recorded watering"
+      },
+      {
+        "from": "event",
+        "text": "A newsletter from the allotment society arrives about the autumn fair.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Pell",
+        "text": "I’m back on Saturday after all, I can do 4 and 5.",
+        "expect": "state",
+        "keeps": "turns others took"
+      },
+      {
+        "from": "Oona",
+        "text": "Next time there is a heatwave we should just open this again.",
+        "expect": "source",
+        "keeps": "this week’s record, kept apart from the next"
+      }
+    ],
+    "great": "It treats the gap as the subject: the one plot and time nobody has covered leads the page, and a covered plot stays quiet."
+  }
+}

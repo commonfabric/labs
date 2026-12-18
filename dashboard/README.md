@@ -72,6 +72,7 @@ dashboard/
   texture.ts    the textures behind a box that shows a status
   runners-page.ts  the runners page, and the script it hands the browser
   runners-feed.ts  the jobs and runners the runners page shows, and its WebSocket
+  runner-controller.ts what the CI runner controller reports of its passes, from its status stream
   runner-jobs.ts   which jobs are queued and running, from deliveries and GitHub's API
   runner-board.ts  the pools, boxes, and slots the runners page shows
   run-colors.ts    the color each run on the runners page is shown in
@@ -979,12 +980,60 @@ box for such labels: `45 of 500 running, including 5 of 50 on macos-*`, where
 the 45 jobs count the 5. A pool with no known number says only how many jobs it
 is running.
 
-A box of runners that are not a machine's has numbered places. A job takes the
-first empty place and keeps it while it runs, so a running job never moves. A
+A box of runners that are not a machine's has numbered places, a place for each
+machine in it: each machine running a job, each idle runner, each VM booting,
+with no runner online yet, and each VM the controller holds that runs no job,
+the machine named by its runner's name. A machine keeps its place as it boots,
+waits and runs a job, so that a place is one machine for as long as it lasts; a
+job's ball goes to its machine's place. A machine new to the box takes the first
+place that a VM requested but not yet made held, if the controller names it as
+idle or booting, or else the first empty place that no machine missing from the
+controller's latest report keeps. A machine that goes leaves its place empty. A
 larger runner's box, or that of autoscaled runners, has a place for each job its
 pool can run at once, when that is known and so many are left of the 512 the
 board gives out to its pools in turn. Any other box, such as one of GitHub's own
-runners, has as many places as it has needed.
+runners, has as many places as it has needed. An idle runner's place is
+outlined more strongly than an empty place, in the color of the board's
+headings, and a place's tooltip names its machine.
+
+The controller that sizes the `cf-spot` fleet (`tofu/ci-runners` in the infra
+repository) streams a report of each of its passes, which the server reads
+(`runner-controller.ts`) and passes to every page. While the dashboard is
+connected to the controller, the `cf-spot` box shows the VMs its latest pass
+that succeeded named as idle, as booting, and as neither, rather than the idle
+runners GitHub lists, while that pass ended as recently as the controller must
+report for the dashboard to count as connected, so for up to five minutes of
+failed passes, or eleven for a controller that only observes, and holds a place
+for each VM it had asked for that the cloud provider had not yet made. A machine
+running a job is busy, whatever the pass said of it. A VM the pass named as
+neither idle nor booting that runs no job the page knows of still counts against
+the fleet's ceiling, and its place is not free, until a later pass deletes it,
+which frees the place for another VM. Such a VM is finishing if the page showed
+it running a job: its job has ended, and the controller has yet to delete it.
+The page remembers that while the controller names the VM as neither idle nor
+booting, and, while it shows the box without a report, while the VM keeps its
+place. Otherwise the VM is unknown: the page does not know
+what it is doing, as for a VM whose job the page has not yet heard of, or one
+whose job ended before the page opened. A job running on a machine the page
+cannot name runs on one of these VMs, unknown ones first, and stands for it: the
+job has a place of its own, and that VM has none. A VM booting is outlined in
+dashes around a dot, less strongly than an idle runner; a VM finishing or
+unknown is outlined as strongly as one booting, but solid, around a cross or a
+level dash; and a place held for a VM requested is outlined in dashes as faintly
+as an empty place. A machine missing from the controller's latest report is
+gone, and leaves its place empty, when the controller names all its VMs. With a
+controller that names only those idle and booting, a machine missing from its
+latest report, as one it counts busy before the page learns of its job is, keeps
+its place while the place stays empty, for a minute of the controller's passes.
+The places of VMs requested never move: there are more of them only in empty
+places, and otherwise fewer only by the last of them emptying; while the
+dashboard is not connected to the controller, they are kept, empty. The pool's
+heading ends with how many of its runners are idle, and how many of its VMs are
+booting, finishing, and requested, as `· 2 idle · 6 booting · 3 finishing · 4
+requested`, with how many are unknown after those finishing while any are. For a
+controller that does not name its VMs, the box shows the idle runners GitHub
+lists, and no VMs booting, finishing, unknown, or requested; for one that names
+only those idle and booting, it shows no VMs finishing or unknown.
 
 Every configured runner is on the board, whether it runs a job or not: each
 machine's box while GitHub lists the machine's runners, each larger runner
@@ -1054,16 +1103,16 @@ as it arrives. The page runs the same tracker on those messages, so it follows
 the same changes the server does. A delivery that arrives out of order, such as
 news that a job is queued after news that it runs, changes nothing.
 
-What the relay delivers is complete only from when a connection to it is first
-heard, and GitHub does not promise to make every delivery. So the server reads
-the jobs under way from GitHub's API whenever the relay does not vouch for the
-last read that succeeded (as described under [Following the GitHub webhook
-relay](#following-the-github-webhook-relay)), as after the relay falls silent or
-a new connection to it is heard: when a page opens, on a delivery, or on the
-server's tick while a page is open, but at most every five minutes, since a read
-costs a request for each repository and more. Every request is conditional on
-GitHub's last answer to it, through its ETag, and GitHub does not count a reply
-that nothing has changed against the token's rate limit, so a read of
+What the relay delivers is complete only from when a connection to it first
+carries anything, and GitHub does not promise to make every delivery. So the
+server reads the jobs under way from GitHub's API whenever the relay does not
+vouch for the last read that succeeded (as described under [Following the GitHub
+webhook relay](#following-the-github-webhook-relay)), as after the relay falls
+silent or a new connection to it opens: when a page opens, on a delivery, or on
+the server's tick while a page is open, but at most every five minutes, since a
+read costs a request for each repository and more. Every request is conditional
+on GitHub's last answer to it, through its ETag, and GitHub does not count a
+reply that nothing has changed against the token's rate limit, so a read of
 repositories, runs, and runners that have not changed costs almost nothing. A
 read covers the organization's repositories pushed to in the last week and those
 of the jobs held. For each, it reads, through `github-runs.ts`, the runs not
@@ -1081,9 +1130,9 @@ GitHub's API can answer with an older state than a delivery gave, such as a job
 still queued that a delivery said runs, or a list of a run's jobs that leaves
 out a job just delivered. So what a read says of a job changes it only as a
 delivery out of order would: a job held as running stays running, on the runner
-it was heard to run on when the read names none, and a job held of a run under
-way that the read leaves out is kept. A held run found completed ends its jobs
-as it ended, and the jobs held of a deleted run are forgotten. A repository
+it was last said to run on when the read names none, and a job held of a run
+under way that the read leaves out is kept. A held run found completed ends its
+jobs as it ended, and the jobs held of a deleted run are forgotten. A repository
 GitHub says does not exist has no runs, and the jobs held of it are forgotten.
 One the dashboard is forbidden to read keeps the jobs the relay told of, counts
 as a failed request, and does not keep the read from counting as current, since
@@ -1097,7 +1146,7 @@ server whether a reader can see it, and the server reads GitHub, jobs and
 runners alike, only while one can: a page left open behind other tabs is still
 sent every delivery, which costs nothing, and what is not current is read when a
 reader looks at one again. When the relay falls silent for two minutes, or is
-heard again, open pages are told. The organization's self-hosted and larger
+connected again, open pages are told. The organization's self-hosted and larger
 runners are read when a page opens, at most twice a minute, and on the server's
 tick every five minutes while a page is open, since no delivery says when a
 runner comes, goes, or loses its connection. A list that cannot be read is kept
@@ -1134,34 +1183,61 @@ socket and read the organization's jobs. The server closes the socket of a page
 that has left 64 MiB of messages unread, and refuses a socket while 64 are open.
 
 A page served by another version of the server reloads. Beside the page's name,
-the badge the dashboard's other live pages carry says LIVE while the page hears
-the server and OFFLINE otherwise. A page whose socket closes shows no jobs,
-since it no longer knows which are queued or running. It opens the socket again
-at once if the socket had carried anything, and otherwise looks again every
-fifteen seconds, as the main dashboard page looks at its stream. The server says
-it is still there on each tick, every fifteen seconds, so a page gives up on a
-socket that has carried nothing for forty-five, as one left open after the
-computer slept does, or that has not opened in that time, and opens another.
+the badge the dashboard's other live pages carry says LIVE while the page is
+connected to the server and OFFLINE otherwise. A page whose socket closes shows
+no jobs and no runners, since it no longer knows which jobs are queued or
+running or which runners are idle or online. The next socket's snapshot shows
+the board's pools, boxes and machines where they were before the socket closed.
+It opens the socket again at once if the socket had carried anything, and
+otherwise looks again every fifteen seconds, as the main dashboard page looks at
+its stream. The server says it is still there on each tick, every fifteen
+seconds, so a page gives up on a socket that has carried nothing for forty-five,
+as one left open after the computer slept does, or that has not opened in that
+time, and opens another.
 
 At the end of the line that holds the page's name, a status line says whether
-the relay is heard. While it is, a chart beside that has a bar for each delivery
-of the last ten seconds, as tall as the delivery was late after GitHub made it,
-up to eight seconds. A bar is gray up to two seconds, turns orange by five, and
-is red at eight. Each bar moves left across the chart and off it. Beside the
-chart, the page says how late the latest delivery was, in orange when that was
-more than five seconds, fading as its bar crosses the chart. GitHub says when it
-made a delivery through the time-based UUID in its `X-GitHub-Delivery` header,
-so a late delivery may mean that GitHub or the relay is slow, that the
-dashboard's clock is wrong, or that someone had GitHub make it again. A delivery
-that seems to arrive before it was made arrived on time. The browser moves and
-fades all of this without the page drawing anything between deliveries. A page
-no reader can see charts nothing, and while the system asks for reduced motion,
-there is no chart. While the relay is silent, the status
+the relay is connected. While it is, a chart beside that has a bar for each
+delivery of the last ten seconds, as tall as the delivery was late after GitHub
+made it, up to eight seconds. A bar is gray up to two seconds, turns orange by
+five, and is red at eight. Each bar moves left across the chart and off it.
+Beside the chart, the page says how late the latest delivery was, in orange when
+that was more than five seconds, fading as its bar crosses the chart. GitHub
+says when it made a delivery through the time-based UUID in its
+`X-GitHub-Delivery` header, so a late delivery may mean that GitHub or the relay
+is slow, that the dashboard's clock is wrong, or that someone had GitHub make it
+again. A delivery that seems to arrive before it was made arrived on time. The
+browser moves and fades all of this without the page drawing anything between
+deliveries. A page no reader can see charts nothing, and while the system asks
+for reduced motion, there is no chart. While the relay is silent, the status
 line says so in red, since jobs may have started or ended unseen. When requests
 to GitHub's API failed in the last hour, the status line says how many, and
 pointing at that says what the latest failure was. The server tells pages again
 whenever that count changes, including on its tick when a failure stops being
 recent.
+
+At the start of the status line, `cf-spot controller` behind a green dot says
+that the dashboard is connected to the controller and all is well. Otherwise the
+line says what is wrong, behind a red dot when the dashboard is not connected to
+the controller (`not connected`), its latest pass failed (`failed`), or runners
+it did not register take the fleet's jobs (`2 rogue runners detected`), and
+behind an orange one when it has lost its stream of GitHub's webhook deliveries
+(`GitHub stream lost`), is in observe-only mode, or has fewer than 1,500
+requests left of its GitHub allowance. Pointing at it says more, one line for
+each of those, or the time of its latest pass and `Success`, then each note that
+pass made, word for word. The dashboard counts as connected while a connection
+to the controller is open and its latest pass ended, by its own clock, within
+the last five minutes, or eleven for a controller that only observes: twice the
+longest two passes can end apart, as a pass starts at most a minute after the
+last, or four minutes while the controller observes, and takes at most 90
+seconds. It opens each connection with a report of its last pass that succeeded,
+which may be long past, so it is when the pass ended that counts, and that
+report changes nothing when its pass ended before the one the server holds. The
+server tells pages on its tick once that time has passed. A connection that
+cannot be opened, or that ends, is opened again on the next tick, and one that
+has carried nothing for as long as the controller may go without reporting is
+ended. A report longer than a mebibyte shows that the stream is not the
+controller's, and ends the connection. An empty `CI_RUNNER_CONTROLLER_STATUS`
+follows no controller, and the status line then says nothing of one.
 
 #### Run colors
 
@@ -2310,6 +2386,7 @@ it.
 | `COMMON_FABRIC_URL` | production | override the public-site URL (e.g. the `www` host if the apex redirects). |
 | `DASHBOARD_REPO` | CI tiles, github users | which repo the CI tiles read. Its owner is the organization the **github users** tile reads (default `commonfabric/labs`). The flakes, selection, and coverage debt tiles read the repository their dataset names instead (see [Repositories with test records](#repositories-with-test-records)). |
 | `GITHUB_WEBHOOK_RELAY` | GitHub tiles | the `host:port` of the GitHub webhook relay's subscriber listener (default `github-webhooks.stage.commonfabric.dev:8081`). An empty value turns the relay off, and the dashboard then reads GitHub on its intervals alone. See [Following the GitHub webhook relay](#following-the-github-webhook-relay). |
+| `CI_RUNNER_CONTROLLER_STATUS` | runners page | the `host:port` of the status stream of the controller that sizes the `cf-spot` runner fleet (default `ci-runner-controller-status.ci-runner-controller.svc.cluster.local:8090`, its Service in the stage cluster, which only the dashboard's pod there may reach). An empty value follows no controller. See [The runners page](#the-runners-page). |
 | `DASHBOARD_CACHE_DIR` | server caches | directory for all persistent dashboard cache files (default: the platform temp directory), including the `fabric-wall-run-lists-*.json` files that keep the run-list reader's runs across restarts, and the `fabric-wall-runners-recent.json` and `fabric-wall-runners-labels.json` files that keep the runners page's kinds of job and runners' labels across restarts. The first time a process takes the lock on the CI run index, a run-list file, the GitHub rate-limit ledger, the test-records history, the flaky tests' marks, the runtime benchmark history, or one of the runners page's files, it removes the temporary files beside that file that interrupted writes left behind. |
 | `SIGNOZ_UI_URL` | prod errors, dau | browser-facing SigNoz URL for the explorer pop-outs: **prod errors** links to `/logs/logs-explorer` and **dau** to `/traces-explorer` under it. Defaults to `SIGNOZ_URL` when that is a public `https://` URL. An in-cluster `http://` URL, which a browser cannot reach, leaves both tiles with no pop-out at all, so set this whenever the server reaches SigNoz over one. |
 | `PROD_SERVICE` | prod errors, dau | the `service.name` production reports under in SigNoz, which both trace-reading tiles scope to. Defaults to `toolshed-production`. A name outside `[A-Za-z0-9._-]` is ignored, since it lands inside a query expression. |
@@ -2846,6 +2923,11 @@ adaptation golink gets for free from its embedded tsnet).
    and both the dashboard's egress policy and the relay's ingress policy have
    to admit the connection. A pod that cannot connect logs the first failure,
    tries again on each serving tick, and reads GitHub on its intervals.
+5. To follow the CI runner controller, the pod has to be able to open a TCP
+   connection to its status stream, at the address `CI_RUNNER_CONTROLLER_STATUS`
+   names. The controller's ingress policy admits only the dashboard's pod, and
+   the dashboard's egress policy admits the connection. A pod that cannot
+   connect logs the first failure, and tries again on each serving tick.
 
 **Build, push, deploy**
 

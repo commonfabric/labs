@@ -18,6 +18,7 @@ import {
   parentToolIdsForBacking,
   withheldToolIds,
 } from "../src/contracts/tool-descriptor.ts";
+import { harnessCfcModelContextLabelAssumed } from "../src/contracts/cfc-model-context.ts";
 import { CfHarnessEngine } from "../src/engine.ts";
 import { SUPPORTED_POLICY_TOOL_IDS } from "../src/interactive-chat-stdio.ts";
 import {
@@ -1038,4 +1039,56 @@ test("an idle timeout while a request is being delivered settles the unwritten o
   }]);
   h.release.resolve();
   await h.service.waitForIdle();
+});
+
+const runOneCall = async (
+  toolId: "weaver_action" | "report_progress",
+  input: unknown,
+) => {
+  let turn = 0;
+  const loop = new CfHarnessPromptLoop({
+    engine: new CfHarnessEngine({
+      sandboxRuntime: sandbox,
+      runId: "root",
+      model: "gpt-test",
+      cfcEnforcementMode: "observe",
+      // The one action the test sends is `open`.
+      requestClientActions: () =>
+        Promise.resolve([{ action: open, outcome: "done" }]),
+    }),
+    modelClient: {
+      providerId: "test-provider",
+      complete: () => {
+        turn += 1;
+        return Promise.resolve(
+          turn === 1
+            ? {
+              assistant: {
+                role: "assistant",
+                content: "",
+                toolCalls: [{
+                  id: "call-1",
+                  type: "function",
+                  function: { name: toolId, arguments: JSON.stringify(input) },
+                }],
+              },
+            }
+            : { assistant: { role: "assistant", content: "done" } },
+        );
+      },
+    },
+    allowedToolIds: ["finish_task", "weaver_action", "report_progress"],
+  });
+  const r = await loop.runPrompt({ prompt: "hi" });
+  return r.runState.cfcModelContext;
+};
+
+test("an output no observation labels marks the run's label assumed, unless its tool labels its output itself", async () => {
+  const weaver = await runOneCall("weaver_action", { actions: [open] });
+  expect(harnessCfcModelContextLabelAssumed(weaver)).toBe(true);
+  expect(weaver?.observations).toContainEqual(
+    expect.objectContaining({ toolId: "weaver_action", labelAssumed: true }),
+  );
+  const progress = await runOneCall("report_progress", { message: "half" });
+  expect(harnessCfcModelContextLabelAssumed(progress)).toBe(false);
 });

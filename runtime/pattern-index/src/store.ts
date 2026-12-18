@@ -1,7 +1,10 @@
 /**
  * What `cf` keeps on this machine about one pattern index: the key the
  * person's membership is rooted at, the chains other keys act through, and
- * which pattern each entry file last published as.
+ * which pattern each entry file last published as. It also keeps the
+ * contents of the data files a private version withholds from the index
+ * (`data-files.ts`), under `data-files/<sha256>`; they are the person's own
+ * data, kept as privately as the root key.
  *
  * The root key is made for the index alone and never doubles as the
  * person's Common Fabric identity, so nothing the index learns about the
@@ -28,6 +31,7 @@ import {
 } from "@commonfabric/bytes/base64url";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { isPatternIndexRole, type PatternIndexRole } from "./roles.ts";
+import { dataFileSha256 } from "./data-files.ts";
 
 /** What the store records about the person's membership on one index. */
 export interface IndexMembershipRecord {
@@ -71,6 +75,7 @@ const PENDING_MOVE = "pending-root-move";
 const NOTED_NOT_JOINED = "noted-not-joined";
 const SLOT_KEY = "slot.key";
 const KEEPS_VERSIONS = "keeps-versions";
+const DATA_FILES = "data-files";
 
 /**
  * The directory every index's store lives under, one subdirectory per index
@@ -465,6 +470,56 @@ export class PatternIndexStore {
     }
   }
 
+  /**
+   * Keeps a withheld data file's contents under their SHA-256, which the
+   * caller computed (`dataFileSha256`); contents already kept are left as
+   * they are.
+   */
+  async keepDataFile(sha256: string, contents: string): Promise<void> {
+    if (dataFileSha256(contents) !== sha256) {
+      throw new Error("a data file is kept under the SHA-256 of its contents");
+    }
+    const path = this.#dataFilePath(sha256);
+    await this.#ensureDir();
+    await Deno.mkdir(join(this.#dir, DATA_FILES), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await checkPrivateDir(join(this.#dir, DATA_FILES));
+    const temp = `${path}.${crypto.randomUUID()}.tmp`;
+    await Deno.writeTextFile(temp, contents, { createNew: true, mode: 0o600 });
+    await Deno.rename(temp, path);
+  }
+
+  /** A withheld data file's contents by their SHA-256, or `undefined` for none kept. */
+  async readDataFile(sha256: string): Promise<string | undefined> {
+    await this.#checkPrivate();
+    await checkPrivateDir(join(this.#dir, DATA_FILES));
+    let contents: string;
+    try {
+      contents = await Deno.readTextFile(this.#dataFilePath(sha256));
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      throw error;
+    }
+    // A file changed since it was kept is not that version's data.
+    if (dataFileSha256(contents) !== sha256) {
+      throw new Error(
+        `${
+          this.#dataFilePath(sha256)
+        } no longer holds the data file kept under that hash`,
+      );
+    }
+    return contents;
+  }
+
+  #dataFilePath(sha256: string): string {
+    if (!/^[0-9a-f]{64}$/.test(sha256)) {
+      throw new Error("a data file is kept by its SHA-256, in lowercase hex");
+    }
+    return join(this.#dir, DATA_FILES, sha256);
+  }
+
   /** Writes beside and renames, so a reader never sees half a file. */
   async #writeJson(name: string, value: unknown): Promise<void> {
     await this.#ensureDir();
@@ -488,20 +543,30 @@ export class PatternIndexStore {
    * at. A directory that does not exist yet has nothing to refuse.
    */
   async #checkPrivate(): Promise<void> {
-    let info: Deno.FileInfo;
-    try {
-      info = await Deno.lstat(this.#dir);
-    } catch (error) {
-      if (isNotFound(error)) return;
-      throw error;
-    }
-    if (
-      info.isSymlink || !info.isDirectory ||
-      (info.mode !== null && (info.mode & 0o077) !== 0)
-    ) {
-      throw new Error(
-        `${this.#dir} must be a directory only you can read (mode 0700), not a symbolic link`,
-      );
-    }
+    await checkPrivateDir(this.#dir);
   }
 }
+
+/**
+ * Refuses a directory that is a symbolic link or that anyone but the user can
+ * read or write: a store directory holds the key the membership is rooted at,
+ * and the data files its versions withhold. One that does not exist yet has
+ * nothing to refuse.
+ */
+const checkPrivateDir = async (dir: string): Promise<void> => {
+  let info: Deno.FileInfo;
+  try {
+    info = await Deno.lstat(dir);
+  } catch (error) {
+    if (isNotFound(error)) return;
+    throw error;
+  }
+  if (
+    info.isSymlink || !info.isDirectory ||
+    (info.mode !== null && (info.mode & 0o077) !== 0)
+  ) {
+    throw new Error(
+      `${dir} must be a directory only you can read (mode 0700), not a symbolic link`,
+    );
+  }
+};

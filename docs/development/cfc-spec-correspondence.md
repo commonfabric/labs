@@ -798,6 +798,18 @@ until the regeneration. §8.10.5 is not a critical section, so the manifest
 takes no row for it. The conformance statement's §14 records the departures
 from the ruling and from the pinned text.
 
+The agent harness's admission of a write from a prompt slot that is not a
+direct command, where the write's known label fits the `sink` its host
+declares (`evaluateToolPolicy` in `runtime/cf-harness/src/prompt-loop.ts`),
+implements [specs#131](https://github.com/commonfabric/specs/pull/131) ahead of
+its ruling, as a semantic gap against §14.2.2's slot roles. It admits more than
+the harness did under `enforce-explicit`, with no default-off dial; it refuses
+every unknown label and changes nothing under `enforce-strict`, and what it
+admits is what §8.12.4's `canWrite` allows. So it does not satisfy step 4 above.
+The owner's ruling of 2026-12-10, that what the labels imply is a legal flow
+with no exception either way, directed landing it. Its deciding site carries the
+`SPEC-PENDING` marker, in a file the check does not govern.
+
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by
 `runtime/runner/src/cfc/kernel/spec-header.ts`. The hash is the snapshot's

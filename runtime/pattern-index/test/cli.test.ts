@@ -273,11 +273,11 @@ describe("cli", () => {
         [{ op: "feedback", verdict: "up" }, "patternId is required"],
         [
           { op: "getPattern", includeSource: true },
-          "op must be search, feedback, source, whoami, admit, join, chain, view, getSharing or setSharing",
+          "op must be search, feedback, source, whoami, admit, join, chain, view, listLineages, listVersions, deleteVersion, deleteLineage, getSharing or setSharing",
         ],
         [
           null,
-          "op must be search, feedback, source, whoami, admit, join, chain, view, getSharing or setSharing",
+          "op must be search, feedback, source, whoami, admit, join, chain, view, listLineages, listVersions, deleteVersion, deleteLineage, getSharing or setSharing",
         ],
         ["{", "request body is not JSON"],
       ]
@@ -487,6 +487,68 @@ describe("cli", () => {
       });
     }
     expect(calls).toEqual([]);
+  });
+
+  it("lists and deletes the member's kept versions, each by the one id it takes", async () => {
+    const answers: Record<string, Record<string, unknown>> = {
+      listLineages: { lineages: [] },
+      listVersions: { lineageId: "lin-1", versions: [] },
+      deleteVersion: {
+        versionId: "ver-2",
+        deleted: true,
+        lineageDeleted: false,
+        droppedShare: false,
+      },
+      deleteLineage: { lineageId: "lin-1", deleted: 2, droppedShares: 0 },
+    };
+    reply = (call) => Response.json(answers[call.fn]);
+
+    for (
+      const [op, ids] of [
+        ["listLineages", {}],
+        ["listVersions", { lineageId: "lin-1" }],
+        ["deleteVersion", { versionId: "ver-2" }],
+        ["deleteLineage", { lineageId: "lin-1" }],
+      ] as const
+    ) {
+      calls = [];
+      const output = await callHelper(directory, baseUrl, { op, ...ids });
+      expect(JSON.parse(output.stdout)).toEqual({
+        ok: true,
+        value: answers[op],
+      });
+      expect(calls.map((call) => call.fn)).toEqual([op]);
+      expect(calls[0].body).toMatchObject(ids);
+    }
+  });
+
+  it("refuses a version operation without the id it takes, calling nothing", async () => {
+    for (
+      const request of [
+        { op: "listVersions" },
+        { op: "deleteVersion", lineageId: "lin-1" },
+        { op: "deleteLineage", versionId: "ver-2" },
+        { op: "deleteLineage", lineageId: "" },
+      ]
+    ) {
+      const output = await callHelper(directory, baseUrl, request);
+      expect(JSON.parse(output.stdout)).toMatchObject({
+        ok: false,
+        status: 400,
+      });
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("returns 409 for a history that changed while it was being deleted from", async () => {
+    reply = () => Response.json({ error: "changed" }, { status: 409 });
+
+    const output = await callHelper(directory, baseUrl, {
+      op: "deleteVersion",
+      versionId: "ver-2",
+    });
+
+    expect(JSON.parse(output.stdout)).toMatchObject({ ok: false, status: 409 });
   });
 
   it("reads the member's sharing settings", async () => {

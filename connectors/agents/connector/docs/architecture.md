@@ -52,6 +52,31 @@ The drivers preserve native provider values in `SessionSummary.raw` and
 `NativeSessionSnapshot.events`. They also produce a small normalized message
 view for indexes and user interfaces.
 
+A prompt or a start can also hand each provider event to its caller as the event
+arrives, through the optional `onEvent` callback of `CommandExecutionOptions`.
+Each event carries the provider's value unmodified and, when the event is a
+message the stored session also holds, the normalized view `readSession()`
+derives for it. Delivery is one-way: a driver neither awaits the callback nor
+lets its failure reach the command. The command worker passes no such callback,
+so commands that arrive through Fabric run without live delivery.
+
+A provider that asks before it runs a tool is answered the same way: the
+optional `onPermissionRequest` callback receives a normalized request and
+returns a decision, which the driver translates into the provider's own answer.
+Without the callback a driver answers for itself: Codex approvals are declined,
+ACP requests are cancelled, and Claude applies the session's permission mode,
+which is the one case where a request can be granted with nobody asked.
+
+A caller can also give a running prompt more user input through the optional
+`sendInput()` method, where the provider has a way to take it: Codex steers the
+running turn, and Claude takes a further message into a prompt that was started
+to accept input. ACP defines no such operation, so the ACP driver offers it only
+for a source configured as one whose agent takes a prompt during a prompt.
+
+Claude and Codex report the subscription limits of the account they run under. A
+driver passes a report on with the event that carried it, and returns the
+current one from the optional `readUsage()` method.
+
 ### Collection and preparation
 
 `streamSource()` walks one inventory page at a time and reads one listed session
