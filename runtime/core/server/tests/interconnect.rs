@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -38,7 +38,7 @@ use commonfabric_core_server::{
     http::serve_directory,
     interconnect::{
         self, GateRefusal, GateTable, HostMsg, Interconnect, InterconnectGate, MAX_FRAME_BYTES,
-        MAX_HOST_FRAME, SpaceControl, StreamOpenHeader, WireError, WritePermit,
+        MAX_HOST_FRAME, SessionBinding, SpaceControl, StreamOpenHeader, WireError, WritePermit,
     },
     lifecycle::{SessionConfig, Sessions, chain::verify_routed_open, open_bytes},
     protocol::*,
@@ -128,6 +128,10 @@ struct Gate {
     admitted: watch::Sender<usize>,
     /// Seals the space once this many more checks have passed. Zero is never.
     seal_after: AtomicUsize,
+    /// While set, streams that open subscribe to no change of the gate, so
+    /// only their requests' admissions see it.
+    muted: AtomicBool,
+    silent: watch::Sender<()>,
 }
 
 impl std::ops::Deref for Gate {
@@ -167,6 +171,9 @@ impl InterconnectGate for Gate {
     }
 
     fn changes(&self, space: &str) -> watch::Receiver<()> {
+        if self.muted.load(Ordering::SeqCst) {
+            return self.silent.subscribe();
+        }
         self.table.changes(space)
     }
 
@@ -375,11 +382,24 @@ impl Route {
         space_seed: u8,
         epoch: u64,
     ) -> Self {
+        Self::bound(connection, principal, space_seed, epoch, None).await
+    }
+
+    /// A routed session the router welcomed signed, bound by `binding`.
+    async fn bound(
+        connection: &quinn::Connection,
+        principal: u8,
+        space_seed: u8,
+        epoch: u64,
+        binding: Option<SessionBinding>,
+    ) -> Self {
         let header = StreamOpenHeader {
             session_id: [principal; 16],
             principal: PrincipalId(id(principal)),
             space: space(space_seed),
             target_epoch: epoch,
+            binding,
+            extensions: Default::default(),
         };
         let (mut send, recv) = connection.open_bi().await.unwrap();
         send.write_all(&header.encode()).await.unwrap();
@@ -605,7 +625,7 @@ fn hex(text: &str) -> Vec<u8> {
 /// `22..`, epoch `0x0102030405060708` and the space whose digest is `33..`,
 /// and of each kind of host frame.
 const HEADER_VECTOR: &str = "4352525401111111111111111111111111111111112222222222222222222222222222222222222222222222222222222222222222080706050403020139646964\
-3a706565723a337a516d526e576e51566b32774364426947423448534d4c56703574786161727a7461576138314b665967734a675834";
+3a706565723a337a516d526e576e51566b32774364426947423448534d4c56703574786161727a7461576138314b665967734a67583400";
 fn host_vectors() -> [(&'static str, HostMsg); 4] {
     [
         ("004352414201", HostMsg::Crab(b"CRAB\x01".to_vec())),
@@ -631,6 +651,8 @@ fn headers_and_host_frames_match_the_routers_bytes() {
         principal: PrincipalId([0x22; 32]),
         space: MlDsa65Did::from_digest([0x33; 32]),
         target_epoch: 0x0102_0304_0506_0708,
+        binding: None,
+        extensions: Default::default(),
     };
     let bytes = hex(HEADER_VECTOR);
     assert_eq!(header.encode(), bytes);
@@ -672,6 +694,134 @@ async fn a_routed_session_subscribes_commits_and_reads_its_outcome() {
     assert_eq!(host.sessions.active(), 1);
     route.send.finish().unwrap();
     assert_eq!(route.next().await, None);
+    host.stop().await;
+}
+
+/// The binding a router gives principal `n`'s signed session.
+fn binding(n: u8, anchor: [u8; 32]) -> SessionBinding {
+    SessionBinding {
+        slot: 0,
+        anchor,
+        render_validity_ms: 60_000,
+        public_key: Box::new(*key(n).public_key()),
+    }
+}
+
+/// A signed invocation (kind 41) of `verb` on `target` by principal `n`,
+/// signed under `anchor`, as labs' client signs one.
+fn signed_invocation(n: u8, anchor: [u8; 32], target: Target, verb: &SpaceVerb<'_>) -> Vec<u8> {
+    use commonfabric_core_protocol::interaction::{
+        Action, Authority, Body, Event, Invocation, Signed, Target as Invoked,
+    };
+    let mut signed = Signed {
+        request_id: 1,
+        session_slot: 0,
+        space: key(10).public_key().to_vec(),
+        body: Body::Invoke(Invocation {
+            branch: None,
+            client_event_id: vec![0x41; 16],
+            event_seq: 1,
+            created_at_ms: now(),
+            action: Action::Event(Box::new(Event {
+                target: Invoked {
+                    instance: target.1,
+                    handler: verb.id() as u32,
+                    owning_row: None,
+                },
+                plan_hash: [0; 32],
+                after_burst_id: None,
+                sealed_burst: None,
+                arguments: verb.arguments(),
+                dependencies: vec![],
+                session_scope_values: vec![],
+                authority: Authority::Ordinary,
+            })),
+        }),
+        signature: vec![],
+    };
+    let payload = signed
+        .payload(anchor, None, commonfabric_core_identity::sha256)
+        .unwrap();
+    signed.signature = key(n).try_sign(&payload).unwrap()[1952..].to_vec();
+    signed.encode().unwrap()
+}
+
+/// A routed session whose router welcomed it signed (`d52-compact`) is
+/// bound as the router bound it: what the client signs under that
+/// binding is verified and answered, under any other anchor it ends the
+/// session, as does a signed invocation in an unsigned session and an
+/// unsigned event in a signed one, as on a session the host welcomed
+/// itself. A binding whose key is not the principal's is not a header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_routed_session_verifies_what_its_client_signs() {
+    let host = Host::start().await;
+    host.gate.open(space(10).as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut setup = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut setup, 10).await);
+    let anchor = [0x5a; 32];
+
+    // Signed under the binding: verified, and answered with a CRAB message
+    // naming the invocation, whatever the directory makes of it.
+    let mut route = Route::bound(&connection, 1, 10, 1, Some(binding(1, anchor))).await;
+    route
+        .send(signed_invocation(1, anchor, target, &grant(3)))
+        .await;
+    let reply = route.crab().await;
+    let answered = match reply[5] {
+        43 => {
+            commonfabric_core_protocol::interaction::Failure::decode(&reply)
+                .unwrap()
+                .client_event_id
+        }
+        _ => FrameMessage::decode_batch(&reply).unwrap().0.outcomes[0]
+            .client_event_id
+            .clone(),
+    };
+    assert_eq!(answered, vec![0x41; 16]);
+    // An unsigned event in the signed session ends it.
+    let event = signed(&mut route, target, 2, grant(4)).await;
+    route
+        .send(ClientMessage::Event(event).encode().unwrap())
+        .await;
+    assert_eq!(route.next().await, None);
+
+    // Signed under another anchor, or with no binding at all: the session
+    // ends, and nothing is answered.
+    let mut other = Route::bound(&connection, 1, 10, 1, Some(binding(1, [0x5b; 32]))).await;
+    other
+        .send(signed_invocation(1, anchor, target, &grant(3)))
+        .await;
+    assert_eq!(other.next().await, None);
+    let mut unsigned = Route::open(&connection, 1, 10, 1).await;
+    unsigned
+        .send(signed_invocation(1, anchor, target, &grant(3)))
+        .await;
+    assert_eq!(unsigned.next().await, None);
+
+    // A binding naming principal 2's key on principal 1's header.
+    let mut bytes = StreamOpenHeader {
+        session_id: [1; 16],
+        principal: PrincipalId(id(1)),
+        space: space(10),
+        target_epoch: 1,
+        binding: Some(binding(2, anchor)),
+        extensions: Default::default(),
+    }
+    .encode();
+    assert_eq!(StreamOpenHeader::decode(&bytes), Err(WireError::Extension));
+    // With the right key, it round-trips, with an extension this host does
+    // not know.
+    let header = StreamOpenHeader {
+        session_id: [1; 16],
+        principal: PrincipalId(id(1)),
+        space: space(10),
+        target_epoch: 1,
+        binding: Some(binding(1, anchor)),
+        extensions: [(7, b"later".to_vec())].into(),
+    };
+    bytes = header.encode();
+    assert_eq!(StreamOpenHeader::decode(&bytes), Ok((header, bytes.len())));
     host.stop().await;
 }
 
@@ -1260,6 +1410,44 @@ async fn a_restart_recovers_a_space_only_once_the_gate_admits_it() {
     next.stop().await;
 }
 
+/// The gate admits a routed request at the stream's epoch, not at whatever
+/// epoch the host now serves: once the space has moved on, a request on a
+/// stream the router opened at the older epoch is refused, even before the
+/// stream hears of the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routed_request_is_admitted_only_at_its_streams_epoch() {
+    let host = Host::start().await;
+    let space = space(10);
+    host.gate.open(space.as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut setup = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut setup, 10).await);
+    commit(&mut setup, target, 1, grant(3)).await;
+    let write = signed(&mut setup, target, 2, grant(4)).await;
+    // The stream subscribes to no change, and is served before the space
+    // moves on: its query is answered.
+    host.gate.muted.store(true, Ordering::SeqCst);
+    let mut stale = Route::open(&connection, 1, 10, 1).await;
+    assert!(matches!(
+        settled(&mut stale, target, &write).await,
+        SettledState::NotRecorded { .. }
+    ));
+    host.gate.open(space.as_str(), 2);
+    stale
+        .send(ClientMessage::Event(write.clone()).encode().unwrap())
+        .await;
+    assert_eq!(
+        timeout(socket::LIMIT, stale.refused()).await.unwrap(),
+        GateRefusal::StaleEpoch { current: 2 }
+    );
+    let mut reader = Route::open(&connection, 1, 10, 2).await;
+    assert!(matches!(
+        settled(&mut reader, target, &write).await,
+        SettledState::NotRecorded { .. }
+    ));
+    host.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seal_during_a_streams_opening_refuses_it_while_idle() {
     let host = Host::start().await;
@@ -1530,6 +1718,8 @@ fn decoding_arbitrary_bytes_never_panics_and_round_trips_what_it_accepts() {
         principal: PrincipalId([2; 32]),
         space: space(10),
         target_epoch: 3,
+        binding: None,
+        extensions: Default::default(),
     }
     .encode();
     for case in 0..20_000 {
