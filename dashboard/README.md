@@ -995,17 +995,17 @@ runners, has as many places as it has needed. A place's tooltip names its
 machine.
 
 Every slot and place is drawn the same way, whatever its box, as a ring. The
-ring is solid while a machine is there, and dotted otherwise: for an empty
-place, a place held for a VM requested, and a runner out of service. A dot in
-the middle is a VM that is not yet a runner: dotted round it, a VM requested;
-solid, a VM booting. A runner, idle or running a job, is outlined most
-strongly, in the color of the board's headings, and a running job's ball
-covers its ring. A VM booting, finishing, or unknown is outlined less
-strongly, the last two around a cross or a question mark. An empty place, a VM
-requested, and a runner out of service are outlined most faintly. A machine's
-idle runner and its runner out of service show the runner's name, or its
-first letter, inside the ring, and an offline runner in service has a red
-ring, crossed out.
+ring is dotted for an empty place, a place held for a VM requested, and a runner
+out of service, and solid for everything else. A dot in the middle is a VM that
+is not yet a runner: dotted round it, a VM requested; solid, a VM booting. A
+runner, idle or running a job, is outlined most strongly, in the color of the
+board's headings, and a running job's ball covers its ring. A VM booting,
+finishing, or unknown is outlined less strongly, the last two around a cross or
+a question mark. An empty place, a VM requested, and a runner out of service are
+outlined most faintly. While the slots are big enough to hold a label, a
+machine's runner that is idle, or out of service and running no job, shows the
+runner's name, or its first letter, inside the ring. An offline runner in
+service has a red ring, crossed out.
 
 A slot that changes how it looks changes over a quarter of a second: its ring's
 dots grow into a solid line or shrink back to dots, its dot and marks grow or
