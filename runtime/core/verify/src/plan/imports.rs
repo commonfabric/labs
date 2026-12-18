@@ -471,12 +471,7 @@ impl VerifiedPlan<'_> {
 
 impl PlanSchema<'_> {
     /// Checks the shape of a named root export across independently interned plans.
-    pub fn accepts_export(
-        &self,
-        local: TypeId,
-        provider: &VerifiedPlan<'_>,
-        remote: TypeId,
-    ) -> bool {
+    pub fn accepts_export(&self, local: TypeId, provider: &PlanSchema<'_>, remote: TypeId) -> bool {
         compatible(
             &schema::Budget::default(),
             self.plan,

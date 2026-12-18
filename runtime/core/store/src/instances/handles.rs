@@ -64,6 +64,35 @@ pub(super) fn admit(db: &Database, child: Instance, input: InputId, source: &Sou
     }
 }
 
+pub(super) fn authenticate(
+    db: &Database,
+    child: Instance,
+    input: InputId,
+    b: &Binding,
+) -> Result<()> {
+    match &b.source {
+        Source::Instance(t) => validate(db, child, input, t)?,
+        Source::Verb(v) => {
+            validate(db, child, input, &v.target)?;
+            if child.owner.map(|id| *id.as_bytes()) != Some(v.statement)
+                || v.session.is_empty()
+                || v.principal.is_empty()
+                || db
+                    .query(
+                        "SELECT 1 FROM captured_verbs WHERE handle=? AND child=? AND payload=?",
+                        params![v.handle, child.id.as_bytes(), encode(v)?],
+                        |_| Ok(()),
+                    )?
+                    .is_empty()
+            {
+                return Err(Error::Format("Unknown verb capture"));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 impl Snapshot<'_> {
     /// Resolves the stored edge and both installed endpoints in one snapshot.
     pub fn authenticated_bindings(&self, child: Instance) -> Result<BTreeMap<InputId, Binding>> {
@@ -72,24 +101,7 @@ impl Snapshot<'_> {
         }
         let bindings = self.bindings(child.id)?;
         for (&input, b) in &bindings {
-            match &b.source {
-                Source::Instance(t) => validate(self.db(), child, input, t)?,
-                Source::Verb(v) => {
-                    validate(self.db(), child, input, &v.target)?;
-                    if self
-                        .db()
-                        .query(
-                            "SELECT 1 FROM captured_verbs WHERE handle=? AND child=? AND payload=?",
-                            params![v.handle, child.id.as_bytes(), encode(v)?],
-                            |_| Ok(()),
-                        )?
-                        .is_empty()
-                    {
-                        return Err(Error::Format("Unknown verb capture"));
-                    }
-                }
-                _ => {}
-            }
+            authenticate(self.db(), child, input, b)?;
         }
         Ok(bindings)
     }

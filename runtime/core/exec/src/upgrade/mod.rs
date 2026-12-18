@@ -3,6 +3,7 @@
 //! All entry points take trusted executor inputs, including the locks,
 //! binding contracts and reserved ingress from the admission queue.
 
+mod bindings;
 mod cutover;
 pub mod follow;
 mod function;
@@ -33,25 +34,13 @@ use crate::{Datum, Refusal, space_instance::role};
 pub use cutover::UpgradeSpace;
 pub use succession::{UpgradeEngine, can_upgrade_plan};
 
-/// A retained link keeps its producer contract across a consumer edit.
-/// Type numbers are local to a plan, so compare the referenced shapes.
-pub(crate) fn retained_links_fit(
-    store: &Store,
-    old: &commonfabric_core_verify::PlanSchema<'_>,
-    new: &VerifiedPlan<'_>,
-) -> binding::Result<bool> {
-    store.read(|snapshot| {
-        snapshot.retained_bindings_fit(old.header.lineage, |id, binding| {
-            if !matches!(binding.source, Source::Reference(_) | Source::Query { .. }) {
-                return true;
-            }
-            let Some((before, after)) = old.inputs.get(&id).zip(new.inputs.get(&id)) else {
-                return false;
-            };
-            crate::space_instance::compatible(new.executable(), after, binding)
-                && old.accepts_export(before.ty, new, after.ty)
-        })
-    })
+pub(crate) use bindings::broken_binding;
+
+fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
+    if let Some(reason) = broken_binding(store, input.current, input.candidate)? {
+        return Err(Error::Rejected(reason));
+    }
+    Ok(())
 }
 
 /// Trusted diagnostics. A host applies its disclosure policy before release.

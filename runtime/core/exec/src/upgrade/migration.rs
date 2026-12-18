@@ -77,11 +77,7 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
             return Err(Error::Downgrade);
         }
         let plan = verify_upgrade(&input).map_err(Error::Rejected)?;
-        if !retained_links_fit(space.home, input.current, input.candidate)? {
-            return Err(Error::Rejected(UpgradeRejection::ConsumerContractBroken(
-                lineage,
-            )));
-        }
+        require_bindings(space.home, &input)?;
         // A single-lineage input cannot simultaneously replace a consumer.
         for contract in input.consumers {
             if input.upgraded_consumers.contains(&contract.consumer)
@@ -480,6 +476,8 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
                 .copied()
                 .collect(),
         };
+        // An interleaved writer hook can change bindings without touching a row.
+        require_bindings(self.space.home, &self.input)?;
         let cutover_batch = self.space.publish(
             self.stage.finish()?,
             &self.event,

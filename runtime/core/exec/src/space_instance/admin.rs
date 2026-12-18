@@ -108,6 +108,8 @@ pub struct CompiledSave<'a> {
     pub compiler_version: &'a str,
     pub lock: &'a LockSnapshot<'a>,
     pub previous_lock: Option<(Option<Hash>, &'a LockSnapshot<'a>)>,
+    /// Additional contracts supplied by the host. The writer derives local
+    /// contracts directly from the durable bindings in its snapshot.
     pub consumers: &'a [ConsumerContract<'a>],
     pub diagnostics: Vec<String>,
 }
@@ -972,14 +974,13 @@ impl SpaceInstance {
                 input.consumers = compiled.consumers;
                 verify_upgrade(&input)
             });
-        let comparison = match comparison {
-            Ok(_)
-                if prior.is_some()
-                    && !crate::upgrade::retained_links_fit(&self.store, verified, &candidate)? =>
-            {
-                Err(UpgradeRejection::ConsumerContractBroken(lineage))
-            }
-            result => result,
+        let comparison = if comparison.is_ok()
+            && prior.is_some()
+            && let Some(reason) = crate::upgrade::broken_binding(&self.store, verified, &candidate)?
+        {
+            Err(reason)
+        } else {
+            comparison
         };
         let (changes, mut refusal) = match comparison {
             Ok(report) => (report.changes, None),
@@ -1321,7 +1322,13 @@ pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Bindi
                     .chain(writes)
                     .all(|f| binding.fields.contains_key(&f.0))
         }
-        (InputKind::Query { .. }, Source::Query { .. }) => true,
+        (
+            InputKind::Query { parameters },
+            Source::Query {
+                parameters: captured,
+                ..
+            },
+        ) => parameters.iter().all(|p| !captured.contains_key(&p.id.0)),
         _ => false,
     }
 }

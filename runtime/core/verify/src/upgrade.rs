@@ -277,7 +277,7 @@ pub struct MigrationFunction<'a> {
 /// columns are demanded, even if the provider has since added others.
 pub struct ConsumerContract<'a> {
     pub consumer: LineageId,
-    pub bound: &'a VerifiedPlan<'a>,
+    pub bound: &'a PlanSchema<'a>,
     pub verbs: BTreeSet<VerbId>,
     pub views: BTreeMap<ViewId, BTreeSet<ExportFieldId>>,
     pub queries: BTreeMap<ExportQueryId, BTreeSet<FieldId>>,
@@ -897,6 +897,28 @@ fn migration_label(
     }
 }
 
+/// Checks that a handler accepts every argument the caller can supply.
+pub fn accepts_arguments(
+    old: &PlanSchema<'_>,
+    sent: TypeId,
+    next: &PlanSchema<'_>,
+    received: TypeId,
+) -> bool {
+    let (TypeDef::Row { fields: args }, TypeDef::Row { fields: accepted }) = (
+        &old.types[sent.0 as usize],
+        &next.types[received.0 as usize],
+    ) else {
+        return false;
+    };
+    args.iter().all(|(id, ty)| {
+        accepted
+            .get(id)
+            .is_some_and(|other| accepts_field(next, other, old, ty))
+    }) && accepted
+        .iter()
+        .all(|(id, ty)| ty.optional || args.contains_key(id))
+}
+
 impl ConsumerContract<'_> {
     /// Checks the recorded provider-side identifiers after binding (XSPACE-37).
     pub fn accepts(&self, next: &VerifiedPlan<'_>) -> bool {
@@ -908,19 +930,7 @@ impl ConsumerContract<'_> {
                 else {
                     return false;
                 };
-                let (TypeDef::Row { fields: args }, TypeDef::Row { fields: accepted }) = (
-                    &old.types[a.argument_row_type.0 as usize],
-                    &next.types[b.argument_row_type.0 as usize],
-                ) else {
-                    return false;
-                };
-                args.iter().all(|(id, ty)| {
-                    accepted
-                        .get(id)
-                        .is_some_and(|other| accepts_field(next, other, old, ty))
-                }) && accepted
-                    .iter()
-                    .all(|(id, ty)| ty.optional || args.contains_key(id))
+                accepts_arguments(old, a.argument_row_type, next, b.argument_row_type)
                     && old.accepts_export(a.result, next, b.result)
                     && old.interface.owner_handlers.contains(&a.handler)
                         == next.interface.owner_handlers.contains(&b.handler)
@@ -958,31 +968,45 @@ impl ConsumerContract<'_> {
                 ) else {
                     return false;
                 };
-                let (TypeDef::Row { fields: x }, TypeDef::Row { fields: y }) = (
-                    &old.types[a.row_type.0 as usize],
-                    &next.types[b.row_type.0 as usize],
-                ) else {
-                    return false;
-                };
-                columns.iter().all(|id| {
-                    let (Some(x), Some(y)) = (x.get(id), y.get(id)) else {
-                        return false;
-                    };
-                    accepts_field(old, x, next, y)
-                        && same_column_label(old, a.query, *id, next, b.query, *id)
-                }) && same_query(old, a.query, next, b.query)
+                query_fits(old, a.query, next, b.query, columns)
             })
     }
+}
+
+/// Checks a bound query by its execution address and projected provider columns.
+pub fn query_fits(
+    old: &PlanSchema<'_>,
+    from: QueryId,
+    next: &PlanSchema<'_>,
+    to: QueryId,
+    columns: &BTreeSet<FieldId>,
+) -> bool {
+    let (Some(a), Some(b)) = (old.queries.get(&from), next.queries.get(&to)) else {
+        return false;
+    };
+    let (TypeDef::Row { fields: x }, TypeDef::Row { fields: y }) = (
+        &old.types[a.output.row_type.0 as usize],
+        &next.types[b.output.row_type.0 as usize],
+    ) else {
+        return false;
+    };
+    columns.iter().all(|id| {
+        let (Some(x), Some(y)) = (x.get(id), y.get(id)) else {
+            return false;
+        };
+        accepts_field(old, x, next, y) && same_column_label(old, from, *id, next, to, *id)
+    }) && same_query(old, from, next, to)
 }
 
 fn policy(plan: &ExecutablePlan, id: Option<PolicyId>) -> Option<&PolicyDef> {
     id.map(|id| &plan.policies[&id])
 }
 
-fn accepts_field(
-    reader: &VerifiedPlan<'_>,
+/// Checks a projected field, including optionality and integrity requirements.
+pub fn accepts_field(
+    reader: &PlanSchema<'_>,
     wanted: &FieldType,
-    writer: &VerifiedPlan<'_>,
+    writer: &PlanSchema<'_>,
     actual: &FieldType,
 ) -> bool {
     (wanted.optional || !actual.optional)
@@ -1022,14 +1046,24 @@ fn same_column_label(
     same_label(old, label(old, from, x), new, label(new, to, y))
 }
 
-fn same_query(old: &VerifiedPlan<'_>, from: QueryId, new: &VerifiedPlan<'_>, to: QueryId) -> bool {
+/// Compares permanent parameter identities and sources across local type tables.
+pub fn same_parameters(
+    old: &PlanSchema<'_>,
+    before: &[Parameter],
+    new: &PlanSchema<'_>,
+    after: &[Parameter],
+) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(x, y)| {
+            x.id == y.id && x.source == y.source && old.accepts_export(x.ty, new, y.ty)
+        })
+}
+
+fn same_query(old: &PlanSchema<'_>, from: QueryId, new: &PlanSchema<'_>, to: QueryId) -> bool {
     let (a, b) = (&old.queries[&from], &new.queries[&to]);
     a.identity == b.identity
         && a.row_set_mode == b.row_set_mode
-        && a.parameters.len() == b.parameters.len()
-        && a.parameters.iter().zip(&b.parameters).all(|(x, y)| {
-            x.id == y.id && x.source == y.source && old.accepts_export(x.ty, new, y.ty)
-        })
+        && same_parameters(old, &a.parameters, new, &b.parameters)
         && order(old, a).eq(order(new, b))
 }
 

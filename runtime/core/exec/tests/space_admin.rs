@@ -333,11 +333,15 @@ fn extended(optional: bool) -> ExecutablePlan {
 }
 
 fn lock(lineage: LineageId) -> LockSnapshot<'static> {
+    lock_with_field(lineage, Some("amount"))
+}
+
+fn lock_with_field(lineage: LineageId, amount: Option<&'static str>) -> LockSnapshot<'static> {
     LockSnapshot::new(
         lineage,
         [
             (1, LockScope::Relation, Some("rows")),
-            (2, LockScope::Fields(R), Some("amount")),
+            (2, LockScope::Fields(R), amount),
             (3, LockScope::Fields(R), Some("ready")),
             (7, LockScope::Handler, Some("edit")),
         ],
@@ -376,13 +380,20 @@ fn save(
         export: "default",
         debug: None,
     }];
-    let lock = lock(lineage);
+    let previous = lock(lineage);
+    let lock = lock_with_field(
+        lineage,
+        p.relations
+            .get(&R)
+            .and_then(|r| r.fields.get(&F))
+            .map(|_| "amount"),
+    );
     let previous_lock = space
         .lineages(OWNER)
         .unwrap()
         .into_iter()
         .find(|s| s.lineage == lineage)
-        .map(|s| (s.bundle_id, &lock));
+        .map(|s| (s.bundle_id, &previous));
     space.save(actor, request, || {
         Ok(CompiledSave {
             plans: &plans,
@@ -1316,4 +1327,328 @@ fn replay_reopens_the_saved_source_designated_root_and_branch_image() {
     );
     assert!(recovered.instances(OWNER).unwrap()[0].is_root);
     assert_eq!(recovered.branch_image(OWNER, branch).unwrap().0, b"frozen");
+}
+
+fn add_reference(p: &mut ExecutablePlan, id: InputId, kind: RefKind) {
+    let ty = TypeId(p.types.len() as u32);
+    p.types.push(TypeDef::Reference { kind });
+    p.inputs.insert(
+        id,
+        InputDef {
+            ty,
+            kind: InputKind::Reference {
+                reads: Default::default(),
+                writes: Default::default(),
+            },
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+}
+
+fn assert_incompatible(s: &mut SpaceInstance, p: &ExecutablePlan) {
+    let req = request(&[9; 16], SaveCondition::Revision(1));
+    let preview = save(
+        s,
+        session(OWNER),
+        SaveRequest { check: true, ..req },
+        p,
+        "change",
+    )
+    .unwrap();
+    let SaveResult::Checked(report) = preview else {
+        panic!("Expected preview")
+    };
+    assert!(matches!(
+        report.refusal,
+        Some(SaveRefusal::Upgrade(
+            UpgradeRejection::ConsumerContractBroken(_)
+        ))
+    ));
+    let result = save(s, session(OWNER), req, p, "change");
+    assert!(
+        matches!(
+            result,
+            Err(AdminError::Save(SaveRefusal::Upgrade(
+                UpgradeRejection::ConsumerContractBroken(_)
+            )))
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn retained_query_requires_the_same_parameter_id() {
+    let f = Fixture::new("query");
+    let mut s = f.create();
+    let mut p = plan();
+    p.types.push(TypeDef::Signature {
+        parameters: vec![INT],
+        result: ROW,
+    });
+    add_reference(
+        &mut p,
+        INPUT,
+        RefKind::Query {
+            signature: TypeId(3),
+        },
+    );
+    p.types.push(TypeDef::String);
+    let query = |n, source| InputKind::Query {
+        parameters: vec![
+            Parameter {
+                id: ParameterId(n),
+                ty: INT,
+                source: ParameterSource::Caller,
+            },
+            Parameter {
+                id: ParameterId(3),
+                ty: TypeId(5),
+                source,
+            },
+        ],
+    };
+    p.inputs.get_mut(&INPUT).unwrap().kind = query(1, ParameterSource::Locale);
+    install(&mut s, 1, &p, "base");
+    let link = Binding {
+        source: Source::Query {
+            target_instance: [8; 32],
+            query_id: 5,
+            parameters: Default::default(),
+        },
+        fields: [(F.0, F.0)].into(),
+        allow_skip: false,
+    };
+    s.instantiate(session(OWNER), LINEAGE, &[(INPUT, link)].into(), false, 100)
+        .unwrap();
+    p.inputs.get_mut(&INPUT).unwrap().kind = query(2, ParameterSource::Locale);
+    assert_incompatible(&mut s, &p);
+    p.inputs.get_mut(&INPUT).unwrap().kind = query(1, ParameterSource::TimeZone);
+    assert_incompatible(&mut s, &p);
+}
+
+#[test]
+fn retained_reference_allows_an_unused_field_to_change() {
+    let f = Fixture::new("unused");
+    let mut s = f.create();
+    let mut p = plan();
+    add_reference(&mut p, INPUT, RefKind::RowRef { row_type: ROW });
+    p.inputs.get_mut(&INPUT).unwrap().kind = InputKind::Reference {
+        reads: [F].into(),
+        writes: Default::default(),
+    };
+    install(&mut s, 1, &p, "base");
+    let link = Binding {
+        source: Source::Reference(Link {
+            instance: [8; 32],
+            relation: R.0,
+            row: [7; 32],
+            field: F.0,
+            label: 0,
+            supplier: 0,
+            writable: false,
+        }),
+        fields: [(F.0, F.0)].into(),
+        allow_skip: false,
+    };
+    s.instantiate(session(OWNER), LINEAGE, &[(INPUT, link)].into(), false, 100)
+        .unwrap();
+    let mut next = p;
+    next.types.push(TypeDef::Row {
+        fields: [(F, field(INT)), (FieldId(3), field(BOOL))].into(),
+    });
+    next.types[3] = TypeDef::Reference {
+        kind: RefKind::RowRef {
+            row_type: TypeId(4),
+        },
+    };
+    assert_eq!(install(&mut s, 2, &next, "edit").revision, 2);
+}
+
+#[test]
+fn retained_inbound_link_blocks_removing_the_producer_field() {
+    let f = Fixture::new("inbound");
+    let mut s = f.create();
+    install(&mut s, 1, &plan(), "producer");
+    let provider = s
+        .instantiate(session(OWNER), LINEAGE, &Default::default(), false, 100)
+        .unwrap();
+    let mut reader = plan();
+    reader.header.lineage = LineageId([11; 32]);
+    add_reference(&mut reader, INPUT, RefKind::RowRef { row_type: ROW });
+    reader.inputs.get_mut(&INPUT).unwrap().kind = InputKind::Reference {
+        reads: [F].into(),
+        writes: Default::default(),
+    };
+    install(&mut s, 2, &reader, "reader");
+    let link = Binding {
+        source: Source::Reference(Link {
+            instance: *provider.instance_id.as_bytes(),
+            relation: R.0,
+            row: [7; 32],
+            field: F.0,
+            label: 0,
+            supplier: 0,
+            writable: false,
+        }),
+        fields: [(F.0, F.0)].into(),
+        allow_skip: false,
+    };
+    s.instantiate(
+        session(OWNER),
+        reader.header.lineage,
+        &[(INPUT, link)].into(),
+        false,
+        100,
+    )
+    .unwrap();
+    let mut removed = plan();
+    stored(&mut removed, &[]);
+    assert_incompatible(&mut s, &removed);
+}
+
+#[test]
+fn retained_instance_requires_compatible_slot() {
+    handle_upgrade(Some(INPUT));
+}
+
+#[test]
+fn retained_verb_requires_compatible_slot() {
+    handle_upgrade(Some(InputId(5)));
+}
+
+#[test]
+fn retained_handles_follow_both_endpoints() {
+    handle_upgrade(None);
+}
+
+fn handle_upgrade(drop_input: Option<InputId>) {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::instances::{Instance, InstanceSource, VerbSource};
+    let f = Fixture::new("handles");
+    let mut s = f.create();
+    let mut provider = handler(0);
+    provider.header.lineage = LineageId([12; 32]);
+    let a = install(&mut s, 1, &provider, "provider");
+    let parent = s
+        .instantiate(
+            session(OWNER),
+            provider.header.lineage,
+            &Default::default(),
+            false,
+            100,
+        )
+        .unwrap();
+    let mut reader = plan();
+    let interface = InterfaceId(8);
+    reader.interface.requires.insert(
+        interface,
+        MinimumInterface {
+            inputs: Default::default(),
+            outputs: Default::default(),
+            queries: Default::default(),
+            verbs: Default::default(),
+            allow_skip: false,
+        },
+    );
+    add_reference(&mut reader, INPUT, RefKind::Instance { interface });
+    reader.types.push(TypeDef::Signature {
+        parameters: vec![ROW],
+        result: INT,
+    });
+    let verb = InputId(5);
+    add_reference(
+        &mut reader,
+        verb,
+        RefKind::Verb {
+            signature: TypeId(4),
+        },
+    );
+    let b = install(&mut s, 2, &reader, "reader");
+    let child = Instance {
+        id: Id::from_bytes([23; 32]),
+        owner: Some(Id::from_bytes([24; 32])),
+        lineage: LINEAGE,
+        plan: b.plan_hash,
+    };
+    let target = |id: InputId, interface| InstanceSource {
+        instance: *parent.instance_id.as_bytes(),
+        provider: a.plan_hash.0,
+        consumer: b.plan_hash.0,
+        input: id.0,
+        interface,
+        label: 0,
+    };
+    let capture = VerbSource {
+        target: target(verb, 4),
+        handle: [25; 32],
+        handler: 7,
+        captured_input: 6,
+        relation: R.0,
+        statement: [24; 32],
+        principal: "owner".into(),
+        session: vec![1],
+    };
+    let mut store = s.into_store().unwrap();
+    store
+        .write(|w| {
+            w.create_instance(
+                child,
+                &[
+                    (
+                        INPUT,
+                        Binding {
+                            source: Source::Instance(target(INPUT, 8)),
+                            ..binding(0)
+                        },
+                    ),
+                    (
+                        verb,
+                        Binding {
+                            source: Source::Verb(Box::new(capture)),
+                            ..binding(0)
+                        },
+                    ),
+                ]
+                .into(),
+            )
+        })
+        .unwrap();
+    let mut s = SpaceInstance::open(store, false).unwrap();
+    if let Some(id) = drop_input {
+        let mut dropped = reader.clone();
+        dropped.inputs.remove(&id);
+        assert_incompatible(&mut s, &dropped);
+        return;
+    }
+    // A signature number is local to the consumer's type table.
+    reader.types.push(reader.types[4].clone());
+    reader.types[4] = TypeDef::String;
+    reader.types[5] = TypeDef::Reference {
+        kind: RefKind::Verb {
+            signature: TypeId(6),
+        },
+    };
+    let next = install(&mut s, 3, &reader, "reader2");
+    provider.types.push(TypeDef::String);
+    let next_provider = install(&mut s, 4, &provider, "provider2");
+    let mut store = s.into_store().unwrap();
+    let links = store
+        .read(|snapshot| {
+            snapshot.authenticated_bindings(Instance {
+                plan: next.plan_hash,
+                ..child
+            })
+        })
+        .unwrap();
+    let Source::Verb(v) = &links[&verb].source else {
+        panic!()
+    };
+    assert_eq!(v.target.interface, 6);
+    assert_eq!(v.target.provider, next_provider.plan_hash.0);
+    store
+        .write(|w| w.claim_verb(child.id, v, "owner", &[1]))
+        .unwrap();
 }

@@ -1725,7 +1725,8 @@ impl Writer<'_> {
             migration,
             false,
             None,
-        )
+        )?;
+        self.advance_instances(plan, commonfabric_core_ir::plan::executable_hash(plan)?)
     }
 
     /// Stages one complete schema change for publication after sync.
@@ -1796,6 +1797,7 @@ impl Writer<'_> {
                     params![active_plan_key(item.plan.header.lineage), hash.0],
                 )?;
                 if let Some(source) = source {
+                    self.advance_instances(item.plan, hash)?;
                     source::record_install(
                         db,
                         item.plan.header.lineage,

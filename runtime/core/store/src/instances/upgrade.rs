@@ -1,0 +1,159 @@
+//! Visits durable inputs on either side of a lineage change.
+
+use super::*;
+use commonfabric_core_ir::plan::{ExecutablePlan, RefKind, TypeDef};
+use std::collections::BTreeSet;
+
+/// Both ends move when an instance binds another in its own lineage.
+pub struct RetainedBinding {
+    pub child: Instance,
+    pub input: InputId,
+    pub binding: Binding,
+    pub consumer_moves: bool,
+    pub provider_moves: bool,
+}
+
+impl Snapshot<'_> {
+    /// Checks authenticated endpoints before testing their successor contracts.
+    pub fn retained_bindings_fit(
+        &self,
+        lineage: LineageId,
+        accepts: impl FnMut(RetainedBinding) -> Result<bool>,
+    ) -> Result<bool> {
+        visit(self.db(), lineage, accepts)
+    }
+}
+
+fn visit(
+    db: &Database,
+    lineage: LineageId,
+    mut accepts: impl FnMut(RetainedBinding) -> Result<bool>,
+) -> Result<bool> {
+    let moving: BTreeSet<[u8; 32]> = db.query(
+        "SELECT id FROM instances WHERE lineage=? AND id NOT IN (SELECT id FROM linked_instances)",
+        [lineage.0],
+        |r| r.get(0),
+    )?.into_iter().collect();
+    if moving.is_empty() {
+        return Ok(true);
+    }
+    let mut fits = true;
+    // The provider address is inside the serialized source, including for
+    // linked consumers whose own plan stays pinned.
+    let sql = "SELECT i.id,i.plan,i.owner,i.lineage,b.input,b.payload
+               FROM bindings b JOIN instances i ON b.instance=i.id";
+    db.scan(sql, [], |row| {
+        let child = Instance {
+            id: Id::from_bytes(row.get(0)?),
+            plan: PlanHash(row.get(1)?),
+            owner: row.get::<_, Option<[u8; 32]>>(2)?.map(Id::from_bytes),
+            lineage: LineageId(row.get(3)?),
+        };
+        let input = InputId(row.get(4)?);
+        let consumer_moves = moving.contains(child.id.as_bytes());
+        let Ok(binding) = decode::<Binding>(&row.get::<_, Vec<u8>>(5)?) else {
+            fits = false;
+            return Ok(false);
+        };
+        let target = match &binding.source {
+            Source::Value(_) => return Ok(true),
+            Source::Reference(link) => link.instance,
+            Source::Query {
+                target_instance, ..
+            } => *target_instance,
+            Source::Instance(t) => t.instance,
+            Source::Verb(v) => v.target.instance,
+        };
+        let provider_moves = moving.contains(&target);
+        if !consumer_moves && !provider_moves {
+            return Ok(true);
+        }
+        fits = match handles::authenticate(db, child, input, &binding) {
+            Ok(()) => accepts(RetainedBinding {
+                child,
+                input,
+                binding,
+                consumer_moves,
+                provider_moves,
+            })?,
+            Err(Error::Format(_)) => false,
+            Err(e) => return Err(e),
+        };
+        Ok(fits)
+    })?;
+    Ok(fits)
+}
+
+impl Writer<'_> {
+    /// Advances authenticated addresses, their one-shot capture records and
+    /// the instances themselves in the plan publication transaction.
+    pub fn advance_instances(&self, plan: &ExecutablePlan, hash: PlanHash) -> Result<()> {
+        self.write_op(|db| {
+            if db
+                .query(
+                    "SELECT 1 FROM sqlite_schema WHERE name='instances'",
+                    [],
+                    |_| Ok(()),
+                )?
+                .is_empty()
+            {
+                return Ok(());
+            }
+            let lineage = plan.header.lineage;
+            let mut changes = Vec::new();
+            let valid = visit(db, lineage, |mut edge| {
+                let target = match &mut edge.binding.source {
+                    Source::Instance(t) => t,
+                    Source::Verb(v) => &mut v.target,
+                    _ => return Ok(true),
+                };
+                if edge.consumer_moves {
+                    target.consumer = hash.0;
+                    // Signature and collection type numbers are local to the consumer.
+                    let Some(slot) = plan.inputs.get(&edge.input) else {
+                        return Ok(false);
+                    };
+                    target.interface = match plan.types.get(slot.ty.0 as usize) {
+                        Some(TypeDef::Reference {
+                            kind: RefKind::Instance { interface },
+                        }) => interface.0,
+                        Some(TypeDef::Reference {
+                            kind: RefKind::Verb { signature },
+                        }) => signature.0,
+                        Some(TypeDef::Reference {
+                            kind: RefKind::Collection { row_type },
+                        }) => row_type.0,
+                        _ => return Ok(false),
+                    };
+                }
+                if edge.provider_moves {
+                    target.provider = hash.0;
+                }
+                changes.push(edge);
+                Ok(true)
+            })?;
+            if !valid {
+                return Err(Error::Format("Invalid retained binding"));
+            }
+            for edge in changes {
+                let id = edge.child.id.as_bytes();
+                if let Source::Verb(v) = &edge.binding.source {
+                    db.execute(
+                        "UPDATE captured_verbs SET payload=? WHERE handle=? AND child=?",
+                        params![encode(v)?, v.handle, id],
+                    )?;
+                }
+                db.execute(
+                    "UPDATE bindings SET payload=? WHERE instance=? AND input=?",
+                    params![encode(&edge.binding)?, id, edge.input.0],
+                )?;
+            }
+            db.execute(
+                "UPDATE instances SET plan=? WHERE lineage=? AND plan<>?
+                 AND id NOT IN (SELECT id FROM linked_instances)",
+                params![hash.0, lineage.0, hash.0],
+            )?;
+            Ok(())
+        })
+    }
+}
