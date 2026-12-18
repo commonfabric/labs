@@ -3,7 +3,7 @@ import { join } from "@std/path";
 import { Database } from "@db/sqlite";
 
 import { sha256 } from "@commonfabric/content-hash";
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { main } from "../cli.ts";

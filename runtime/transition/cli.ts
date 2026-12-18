@@ -4,7 +4,7 @@ import { parseArgs } from "@std/cli/parse-args";
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
-import { SigningKey } from "../row-client/src/identity/mod.ts";
+import { SigningKey } from "../client/src/identity/mod.ts";
 import {
   formatReport,
   type Inventory,

@@ -9,11 +9,6 @@
 //! whose harness can end its own process once its store holds a number of
 //! events lets the kit interrupt a run at each stored event's boundary
 //! (HTEST-15, [`crate::sweep`]).
-//!
-//! Two drivers exist. [`crate::today::Today`] starts today's harness and
-//! translates between its chat service and this interface. It is deleted
-//! with today's harness. [`crate::binary::Binary`] is the driver of the
-//! harness's own binary, and speaks the control protocol to it.
 
 use std::{collections::BTreeMap, fmt, path::Path, time::Duration};
 
@@ -193,14 +188,6 @@ pub trait Driver {
     /// out when it compares the requests of two worlds (HTEST-12).
     fn minted_headers(&self) -> &'static [&'static str] {
         &[]
-    }
-
-    /// Changes the input of a call the script has the model make into what
-    /// a model of this harness writes for the same thing, where the harness
-    /// reads from a call's input what this design reads from a profile.
-    /// `profiles` are the scenario's named profiles.
-    fn adapt_call(&self, tool: &str, input: &mut Value, profiles: &BTreeMap<String, Profile>) {
-        let _ = (tool, input, profiles);
     }
 
     /// Whether the harness can be started so that its process ends itself

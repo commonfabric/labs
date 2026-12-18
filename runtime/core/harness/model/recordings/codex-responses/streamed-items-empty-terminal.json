@@ -1,7 +1,7 @@
 {
   "about": "The Codex service sends each item in its own event and an empty output in the last one.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-codex-responses.test.ts, \"Codex Responses client recovers streamed output items when store:false empties the terminal output\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses client recovers streamed output items when store:false empties the terminal output\"",
   "format": "codex-responses",
   "request": {
     "session": "run-stream",

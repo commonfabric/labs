@@ -2,10 +2,10 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { binaryRecords } from "@commonfabric/row-client/host";
-import type { Bytes } from "@commonfabric/row-client/protocol";
+import { binaryRecords } from "@commonfabric/client/host";
+import type { Bytes } from "@commonfabric/client/protocol";
 
-import { RowDriver } from "../../../row-client/src/driver/mod.ts";
+import { RowDriver } from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
   encodeDelegation,
@@ -13,7 +13,7 @@ import {
   issueDelegation,
   type Scope,
   SigningKey,
-} from "../../../row-client/src/identity/mod.ts";
+} from "../../../client/src/identity/mod.ts";
 import { boundWelcome, savedDevice } from "../../test/device.fixture.ts";
 import { reviewedAction } from "./confirmation.ts";
 import { DeviceIdentity } from "./device-identity.ts";

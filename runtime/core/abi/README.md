@@ -132,7 +132,7 @@ From the repository root, run the replay and UTF-16 mutant check with
 ## Material exchange
 
 The native `tooling` feature exposes `material` for authenticated servers. The
-TypeScript mirror lives in `row-client/src/protocol/material.ts`. Both use the
+TypeScript mirror lives in `client/src/protocol/material.ts`. Both use the
 tagged CRAB envelope and skip unknown tags.
 
 Kind 31 requests one published plan, lock or bundle. Tags 1 through 6 carry a

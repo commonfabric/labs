@@ -4,8 +4,6 @@ The `cf-harness` binary: the commands of the agent harness, its control
 protocol, and the wiring of the loop, the store, the model gateway, and the tool
 providers
 ([module 28](../../../../docs/specs/compiled-row-runtime/28-harness-runs-and-records.md)).
-The package has another name than the binary, since `runtime/cf-harness` is a
-package of the repository already.
 
 | Part                                                          | File                       |
 | ------------------------------------------------------------- | -------------------------- |

@@ -8,7 +8,7 @@ description: Investigate Common Fabric slowness end to end — measure it, attri
 Compiled patterns run as verified IR plans over labeled rows inside the Rust
 `cf` server (`runtime/core/`), backed by per-space SQLite stores, with a thin
 browser/Wasm projection client (`runtime/core/wasm/`, `runtime/core/abi/`,
-`runtime/row-client/`).
+`runtime/client/`).
 `docs/specs/compiled-row-runtime/01-targets-and-measurement.md` states the
 latency, work-count, memory, and disk targets the system is held to;
 `runtime/core/README.md` indexes the measurement binaries;
@@ -31,8 +31,8 @@ only knowable after measuring:
   projection/fan-out, per-turn world rebuilds, or lock serialization that
   defeats group commit.
 - **Client, Wasm, and UI (`runtime/core/wasm/`, `runtime/core/abi/`,
-  `runtime/row-client/`, `runtime/ui/`)**: reducing wire/ABI decode churn,
-  template projection overhead, or DOM updates.
+  `runtime/client/`, `runtime/ui/`)**: reducing wire/ABI decode churn, template
+  projection overhead, or DOM updates.
 - **Authoring guidance (`skills/pattern-dev/SKILL.md` or
   `skills/pattern-critic/SKILL.md`)**: adding a rule when a pattern was written
   the natural way and its cost was invisible at authoring time.
@@ -168,10 +168,10 @@ server, store, search, and executor scaling without browser variance
 
 **4. End-to-end wire and browser demo benchmarks
 (`deno task bench-row-demos`).** Entry point:
-`runtime/row-client/scripts/bench-demos.ts` (using
-`runtime/row-client/scripts/bench-chrome.ts`,
-`runtime/row-client/scripts/bench-fixtures.ts`, and
-`runtime/row-client/scripts/bench-resources.ts`). Spawns release
+`runtime/client/scripts/bench-demos.ts` (using
+`runtime/client/scripts/bench-chrome.ts`,
+`runtime/client/scripts/bench-fixtures.ts`, and
+`runtime/client/scripts/bench-resources.ts`). Spawns release
 `commonfabric-row-server` + Chrome over the five core demos (Home, FabriChat,
 Lunch Poll, Shared Note, Topics), default stress/scale scenarios, and native
 Rust workloads (`gate-a`, `topics-figures`), measuring browser `cold`/`reload`,
@@ -184,11 +184,11 @@ with optional 50 ms RTT (`--with-rtt`). Keep `--suite`, `--iterations`,
 For server wire latency without Chrome, run
 `deno task bench-row-demos --only server --skip-rust-workloads --no-record`. The
 report records `layers: "server"`. Passing `--layers server` to the CLI fails
-argument validation. `runtime/row-client/scripts/bench-wire.ts` measures
-`sentBytes` for the request and `payloadBytes` for request plus reply.
-`runtime/row-client/scripts/bench-chat.ts` supplies reviewed sends,
-`runtime/row-client/scripts/bench-topics.ts` checks topic results and
-`runtime/row-client/scripts/bench-stress.ts` drives bursts and checks votes.
+argument validation. `runtime/client/scripts/bench-wire.ts` measures `sentBytes`
+for the request and `payloadBytes` for request plus reply.
+`runtime/client/scripts/bench-chat.ts` supplies reviewed sends,
+`runtime/client/scripts/bench-topics.ts` checks topic results and
+`runtime/client/scripts/bench-stress.ts` drives bursts and checks votes.
 
 **5. Native CPU, lock, and syscall profiling.** Profile `cf` or a workload
 binary built with `--release` (enable debug symbols if needed via
@@ -206,7 +206,7 @@ binary built with `--release` (enable debug symbols if needed via
 but end-to-end browser latency is large, profile the browser side with Chrome
 DevTools / CDP CPU profiling to separate WebSocket transit, Wasm decode
 (`runtime/core/wasm/`, `runtime/core/abi/`), compiled-template DOM rendering
-(`runtime/row-client/src/render/renderer.ts`), and `cf-*` component updates
+(`runtime/client/src/render/renderer.ts`), and `cf-*` component updates
 (`runtime/ui/`).
 
 **7. Local pattern tests (`bin/cf test`).** Run `bin/cf test <path> --seed 42`
@@ -249,7 +249,7 @@ row stack:
   `runtime/core/server/src/directory/engine.rs` and the invalidation conditions
   in `runtime/core/server/src/exec_core/world.rs`.
 - **Signed gesture amplification.** Trace the signed JSON and signature byte
-  array from `runtime/row-client/src/trusted/review.ts` through
+  array from `runtime/client/src/trusted/review.ts` through
   `runtime/core/server/src/directory/gesture.rs`. Compare `sentBytes` with
   writer bytes and WAL growth per committed gesture, preserving the evidence.
 - **Writes on quiet paths.** Unexpected transactions or syncs on a read, reopen

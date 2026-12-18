@@ -18,7 +18,7 @@ import {
   EROFS,
   type FusePlatform,
 } from "../platform.ts";
-import { MAX_FRAME_BYTES } from "@commonfabric/row-client/protocol";
+import { MAX_FRAME_BYTES } from "@commonfabric/client/protocol";
 import { HandleMap, validateVirtualFileRange } from "../handles.ts";
 import { getMountOwnership } from "../stat.ts";
 import { MountError } from "./peer.ts";

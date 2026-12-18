@@ -5,13 +5,13 @@ import { fromFileUrl } from "@std/path";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { provision } from "../../../../runtime/row-client/demo/serve.ts";
+import { provision } from "../../../../runtime/client/demo/serve.ts";
 import {
   chrome,
   unitOnly,
   withShell,
-} from "../../../../runtime/row-client/integration/browser.ts";
-import { commitGesture } from "../../../../runtime/row-client/scripts/browser-transfers.ts";
+} from "../../../../runtime/client/integration/browser.ts";
+import { commitGesture } from "../../../../runtime/client/scripts/browser-transfers.ts";
 
 describe("Topics", () => {
   it(
@@ -20,7 +20,7 @@ describe("Topics", () => {
     async () => {
       // deno-lint-ignore cf-imports/no-inline-module-import -- TypeScript reads the process environment outside the unit runner's permissions.
       const { build } = await import(
-        "../../../../runtime/row-client/scripts/build-browser.ts"
+        "../../../../runtime/client/scripts/build-browser.ts"
       );
       // deno-lint-ignore cf-imports/no-inline-module-import -- The snapshot reader loads the same compiler.
       const { seed } = await import("./snapshot.ts");

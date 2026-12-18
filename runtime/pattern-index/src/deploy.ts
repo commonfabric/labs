@@ -3,11 +3,6 @@
  * making the published patterns it imports resolvable, and compiling it into
  * a space, without any of the fetched source reaching the caller's output.
  *
- * Two callers deploy this way and have to agree: cf-harness's `run_pattern`,
- * when a model names an indexed pattern, and `cf piece new --from-index`, when
- * an operator or a deployer does. The steps and their failures live here so
- * the two cannot drift.
- *
  * A program composes a published pattern by naming it —
  * `import Sub from "cf:pattern:<patternId>"`, exactly the specifier a search
  * hands back. The compiler resolves that specifier from the source-document

@@ -1,7 +1,7 @@
 {
   "about": "The step after a tool call: the request holds the system message, the call under the identifier the service gave it, and the call's output.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-compatible-gateway-chat.test.ts, \"chat requests map a full transcript, including tool turns\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-chat.test.ts, \"chat requests map a full transcript, including tool turns\"",
   "format": "chat-completions",
   "entry": {
     "stream": false

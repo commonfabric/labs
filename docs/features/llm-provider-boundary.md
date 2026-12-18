@@ -121,15 +121,10 @@ before relying on it:
 
 ## The harness talks to the gateway itself
 
-`runtime/cf-harness` is a third place with model code, and it is not part of
-the path above. It speaks the gateway's OpenAI-compatible protocol directly
-rather than going through the toolshed, and builds its own catalog entries from
-what the gateway's `/v1/models` returns — the same discovery the toolshed does,
-run separately for itself. What it hardcodes is narrower: a default model name,
-a subagent model name, and a pricing table. What it shares with the path above
-is the vocabulary in
-[`base/llm/src/types.ts`](../../base/llm/src/types.ts) — the native
-model tool identifiers and their results — and nothing else.
+The [Rust model gateway](../../runtime/core/harness/model/README.md)
+uses the configured provider, wire format, model capabilities and prices.
+It implements the loop's gateway interfaces and sends requests directly to
+the configured service.
 
 ## Related documentation
 

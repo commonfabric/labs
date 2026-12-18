@@ -150,7 +150,7 @@ and sink classes) govern the shapes below.
   `MAX_ENFORCEMENT_SINK_GOVERNANCE` comment,
   `docs/development/EXPERIMENTAL_OPTIONS.md`, the posture-record and audit
   goldens that assert the ungated set, and — once #6740 is in —
-  `docs/specs/cfc-enforcement-matrix.md` §4 and `runtime/cf-harness/README.md`.
+  `docs/specs/cfc-enforcement-matrix.md` §4 and `runtime/core/harness/model/README.md`.
 
 ## Spec references
 

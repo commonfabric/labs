@@ -5,7 +5,7 @@ import { entropyToMnemonic, mnemonicToEntropy } from "npm:@scure/bip39@^2.2.0";
 // deno-lint-ignore no-external-import -- Use the matching English word list.
 import { wordlist } from "npm:@scure/bip39@^2.2.0/wordlists/english.js";
 
-import { SigningKey } from "../../../row-client/src/identity/mod.ts";
+import { SigningKey } from "../../../client/src/identity/mod.ts";
 
 function checkSeed(seed: Uint8Array) {
   if (seed.length !== 32) throw new Error("Expected a 32-byte identity seed");

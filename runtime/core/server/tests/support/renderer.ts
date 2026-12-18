@@ -1,15 +1,15 @@
-/** Runs one row-client renderer over an isolated test DOM for a native browser core. */
+/** Runs one client renderer over an isolated test DOM for a native browser core. */
 
 import { browserCoreCodec, encodeMessage } from "../../../abi/browser-codec.ts";
-import { componentBindings } from "../../../../row-client/src/bindings/mod.ts";
-import type { SubmitResult } from "../../../../row-client/src/host/core-codec.ts";
+import { componentBindings } from "../../../../client/src/bindings/mod.ts";
+import type { SubmitResult } from "../../../../client/src/host/core-codec.ts";
 import {
   Renderer,
   type RenderEvent,
-} from "../../../../row-client/src/render/mod.ts";
-import { compileTemplate } from "../../../../row-client/src/render/template.ts";
-import { bumpSecond } from "../../../../row-client/test/guest/compiled.ts";
-import { testDom } from "../../../../row-client/test/dom.ts";
+} from "../../../../client/src/render/mod.ts";
+import { compileTemplate } from "../../../../client/src/render/template.ts";
+import { bumpSecond } from "../../../../client/test/guest/compiled.ts";
+import { testDom } from "../../../../client/test/dom.ts";
 
 const { document, root } = testDom();
 let guest: ReturnType<typeof compileTemplate>["guests"][number] | undefined;

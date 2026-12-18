@@ -1,19 +1,19 @@
 /** Inspects a test device in the non-browser structured clone store. */
 
-import { binaryRecords, recordBytes } from "@commonfabric/row-client/host";
+import { binaryRecords, recordBytes } from "@commonfabric/client/host";
 import {
   type Bytes,
   decodeControl,
   encodeControl,
   type Open,
   type Welcome,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { isPlainObject } from "@commonfabric/js-values/types";
 
 import {
   attachSession,
   sessionAnchor,
-} from "../../row-client/src/trusted/interaction.ts";
+} from "../../client/src/trusted/interaction.ts";
 
 /** Returns the persisted byte fields after checking their representation. */
 export async function savedDevice(storage: object) {

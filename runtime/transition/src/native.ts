@@ -2,7 +2,7 @@
 
 import { fromFileUrl, join } from "@std/path";
 
-import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { SigningKey } from "../../client/src/identity/mod.ts";
 import type { Pattern } from "./directory.ts";
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));

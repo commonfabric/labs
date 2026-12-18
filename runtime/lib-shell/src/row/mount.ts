@@ -23,21 +23,18 @@ import {
   type ViewSubscription,
   WebSocketRowTransport,
   type Welcome,
-} from "@commonfabric/row-client";
+} from "@commonfabric/client";
 import {
   formatAddress,
   parseAddressStrict,
-} from "@commonfabric/row-client/address";
-import type {
-  Described,
-  ResolvedMessage,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/address";
+import type { Described, ResolvedMessage } from "@commonfabric/client/protocol";
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
-import { registerComponents } from "../../../row-client/src/boot/components.ts";
-import { guestSession } from "../../../row-client/src/guest/compiled.ts";
-import { querySocketOutcome } from "../../../row-client/src/host/transport.ts";
-import type { UnconfirmedAction } from "../../../row-client/src/host/pending-events.ts";
+import { registerComponents } from "../../../client/src/boot/components.ts";
+import { guestSession } from "../../../client/src/guest/compiled.ts";
+import { querySocketOutcome } from "../../../client/src/host/transport.ts";
+import type { UnconfirmedAction } from "../../../client/src/host/pending-events.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { connectDevice } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";

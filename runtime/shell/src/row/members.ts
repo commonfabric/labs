@@ -20,7 +20,7 @@ import {
   type RowEdit,
   spaceArguments,
   spaceVerbs,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import { action, element } from "./controls.ts";
 import type { PersonalDirectory } from "./directory.ts";

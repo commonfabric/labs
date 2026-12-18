@@ -30,7 +30,7 @@ It leaves to other modules:
 ### The browser host
 
 A client is two parts. The _browser host_ is TypeScript on the page's main
-thread, in `runtime/row-client/`. The core's WebAssembly build runs in a
+thread, in `runtime/client/`. The core's WebAssembly build runs in a
 dedicated worker.
 
 - **CLIENT-1.** The browser host does five things. It carries bytes between

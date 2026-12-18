@@ -114,8 +114,7 @@ because which are critical is the manifest's decision.
 The file holds no spec prose, so it carries no copy of the spec to drift and
 nothing the public repository may not hold.
 
-`runtime/runner/src/cfc/kernel/manifest.ts` is hand-maintained in the shape of
-`runtime/cf-harness/audit/citations.ts`. `CRITICAL_SECTIONS` lists the
+`runtime/runner/src/cfc/kernel/manifest.ts` is hand-maintained. `CRITICAL_SECTIONS` lists the
 sections whose pseudocode a reactive runtime executes, independently of the
 rows, so a section whose last row is removed stays in the inventory. Each row
 names a critical function by chapter file, section and name; its Lean

@@ -24,7 +24,7 @@ import {
   type Settled,
   type SourceReply,
   type SubscribeMessage,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 type Code =
   | "ENOENT"

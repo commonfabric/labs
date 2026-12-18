@@ -5,18 +5,12 @@ import { expect } from "@std/expect";
 import { dirname } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
-import {
-  encodeControl,
-  type EndSession,
-} from "@commonfabric/row-client/protocol";
+import { encodeControl, type EndSession } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome, run } from "../../row-client/integration/browser.ts";
-import { assetPath } from "../../row-client/src/boot/manifest.ts";
-import {
-  decodeDelegation,
-  SigningKey,
-} from "../../row-client/src/identity/mod.ts";
+import { chrome, run } from "../../client/integration/browser.ts";
+import { assetPath } from "../../client/src/boot/manifest.ts";
+import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { invite, publishFiles, withDirectory } from "./row-shell-directory.ts";
 

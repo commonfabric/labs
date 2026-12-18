@@ -492,18 +492,15 @@ derived label rather than laundering it away; the write floor, trigger
 read gating, policy evaluation and label-metadata protection all
 enforce. A host can still dial an environment back by naming a lower
 rung. Access control on spaces defaults to `enforce` on the production
-server (`runtime/toolshed/env.ts`). The harness that dogfoods the
-runtime turns the whole `MAX_ENFORCEMENT_CFC_OPTIONS` bundle on by
-default (`runtime/cf-harness/console/server.ts`), adding the standard
-prompt-caveat policy, sink ceilings and an enforcing monotonicity gate,
-and its committed run ledgers record real refusals.
+server. The Rust agent harness checks observations and releases in
+`runtime/core/harness/loop/src/labels.rs`.
 
 ## What is not here yet
 
 The defaults are strict; what remains is the last rungs. The
 monotonicity gate observes rather than enforces until per-principal
 mints move to a derived component, and the default sink ceiling is
-empty, so the harness is ahead of the core here. The render ceiling is
+empty. The render ceiling is
 on by default but a browser profile can opt out of it, and that boundary
 is held by the label and contract layer rather than by DOM
 sanitization, which has an open gap.

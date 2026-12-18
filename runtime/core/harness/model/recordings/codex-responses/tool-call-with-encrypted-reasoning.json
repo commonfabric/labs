@@ -1,7 +1,7 @@
 {
   "about": "A tool call beside encrypted reasoning, both in the last event's own output.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-codex-responses.test.ts, \"Codex Responses client normalizes tool calls and preserves encrypted continuation\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses client normalizes tool calls and preserves encrypted continuation\"",
   "format": "codex-responses",
   "request": {
     "session": "run-tools",

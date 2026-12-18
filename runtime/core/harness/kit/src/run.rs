@@ -18,7 +18,7 @@ use crate::{
     driver::{Accepted, Driver, DriverError, Session, Setup},
     endpoint::Endpoint,
     expect::{EndpointObserved, Expectation, Export, Observed, check},
-    gateway::{Gateway, Respond},
+    gateway::Gateway,
     http::{Address, Bind},
     scenario::{Action, CallRef, Loaded, Paired, Part, Prompt, RequestCount, Scenario, StepRef},
     temp::TempDir,
@@ -757,15 +757,7 @@ pub fn run_world_with(
         .map_err(|error| failed("the run's directories", error))?;
     let (workspace, state) = (&places.workspace, &places.state);
     place_files(scenario, workspace).map_err(|error| failed("the sandbox fixture", error))?;
-    let mut script = scenario.gateway.clone();
-    for step in &mut script.steps {
-        if let Respond::Message(message) = &mut step.respond {
-            for call in &mut message.calls {
-                driver.adapt_call(&call.tool, &mut call.input, &scenario.profiles);
-            }
-        }
-    }
-    let gateway = Gateway::start_delayed(script, driver.names(), options.delay)
+    let gateway = Gateway::start_delayed(scenario.gateway.clone(), driver.names(), options.delay)
         .map_err(|error| failed("the gateway", error))?;
 
     let mut profile = scenario.profile.clone();

@@ -19,7 +19,7 @@ import {
   decodeControl,
   FrameWriter,
   type ResultValue,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import {
   afterAll,
   beforeAll,
@@ -36,14 +36,11 @@ import {
   parseDid,
   SigningKey,
   verifyControl,
-} from "../../row-client/src/identity/mod.ts";
-import { createSpace } from "../../row-client/integration/directory.ts";
-import { RowDriver } from "../../row-client/src/driver/mod.ts";
-import { sessionSocket } from "../../row-client/src/host/transport.ts";
-import {
-  spaceDatabase,
-  spacePath,
-} from "../../row-client/scripts/space-path.ts";
+} from "../../client/src/identity/mod.ts";
+import { createSpace } from "../../client/integration/directory.ts";
+import { RowDriver } from "../../client/src/driver/mod.ts";
+import { sessionSocket } from "../../client/src/host/transport.ts";
+import { spaceDatabase, spacePath } from "../../client/scripts/space-path.ts";
 import { inspectCompiledRowSpace } from "../../state-inspector/row/reader.ts";
 import { buildDecoder } from "../../state-inspector/row/native.ts";
 import { directory } from "../src/directory.ts";

@@ -79,7 +79,7 @@ test("integrationTestDir points generated-patterns at its patterns subdir", () =
 
 test("integrationTestDir defaults to the integration directory", () => {
   assertEquals(integrationTestDir("patterns"), "integration");
-  assertEquals(integrationTestDir("row-client"), "integration");
+  assertEquals(integrationTestDir("client"), "integration");
   assertEquals(integrationTestDir("shell"), "test");
 });
 
@@ -128,7 +128,7 @@ test("findIntegrationTestFiles rethrows errors other than a missing directory", 
 test("filteredTestCommand passes files as explicit paths under relDir", () => {
   assertEquals(
     filteredTestCommand(
-      "row-client",
+      "client",
       "integration",
       ["a.test.ts", "b.test.ts"],
       20260922,
@@ -173,7 +173,7 @@ test("runFilteredIntegration fails without running when no file matches", async 
     await Deno.writeTextFile(`${pkgDir}/integration/counter.test.ts`, "");
     let ran = false;
     const result = await runFilteredIntegration(
-      "row-client",
+      "client",
       pkgDir,
       {},
       "no-such-test",
@@ -198,7 +198,7 @@ test("runFilteredIntegration runs deno test with the matching explicit paths", a
     await Deno.writeTextFile(`${pkgDir}/integration/counter.test.ts`, "");
     let captured: { cmd: string[]; cwd?: string } | undefined;
     const result = await runFilteredIntegration(
-      "row-client",
+      "client",
       pkgDir,
       { LOG_LEVEL: "warn" },
       "home-profile",
@@ -380,16 +380,16 @@ function runPackage(
 }
 
 test("runPackageIntegration returns false when a filtered run matches nothing", async () => {
-  const rootDir = await makeRoot(["row-client"]);
+  const rootDir = await makeRoot(["client"]);
   try {
-    await Deno.mkdir(`${rootDir}/runtime/row-client/integration`);
+    await Deno.mkdir(`${rootDir}/runtime/client/integration`);
     await Deno.writeTextFile(
-      `${rootDir}/runtime/row-client/integration/counter.test.ts`,
+      `${rootDir}/runtime/client/integration/counter.test.ts`,
       "",
     );
     const fake = fakeHost();
     const { result } = await capturing(() =>
-      runPackage("row-client", rootDir, fake, { filter: "no-such-test" })
+      runPackage("client", rootDir, fake, { filter: "no-such-test" })
     );
     expect(result).toEqual({ success: false, code: 1, tests: [] });
     expect(fake.ran).toEqual([]);
@@ -399,16 +399,16 @@ test("runPackageIntegration returns false when a filtered run matches nothing", 
 });
 
 test("runPackageIntegration runs a matching filtered test with the run's seed", async () => {
-  const rootDir = await makeRoot(["row-client"]);
+  const rootDir = await makeRoot(["client"]);
   try {
-    await Deno.mkdir(`${rootDir}/runtime/row-client/integration`);
+    await Deno.mkdir(`${rootDir}/runtime/client/integration`);
     await Deno.writeTextFile(
-      `${rootDir}/runtime/row-client/integration/counter.test.ts`,
+      `${rootDir}/runtime/client/integration/counter.test.ts`,
       "",
     );
     const fake = fakeHost();
     await capturing(() =>
-      runPackage("row-client", rootDir, fake, { filter: "counter" })
+      runPackage("client", rootDir, fake, { filter: "counter" })
     );
     expect(fake.ran.map(({ cmd }) => cmd)).toEqual([[
       "deno",

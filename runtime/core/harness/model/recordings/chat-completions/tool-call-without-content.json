@@ -1,7 +1,7 @@
 {
   "about": "A response whose message has a tool call and no `content` member at all.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-compatible-gateway-responses.test.ts, \"a chat turn with no content field is handled\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-responses.test.ts, \"a chat turn with no content field is handled\"",
   "format": "chat-completions",
   "entry": {
     "stream": false

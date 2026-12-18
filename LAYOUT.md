@@ -39,10 +39,9 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
   plans, runs, and judges test runs (`ci`), which this repository and others run
   over their own suites.
 - `runtime/core/` holds the compiled row engine, server, compiler and `cf`
-  command. The browser shell and FUSE mount use `runtime/row-client/`. The Deno
-  agent harness in `runtime/cf-harness/` depends on the Cell packages, including
-  `runner`, `piece`, `memory` and `html`, and the TypeScript compiler packages
-  in `base/`.
+  command. The browser shell and FUSE mount use `runtime/client/`. The Rust
+  agent harness in `runtime/core/harness/` uses the native client and label
+  kernel.
 - `dashboard/` is one package: the dashboard that reports on the state of
   development, such as continuous integration. It stands apart from the product,
   and uses only the libraries in `base/`.

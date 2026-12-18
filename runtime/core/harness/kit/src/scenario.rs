@@ -69,8 +69,7 @@ impl Serialize for Tier {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Today {
-    /// Whether today's harness has the behavior. A scenario marked so passes
-    /// against today's harness through the adapter (T-HTEST-7).
+    /// Whether the scenario retains baseline behavior (T-HTEST-7).
     pub kept: bool,
     /// For a scenario that is not kept: each requirement that changes what
     /// today's harness does, or that states a behavior it lacks.
@@ -718,13 +717,6 @@ fn base_profile(directory: &Path, name: &str) -> Result<Value, String> {
 /// The kit's base profile, `scenarios/profiles/base.json`.
 pub fn kit_base_profile() -> Result<Profile, String> {
     kit_profile("base")
-}
-
-/// The kit's profile of a child, `scenarios/profiles/child.json`: the tools,
-/// the limits, and the mounts today's harness gives the child it names
-/// `default`.
-pub fn kit_child_profile() -> Result<Profile, String> {
-    kit_profile("child")
 }
 
 fn kit_profile(name: &str) -> Result<Profile, String> {

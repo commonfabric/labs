@@ -11,7 +11,7 @@ import { checkHostBoundary, hostSources } from "./check-host-boundary.ts";
 
 describe("check-host-boundary", () => {
   const server = "runtime/core/server/src/exec_core.rs";
-  const client = "runtime/row-client/src/host/transport.ts";
+  const client = "runtime/client/src/host/transport.ts";
 
   it("checks the production sources in every compiled row package", () => {
     const sources = new Map(hostSources());
@@ -37,7 +37,7 @@ describe("check-host-boundary", () => {
         "runtime/core/protocol",
         "runtime/core/wasm",
         "runtime/core/server",
-        "runtime/row-client",
+        "runtime/client",
       ]),
     );
   });
@@ -108,7 +108,7 @@ describe("check-host-boundary", () => {
 
   it("allows dynamic renderer slots and the core's own evaluator", () => {
     expect(checkHostBoundary([
-      ["runtime/row-client/src/render/renderer.ts", "owner.slots[parent.slot]"],
+      ["runtime/client/src/render/renderer.ts", "owner.slots[parent.slot]"],
       ["runtime/core/exec/src/scalar.rs", "for op in &body.instructions {}"],
     ])).toBe(2);
   });

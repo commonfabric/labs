@@ -3,11 +3,11 @@
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
 import type { ACL } from "@commonfabric/memory/acl";
-import type { ResultValue } from "@commonfabric/row-client/protocol";
+import type { ResultValue } from "@commonfabric/client/protocol";
 import { decodedLinkOf, getAtPath } from "@commonfabric/state-inspector";
 
-import { RowUnavailable } from "../../row-client/src/driver/mod.ts";
-import type { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { RowUnavailable } from "../../client/src/driver/mod.ts";
+import type { SigningKey } from "../../client/src/identity/mod.ts";
 import type { Member } from "./directory.ts";
 import type { TransitionIdentity } from "./identity.ts";
 import { carryMaps } from "./maps.ts";

@@ -54,7 +54,7 @@ through 49,999 and all vote counts through 200.
   `display:contents` wrapper. Its flex item inherits that width and declares the
   transition in a static style. Chrome fires a real `transitionrun`.
 - **SVG attributes differ across layers.** Rust rejects `aria-hidden` on `svg`.
-  The [browser geometry writer](../../../runtime/row-client/src/render/svg.ts)
+  The [browser geometry writer](../../../runtime/client/src/render/svg.ts)
   rejects `role` and `style` on the SVG itself. The icon uses literal geometry
   and paint, with layout on its HTML wrapper.
 - **Identity and artwork depend on the host.** The
@@ -87,11 +87,11 @@ deno lint "$P"
 compiler=runtime/core/target/debug/commonfabric-compiler
 "$compiler" --compile "$P/main.tsx" --out-dir "$out/cli"
 "$compiler" --compile "$P/main.tsx" --check-lock "$out/cli/root.lock" --out-dir "$out/replay"
-deno run -A runtime/row-client/scripts/build-browser.ts "$P/main.tsx" "$out/site" \
-  --bootstrap runtime/row-client/demo/lunch-poll.json --cache-assets
+deno run -A runtime/client/scripts/build-browser.ts "$P/main.tsx" "$out/site" \
+  --bootstrap runtime/client/demo/lunch-poll.json --cache-assets
 cmp "$out/replay/root.plan" "$out/site/instance.plan"
 cmp "$out/replay/link-0.plan" "$out/site/plans/"*.plan
-deno run -A runtime/row-client/demo/serve.ts --cache-assets --dev-principals 2 "$out/site/server.json"
+deno run -A runtime/client/demo/serve.ts --cache-assets --dev-principals 2 "$out/site/server.json"
 ```
 
 In a second terminal, use the printed loopback origin. An optional second

@@ -1,7 +1,7 @@
 {
   "about": "A response with one message and no usage.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-compatible-gateway-responses.test.ts, \"gpt-5.6 turns go to the Responses API with reasoning enabled\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-responses.test.ts, \"gpt-5.6 turns go to the Responses API with reasoning enabled\"",
   "format": "responses",
   "entry": {
     "stream": false

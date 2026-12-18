@@ -415,9 +415,14 @@ describe("the repository's gate suites", () => {
       new Set(["runtime/runner/src/cell.ts"]),
     );
     expect(shared).toContain("runner");
-    expect(shared).toContain("cf-harness");
-    expect(shared).not.toContain("shell");
+    expect(shared).toContain("piece");
     expect(shared).not.toContain("js-values");
+    const protocol = typecheck.unitsForChange!(
+      new Set(["runtime/client/src/protocol/mod.ts"]),
+    );
+    expect(protocol).toContain("client");
+    expect(protocol).toContain("shell");
+    expect(protocol).not.toContain("runner");
     // A path no group checks makes nothing mandatory, rather than making
     // every group mandatory or throwing.
     expect(typecheck.unitsForChange!(new Set(["README.md"]))).toEqual([]);

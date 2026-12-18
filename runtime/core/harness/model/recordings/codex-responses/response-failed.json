@@ -1,7 +1,7 @@
 {
   "about": "A stream whose last event says the response failed and states no reason: the run fails at once.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-codex-responses.test.ts, \"Codex Responses recognizes response.failed as terminal\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses recognizes response.failed as terminal\"",
   "format": "codex-responses",
   "request": {
     "session": "run-response-failed",

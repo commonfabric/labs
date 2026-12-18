@@ -1,6 +1,6 @@
 /** Recovery of one tab's authenticated row session across build changes. */
 
-import { newestBuild, reloadForUpdate } from "@commonfabric/row-client";
+import { newestBuild, reloadForUpdate } from "@commonfabric/client";
 import {
   type Bytes,
   decodeClientMessage,
@@ -10,20 +10,20 @@ import {
   type FirstMessage,
   type FrameMessage,
   type Positions,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
-import { RowDisconnected } from "../../../row-client/src/driver/connection.ts";
+import { RowDisconnected } from "../../../client/src/driver/connection.ts";
 import {
   type EventStorage,
   PendingEventsStore,
   type RecoveryProblem,
   StorageUnavailable,
   type UnconfirmedAction,
-} from "../../../row-client/src/host/pending-events.ts";
+} from "../../../client/src/host/pending-events.ts";
 import {
   discontinuity,
   sessionSocket,
-} from "../../../row-client/src/host/transport.ts";
+} from "../../../client/src/host/transport.ts";
 
 export { sessionSocket };
 

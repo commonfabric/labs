@@ -26,7 +26,7 @@ deviation and reduced-assurance mode.
 
 Each normative clause carries an identifier made of `AH`, for agent harness, an
 area, and a number, such as `AH-CFC-16`. Conformance statements and the audit in
-`runtime/cf-harness/audit` cite clauses by that identifier.
+`runtime/core/harness/audit` cite clauses by that identifier.
 
 ## Reading order
 
@@ -61,8 +61,8 @@ An implementation profile owns:
 - experimental features and documented deviations;
 - test evidence for its conformance claims.
 
-The first [implementation profile](../../../runtime/cf-harness/docs/IMPLEMENTATION_PROFILE.md)
-is maintained with `@commonfabric/cf-harness`. Loom maintains a separate
+The Rust [conformance statement](../compiled-row-runtime/conformance-statement.md)
+covers the compiled runtime. Loom maintains a separate
 adapter document because its routing, mounts, brokers, and product rollout
 choices are not universal harness behavior.
 

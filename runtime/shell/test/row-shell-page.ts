@@ -14,16 +14,16 @@ import {
   FrameReader,
   RowClientHost,
   WebSocketRowTransport,
-} from "@commonfabric/row-client";
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+} from "@commonfabric/client";
+import { parseAddressStrict } from "@commonfabric/client/address";
 
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
 import {
   bindBootstrapKey,
   querySocketOutcome,
-} from "../../row-client/src/host/transport.ts";
-import { receive } from "../../row-client/conformance/matrix.ts";
-import { parseDid, SigningKey } from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/host/transport.ts";
+import { receive } from "../../client/conformance/matrix.ts";
+import { parseDid, SigningKey } from "../../client/src/identity/mod.ts";
 import { bootRowShell, readLocation } from "../src/row/mod.ts";
 import { connect, open, redeem, resolveRoot } from "./row-shell-wire.ts";
 

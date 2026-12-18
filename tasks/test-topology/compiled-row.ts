@@ -6,8 +6,7 @@
 const native = [
   "base/pattern-language/test/table-parity.test.ts",
   "base/pattern-compiler/test/",
-  "runtime/row-client/",
-  "runtime/cf-harness/src/row-adapter/",
+  "runtime/client/",
   "runtime/shell/test/row-assets.test.ts",
   "runtime/shell/test/row-entry.test.ts",
   "runtime/shell/test/row-shell-browser.test.ts",

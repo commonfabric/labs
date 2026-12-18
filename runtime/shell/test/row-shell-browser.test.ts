@@ -10,20 +10,17 @@ import { didFromDigest } from "@commonfabric/lib-shell/row";
 import {
   decodeServerMessage,
   FrameReader,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome, type Page } from "../../row-client/integration/browser.ts";
+import { chrome, type Page } from "../../client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
-} from "../../row-client/integration/directory.ts";
-import { RowDriver } from "../../row-client/src/driver/mod.ts";
-import { commitGesture } from "../../row-client/scripts/browser-transfers.ts";
-import {
-  decodeDelegation,
-  SigningKey,
-} from "../../row-client/src/identity/mod.ts";
+} from "../../client/integration/directory.ts";
+import { RowDriver } from "../../client/src/driver/mod.ts";
+import { commitGesture } from "../../client/scripts/browser-transfers.ts";
+import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/mod.ts";
 import {
   installBuild,

@@ -570,24 +570,9 @@ The strict-only delta is:
   which did reach such a document stops being a write ceiling; it stays a read
   floor, and the persisted stamp is unaffected.
 
-  What the skip does NOT do is release the value. A derivation's result
-  leaves the fabric only through a sink, and a sink measures the join it is
-  handed. Where the host is the one releasing — the `run_pattern` tool
-  answering a model with the values a piece computed — there is no request
-  to record and no commit to gate, so that tool measures the release itself,
-  against a public ceiling, through `describeSinkReleaseRefusal`
-  ([run-pattern.ts](../../runtime/cf-harness/src/tools/run-pattern.ts)).
-  What it measures is the values a `resultSchema` asks for. The result
-  reference it returns names the result without carrying it, so a call that
-  asks for no values is not measured, and a refusal withholds the values
-  while the reference goes out with them: a handle is not a release. The two
-  routes fit their joins with one membership predicate, so a clause outside
-  a ceiling on one is outside it on the other. They differ in what reaches
-  the join: the host route measures what releasing the values resolved, and
-  applies no exchange-rule rewriting to it, so a clause a policy evaluation
-  would have discharged is withheld there. The ladder governs it like any
-  other gate — at `disabled` and `observe` it records nothing that
-  withholds.
+  A derivation's result leaves the fabric only through a sink. The sink
+  must check the joined label of the values it releases, including when a
+  host returns a computed value directly without committing a write.
 
   The seam is the runtime's to read and write, and no pattern compiles
   against it. A meta read consumes no payload label just as a meta write

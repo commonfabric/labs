@@ -8,25 +8,25 @@ import {
   encodeResolution,
   type SavePattern,
   type ViewWindow,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import {
   Connection,
   type Delivery,
-} from "../../row-client/src/driver/connection.ts";
-import { RowUnavailable } from "../../row-client/src/driver/mod.ts";
+} from "../../client/src/driver/connection.ts";
+import { RowUnavailable } from "../../client/src/driver/mod.ts";
 import {
   checkedSpaceKey,
   sessionSocket,
-} from "../../row-client/src/host/transport.ts";
+} from "../../client/src/host/transport.ts";
 import {
   didFromDigest,
   type SigningKey,
-} from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/identity/mod.ts";
 import {
   signInvocation,
   signSave,
-} from "../../row-client/src/trusted/interaction.ts";
+} from "../../client/src/trusted/interaction.ts";
 
 /** Opens a pinned session and retains only the current request's reply. */
 export async function openSession(

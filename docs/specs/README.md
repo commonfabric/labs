@@ -52,9 +52,8 @@ when changing an implementation or filing a gap.
   reactive-runtime profile against the pinned specification, including
   agent browsing and web fetches.
 - [Enforcement matrix](cfc-enforcement-matrix.md) defines the combinations
-  of settings that the agent harness audit checks. Its
-  [citation table](../../runtime/cf-harness/audit/citations.ts) pins the
-  clauses the audit uses.
+  of CFC settings. The [harness correspondence](agent-harness/04-cfc-spec-correspondence.md)
+  connects the harness clauses to the CFC specification.
 - [Render-boundary composition](cfc-render-boundary-composition.md) defines
   the display rules referenced by module 09.
 - [Specification change list](cfc-spec-changes.md) tracks open rulings

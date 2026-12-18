@@ -57,10 +57,10 @@ unchecked escape.
   control in a browser. Verify delivery and resulting state, including refusals.
   `runtime/core/server/tests/gesture_delivery.rs` exercises a mounted listener
   in a test DOM. For browser coverage see
-  `runtime/row-client/integration/rust-compiled.browser.test.ts`. A missing
-  harness or unmapped test leaves parity open. See LIFE-39 through LIFE-44 and
-  T-LIFE-9 in `docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md`
-  and T-LANG-16 in the language spec.
+  `runtime/client/integration/rust-compiled.browser.test.ts`. A missing harness
+  or unmapped test leaves parity open. See LIFE-39 through LIFE-44 and T-LIFE-9
+  in `docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md` and
+  T-LANG-16 in the language spec.
 
 Before finishing, run `bin/cf test patterns/`, `deno task check-row-patterns`,
 `deno task check-host-boundary`, `deno task check-pattern-tiers` and

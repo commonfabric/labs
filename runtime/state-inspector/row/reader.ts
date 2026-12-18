@@ -8,7 +8,7 @@ import {
   type Entity,
   formatAddress,
   parseAddressStrict,
-} from "@commonfabric/row-client/address";
+} from "@commonfabric/client/address";
 
 import { tableNames } from "../db.ts";
 import { buildDecoder } from "./native.ts";

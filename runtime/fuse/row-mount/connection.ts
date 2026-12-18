@@ -1,20 +1,20 @@
 /** Selects the signed row transport and binds reconnects to one principal. */
 
-import { parseAddressLenient } from "@commonfabric/row-client/address";
+import { parseAddressLenient } from "@commonfabric/client/address";
 import {
   authenticateSocket,
   bindBootstrapKey,
   onSigningLookup,
   sessionSocket,
   signSocketInvocation,
-} from "../../row-client/src/host/transport.ts";
+} from "../../client/src/host/transport.ts";
 import {
   encodeScope,
   fullScope,
   type LabelBound,
   parseDid,
   SigningKey,
-} from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/identity/mod.ts";
 import { MountError, type RowPeer } from "./peer.ts";
 import { RowMountVfs } from "./vfs.ts";
 

@@ -6,14 +6,11 @@ import {
   decodeServerMessage,
   encodeControl,
   type Open,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { withDeployment } from "../../row-client/conformance/mod.ts";
-import {
-  didFromDigest,
-  SigningKey,
-} from "../../row-client/src/identity/mod.ts";
+import { withDeployment } from "../../client/conformance/mod.ts";
+import { didFromDigest, SigningKey } from "../../client/src/identity/mod.ts";
 import { openRowPeer, RowMountVfs, rowServer, selectRowMount } from "./mod.ts";
 
 describe("row mount connections", () => {

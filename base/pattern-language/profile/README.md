@@ -10,7 +10,7 @@ Run the two-viewer Chrome check from the repository root. It uses a temporary
 directory and an available loopback port.
 
 ```sh
-deno run -A --frozen runtime/row-client/integration/profile-smoke.ts
+deno run -A --frozen runtime/client/integration/profile-smoke.ts
 ```
 
 For an interactive demo, build into a fresh directory and start the shell on
@@ -18,8 +18,8 @@ port 8090. This includes the conversation fixtures and live attachments.
 
 ```sh
 out=$(mktemp -d)
-deno run -A --frozen runtime/row-client/integration/profile-smoke.ts --build "$out"
-deno run -A --frozen runtime/row-client/scripts/space-demo.ts \
+deno run -A --frozen runtime/client/integration/profile-smoke.ts --build "$out"
+deno run -A --frozen runtime/client/scripts/space-demo.ts \
   --space demo --cache-assets --home-root "$out/profile" \
   --fixture room --fixture poll room="$out/room" poll="$out/poll"
 ```

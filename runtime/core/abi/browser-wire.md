@@ -75,8 +75,8 @@ canonical envelopes.
   Each confidentiality clause contains one or more users (tag 0, text) or a
   single expiry (tag 3, u64). The reply contains one byte, 1 for an allowed
   write and 0 for a refusal. Guests supply no integrity witnesses.
-- `deliver` accepts a [server message](../../row-client/src/protocol/codec.ts)
-  for a view with two local changes. The host owns the transport sequence and
+- `deliver` accepts a [server message](../../client/src/protocol/codec.ts) for a
+  view with two local changes. The host owns the transport sequence and
   correlates request IDs before dispatch. It replaces the sequence with a
   contiguous u64 delivery number starting at one. The tag's high nibble
   identifies a live delivery (0), replacement first (1), deferred frame fragment
@@ -130,7 +130,7 @@ supplies caret values separately.
 ## Source on demand
 
 The [Rust source codec](../protocol/src/payload/source.rs) and the
-[session codec](../../row-client/src/protocol/codec.ts) exchange complete CRAB
+[session codec](../../client/src/protocol/codec.ts) exchange complete CRAB
 frames. Each request payload starts with a positive u32 request ID and a space
 identifier. Each reply payload starts with the session's positive u64 sequence
 number and the request ID. These replies consume no core delivery number. Only a

@@ -317,7 +317,7 @@ the same number of rows to open as a room with 120.
   [Across spaces and servers](../../specs/compiled-row-runtime/12-across-spaces-and-servers.md):
   "Reads across spaces".
 - **Files owned.** `runtime/core/workloads/home/`, and the first-screen
-  path in `runtime/row-client/`.
+  path in `runtime/client/`.
 - **Rules.** Creation is one event and one batch. A cold open is one
   response. Reads of other spaces on this server use the path M6 will
   generalize, and anything built here for it is the smallest thing that

@@ -271,8 +271,7 @@ paths, finding proper prefixes by binary search and extensions by a contiguous
 range. The root probe still compares the whole readership on every mutation,
 while probing each path of a broad mutation uses the matching reads alone.
 Nothing needs turning on to get that, and nothing turns it off: a lane that
-does not set `ENV=test`, which is every lane outside the runner, `cf-harness`,
-`llm`, and `toolshed` suites, does not carry the check. The profile scripts run
+does not set `ENV=test` does not carry the check. The profile scripts run
 through `deno run` and so measure without it.
 
 Liveness is checked on request rather than always. With

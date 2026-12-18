@@ -12,12 +12,9 @@ import {
   type EventMessage,
   type ResultValue,
   type StructuralType,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
-import {
-  parseDid,
-  type SigningKey,
-} from "../../row-client/src/identity/mod.ts";
+import { parseDid, type SigningKey } from "../../client/src/identity/mod.ts";
 import { openSession, type Session } from "./session.ts";
 import type { SourceRow } from "./source.ts";
 

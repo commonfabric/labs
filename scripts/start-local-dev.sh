@@ -5,7 +5,6 @@ cd "$SCRIPT_DIR/.."
 
 # Source shared utilities
 source "$SCRIPT_DIR/common/port-utils.sh"
-source "$SCRIPT_DIR/common/console-args.sh"
 read_base_ports
 
 require_command() {
@@ -44,19 +43,6 @@ PORT_IN_USE_EXIT=3
 # Parse command line arguments
 FORCE=false
 WATCH=false
-# The console is opt-in and stays that way. An inherited loom variable is a
-# fact about the process tree, not a request for a console, and a flag is the
-# only thing loom needs to know about cf-harness.
-CF_HARNESS=false
-# Whether the console this script may start runs skill scripts in its sandbox.
-# The operator's decision, and no part of starting a fabric implies it, so it
-# is off unless named and passed through to the launcher, which prints it.
-CF_HARNESS_ALLOW_SKILL_SCRIPTS_FLAG=false
-# Whether a task sent to that console may declare a browser host, a client
-# that shows the agent's web pages to the owner. Also the operator's decision:
-# named here, it is passed through to the console server, which also reads
-# `CF_HARNESS_ALLOW_BROWSER_HOST`.
-CF_HARNESS_ALLOW_BROWSER_HOST_FLAG=false
 while [[ $# -gt 0 ]]; do
     case $1 in
         --force)
@@ -65,18 +51,6 @@ while [[ $# -gt 0 ]]; do
             ;;
         --watch)
             WATCH=true
-            shift
-            ;;
-        --cf-harness)
-            CF_HARNESS=true
-            shift
-            ;;
-        --allow-skill-scripts)
-            CF_HARNESS_ALLOW_SKILL_SCRIPTS_FLAG=true
-            shift
-            ;;
-        --allow-browser-host)
-            CF_HARNESS_ALLOW_BROWSER_HOST_FLAG=true
             shift
             ;;
         --inspect)
@@ -133,18 +107,6 @@ SHELL_PORT=${SHELL_PORT:-$((BASE_SHELL_PORT + PORT_OFFSET))}
 TOOLSHED_PORT=${TOOLSHED_PORT:-$((BASE_TOOLSHED_PORT + PORT_OFFSET))}
 INSPECT_PORT=${INSPECT_PORT:-$((BASE_INSPECTOR_PORT + PORT_OFFSET))}
 
-# Not derived from PORT_OFFSET: this is the port Weaver pairs with and loom's
-# `/harness-console/*` proxy resolves the same way, so a fabric that needs
-# another one names it and both sides read it from the same place.
-CONSOLE_PORT=${CF_HARNESS_CONSOLE_PORT:-8135}
-# Read as decimal. Shell arithmetic takes a leading zero for octal, so an
-# environment that spells the port `010080` would compare as 4160 and slip past
-# the blocked-port check below. A value that is not a number at all is left as
-# it is: the launcher refuses it by name, which says more than this could.
-if [[ "$CONSOLE_PORT" =~ ^[0-9]+$ ]]; then
-    CONSOLE_PORT=$((10#$CONSOLE_PORT))
-fi
-
 require_reachable_port "shell" "$SHELL_PORT"
 require_reachable_port "toolshed" "$TOOLSHED_PORT"
 if [[ "$INSPECT" == "true" ]]; then
@@ -170,10 +132,8 @@ fi
 
 SHELL_LOG="$SCRIPT_DIR/../runtime/shell/local-dev-shell.log"
 TOOLSHED_LOG="$SCRIPT_DIR/../runtime/toolshed/local-dev-toolshed.log"
-CONSOLE_LOG="$SCRIPT_DIR/../runtime/cf-harness/local-dev-console.log"
 SHELL_PID=""
 TOOLSHED_PID=""
-CONSOLE_PID=""
 # The pids of the reader of the servers' logs and of the command the script is
 # waiting for, and a directory for the pipe that reader writes to and for that
 # command's output.
@@ -207,12 +167,6 @@ free_port_if_forced() {
 
 free_port_if_forced "$TOOLSHED_PORT"
 free_port_if_forced "$SHELL_PORT"
-# Deliberately not the console's port. `--force` frees the ports THIS fabric
-# owns, and the console's is not one of them: it is not derived from
-# PORT_OFFSET, so every fabric on the machine addresses the same one, and
-# freeing it here would let one fabric's start kill another's console. A
-# console whose port is taken fails the way every other console failure does
-# — loudly, and without touching the pair.
 
 show_recent_log() {
     local name=$1
@@ -243,7 +197,6 @@ kill_tree() {
 # over, and removes its working directory.
 cleanup() {
     stop_waiting
-    kill_tree "$CONSOLE_PID"
     kill_tree "$TOOLSHED_PID"
     kill_tree "$SHELL_PID"
     rm -rf "$WORK_DIR"
@@ -504,122 +457,8 @@ require_http "toolshed" "http://localhost:$TOOLSHED_PORT/_health"
 require_http "shell through toolshed" "http://localhost:$TOOLSHED_PORT/"
 
 if [[ "$KEEP_ALIVE" != "true" ]]; then
-    # The shell and toolshed are the caller's from here on, to stop with
-    # stop-local-dev.sh, so that a console that does not come up, or a signal
-    # that ends the wait for one, stops only the console.
     SHELL_PID=""
     TOOLSHED_PID=""
-fi
-
-# The cf-harness console, on the fabric the toolshed above is now serving.
-#
-# It never fails this script. The toolshed and the shell are the stack; the
-# console is a surface on top of it, and a person whose sandbox runtime is not
-# set up or whose model provider is not connected should still get a working
-# fabric. So every way the console can fail to come up is reported here and
-# written to its log, and none of them stops the servers that did come up.
-#
-# The console's sandbox runtime is not this script's to choose. It is the one
-# `CF_HARNESS_SANDBOX_RUNTIME` names in this script's environment. With none
-# named, the console of a loom instance (`LOOM_INSTANCE_ID` set, so
-# `--instance` below) does not start, and says that loom must name one: loom
-# chooses each instance's runtime, and a default could be another. Any other
-# console takes its platform's: an Apple silicon Mac and Linux serve on their
-# native runtime and refuse to start where that is not set up, any other Mac
-# does not start, and every other platform has no default and does not start.
-CONSOLE_STATUS=""
-
-console_unavailable() {
-    local reason=$1
-
-    echo "" >&2
-    echo "Error: cf-harness console did not start: $reason" >&2
-    echo "  The shell and toolshed are unaffected and still running." >&2
-    echo "  Console log: runtime/cf-harness/local-dev-console.log" >&2
-    kill_tree "$CONSOLE_PID"
-    CONSOLE_PID=""
-    CONSOLE_STATUS="$reason"
-    CF_HARNESS=false
-}
-
-read_blocked_ports
-if [[ "$CF_HARNESS" == "true" ]] && port_is_blocked "$CONSOLE_PORT"; then
-    # Checked here rather than beside the pair's ports, which exit the script:
-    # a console port a client refuses to connect to is a console problem, and a
-    # console problem never stops the fabric.
-    console_unavailable \
-        "port $CONSOLE_PORT is one clients refuse to connect to, so a console \
-there would bind and be unreachable. Set \`CF_HARNESS_CONSOLE_PORT\` elsewhere."
-fi
-
-if [[ "$CF_HARNESS" == "true" ]]; then
-    # Everything the console needs comes from the fabric this script is
-    # starting. The toolshed URL and port are this script's own; the store is
-    # the directory the toolshed above was given, as a path rather than the
-    # `file://` URL the toolshed reads it as — handing the URL through makes
-    # the console's label reader walk nothing and read another store's cells.
-    # `--instance` is how the identity and space are read off a loom instance;
-    # without one, `CF_IDENTITY` and `CF_SPACE` name them and their absence is
-    # the launcher's named error.
-    # The toolshed above runs in `runtime/toolshed`, so an unset `MEMORY_DIR`
-    # leaves it on that directory's own `cache/memory`, which is the store the
-    # console then has to read.
-    CONSOLE_STORE=${MEMORY_DIR:-"$(cd "$SCRIPT_DIR/../runtime/toolshed" && pwd)/cache/memory"}
-    export CONSOLE_PORT TOOLSHED_API_URL CONSOLE_STORE \
-        CF_HARNESS_ALLOW_SKILL_SCRIPTS_FLAG CF_HARNESS_ALLOW_BROWSER_HOST_FLAG
-    CONSOLE_ARGS=()
-    while IFS= read -r console_arg; do
-        CONSOLE_ARGS+=("$console_arg")
-    done < <(console_launch_args)
-
-    launch_console() {
-        cd "$SCRIPT_DIR/.."
-        # The console resolves its own store from `--store` above; an inherited
-        # `MEMORY_DIR` would be the toolshed's `file://` spelling of it.
-        unset MEMORY_DIR
-        deno task --cwd runtime/cf-harness console:launch "${CONSOLE_ARGS[@]}"
-    }
-
-    echo ""
-    echo "Starting cf-harness console on port $CONSOLE_PORT..."
-    [[ ! -f "$CONSOLE_LOG" ]] || mv -- "$CONSOLE_LOG" "$CONSOLE_LOG.previous"
-    server_job_control
-    start_server "$CONSOLE_LOG" launch_console
-    CONSOLE_PID=$!
-    set +m
-
-    # The console's banner is written once it has bound its port, so a console
-    # left over from an earlier launch, which writes to the log it was given,
-    # cannot be taken for this one.
-    echo "Waiting for the cf-harness console to bind its port..."
-    wait_for_binds "cf-harness console" "cf-harness console: http://" \
-        "$CONSOLE_PID" "$CONSOLE_LOG"
-    case $? in
-        0)
-            get_http_status "http://127.0.0.1:$CONSOLE_PORT/api/health"
-            if [[ "$HTTP_STATUS" == "200" ]]; then
-                echo "  cf-harness console is ready."
-            else
-                console_unavailable \
-                    "it answered /api/health with HTTP $HTTP_STATUS"
-            fi
-            ;;
-        1)
-            console_unavailable \
-                "it exited before answering (exit $SERVER_EXIT_STATUS)"
-            ;;
-        *)
-            console_unavailable "its log ended before it bound its port"
-            ;;
-    esac
-    if [[ -n "$CONSOLE_STATUS" ]]; then
-        show_recent_log "cf-harness console" "$CONSOLE_LOG"
-    fi
-fi
-
-if [[ "$KEEP_ALIVE" != "true" ]]; then
-    # The console is the caller's from here on too.
-    CONSOLE_PID=""
 fi
 
 # Print the server URLs on success
@@ -632,16 +471,8 @@ fi
 if [[ "$PORT_OFFSET" -ne 0 ]]; then
     echo "  Offset:   $PORT_OFFSET"
 fi
-if [[ "$CF_HARNESS" == "true" ]]; then
-    echo "  Console:  http://127.0.0.1:$CONSOLE_PORT"
-elif [[ -n "$CONSOLE_STATUS" ]]; then
-    echo "  Console:  NOT RUNNING — $CONSOLE_STATUS"
-fi
 echo "Shell log file: runtime/shell/local-dev-shell.log"
 echo "Toolshed log file: runtime/toolshed/local-dev-toolshed.log"
-if [[ "$CF_HARNESS" == "true" || -n "$CONSOLE_STATUS" ]]; then
-    echo "Console log file: runtime/cf-harness/local-dev-console.log"
-fi
 
 if [[ "$KEEP_ALIVE" == "true" ]]; then
     echo ""

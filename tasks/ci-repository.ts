@@ -169,7 +169,7 @@ export async function candidateSurfaces(root: string): Promise<string[]> {
 const NOT_A_TEST_SURFACE: ReadonlyArray<{ path: string; reason: string }> = [
   ...Array.from(FROZEN_CELL_PACKAGES, (member) => ({
     path: `${member}/`,
-    reason: "frozen Cell tests kept with the harness and porting sources",
+    reason: "frozen Cell tests kept with the porting sources",
   })),
   {
     path: "patterns-legacy/",

@@ -1,11 +1,11 @@
 import { assert, assertEquals } from "@std/assert";
 import { test } from "@commonfabric/test-support/test";
 
-const WORKER_ENTRY = "runtime/row-client/src/worker/core-worker.ts";
+const WORKER_ENTRY = "runtime/client/src/worker/core-worker.ts";
 
 const REQUIRED_SUFFIXES = [
-  "runtime/row-client/src/protocol/binary.ts",
-  "runtime/row-client/src/worker/wasm.ts",
+  "runtime/client/src/protocol/binary.ts",
+  "runtime/client/src/worker/wasm.ts",
 ];
 type DenoInfoDependency = {
   code?: { specifier?: string };

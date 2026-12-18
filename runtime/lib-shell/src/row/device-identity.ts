@@ -1,6 +1,6 @@
 /** Device credentials and the signing operations available to a row shell. */
 
-import { binaryRecords, recordBytes } from "@commonfabric/row-client/host";
+import { binaryRecords, recordBytes } from "@commonfabric/client/host";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import {
   type Bytes,
@@ -11,15 +11,15 @@ import {
   type Open,
   type ReviewedVerb,
   type Welcome,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
-import { bindSigningSocket } from "../../../row-client/src/host/transport.ts";
+import { bindSigningSocket } from "../../../client/src/host/transport.ts";
 import {
   checkedWelcome,
   interactionFeatures,
   sessionAnchor,
-} from "../../../row-client/src/trusted/interaction.ts";
-import { RowDriver } from "../../../row-client/src/driver/mod.ts";
+} from "../../../client/src/trusted/interaction.ts";
+import { RowDriver } from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
   didFromDigest,
@@ -35,11 +35,11 @@ import {
   verifyChain,
   verifyDelegation,
   verifyPrincipalSignature,
-} from "../../../row-client/src/identity/mod.ts";
+} from "../../../client/src/identity/mod.ts";
 import {
   confirmAction,
   type Review,
-} from "../../../row-client/src/trusted/review.ts";
+} from "../../../client/src/trusted/review.ts";
 import { confirmInShell, reviewedAction } from "./confirmation.ts";
 import { signingKeyFromSeed } from "./recovery-phrase.ts";
 

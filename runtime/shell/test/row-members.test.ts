@@ -5,7 +5,7 @@ import {
   type DeviceIdentity,
   didFromDigest,
 } from "@commonfabric/lib-shell/row";
-import type { Bytes, ResultValue } from "@commonfabric/row-client/protocol";
+import type { Bytes, ResultValue } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { membersPanel } from "../src/row/members.ts";

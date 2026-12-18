@@ -6,9 +6,9 @@ import { aclOwner } from "@commonfabric/memory/acl";
 import {
   formatAddress,
   parseAddressLenient,
-} from "@commonfabric/row-client/address";
+} from "@commonfabric/client/address";
 
-import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { SigningKey } from "../../client/src/identity/mod.ts";
 import { boards } from "./boards.ts";
 import {
   type Created,

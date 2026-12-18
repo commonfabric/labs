@@ -13,15 +13,15 @@ import {
   encodeResolution,
   invitationKey,
   spaceVerbs,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
-import { receive } from "../../row-client/conformance/matrix.ts";
-import { browserSupport } from "../../row-client/src/boot/manifest.ts";
+import { receive } from "../../client/conformance/matrix.ts";
+import { browserSupport } from "../../client/src/boot/manifest.ts";
 import {
   sessionSocket,
   signSocketInvocation,
-} from "../../row-client/src/host/transport.ts";
-import { parseDid } from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/host/transport.ts";
+import { parseDid } from "../../client/src/identity/mod.ts";
 import type { InvitationClient } from "../src/row/mod.ts";
 
 /** The native directory and its pinned signing principal. */

@@ -1,7 +1,7 @@
 {
   "about": "A usage that reports the input and the output and neither cache counter: those stay absent, and a subscription's use is never given a cost.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-codex-responses.test.ts, \"Codex Responses client parses CRLF SSE split across byte boundaries\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses client parses CRLF SSE split across byte boundaries\"",
   "format": "codex-responses",
   "request": {
     "session": "run-split",

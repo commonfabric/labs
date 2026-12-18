@@ -1,13 +1,13 @@
 /** Converts exported CRAB values and event records at the JSON file boundary. */
 
 import { isPlainObject } from "@commonfabric/js-values/types";
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import {
   FrameWriter,
   type InterfaceField,
   type ResultValue,
   type StructuralType,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 /** Renders integers without rounding and binary evidence as lowercase hex. */
 export function json(value: unknown) {

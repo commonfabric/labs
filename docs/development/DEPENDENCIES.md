@@ -457,8 +457,8 @@ run the complete CLI test task:
 
 ### SQLite
 
-Eight workspace members pin `@db/sqlite` exactly: `memory`, `toolshed`,
-`state-inspector`, `cf-harness`, `cli`, `piece`, `runner`, and `scripts`. They
+The workspace members that pin `@db/sqlite` (`memory`, `state-inspector`,
+`piece`, `runner` and `scripts`)
 must resolve one version. The `runner` pin serves one integration test — the
 injected on-disk source
 (`docs/history/specs/sqlite-builtin/03-database-sources.md` §03.3) is only exercisable
@@ -509,10 +509,8 @@ checking. At 24.2.0 the same code checks clean, and so does 26.1.1 under Deno
 2.8.3.
 
 The practical trap is that `typeof fetch` is not a dependable way to name a
-fetch-shaped value. Write the signature out instead. `HarnessFetch` in
-`runtime/cf-harness/src/contracts/http-fetch.ts` and `RuntimeFetch` in
-`runtime/runner/src/runtime.ts` are the package-level contracts. They hold
-whichever version resolves and whichever compiler checks them.
+fetch-shaped value. Write the signature out instead, as `RuntimeFetch` in
+`runtime/runner/src/runtime.ts` does.
 
 CI uses the exact Deno pin in `mise.toml`. Setting
 `DENO_CHECK_VERSION_LENIENT=1` lets `tasks/check.sh` accept other releases in its

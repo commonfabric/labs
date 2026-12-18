@@ -12,13 +12,13 @@ import {
   type VerifiedBuild,
   verifiedBuild,
 } from "@commonfabric/lib-shell/row";
-import { binaryRecords } from "@commonfabric/row-client/host";
+import { binaryRecords } from "@commonfabric/client/host";
 import {
   type Bytes,
   decodeClientMessage,
   type EndSession,
   spaceArguments,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import {
   type DeviceLinkFragment,
