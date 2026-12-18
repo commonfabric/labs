@@ -1517,11 +1517,13 @@ impl Execution<'_> {
         };
         // A projection that reads fields after ranking still needs its
         // source rows. It can use the same postings as a mounted template
-        // when the stored collection is complete and unmodified.
+        // when the stored collection is complete and unmodified. Live postings
+        // can omit rows that matched at the signed render batch (CLIENT-72).
         let mut mounted = MountedSearch::default();
         let template = skip && installed.ui.is_some();
         if (template || posting_query.is_some() && pending_search.is_none())
             && installed.branch.is_none()
+            && historical.is_none()
         {
             for (&query, def) in &plan.queries {
                 if !template && Some(query) != posting_query {

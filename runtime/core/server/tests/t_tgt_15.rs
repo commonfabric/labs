@@ -2219,14 +2219,32 @@ async fn reviewed_slice_when_change_is_first_retained_batch() -> HostResult<()> 
     reviewed_after_edit(BOARD, ReviewEdit::Trim).await
 }
 
-#[tokio::test]
-async fn reviewed_slice_after_owner_deletion() -> HostResult<()> {
-    let source = BOARD
+fn reviewed_file_board(files: &str) -> String {
+    BOARD
+        .replace("UI,myRole", "UI,myRole,searchText")
         .replace("{file:BlobRef}[]", "{file:BlobRef,name:string}[]")
         .replace("s.files.push({file})", r#"s.files.push({file,name:"Room"})"#)
         .replace(r#"Pick<State,"title">>(({value},s)=>{s.title=value;"#, r#"Pick<State,"files">>(({value},s)=>{const row=s.files.find(r=>r.name===value); if(row!==undefined)s.files.remove(row);"#)
         .replace("<cf-input discloses={[s.title]} oncf-submit={send(s)}/>", "")
-        .replace(r#"<img src={item.file} alt="file"/>"#, r#"<div><img src={item.file} alt="file"/>{item.name}<cf-input discloses={[item.name]} oncf-submit={send(s)}/></div>"#);
+        .replace(r#"s.files.map(item=><img src={item.file} alt="file"/>)"#, files)
+}
+
+#[tokio::test]
+async fn reviewed_slice_after_owner_deletion() -> HostResult<()> {
+    let source = reviewed_file_board(
+        r#"s.files.map(item=><div><img src={item.file} alt="file"/>{item.name}<cf-input discloses={[item.name]} oncf-submit={send(s)}/></div>)"#,
+    );
+    reviewed_after_edit(&source, ReviewEdit::Delete).await
+}
+
+#[tokio::test]
+async fn reviewed_slice_after_search_result_deletion() -> HostResult<()> {
+    let source = reviewed_file_board(
+        r#"searchText(s.files,"Room",{fields:r=>[r.name]}).map(hit=>{
+            const name=hit.row.name;
+            return <div><img src={hit.row.file} alt="file"/>{name}<cf-input discloses={[name]} oncf-submit={send(s)}/></div>;
+        })"#,
+    );
     reviewed_after_edit(&source, ReviewEdit::Delete).await
 }
 
