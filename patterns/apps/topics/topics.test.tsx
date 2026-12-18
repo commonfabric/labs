@@ -300,11 +300,14 @@ export default pattern(() => {
     kept: { destination: undefined, modifiedTitle: false },
     minted: { destination: undefined, modifiedTitle: true },
   });
+  const profileCreatedBy = new Writable<TopicAuthor | undefined>();
   const profileUpgrade = {
     topicStateVersion: new Writable(TOPIC_STATE_VERSION),
-    createdByName: new Writable<unknown>(),
-    createdBy: new Writable<TopicAuthor | undefined>(),
+    createdByName: new Writable<string | undefined>(),
+    createdBy: profileCreatedBy,
+    creatorRead: profileCreatedBy,
     comments: profileComments,
+    commentsRead: profileComments,
     commentCount: new Writable(0),
     lastActivityAt: new Writable(0),
     links: profileLinks,
@@ -349,6 +352,7 @@ export default pattern(() => {
     upgrade: {
       ...profileUpgrade,
       comments: textComments,
+      commentsRead: textComments,
       commentCount: new Writable(0),
       lastActivityAt: new Writable(0),
     },
@@ -861,8 +865,10 @@ export default pattern(() => {
     };
     const blankName = { get: () => ({ [NAME]: "", title: "Blank name" }) };
     const midSync = { get: () => undefined };
+    // Stand-ins for the cells of the members, which the helper reads
+    // through `get()` alone.
     const rows = mentionableRowsOf(
-      [named, cold, midSync, blankName, undefined],
+      [named, cold, midSync, blankName, undefined] as never,
     );
     return rows.length === 3 &&
       rows[0]?.[NAME] === "Named" &&
