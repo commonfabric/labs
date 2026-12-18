@@ -410,6 +410,29 @@ export function reachedByChange(
 }
 
 /**
+ * The units of `suite` a change touches: each one the suite maps the change
+ * onto, and each one whose own path, or one of the files `sourcesOf` says it
+ * runs, the change names. A unit that holds a directory's tests is touched
+ * by a change to any of those tests, as a unit that is one test file is
+ * touched by a change to that file.
+ */
+export function unitsTouched(
+  suite: Pick<Suite, "units" | "unitsForChange" | "sourcesOf">,
+  changed: ReadonlySet<string>,
+): Set<Unit> {
+  const touched = new Set<Unit>(suite.unitsForChange?.(changed) ?? []);
+  for (const unit of suite.units) {
+    if (
+      changed.has(unit) ||
+      (suite.sourcesOf?.(unit) ?? []).some((file) => changed.has(file))
+    ) {
+      touched.add(unit);
+    }
+  }
+  return touched;
+}
+
+/**
  * Whether an identity is one this suite could have produced: its kind and
  * scope are among the declared surfaces, and its variant is exactly the
  * suite's. An unmarked record therefore reaches only a default suite, and
