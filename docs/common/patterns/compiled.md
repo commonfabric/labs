@@ -185,10 +185,10 @@ export const shares = test("shares a count", (t) => {
 ```
 
 In `cf test`, set `aria-label` directly on `<input>`, `<textarea>`,
-`<cf-input>`, or `<cf-textarea>` for `field(name)` and on `<select>` for
-`control("combobox", name)`. Without it, the runner uses child text, so a
-wrapping `<label>` or `placeholder` alone leaves an input's accessible name
-empty.
+`<cf-input>`, `<cf-textarea>`, `<cf-principal-input>`, or `<cf-message-input>`
+for `field(name)` and on `<select>` for `control("combobox", name)`. Without
+it, the runner uses child text, so a wrapping `<label>` or `placeholder` alone
+leaves an input's accessible name empty.
 
 Run `cf test .` in the directory. Directory discovery selects `.test.tsx` and
 `.test.ts`. If you name a file `test.tsx`, run `cf test test.tsx` explicitly.

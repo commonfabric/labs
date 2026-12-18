@@ -97,11 +97,11 @@ It uses the core's admission, handler, commit, and labeled read paths.
   record can combine `ms`, `seconds`, `minutes`, `hours`, and `days`.
   Only a wait step advances time.
 
-Set `aria-label` directly on `<input>`, `<textarea>`, `<cf-input>`, or
-`<cf-textarea>` for `field(name)` and on `<select>` for
-`control("combobox", name)`. Without it, the runner uses child text, so a
-wrapping `<label>` or `placeholder` alone leaves an input's accessible name
-empty.
+Set `aria-label` directly on `<input>`, `<textarea>`, `<cf-input>`,
+`<cf-textarea>`, `<cf-principal-input>`, or `<cf-message-input>` for
+`field(name)` and on `<select>` for `control("combobox", name)`. Without it,
+the runner uses child text, so a wrapping `<label>` or `placeholder` alone
+leaves an input's accessible name empty.
 
 ## Reproduce a failure
 
