@@ -33,7 +33,7 @@ use std::{
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 
-async fn call(socket: &mut Socket, hash: PlanHash, id: u8) -> Outcome {
+async fn call(socket: &mut Socket, hash: PlanHash, id: u8, handle: Id) -> Outcome {
     let public = LabelDictionary::new().public();
     let event = Event {
         subscription: 1,
@@ -54,10 +54,7 @@ async fn call(socket: &mut Socket, hash: PlanHash, id: u8) -> Outcome {
             (0, Datum::new(Value::Int(7), public.clone())),
             (
                 1,
-                Datum::new(
-                    Value::Reference(Reference::Handle(Id::from_bytes([id; 32]))),
-                    public,
-                ),
+                Datum::new(Value::Reference(Reference::Handle(handle)), public),
             ),
         ]
         .into(),
@@ -130,26 +127,22 @@ async fn exercise(requires_integrity: bool) {
         path
     });
     installed::create(dir.path(), 1, &key(1), &plans[0]);
-    let seed = serde_json::from_value(member::install(&db, child)).unwrap();
+    let (child_id, seed) = member::install(&db, &plans[1]);
     installed::seed(
         dir.path(),
         1,
         &plans[0],
         PlanAssets::load(&paths).unwrap(),
         &[1, 2],
-        seed,
+        serde_json::from_value(seed).unwrap(),
     );
-    let child_id = Store::open(&db)
-        .unwrap()
-        .configured_instance(plans[1].header.lineage)
-        .unwrap();
     let (addr, stop, task) = installed::serve(dir.path()).await;
     let (mut sender, first) = connect_root(addr, parent, 1).await;
     let mut expected = 1u32.to_le_bytes().to_vec();
     expected.extend(child.0);
     expected.extend([1u32, 7, 1, 0].into_iter().flat_map(u32::to_le_bytes));
     expected.extend(1u32.to_le_bytes());
-    expected.extend([42; 32]);
+    expected.extend(child_id.as_bytes());
     expected.extend(child.0);
     assert!(first.dictionaries.identifiers.ends_with(&expected));
     sender
@@ -181,10 +174,10 @@ async fn exercise(requires_integrity: bool) {
     )
     .await;
     assert!(matches!(
-        call(&mut sender, parent, 10).await,
+        call(&mut sender, parent, 10, Id::from_bytes([10; 32])).await,
         Outcome::Refused { .. }
     ));
-    let receipt = call(&mut sender, parent, 42).await;
+    let receipt = call(&mut sender, parent, 42, child_id).await;
     if requires_integrity {
         assert!(matches!(receipt, Outcome::Refused { .. }), "{receipt:?}");
     } else {

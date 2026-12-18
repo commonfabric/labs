@@ -17,6 +17,8 @@ pub(super) struct Windows {
     pub origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub mounts: Vec<views::Mount>,
+    pub reads_membership: bool,
+    checked_membership: std::collections::BTreeSet<PlanHash>,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
     pub providers: BTreeMap<[u8; 32], PlanHash>,
@@ -272,6 +274,11 @@ impl Windows {
                     arrays = crate::exec_core::Provider::arrays(&child, &assets, instance, labels)
                         .ok()?;
                     child.query_bindings = Some(&arrays);
+                }
+                // A grant can make a refused child visible. Check each plan
+                // once across all rows and nested mounts of this subscription.
+                if !self.reads_membership && self.checked_membership.insert(hash) {
+                    self.reads_membership = verified.reads_membership();
                 }
                 let mut image = match window(&child, &sub, display, labels) {
                     Ok(image) => image,

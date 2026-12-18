@@ -3749,6 +3749,7 @@ impl Live {
                             if demand.branch == branch && read.dependencies.contains(instance) => {}
                         (Some(read), Publication::Space | Publication::Removed(_))
                             if read.overlay.is_some()
+                                || read.mounted_membership
                                 || read
                                     .current(self, &peer, demand.branch)
                                     .is_some_and(|p| p.plan.reads_membership()) => {}

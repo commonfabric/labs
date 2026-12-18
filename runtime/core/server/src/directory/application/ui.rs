@@ -1262,6 +1262,7 @@ impl Browser {
             positions,
             image,
             rows,
+            mounted_membership: windows.reads_membership,
             plans: windows.plans,
             providers: windows.providers,
         })

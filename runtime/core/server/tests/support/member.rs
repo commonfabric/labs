@@ -267,46 +267,49 @@ pub fn plans() -> [ExecutablePlan; 2] {
     [parent, child]
 }
 
-pub fn install(db: &std::path::Path, child: PlanHash) -> serde_json::Value {
-    {
-        let mut store = Store::open(db).unwrap();
-        store.prepare_instances().unwrap();
-        store
-            .write(|w| {
-                for n in [10, 11] {
-                    w.put_interface(
-                        Id::from_bytes([8; 32]),
-                        Id::from_bytes([n; 32]),
-                        &InterfaceRow {
-                            instance: [42; 32],
-                            plan: child.0,
-                            existence: 0,
-                            allow_skip: false,
-                            fields: [
-                                (
-                                    0,
-                                    InterfaceCell::Value(Labeled {
-                                        label: 0,
-                                        value: Stored::Int(n.into()),
-                                    }),
-                                ),
-                                (
-                                    1,
-                                    InterfaceCell::Value(Labeled {
-                                        label: 0,
-                                        value: Stored::Ref([42; 32]),
-                                    }),
-                                ),
-                            ]
-                            .into(),
-                        },
-                        &[(KEY, Kind::Int), (COUNT, Kind::Ref)].into(),
-                        &[],
-                    )?;
-                }
-                Ok(())
-            })
-            .unwrap();
-    }
-    json!({"inputs":[[7,1,0]],"members":{"9":{"collection":vec![8;32],"order":0}}})
+pub fn install(db: &std::path::Path, child: &ExecutablePlan) -> (Id, serde_json::Value) {
+    let hash = executable_hash(child).unwrap();
+    let mut store = Store::open(db).unwrap();
+    store.prepare_instances().unwrap();
+    let provider = store.configured_instance(child.header.lineage).unwrap();
+    store
+        .write(|w| {
+            for n in [10, 11] {
+                w.put_interface(
+                    Id::from_bytes([8; 32]),
+                    Id::from_bytes([n; 32]),
+                    &InterfaceRow {
+                        instance: *provider.as_bytes(),
+                        plan: hash.0,
+                        existence: 0,
+                        allow_skip: false,
+                        fields: [
+                            (
+                                0,
+                                InterfaceCell::Value(Labeled {
+                                    label: 0,
+                                    value: Stored::Int(n.into()),
+                                }),
+                            ),
+                            (
+                                1,
+                                InterfaceCell::Value(Labeled {
+                                    label: 0,
+                                    value: Stored::Ref(*provider.as_bytes()),
+                                }),
+                            ),
+                        ]
+                        .into(),
+                    },
+                    &[(KEY, Kind::Int), (COUNT, Kind::Ref)].into(),
+                    &[],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    (
+        provider,
+        json!({"inputs":[[7,1,0]],"members":{"9":{"collection":vec![8;32],"order":0}}}),
+    )
 }

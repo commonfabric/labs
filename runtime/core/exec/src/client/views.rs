@@ -404,15 +404,19 @@ impl LinkAudience {
     // At public egress the row must also fit that boundary. Check the
     // producing query so unrelated views keep their own release decisions.
     fn permits(self, plan: &ExecutablePlan, view: ViewId) -> bool {
-        self.everyone_reads
-            || !plan.queries[&plan.views[&view].query]
-                .dependencies(plan)
-                .1
-                .iter()
-                .any(|id| {
-                    let body = &plan.functions[id.0 as usize].body;
-                    body.reads_viewer_role() || body.reads_space_members()
-                })
+        if self.everyone_reads {
+            return true;
+        }
+        let (_, mut seen) = plan.queries[&plan.views[&view].query].dependencies(plan);
+        let mut pending: Vec<_> = seen.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            let function = &plan.functions[id.0 as usize];
+            if function.body.reads_viewer_role() || function.body.reads_space_members() {
+                return false;
+            }
+            pending.extend(function.calls.iter().copied().filter(|id| seen.insert(*id)));
+        }
+        true
     }
 }
 

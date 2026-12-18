@@ -62,6 +62,7 @@ pub(crate) struct Read {
     pub(in crate::directory) unchanged: bool,
     pub(in crate::directory) deferred: bool,
     pub(in crate::directory) upstream: BTreeSet<[u8; 32]>,
+    pub(in crate::directory) mounted_membership: bool,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
     /// The bound the last refused release reached, where this session may
     /// be told it.
@@ -292,6 +293,7 @@ impl Read {
             unchanged: false,
             deferred: false,
             upstream: Default::default(),
+            mounted_membership: false,
             dependencies: Default::default(),
             limit: None,
         })
@@ -707,6 +709,7 @@ impl Read {
             }
         });
         let rendered = rendered?;
+        self.mounted_membership = rendered.mounted_membership;
         // A provider may have no subscribers of its own. Keep its upstream
         // cuts on this demand so a leaf commit reaches the final reader.
         self.upstream.clear();
@@ -1069,6 +1072,7 @@ impl Read {
             positions,
             rows: vec![],
             plans: Default::default(),
+            mounted_membership: false,
             providers: Default::default(),
         })
     }
@@ -1456,6 +1460,7 @@ impl Projection {
 /// A checked image before recipient-specific diffing, ID allocation and redaction.
 #[derive(Clone)]
 pub(super) struct Rendered {
+    pub mounted_membership: bool,
     pub pins: crate::exec_core::WindowTargets,
     pub policy: client::BrowserPolicy,
     pub positions: Positions,

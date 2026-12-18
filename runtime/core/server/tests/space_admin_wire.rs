@@ -1876,14 +1876,34 @@ export const Page = pattern((s: PatternState<State>) => ({
 
 #[tokio::test]
 async fn outside_link_in_a_role_view_requires_public_read_access() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
     let source = r#"
 import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
 export const Page = pattern((s: PatternState<{}>) => ({
     [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
 }));
 "#;
+    check_role_link(source, false).await;
+}
+
+#[tokio::test]
+async fn mounted_role_link_tracks_public_read_access_through_its_parent() {
+    check_role_link(
+        r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{}>) => ({
+    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}));
+"#,
+        true,
+    )
+    .await;
+}
+
+async fn check_role_link(source: &str, mounted: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
     let (frame, lock, target) =
         instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
             Default::default()
@@ -1898,9 +1918,15 @@ export const Page = pattern((s: PatternState<{}>) => ({
     let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
     let (mut writer, first) =
         socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
-    assert_value(&first.rows, Value::text(&"Writer".into()));
-    assert_value(&first.rows, Value::Opaque(vec![]));
-    assert!(!first.rows.windows(url.len()).any(|bytes| bytes == url));
+    // The browser policy carries child window edits in the identifier table.
+    let rows = if mounted {
+        &first.dictionaries.identifiers
+    } else {
+        &first.rows
+    };
+    assert_value(rows, Value::text(&"Writer".into()));
+    assert_value(rows, Value::Opaque(vec![]));
+    assert!(!rows.windows(url.len()).any(|bytes| bytes == url));
 
     // The writer's own role stays the same across both changes.
     for (nonce, change, expected) in [
@@ -1914,7 +1940,16 @@ export const Page = pattern((s: PatternState<{}>) => ({
         commit(&mut owner, target, nonce, change).await;
         let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
         assert!(ended.is_empty());
-        assert_value(&frame.deltas[0].delta, Value::Opaque(expected));
+        let rows = if mounted {
+            &frame.dictionaries.identifiers
+        } else {
+            &frame.deltas[0].delta
+        };
+        assert_eq!(
+            rows.windows(url.len()).any(|bytes| bytes == url),
+            !expected.is_empty()
+        );
+        assert_value(rows, Value::Opaque(expected));
     }
     drop((writer, owner));
     server.stop().await;

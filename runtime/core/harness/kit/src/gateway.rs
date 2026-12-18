@@ -203,6 +203,7 @@ type Route = Box<dyn FnMut(&RequestView) -> Result<usize, String> + Send>;
 
 #[derive(Default)]
 struct State {
+    stopping: bool,
     route: Option<Route>,
     /// The step the next expected request is served by.
     next: usize,
@@ -512,7 +513,8 @@ impl Handler for Shared {
             state.stale.insert(index);
         }
         let until = Instant::now() + DECISION_LIMIT;
-        while (state.undecided || state.acting || state.stale.contains(&index))
+        while !state.stopping
+            && (state.undecided || state.acting || state.stale.contains(&index))
             && Instant::now() < until
             && (state.undecided || !peer.closed())
         {
@@ -525,6 +527,9 @@ impl Handler for Shared {
         let waited = state.undecided || state.acting || state.stale.contains(&index);
         state.parked.remove(&index);
         state.arriving -= 1;
+        if state.stopping {
+            return Reply::Drop;
+        }
         if state.interrupted_at.is_some() && peer.closed() {
             // A process that has ended sent it, and the harness sends it
             // again, or it is of a run that was canceled before the gateway
@@ -636,7 +641,8 @@ impl Handler for Shared {
         if expected.hold {
             state.waiting.insert(index);
             let mut check = Instant::now() + CLOSED_INTERVAL;
-            while !state.abandoned.contains(&index)
+            while !state.stopping
+                && !state.abandoned.contains(&index)
                 && (!state.released.contains(&step)
                     || state.interrupted_at.is_some_and(|end| index < end))
             {
@@ -666,7 +672,7 @@ impl Handler for Shared {
                 }
             }
             state.waiting.remove(&index);
-            if state.abandoned.remove(&index) {
+            if state.abandoned.remove(&index) || state.stopping {
                 state.recorded[index].dropped = Some(clock::now());
                 self.changed.notify_all();
                 return Reply::Drop;
@@ -735,6 +741,13 @@ pub struct Gateway {
     server: Server,
     shared: Arc<Shared>,
     delay: Duration,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        self.shared.lock().stopping = true;
+        self.shared.changed.notify_all();
+    }
 }
 
 impl Gateway {
@@ -873,19 +886,23 @@ impl Gateway {
         !waited.timed_out()
     }
 
-    /// Waits until the harness has closed the connection of a request that
-    /// is held at `step`, which counts from 0. Returns whether it did before
-    /// `limit` passed.
+    /// Waits up to `limit` for the harness to close the latest request at
+    /// zero-based `step`. A retry supersedes the earlier attempt.
     pub fn wait_for_close(&self, step: usize, limit: Duration) -> bool {
         let state = self.shared.lock();
         let (_state, waited) = self
             .shared
             .changed
             .wait_timeout_while(state, limit, |state| {
-                !state
+                state
                     .recorded
                     .iter()
-                    .any(|request| request.step == Some(step) && request.closed.is_some())
+                    .enumerate()
+                    .rev()
+                    .find(|(index, request)| {
+                        request.step == Some(step) && !state.repeated.contains(index)
+                    })
+                    .is_none_or(|(_, request)| request.closed.is_none())
             })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         !waited.timed_out()
@@ -1585,6 +1602,57 @@ mod tests {
         assert_eq!(post(&gateway, "/v1/responses", &body).status, 200);
         assert_eq!(gateway.recorded_once()[1].step, Some(1));
         assert!(gateway.problems().is_empty());
+    }
+
+    #[test]
+    fn a_retry_waits_for_its_own_close() {
+        let held = || Step {
+            hold: true,
+            ..message("wait")
+        };
+        let gateway = gateway(WireFormat::Responses, vec![held(), held()]);
+        let first = sent(&gateway, "wait");
+        assert!(gateway.wait_for_step(0, LIMIT));
+        let second = sent(&gateway, "next");
+        assert!(gateway.wait_for_step(1, LIMIT));
+        gateway.interrupted();
+        drop((first, second));
+        assert!(gateway.wait_for_close(0, LIMIT));
+        assert!(gateway.wait_for_close(1, LIMIT));
+        gateway.resumed(0);
+        let retry = sent(&gateway, "wait");
+        let (state, waited) = gateway
+            .shared
+            .changed
+            .wait_timeout_while(gateway.shared.lock(), LIMIT, |s| !s.waiting.contains(&2))
+            .unwrap();
+        assert!(!waited.timed_out());
+        assert_eq!(state.recorded[2].step, Some(0));
+        drop(state);
+        // Repeating step zero supersedes both attempts before step one arrives.
+        assert!(!gateway.wait_for_close(1, Duration::ZERO));
+        assert!(!gateway.wait_for_close(0, Duration::ZERO));
+        drop(retry);
+        assert!(gateway.wait_for_close(0, LIMIT));
+    }
+
+    #[test]
+    fn shutdown_drops_an_interrupted_request_with_an_open_peer() {
+        use std::io::Read;
+
+        let gateway = gateway(
+            WireFormat::Responses,
+            vec![Step {
+                hold: true,
+                ..message("wait")
+            }],
+        );
+        let mut peer = sent(&gateway, "wait");
+        assert!(gateway.wait_for_step(0, LIMIT));
+        gateway.interrupted();
+        drop(gateway);
+        peer.set_read_timeout(Some(LIMIT)).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]
