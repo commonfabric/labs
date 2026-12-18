@@ -799,6 +799,9 @@ impl<'a> Lower<'a, '_> {
                     trace.extend(v.trace);
                     entries.push(RecordEntry { field, value: v.id });
                 }
+                for (_, child) in &children {
+                    f.include_writes(&mut trace, child);
+                }
                 let record = f.push(ty, Operation::RecordNew { fields: entries }, trace);
                 for (field, value) in children {
                     f.store(&record.allocations, Projection::Field(field), &value);
@@ -821,6 +824,9 @@ impl<'a> Lower<'a, '_> {
                         field.ty,
                     )?,
                 );
+            }
+            for value in &mut values {
+                f.refresh(value);
             }
             return Ok(self.value_record(f, ty, &values));
         }
@@ -869,6 +875,7 @@ impl<'a> Lower<'a, '_> {
                 children.merge(&v.allocations);
                 trace.extend(v.trace);
             }
+            f.include_writes(&mut trace, &children);
             let result = if !arrays.is_empty() {
                 arrays.push(
                     f.push(ty, Operation::ArrayNew { elements }, trace.clone())

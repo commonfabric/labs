@@ -229,9 +229,13 @@ impl Frame {
 
     /// Includes writes made through aliases since the value was captured.
     pub(super) fn refresh(&self, value: &mut Value) {
-        for id in &value.allocations.ids {
+        self.include_writes(&mut value.trace, &value.allocations);
+    }
+
+    pub(super) fn include_writes(&self, trace: &mut Trace, allocations: &Allocations) {
+        for id in &allocations.ids {
             if let Some(site) = self.heap.get(id) {
-                value.trace.extend(site.writes.iter().cloned());
+                trace.extend(site.writes.iter().cloned());
             }
         }
     }
@@ -2992,6 +2996,7 @@ impl<'a> Lower<'a, '_> {
         let mut fields = vec![];
         let mut trace = Trace::new();
         if let Expression::ObjectExpression(obj) = arg.get_inner_expression() {
+            let mut children = Allocations::empty();
             for prop in &obj.properties {
                 let ObjectPropertyKind::ObjectProperty(p) = prop else {
                     return Err(self.plan_error(&f.file, prop.span(), "use named fields"));
@@ -3014,12 +3019,14 @@ impl<'a> Lower<'a, '_> {
                 } else {
                     self.expected(f, &p.value, ty)?
                 };
+                children.merge(&value.allocations);
                 trace.extend(value.trace);
                 fields.push(RecordEntry {
                     field,
                     value: value.id,
                 });
             }
+            f.include_writes(&mut trace, &children);
             return Ok((fields, trace));
         }
 

@@ -1059,7 +1059,8 @@ impl<'a> Lower<'a, '_> {
                 .map(|arg| self.expected(f, arg, element))
                 .collect::<Result<Vec<_>>>()?;
             f.refresh(&mut array);
-            for value in values {
+            for mut value in values {
+                f.refresh(&mut value);
                 let trace = self.append(f, &array, value);
                 array.trace.extend(trace);
             }
@@ -1191,6 +1192,7 @@ impl<'a> Lower<'a, '_> {
         }
         if name == "concat" && !scalar {
             let mut arrays = vec![array.id];
+            let mut sources = array.allocations;
             let mut elements = function::Allocations::empty();
             for arg in args {
                 let item = self.expr(f, arg)?;
@@ -1205,14 +1207,16 @@ impl<'a> Lower<'a, '_> {
                     )
                 } else {
                     let part = self.cast_value(f, item, array.ty, arg.span())?;
-                    elements.merge(&f.project(&part.allocations, Element));
+                    sources.merge(&part.allocations);
                     part
                 };
                 arrays.push(part.id);
                 array.trace.extend(part.trace);
             }
-            f.refresh(&mut array);
-            elements.merge(&f.project(&array.allocations, Element));
+            // Later arguments can mutate earlier arrays or their elements.
+            f.include_writes(&mut array.trace, &sources);
+            f.include_writes(&mut array.trace, &elements);
+            elements.merge(&f.project(&sources, Element));
             let copy = f.push(array.ty, Operation::ArrayConcat { arrays }, array.trace);
             f.store(&copy.allocations, Element, &elements);
             return Ok(copy);
@@ -1261,6 +1265,9 @@ impl<'a> Lower<'a, '_> {
                 values.push(self.widen_enum(f, value)?);
             }
             f.refresh(&mut array);
+            for value in &mut values {
+                f.refresh(value);
+            }
             if name == "join" && !scalar {
                 let Ty::Array(item, _) = receiver.as_ref() else {
                     return Err(f.fail("join an array"));

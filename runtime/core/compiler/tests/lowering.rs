@@ -6586,6 +6586,83 @@ fn collection_reads_include_receiver_writes_during_argument_evaluation() {
     }
 }
 
+fn check_insert_flow(row: &str, body: &str) {
+    check_found_write(
+        &["mode"],
+        row,
+        &format!(
+            r#"const insert = (xs: string[], key: string): string => {{
+    xs.push(key);
+    return "closed";
+  }};
+  let titles: string[] = [];
+  {body}"#
+        ),
+    );
+}
+
+#[test]
+fn collection_flow_concat_observes_later_argument_writes() {
+    check_insert_flow(
+        "{ active: boolean }",
+        r#"let prefix: string[] = [];
+  s.found.push({ active: prefix.concat(titles, insert(titles, draft.mode)).includes("open") });"#,
+    );
+}
+
+#[test]
+fn collection_flow_nested_concat_observes_later_argument_writes() {
+    check_insert_flow(
+        "{ groups: string[][] }",
+        r#"let prefix: string[][] = [];
+  s.found.push({ groups: prefix.concat([titles], [[insert(titles, draft.mode)]]) });"#,
+    );
+}
+
+#[test]
+fn collection_flow_push_observes_later_argument_writes() {
+    check_insert_flow(
+        "{ groups: string[][] }",
+        r#"let groups: string[][] = [];
+  groups.push(titles, [insert(titles, draft.mode)]);
+  s.found.push({ groups });"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_observes_later_field_writes() {
+    check_insert_flow(
+        "{ titles: string[]; label: string }",
+        r#"const row = { titles, label: insert(titles, draft.mode) };
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_inline_row_observes_later_field_writes() {
+    check_insert_flow(
+        "{ titles: string[]; label: string }",
+        "s.found.push({ titles, label: insert(titles, draft.mode) });",
+    );
+}
+
+#[test]
+fn collection_flow_array_observes_later_element_writes() {
+    check_insert_flow(
+        "{ groups: string[][] }",
+        "s.found.push({ groups: [titles, [insert(titles, draft.mode)]] });",
+    );
+}
+
+#[test]
+fn collection_flow_tuple_observes_later_element_writes() {
+    check_insert_flow(
+        "{ pair: [string[], string] }",
+        r#"const pair: [string[], string] = [titles, insert(titles, draft.mode)];
+  s.found.push({ pair });"#,
+    );
+}
+
 #[test]
 fn collection_flow_tagged_union_retains_payload_arrays() {
     let holder =
