@@ -113,7 +113,11 @@ impl ExecSpaceCore {
         }
         let projection = &mut *read.worlds.project(
             &verified,
-            host.reader(actor.principal, policy.instance),
+            host.viewer(
+                actor,
+                policy.instance,
+                columns::Source::Store(read.sequencer.store()),
+            ),
             &policy,
             read.labels,
             host.root.as_ref().ok_or("Missing image")?,

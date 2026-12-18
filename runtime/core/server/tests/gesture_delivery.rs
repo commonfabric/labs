@@ -803,6 +803,24 @@ async fn mounted_members() -> Harness {
 }
 
 #[tokio::test]
+async fn member_links_follow_the_selected_provider_across_viewers() {
+    let source = MEMBERS.replace(
+        r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+        r#"<a href="https://example.com">{s.pinned ? "Pinned" : "Note"}</a>"#,
+    );
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    assert_eq!(app.view(0).one("a").text, "Note");
+    assert!(matches!(
+        app.fire(1, click("Note")).await.outcome,
+        Some(Outcome::Committed { .. })
+    ));
+    for i in 0..2 {
+        assert_eq!(app.view(i).one("a").text, "Pinned");
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn opaque_member_tracks_provider_commits_across_viewers_and_reload() {
     let mut app = mounted_members().await;
     let provider = app.watch_provider("Note", 2).await;

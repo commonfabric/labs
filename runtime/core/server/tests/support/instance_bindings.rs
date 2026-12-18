@@ -946,6 +946,81 @@ export const Page = pattern((s:PatternState<State>)=>{
 }
 
 #[tokio::test]
+async fn nested_occurrence_fields_follow_the_viewer_and_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        10,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let card = pattern(&mut owner, target, r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
+type State = {items:{title:string; selected:PerUser<Default<boolean,false>>; open:PerSession<Default<boolean,false>>}[]};
+const select = handler<void,State>((_,s)=>{for (const item of s.items) item.selected=true;});
+const expand = handler<void,State>((_,s)=>{for (const item of s.items) item.open=true;});
+export const Page = pattern((s:PatternState<State>)=>{
+    const item=s.items.at(0);
+    const title=item !== undefined && item.open ? "expanded" : item !== undefined && item.selected ? "selected" : "clear";
+    return {select:select(s), expand:expand(s), title,
+    [UI]: <div><button onClick={select(s)}>Select</button><button onClick={expand(s)}>Expand</button>{title}</div>};
+});
+"#, 11).await;
+    let provider = instance(
+        &mut owner,
+        target,
+        &card,
+        12,
+        &[("items", items(&card, "item"))],
+    )
+    .await;
+    let forward = DIRECT.replace("({[UI]", "({title:s.card.title,[UI]");
+    let middle = pattern(&mut owner, target, &forward, 13).await;
+    let intermediate = instance(
+        &mut owner,
+        target,
+        &middle,
+        14,
+        &[("card", Value::Ref(provider.1))],
+    )
+    .await;
+    let (app, page) = direct(&mut owner, target, intermediate).await;
+    let mut writer = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let view = card.views.active["entry#Page.[UI]"];
+    let first = exchange(&mut writer, subscription(provider.0, provider.1, view)).await;
+    shows(ServerMessage::decode(&first).unwrap(), "clear");
+    for (nonce, name) in [(15, "select"), (16, "expand")] {
+        let mut write = unit_event(&mut owner, provider, name, nonce).await;
+        write.handler = card.handlers.active[&format!("entry#{name}")];
+        let frame = invoke(&mut writer, write).await;
+        assert_eq!(result(&frame), &Value::Unit);
+        assert!(!frame.deltas.is_empty());
+    }
+    shows(open(&server, 1, provider, &card).await, "selected");
+    shows(open(&server, 2, provider, &card).await, "clear");
+    shows(open(&server, 1, app, &page).await, "selected");
+    shows(open(&server, 2, app, &page).await, "clear");
+    for (sub_id, target, lock) in [(901, app, &page), (902, provider, &card)] {
+        let mut message = ClientMessage::decode(&subscription(
+            target.0,
+            target.1,
+            lock.views.active["entry#Page.[UI]"],
+        ))
+        .unwrap();
+        let ClientMessage::Subscribe(request) = &mut message else {
+            unreachable!()
+        };
+        request.sub_id = sub_id;
+        let first = exchange(&mut writer, message.encode().unwrap()).await;
+        shows(ServerMessage::decode(&first).unwrap(), "expanded");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn direct_provider_observes_the_declared_export_floor() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

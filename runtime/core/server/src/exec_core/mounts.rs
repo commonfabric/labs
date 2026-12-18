@@ -1,0 +1,593 @@
+//! Recursively evaluates only the child windows selected by a checked
+//! subscription. Each child's captures, sinks and links use its own plan.
+
+use super::*;
+use crate::{directory::application::Program, http::root_view};
+use commonfabric_core_exec::{
+    Datum, Reference, VerifiedPlan, World, client::projected, eval::OutputRow,
+};
+use commonfabric_core_kernel::{Clearance, LabelDictionary};
+
+pub(crate) struct Member {
+    pub hash: PlanHash,
+    pub world: World,
+    pub context: Option<(
+        LabelDictionary,
+        commonfabric_core_exec::cfc::Session,
+        Clearance,
+    )>,
+}
+
+/// Supplies authenticated provider state and destination checks at one cut.
+pub(crate) trait Source {
+    fn assets(&mut self, hash: PlanHash) -> Option<Arc<PlanAssets>>;
+    fn member(&mut self, id: Id, labels: &mut LabelDictionary, depth: usize) -> Option<Member>;
+    fn program(&mut self, id: [u8; 32], site: SubPlanUseId) -> Option<([u8; 32], Program)>;
+    fn observe(&mut self, id: [u8; 32]);
+    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image);
+    fn deliver(
+        &mut self,
+        assets: &PlanAssets,
+        instance: Id,
+        hash: PlanHash,
+        member: bool,
+    ) -> Option<()>;
+    fn mounts(&mut self) -> &mut Vec<views::Mount>;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect(
+    source: &mut impl Source,
+    eval: &Evaluator,
+    request: &BrowserSubscription,
+    display: &Clearance,
+    image: &views::Image,
+    labels: &mut LabelDictionary,
+    parent: u32,
+    depth: usize,
+) -> Option<()> {
+    let host = eval.plan();
+    if !host
+        .templates
+        .values()
+        .any(|t| !projected::sites(&t.root).is_empty())
+    {
+        return Some(());
+    }
+    if depth >= 12 {
+        return None;
+    }
+    let owners = projected::owners(eval, request, display.clone(), image, labels).ok()?;
+    for (template, row) in owners {
+        let def = &host.templates[&template];
+        for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
+            let mut context = None;
+            let (hash, instance, view, world, assets) = match node {
+                TemplateNode::MemberView {
+                    member,
+                    interface,
+                    view,
+                } => {
+                    let value = row.field(def.holes[member].field).ok()?;
+                    if *value.value == Value::Undefined {
+                        continue;
+                    }
+                    let id = projected::member(value)?;
+                    let member = source.member(id, labels, depth)?;
+                    let hash = member.hash;
+                    context = member.context;
+                    let contract = host.interface.requires.get(interface)?;
+                    let query = contract.queries.get(&ExportQueryId(view.0))?;
+                    let assets = source.assets(hash)?;
+                    let asset = assets.installed_plan(hash)?;
+                    let provider = asset.installed.verified();
+                    if !host.accepts_slot(*interface, &provider) || !query.parameters.is_empty() {
+                        return None;
+                    }
+                    if query.name.current.index_key() != b"[UI]" {
+                        return None;
+                    }
+                    let view = root_view(&provider)?;
+                    (hash, id, view, member.world, assets)
+                }
+                TemplateNode::Application { sub_plan, bindings } => {
+                    let site = &host.sub_plans[sub_plan];
+                    let mut captures = site.bindings.clone();
+                    captures.extend(bindings.clone());
+                    let mut configured = BTreeMap::new();
+                    let hash = match site.target {
+                        SubPlanTarget::Plan { hash } => hash,
+                        SubPlanTarget::Reference { interface } => {
+                            let commonfabric_core_ir::plan::Binding::Column { field } =
+                                host.interface.ref_sites[sub_plan]
+                            else {
+                                return None;
+                            };
+                            let value = row.field(field).ok()?;
+                            let value = match &*value.value {
+                                Value::Some(v) => v,
+                                _ => value,
+                            };
+                            let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value
+                            else {
+                                continue;
+                            };
+                            let Some((origin, program)) = source
+                                .program(request.instance.as_slice().try_into().ok()?, *use_id)
+                            else {
+                                continue;
+                            };
+                            let d = program.declaration();
+                            let Some(SubPlanTarget::Plan { hash }) =
+                                d.plan.sub_plans.get(use_id).map(|s| &s.target)
+                            else {
+                                continue;
+                            };
+                            let assets = source.assets(d.plan.hash())?;
+                            let Some(asset) = assets.entries.get(hash) else {
+                                continue;
+                            };
+                            let provider = asset.installed.verified();
+                            if !host.accepts_slot(interface, &provider) {
+                                continue;
+                            }
+                            let mut mapped = BTreeMap::new();
+                            for (id, binding) in &captures {
+                                let input = &host.interface.requires[&interface].inputs
+                                    [&ExportFieldId(id.0)];
+                                let name =
+                                    String::from_utf16(&input.name.current.to_utf16()).ok()?;
+                                let mut ids =
+                                    d.lock.exports.active.iter().filter_map(|(path, n)| {
+                                        let id = InputId(*n);
+                                        (path.starts_with("input:")
+                                            && path.ends_with(&format!(".{name}"))
+                                            && provider.inputs.contains_key(&id))
+                                        .then_some(id)
+                                    });
+                                let Some(input) = ids.next() else {
+                                    break;
+                                };
+                                if ids.next().is_some() {
+                                    break;
+                                }
+                                mapped.insert(input, binding.clone());
+                            }
+                            if mapped.len() != captures.len() {
+                                continue;
+                            }
+                            captures = mapped;
+                            if let Some(v) = eval.world.configured.get(&(interface, *use_id))
+                                && let Value::Reference(Reference::Pattern { bindings, .. }) =
+                                    &*v.value
+                            {
+                                configured = bindings.clone();
+                            }
+                            source.observe(origin);
+                            *hash
+                        }
+                    };
+                    let assets =
+                        source.assets(if matches!(site.target, SubPlanTarget::Plan { .. }) {
+                            host.hash()
+                        } else {
+                            hash
+                        })?;
+                    let child = assets.entries.get(&hash)?.installed.verified();
+                    let Some(world) =
+                        application(eval, &child, &row, &captures, &configured, labels)
+                    else {
+                        if matches!(site.target, SubPlanTarget::Reference { .. }) {
+                            continue;
+                        }
+                        return None;
+                    };
+                    let view = if host.interface.ref_outputs.contains_key(sub_plan) {
+                        let Some((view, _)) = host.slot_output(*sub_plan, &child) else {
+                            continue;
+                        };
+                        view
+                    } else {
+                        let Some(view) = root_view(&child) else {
+                            continue;
+                        };
+                        view
+                    };
+                    (
+                        hash,
+                        Id::from_bytes(request.instance.as_slice().try_into().ok()?),
+                        view,
+                        world,
+                        assets,
+                    )
+                }
+                _ => return None,
+            };
+            let (labels, session, display) = match &mut context {
+                Some((dictionary, reader, ceiling)) => (dictionary, &*reader, &*ceiling),
+                None => (&mut *labels, eval.session, display),
+            };
+            let verified = assets.entries.get(&hash)?.installed.verified();
+            let bindings = Default::default();
+            let authority = Default::default();
+            let mut child = Evaluator::new(
+                &verified,
+                &world,
+                session,
+                eval.identity,
+                &bindings,
+                &authority,
+            );
+            let sub = BrowserSubscription {
+                id: request.id,
+                space: request.space.clone(),
+                instance: instance.as_bytes().to_vec(),
+                plan: hash,
+                view,
+                params: vec![],
+                window: Default::default(),
+            };
+            let member = matches!(node, TemplateNode::MemberView { .. });
+            let dynamic = matches!(node,TemplateNode::Application{sub_plan,..} if host.interface.ref_sites.contains_key(sub_plan));
+            let arrays;
+            if member {
+                arrays =
+                    crate::exec_core::Provider::arrays(&child, &assets, instance, labels).ok()?;
+                child.query_bindings = Some(&arrays);
+            }
+            let mut image = match window(&child, &sub, display, labels) {
+                Ok(image) => image,
+                Err(commonfabric_core_exec::Refusal::Refused) if member => continue,
+                Err(_) if dynamic => continue,
+                Err(_) => return None,
+            };
+            source.release(&verified, &mut image);
+            if member || dynamic {
+                source.deliver(&assets, instance, hash, member)?;
+            }
+            if source.mounts().len() >= 65536 {
+                return None;
+            }
+            source.mounts().push(views::Mount {
+                parent,
+                template,
+                row: row.id,
+                slot: slot as u32,
+                instance,
+                plan: hash,
+                view,
+                changes: views::diff(&Default::default(), &image),
+            });
+            if verified.views[&view].template.is_none() {
+                continue;
+            }
+            let ordinal = source.mounts().len() as u32;
+            collect(
+                source,
+                &child,
+                &sub,
+                display,
+                &image,
+                labels,
+                ordinal,
+                depth + 1,
+            )?;
+        }
+    }
+    Some(())
+}
+
+fn window(
+    eval: &Evaluator,
+    sub: &BrowserSubscription,
+    display: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<views::Image, commonfabric_core_exec::Refusal> {
+    let plan = eval.plan();
+    let mut image = views::Image::new();
+    let mut counters = Default::default();
+    views::walk(plan, sub, |id, nested| {
+        let mut out = eval.read_display(id, display, &[], labels, 16_777_216, &mut counters)?;
+        let slot = if let Some(w) = nested {
+            out = eval.template_window(
+                plan.views[&id].query,
+                w,
+                &[],
+                &out,
+                labels,
+                16_777_216,
+                &mut counters,
+            )?;
+            views::window_id(plan, w)?
+        } else {
+            0
+        };
+        let packed = views::pack_window(eval, display, id, &out, labels)?;
+        image.insert((id, slot), packed);
+        Ok(out.rows)
+    })?;
+    let check = Evaluator::new(
+        plan,
+        eval.world,
+        eval.session,
+        eval.identity,
+        eval.bindings,
+        eval.writer_authority,
+    );
+    views::check_window(check, sub, display.clone(), &image, labels)?;
+    Ok(image)
+}
+
+fn application(
+    eval: &Evaluator,
+    child: &VerifiedPlan,
+    row: &OutputRow,
+    captures: &BTreeMap<InputId, commonfabric_core_ir::plan::Binding>,
+    configured: &BTreeMap<InputId, Datum>,
+    labels: &mut LabelDictionary,
+) -> Option<World> {
+    use commonfabric_core_ir::plan::Binding as Capture;
+    let mut relations = std::collections::BTreeSet::new();
+    let mut values = configured.clone();
+    for (&id, binding) in captures {
+        let value = match *binding {
+            Capture::Column { field } => row.field(field).ok()?.clone(),
+            Capture::Input { input } => {
+                let value = eval.input(input, labels).ok()?;
+                if let Value::Reference(Reference::Field { row, field, .. }) = &*value.value
+                    && !matches!(
+                        child.types[child.inputs.get(&id)?.ty.0 as usize],
+                        TypeDef::Reference { .. }
+                    )
+                {
+                    let mut datum = eval.world.rows.get(row)?.fields.get(field)?.clone();
+                    datum.label = labels.join_ids(&datum.label, &value.label).ok()?;
+                    datum
+                } else {
+                    value
+                }
+            }
+            Capture::Constant { constant } => eval.constant(constant, labels).ok()?,
+            Capture::Compute { function } => {
+                eval.computed_capture(function, Some(row), labels, 16_777_216)
+                    .ok()?
+                    .0
+            }
+            Capture::Collection { relation } => {
+                relations.insert(relation);
+                continue;
+            }
+            Capture::Verb { handler, .. } => {
+                // The browser resolves the endpoint from the verified site.
+                // A query can forward the handle but never choose its state.
+                let endpoint = projected::endpoint(row.id, handler, id);
+                Datum::new(
+                    Value::Reference(Reference::Handle(endpoint)),
+                    row.record.label.clone(),
+                )
+            }
+            _ => return None,
+        };
+        if values.insert(id, value).is_some() {
+            return None;
+        }
+    }
+    let mut parameters = BTreeMap::new();
+    for (id, value) in values {
+        if let Value::Reference(Reference::Row(key)) = &*value.value {
+            relations.insert(key.relation);
+        }
+        for (&q, query) in &child.queries {
+            for param in &query.parameters {
+                if matches!(param.source,ParameterSource::Input{input} if input==id) {
+                    parameters.insert((q, param.id), value.clone());
+                }
+            }
+        }
+    }
+    relations.retain(|id| child.relations.contains_key(id));
+    let mut world = captured_world(eval.world, &relations);
+    world.query_parameters = parameters;
+    Some(world)
+}
+
+/// A mounted child inherits the authenticated context. Copy row values and
+/// occurrence labels only for relations selected by its bindings.
+pub(crate) fn captured_world(
+    parent: &World,
+    relations: &std::collections::BTreeSet<RelationId>,
+) -> World {
+    let mut world = World {
+        issue_instance: parent.issue_instance,
+        issues: None,
+        presence: Default::default(),
+        instance_members: parent.instance_members.clone(),
+        instance_roles: parent.instance_roles.clone(),
+        references: parent.references.clone(),
+        deferred: parent.deferred.clone(),
+        configured: parent.configured.clone(),
+        listing_omissions: parent.listing_omissions.clone(),
+        scoped_fields: parent.scoped_fields.clone(),
+        member_writers: parent.member_writers.clone(),
+        reviewed_events: parent.reviewed_events.clone(),
+        member_unavailable: parent.member_unavailable.clone(),
+        member_values: parent.member_values.clone(),
+        member_text: parent.member_text.clone(),
+        borrowed_text: parent.borrowed_text.clone(),
+        positions: parent.positions.clone(),
+        text: parent.text.clone(),
+        wishes: parent.wishes.clone(),
+        inputs: Default::default(),
+        embeddings: parent.embeddings.clone(),
+        partitions: parent.partitions.clone(),
+        policies: parent.policies.clone(),
+        rows: Default::default(),
+        tombstones: parent.tombstones.clone(),
+        existence: parent.existence.clone(),
+        existence_ceilings: parent.existence_ceilings.clone(),
+        row_order: Default::default(),
+        append_positions: Default::default(),
+        cursors: parent.cursors.clone(),
+        query_parameters: Default::default(),
+        field_labels: parent.field_labels.clone(),
+        context: parent.context.clone(),
+        reasons: parent.reasons.clone(),
+        destinations: parent.destinations.clone(),
+        integrity: parent.integrity.clone(),
+    };
+    for &relation in relations {
+        let start = commonfabric_core_exec::RowKey {
+            relation,
+            id: Id::from_bytes([0; 32]),
+        };
+        for (key, row) in parent
+            .rows
+            .range(start.clone()..)
+            .take_while(|(k, _)| k.relation == relation)
+        {
+            world.rows.insert(key.clone(), row.clone());
+        }
+        for (key, order) in parent
+            .row_order
+            .range(start..)
+            .take_while(|(k, _)| k.relation == relation)
+        {
+            world.row_order.insert(key.clone(), order.clone());
+        }
+    }
+    world
+}
+
+/// Projects children at their parent's image position. Only the released
+/// mounts and their handle dependencies survive this read.
+pub(super) struct Windows<'a, 'b> {
+    pub read: &'a projection::Read<'b>,
+    pub demand: &'a mut Demand,
+    pub worlds: &'a mut Worlds,
+    pub applied: &'a mut BTreeMap<Id, PlanHash>,
+    pub mounts: Vec<views::Mount>,
+}
+
+impl Source for Windows<'_, '_> {
+    fn assets(&mut self, _hash: PlanHash) -> Option<Arc<PlanAssets>> {
+        Some(self.read.host.assets.clone())
+    }
+
+    fn member(&mut self, id: Id, _: &mut LabelDictionary, depth: usize) -> Option<Member> {
+        let read = self.read;
+        let visible =
+            |id| crate::describe::visible(read.store, read.actor.principal, read.labels, id);
+        if !visible(id) {
+            return None;
+        }
+        let row = read.host.resolve_root(read.store, id.as_bytes()).ok()?;
+        let verified = read.assets.installed_plan(row.plan)?.installed.verified();
+        let policy = read
+            .host
+            .policy(
+                *id.as_bytes(),
+                &verified,
+                read.labels,
+                read.actor,
+                read.policy.time.saturating_mul(1000).try_into().ok()?,
+            )
+            .ok()?;
+        let source = columns::Source::Store(read.store);
+        let mut guard = self
+            .worlds
+            .project(
+                &verified,
+                read.host.viewer(read.actor, policy.instance, source),
+                &policy,
+                read.labels,
+                read.root,
+                None,
+            )
+            .ok()?;
+        read.host
+            .compose_inputs(
+                &mut guard,
+                read.actor,
+                read.session,
+                &policy,
+                read.labels,
+                source,
+                &visible,
+                Some(self.demand),
+                depth + 1,
+            )
+            .ok()?;
+        read.roots
+            .check_local(read.actor, read.labels, guard.classes.keys().copied())
+            .ok()?;
+        let (mut world, mut labels) = guard.into_parts();
+        let (session, display) = policy.session(read.session, 0, &labels).ok()?;
+        let homes = read.roots.attach(read.actor, &verified, &mut world);
+        homes.track(
+            read.roots,
+            read.actor,
+            &verified,
+            &policy,
+            self.demand,
+            true,
+        );
+        homes
+            .bind(&verified, &mut world, &session, read.identity, &mut labels)
+            .ok()?;
+        self.observe(*id.as_bytes());
+        Some(Member {
+            hash: row.plan,
+            world,
+            context: Some((labels, session, display)),
+        })
+    }
+
+    fn program(&mut self, id: [u8; 32], _: SubPlanUseId) -> Option<([u8; 32], Program)> {
+        let host = self.read.host;
+        let hash = host.resolve_root(self.read.store, &id).ok()?.plan;
+        let lock = host
+            .installations
+            .get(&id)?
+            .selection
+            .directory
+            .as_ref()?
+            .lock
+            .as_deref()?;
+        Some((id, Program::installed(host.assets.clone(), hash, lock)?))
+    }
+
+    fn observe(&mut self, id: [u8; 32]) {
+        self.demand.targets_read.insert(Target::Handle(id));
+    }
+
+    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image) {
+        // Different child plans can use identical view and field numbers.
+        self.read.release_links(
+            plan,
+            image,
+            &mut links::LinkWindow::default(),
+            &mut self.demand.targets_read,
+        );
+    }
+
+    fn deliver(
+        &mut self,
+        _: &PlanAssets,
+        instance: Id,
+        hash: PlanHash,
+        member: bool,
+    ) -> Option<()> {
+        if member
+            && self
+                .applied
+                .insert(instance, hash)
+                .is_some_and(|old| old != hash)
+        {
+            return None;
+        }
+        Some(())
+    }
+    fn mounts(&mut self) -> &mut Vec<views::Mount> {
+        &mut self.mounts
+    }
+}

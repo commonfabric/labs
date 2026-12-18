@@ -14,6 +14,7 @@ mod member;
 pub(super) use member::Members;
 mod read;
 mod reads;
+pub(crate) use reads::prediction_windows;
 pub(super) use reads::projected_windows;
 mod ui;
 mod windows;
@@ -55,11 +56,7 @@ pub(super) use read::{Fanout, Preview, Released};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 pub(crate) use ui::Controls;
 
-/// Occurrence flags are scoped to a single authenticated connection.
-pub(super) type SessionColumns = BTreeMap<
-    ([u8; 32], [u8; 32], PlanHash, [u8; 32], FieldUse),
-    commonfabric_core_store::instances::Labeled,
->;
+pub(crate) use crate::exec_core::columns::SessionColumns;
 
 pub(super) struct Worker {
     // The queue takes ownership of this core when its first session joins.
@@ -1342,7 +1339,7 @@ impl Execution<'_> {
         }
         if !configured && installed.branch.is_none() && !plan.interface.field_scopes.is_empty() {
             reader
-                .read(|s| compose::flags(s, plan, &principal, &mut rows))
+                .read(|s| crate::exec_core::columns::flags(s, plan, &principal, &mut rows))
                 .ok()?;
             if let Some(peer) = peer {
                 let flags = peer.columns.lock().ok()?;

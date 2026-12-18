@@ -386,6 +386,10 @@ fn open_queue_writer(
 }
 
 impl Paused {
+    pub(crate) fn sequencing(&mut self) -> &mut SequencerState {
+        &mut self.sequencing
+    }
+
     /// A connector can advance both ingress and the writer epoch without
     /// changing rows. Refresh the drained queue before it admits another
     /// event from an older block (STORE-13).

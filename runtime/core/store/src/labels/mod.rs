@@ -427,6 +427,34 @@ impl LabelStore {
         Ok(tx)
     }
 
+    /// Allocates a provisional class on a read snapshot used for batch evaluation.
+    /// Later events in the batch can resolve the same class before it commits.
+    pub fn stage_class(&mut self, label: &FactoredLabel) -> Result<LabelClassId> {
+        if let Some(id) = self.find_class(label) {
+            return Ok(id);
+        }
+        if self.path.is_some() || self.classes.is_empty() {
+            return Err(Error::Write("Expected a batch label snapshot"));
+        }
+        let id = self.next_class(0)?;
+        let class = Class::from_label(label);
+        let handle = self.dictionary.intern(class.label.clone())?;
+        self.add_class(id, class, handle);
+        Ok(id)
+    }
+
+    /// Installs the snapshot's provisional classes in the row transaction.
+    /// Reopen the writer dictionary after a successful submission.
+    pub fn commit_classes(&self, writer: &Writer<'_>, staged: &Self) -> Result<()> {
+        let mut tx = self.batch_writer(writer)?;
+        for (id, entry) in staged.classes.iter().enumerate().skip(self.classes.len()) {
+            if tx.intern_class_shape(&entry.class.label)? as usize != id {
+                return Err(Error::Write("Batch label class changed"));
+            }
+        }
+        Ok(())
+    }
+
     /// Persists a verified single-use claim in the caller's sequencer batch.
     /// Reopen this snapshot after commit to observe the new grant position.
     pub fn consume_in_batch(&self, writer: &Writer<'_>, claim: ConsumedClaim) -> Result<()> {

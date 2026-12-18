@@ -11,6 +11,8 @@ pub(super) struct Demand {
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
     pub children: BTreeSet<PlanHash>,
+    pub project_children: bool,
+    pub captures: BTreeSet<RelationId>,
     // Dynamic providers in the last successfully released projection.
     pub applied: BTreeMap<Id, PlanHash>,
     pub member_interfaces: BTreeSet<InterfaceId>,
@@ -18,6 +20,7 @@ pub(super) struct Demand {
     pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub projected_only: bool,
+    pub prediction: BTreeSet<RelationId>,
     // A slow writer can lose the removal while this projection is unavailable.
     pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
@@ -34,7 +37,92 @@ pub(super) struct Demand {
     >,
 }
 
+fn checked_destinations(plan: &ExecutablePlan) -> bool {
+    plan.templates
+        .values()
+        .flat_map(|t| t.holes.values())
+        .any(|h| {
+            matches!(
+                h.sink,
+                SinkClass::InsideLink
+                    | SinkClass::OutsideLink
+                    | SinkClass::Title
+                    | SinkClass::BlobSource
+            )
+        })
+}
+
 impl Demand {
+    pub fn control_values(&self) -> crate::directory::application::Controls {
+        self.controls
+            .iter()
+            .map(|(k, (_, v))| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn commit_controls(&mut self, batch: u64, edits: &crate::directory::application::Controls) {
+        self.cache.park();
+        for (key, value) in edits {
+            self.controls.insert(key.clone(), (batch, value.clone()));
+        }
+    }
+
+    /// A checked list can supply its storage keys only when the viewer can
+    /// read the entire occurrence and the list released every stored value.
+    /// Probe by the displayed IDs to bound work by the size of the window.
+    pub fn prediction_rows(
+        &self,
+        release: Release,
+        root: &image::Root,
+        reader: Reader,
+        labels: &LabelStore,
+        image: &views::Image,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        if self.prediction.is_empty() {
+            return Ok(vec![]);
+        }
+        let plan = release.plan.executable();
+        let (viewer, display) = checked(release.policy.session(
+            release.session,
+            0,
+            labels.dictionary(),
+        ))?;
+        let mut rows = BTreeMap::new();
+        for &relation in &self.prediction {
+            let Some(source) = root.relation(key(plan, relation)) else {
+                continue;
+            };
+            for shown in image.values().flat_map(|output| &output.rows) {
+                let Some(row) = source
+                    .slot(shown.id.as_bytes())
+                    .and_then(|slot| source.unindexed_row(slot))
+                else {
+                    continue;
+                };
+                if row.partition == 0
+                    && reader.visible(plan, relation, &row)
+                    && row.labels.declared == 0
+                    && row.labels.integrity == 0
+                    && row.labels.link == 0
+                    && row.reference_labels.is_empty()
+                    && row_classes(&row).all(|id| {
+                        labels.class_shape(id).is_some_and(|shape| {
+                            viewer.clearance().allows(shape) && display.allows(shape)
+                        })
+                    })
+                    && !row.fields.is_empty()
+                    && row
+                        .fields
+                        .values()
+                        .all(|v| shown.fields.values().any(|f| f.value.as_ref() == Some(v)))
+                {
+                    rows.insert(row.id, confirmed_row(relation, row));
+                }
+            }
+        }
+        Ok(rows.into_values().collect())
+    }
+
     pub fn empty_views(&self) -> views::Image {
         self.slots
             .iter()
@@ -63,6 +151,7 @@ impl Demand {
             .installed
             .verified();
         let mut children_plans = BTreeSet::new();
+        let mut captures = BTreeSet::new();
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
         while let Some(id) = templates.pop() {
@@ -136,6 +225,9 @@ impl Demand {
                             });
                         }
                         for binding in sub.bindings.values().chain(bindings.values()) {
+                            if let Binding::Collection { relation } = binding {
+                                captures.insert(*relation);
+                            }
                             if let Binding::Output { view, .. } = binding
                                 && plan.views.contains_key(view)
                             {
@@ -212,20 +304,29 @@ impl Demand {
             })
             .collect();
         remote.extend(text_properties.keys());
-        let projected_only = directory
-            || plan
-                .templates
-                .values()
-                .flat_map(|t| t.holes.values())
-                .any(|h| {
-                    matches!(
-                        h.sink,
-                        SinkClass::InsideLink
-                            | SinkClass::OutsideLink
-                            | SinkClass::Title
-                            | SinkClass::BlobSource
-                    )
-                });
+        // A member's plan is selected by the released occurrence. Check
+        // potential providers here without authorizing them as mounted.
+        let providers = if member_interfaces.is_empty() {
+            BTreeSet::new()
+        } else {
+            assets.delivery_hashes(assets.installed_plans().filter_map(|(&hash, asset)| {
+                let plan = asset.installed.verified();
+                member_interfaces
+                    .iter()
+                    .any(|id| plan.interface.provides.contains_key(id))
+                    .then_some(hash)
+            }))?
+        };
+        let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
+            || children_plans.iter().chain(&providers).any(|hash| {
+                let child = assets.entries[hash].installed.verified();
+                !child.interface.opened_handlers.is_empty() || checked_destinations(&child)
+            });
+        let projected_only = project_children
+            || directory
+            || columns::private(plan)
+            || checked_destinations(plan)
+            || !plan.interface.text_contracts.is_empty();
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.
@@ -262,6 +363,8 @@ impl Demand {
         Ok(Self {
             wishes,
             children: children_plans,
+            project_children,
+            captures,
             applied: BTreeMap::new(),
             member_interfaces,
             slots,
@@ -271,6 +374,14 @@ impl Demand {
             text_properties,
             remote,
             projected_only,
+            prediction: if projected_only
+                && !directory
+                && plan.relations.values().any(|r| !r.indexes.is_empty())
+            {
+                crate::directory::application::prediction_windows(plan, subscription.view)
+            } else {
+                BTreeSet::new()
+            },
             withdrawn: None,
             controls: Default::default(),
             position: policy.position,

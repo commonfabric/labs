@@ -242,7 +242,11 @@ impl Activation {
         let mut worlds = Worlds::default();
         let source = &mut *worlds.project(
             verified,
-            host.reader(self.actor.principal, policy.instance),
+            host.viewer(
+                self.actor,
+                policy.instance,
+                columns::Source::Overlay(context.overlay),
+            ),
             &policy,
             context.labels,
             host.root.as_ref().ok_or("Missing image")?,
@@ -381,7 +385,11 @@ impl Invocation<'_> {
         let mut worlds = Worlds::default();
         let projection = &mut *worlds.project(
             verified,
-            host.reader(self.actor.principal, policy.instance),
+            host.viewer(
+                self.actor,
+                policy.instance,
+                columns::Source::Overlay(overlay),
+            ),
             &policy,
             labels,
             root,

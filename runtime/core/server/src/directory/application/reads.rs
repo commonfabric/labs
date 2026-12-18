@@ -405,6 +405,18 @@ pub(super) fn view(
     })
 }
 
+/// Only a bounded, locally stored window can supply keys for prediction.
+pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSet<RelationId> {
+    view(plan, root, &[], None, &projected_windows(plan))
+        .map(|named| {
+            named
+                .window_relations()
+                .filter(|&r| local_fields(plan, r))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The relations an event of `handler` names: those of its effect summary,
 /// and those of the rows its argument and state inputs can reference. A
 /// handler that sends an event or creates an instance is not bounded.

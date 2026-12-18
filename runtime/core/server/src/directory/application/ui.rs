@@ -633,6 +633,28 @@ pub(super) fn restore_controls(
 #[derive(Default)]
 pub(super) struct Mounts(BTreeMap<Key, Weak<Mutex<Controls>>>);
 
+impl Live {
+    /// Returns the controls for an active mount in this exact signing session.
+    pub(super) fn mounted_controls(
+        &self,
+        peer: &Peer,
+        branch: u64,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) -> Option<State> {
+        if branch == 0
+            && let Some(engine) = &self.engine
+            && let Some(values) = engine.mounted_controls(peer, instance, hash)
+        {
+            return Some(Arc::new(Mutex::new(values)));
+        }
+        self.application
+            .mounts
+            .borrow()
+            .get(peer, branch, instance, hash)
+    }
+}
+
 impl Mounts {
     pub(super) fn get(
         &self,

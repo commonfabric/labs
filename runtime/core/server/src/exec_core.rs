@@ -1,6 +1,7 @@
 //! Installs verified instances and sequences their authenticated events.
 
 mod collaborative;
+pub(crate) mod columns;
 pub mod composition;
 pub(crate) mod demand;
 mod editor;
@@ -29,7 +30,9 @@ pub use install::{
     Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
 };
 mod links;
+pub(crate) mod mounts;
 pub(crate) trait DirectoryLinks: Send + Sync {
+    fn columns(&self) -> Option<Arc<std::sync::Mutex<columns::SessionColumns>>>;
     fn busy(&self) -> bool;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
@@ -156,6 +159,7 @@ struct Peer {
 /// Installed instances share verified plans and retain independent input bindings.
 pub struct BrowserBindings {
     directory_image: Option<MemoryImage>,
+    opening_actor: Option<PrincipalId>,
     directory_instances: Option<BTreeSet<Id>>,
     programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
@@ -173,6 +177,10 @@ pub struct BrowserBindings {
     retry: Option<Arc<RetrySubscriptions>>,
     revisions: BTreeMap<RelationKey, u64>,
     sites: text::Sites,
+    columns: columns::Pending,
+    // Authenticated verb batches supply their own receipts. A session
+    // field can change even when the report has no durable row edits.
+    session_change: Option<(SessionId, [u8; 32])>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     identity: Option<SpaceIdentity>,
@@ -398,6 +406,7 @@ impl BrowserBindings {
             assets,
             seed,
             directory_image: None,
+            opening_actor: None,
             directory_instances: None,
             programs: Default::default(),
             reference_consumers: Default::default(),
@@ -412,6 +421,8 @@ impl BrowserBindings {
             retry: None,
             revisions: BTreeMap::new(),
             sites: Default::default(),
+            columns: Default::default(),
+            session_change: None,
             session_edits: Default::default(),
             identity: None,
             installations: Default::default(),
@@ -469,7 +480,27 @@ impl BrowserBindings {
 
     fn prepare_labels(&self, store: &mut Store) -> HostResult<LabelStore> {
         let mut labels = LabelStore::open(store)?;
-        self.register_principals(store, &mut labels, &self.principals)?;
+        // Root publication needs every reader's policy bindings. Event
+        // evidence belongs to active connections, except where installation
+        // also needs those classes to attest a seed or a user default.
+        let seeds = self
+            .installations
+            .values()
+            .any(|s| s.rows.iter().any(|row| !row.attest.is_empty()))
+            || self.assets.installed_plans().any(|(_, asset)| {
+                let plan = asset.installed.verified();
+                plan.relations.values().any(|r| {
+                    r.scope == Scope::PerUser
+                        && r.fields
+                            .values()
+                            .any(|field| seed::empty_selection(&plan, field))
+                })
+            });
+        let writers = match &self.opening_actor {
+            Some(actor) if !seeds => std::slice::from_ref(actor),
+            _ => &self.principals,
+        };
+        self.register_principals(store, &mut labels, &self.principals, writers)?;
         Ok(labels)
     }
 
@@ -495,6 +526,7 @@ impl BrowserBindings {
         store: &mut Store,
         labels: &mut LabelStore,
         principals: &[PrincipalId],
+        writers: &[PrincipalId],
     ) -> HostResult<()> {
         let mut initial = Vec::new();
         for (_, asset) in self.assets.installed_plans() {
@@ -530,7 +562,7 @@ impl BrowserBindings {
             for label in initial {
                 tx.intern_class(label)?;
             }
-            for &principal in principals {
+            for &principal in writers {
                 for label in principal_labels(principal) {
                     tx.intern_class(label)?;
                 }
@@ -542,7 +574,7 @@ impl BrowserBindings {
             .supplied
             .write()
             .map_err(|_| "Supplier lock poisoned")?;
-        for &principal in principals {
+        for &principal in writers {
             supplied.insert(
                 principal,
                 class(labels, client::supplied_label(subject(principal)))?,
@@ -917,7 +949,7 @@ impl BrowserBindings {
         verified: commonfabric_core_exec::VerifiedPlan,
         request: &AdmittedRequest,
         overlay: &mut OverlayView,
-        labels: &LabelStore,
+        labels: &mut LabelStore,
         worlds: &mut Worlds,
     ) -> HostResult<EventOverlay> {
         let actor = request.session;
@@ -1031,6 +1063,11 @@ impl BrowserBindings {
             Some(rule) => rule.handler,
             None => HandlerId(request.target.handler),
         };
+        // A reviewed handler needs an authenticated claim in the same
+        // transaction, including when an older plan's handler is remapped.
+        if plan.interface.reviewed_writers.contains(&handler) {
+            return decline(ReasonClass::Evidence);
+        }
         if plan.interface.owner_handlers.contains(&handler)
             && role(actor.principal, &self.roots.roles) != Some(Role::Owner)
         {
@@ -1061,9 +1098,10 @@ impl BrowserBindings {
             actor,
             request.admitted_at_ms(),
         )?;
+        let upload = worlds.uploads.remove(&request.ingress());
         let mut guard = worlds.project(
             &verified,
-            self.reader(actor.principal, policy.instance),
+            self.viewer(actor, policy.instance, columns::Source::Overlay(overlay)),
             &policy,
             labels,
             self.root.as_ref().ok_or("Missing image")?,
@@ -1075,7 +1113,7 @@ impl BrowserBindings {
             &browser(&self.connections, actor),
             &policy,
             labels,
-            Some(overlay),
+            columns::Source::Overlay(overlay),
             &|id| {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
@@ -1085,6 +1123,15 @@ impl BrowserBindings {
         let projection = &mut *guard;
         self.roots
             .check_local(actor, labels, projection.classes.keys().copied())?;
+        self.bind_local_roles(
+            plan,
+            &policy,
+            &browser(&self.connections, actor),
+            projection,
+            |id| {
+                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+            },
+        )?;
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(actor, plan, world);
@@ -1182,7 +1229,11 @@ impl BrowserBindings {
             None
         };
         let supplied = dictionary.intern(client::supplied_label(subject(actor.principal)))?;
-        let argument = if rule.is_none() {
+        let argument = if let Some((event, source)) = &upload {
+            Some(checked(commonfabric_core_exec::across::transfer(
+                event, source, dictionary,
+            ))?)
+        } else if rule.is_none() {
             let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
                 &message.arguments,
                 &supplied,
@@ -1335,6 +1386,23 @@ impl BrowserBindings {
             | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
             _ => true,
         });
+        // Upload evidence is specific to a receipt. Stage the exact shapes
+        // that survived execution, including any destination confidentiality.
+        if upload.is_some() {
+            for entry in &run.changes {
+                match &entry.change {
+                    Change::Set(_, _, value) => {
+                        labels.stage_class(dictionary.resolve(&value.label)?)?;
+                    }
+                    Change::Create(_, row) => {
+                        for value in row.fields.values() {
+                            labels.stage_class(dictionary.resolve(&value.label)?)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let tx = dispatch::Transaction {
             host: self,
             request,
@@ -1431,7 +1499,9 @@ impl BrowserBindings {
                         .relations
                         .get(&binding.relation)
                         .is_some_and(|relation| relation.fields.contains_key(&binding.field))
-                    && inputs.insert(input, binding).is_some()
+                    && inputs
+                        .insert(input, binding.clone())
+                        .is_some_and(|old| old != binding)
                 {
                     return Err("Ambiguous child state binding".into());
                 }
@@ -1513,6 +1583,7 @@ impl BrowserBindings {
             }) = plan.queries[&def.query].nodes.first()
                 && !plan.relations[relation].indexes.is_empty()
                 && image.sequenced().relation(key(plan, *relation)).is_none()
+                && !columns::private(plan)
                 && !self.installations[&policy.instance].selection.scoped()
                 && projection::indexed(
                     &verified,
@@ -1530,6 +1601,9 @@ impl BrowserBindings {
                 relations.remove(relation);
             }
             required.extend(relations);
+        }
+        if demand.project_children {
+            required.extend(&demand.captures);
         }
         let mut query = projection::Read {
             roots: &self.roots,
@@ -1551,17 +1625,19 @@ impl BrowserBindings {
             store,
             plan,
             required,
-            (!demand.remote.is_empty() && !self.installations[&policy.instance].selection.scoped())
-                .then_some(world::Hydration {
-                    worlds: read.worlds,
-                    query: &query,
-                    verified: &verified,
-                    demand: &mut demand,
-                }),
+            (!demand.remote.is_empty()
+                && !columns::private(plan)
+                && !self.installations[&policy.instance].selection.scoped())
+            .then_some(world::Hydration {
+                worlds: read.worlds,
+                query: &query,
+                verified: &verified,
+                demand: &mut demand,
+            }),
             None,
         )?;
         query.root = image.sequenced();
-        let (projected, applied) = match prepared {
+        let (projected, applied, mounts) = match prepared {
             Some(output) => output,
             None => query.project(&verified, &mut demand, read.worlds)?,
         };
@@ -1571,9 +1647,21 @@ impl BrowserBindings {
             self.reader(actor.principal, policy.instance),
             demand.relations.iter().copied(),
         )?;
+        rows.extend(demand.prediction_rows(
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &session,
+            },
+            image.sequenced(),
+            self.reader(actor.principal, policy.instance),
+            read.labels,
+            &projected,
+        )?);
         for row in &mut rows {
             demand.mask_editor(plan, &policy.inputs, row);
         }
+        policy.mounts = mounts;
         self.bind_slots(&mut policy, &demand, &applied)?;
         let support = demand.support(
             image.sequenced(),
@@ -1885,7 +1973,7 @@ impl BrowserBindings {
                         }
                         .project(&verified, demand, worlds)
                     };
-                    let (current, applied) = match projected {
+                    let (current, applied, mounts) = match projected {
                         // Withdraw the old values, keeping the demand live so a
                         // restored export can populate the same window again.
                         Err(error)
@@ -1899,15 +1987,16 @@ impl BrowserBindings {
                             }
                             demand.cache.park();
                             demand.links = Default::default();
-                            (demand.empty_views(), Default::default())
+                            (demand.empty_views(), Default::default(), None)
                         }
                         Err(error) if request.is_none() && error.is::<roots::WishRefused>() => {
                             reset = Some(Reset::Retire);
                             edits.clear();
-                            (Default::default(), Default::default())
+                            Default::default()
                         }
                         result => result?,
                     };
+                    policy.mounts = mounts;
                     let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();
                     new_children.extend(
                         applied
@@ -1921,6 +2010,43 @@ impl BrowserBindings {
                         self.bind_slots(&mut policy, demand, &applied)?;
                     }
                     applied_updates.push((sub, applied));
+                    if !demand.prediction.is_empty() {
+                        let rows = demand.prediction_rows(
+                            Release {
+                                plan: &verified,
+                                policy: &policy,
+                                session: &peer.session,
+                            },
+                            root,
+                            self.reader(peer.actor.principal, instance),
+                            labels,
+                            &current,
+                        )?;
+                        let mut removed = peer
+                            .recipient
+                            .views(sub)
+                            .into_iter()
+                            .flat_map(|views| views.values())
+                            .flat_map(|output| &output.rows)
+                            .filter_map(|row| peer.recipient.confirmed(sub, row.id.as_bytes()))
+                            .map(|entry| (entry.row.id, entry.relation))
+                            .collect::<BTreeMap<_, _>>();
+                        for row in rows {
+                            removed.remove(&row.row.id);
+                            if peer
+                                .recipient
+                                .confirmed(sub, &row.row.id)
+                                .is_none_or(|old| old.row != row.row)
+                            {
+                                edits.push(client::RowEdit::Put(Box::new(row)));
+                            }
+                        }
+                        edits.extend(
+                            removed
+                                .into_iter()
+                                .map(|(id, relation)| client::RowEdit::Remove { relation, id }),
+                        );
+                    }
                     let changes = views::diff(
                         peer.recipient.views(sub).ok_or("Missing previous output")?,
                         &current,
@@ -1934,8 +2060,12 @@ impl BrowserBindings {
                 } else if !unavailable {
                     self.bind_slots(&mut policy, demand, &demand.applied)?;
                 }
-                let policy_changed =
-                    role_changed || peer.recipient.policy_position(sub) != Some(policy.position);
+                let policy_changed = role_changed
+                    || peer
+                        .recipient
+                        .policy(sub)
+                        .is_none_or(|prior| prior.mounts != policy.mounts)
+                    || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
                 let settling_projection = demand.projected_only
                     && frame
@@ -2350,16 +2480,16 @@ impl Bindings for BrowserBindings {
         self.promote_instances(image, store, policy.instance)?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
-        if !plan.interface.text_contracts.is_empty() {
+        if !plan.interface.text_contracts.is_empty()
+            || demand.project_children && !demand.member_interfaces.is_empty()
+        {
             for (_, asset) in self.assets.installed_plans() {
                 let provider = asset.installed.verified();
-                if !provider.interface.text_exports.is_empty()
-                    && provider
-                        .interface
-                        .provides
-                        .keys()
-                        .any(|id| plan.interface.text_contracts.contains_key(id))
-                {
+                if provider.interface.provides.keys().any(|id| {
+                    demand.project_children && demand.member_interfaces.contains(id)
+                        || !provider.interface.text_exports.is_empty()
+                            && plan.interface.text_contracts.contains_key(id)
+                }) {
                     let inputs = self
                         .installations
                         .values()
@@ -2390,6 +2520,7 @@ impl Bindings for BrowserBindings {
         store: &Store,
         events: &[AdmittedRequest],
     ) -> HostResult<()> {
+        self.columns.clear();
         self.routes.clear();
         let mut pending = Vec::new();
         let mut visited = BTreeSet::new();
@@ -2504,12 +2635,46 @@ impl Bindings for BrowserBindings {
             return Ok(Some(Reason::new(ReasonClass::NotFound)));
         };
         let invalid = Some(Reason::new(ReasonClass::Invalid));
-        let Some(event) = commonfabric_core_abi::event_arguments(
+        let event = if let Some(event) = commonfabric_core_abi::event_arguments(
             &message.arguments,
             &read.labels.dictionary().public(),
         )
-        .filter(crate::resolve::valid_principals) else {
-            return Ok(invalid);
+        .filter(crate::resolve::valid_principals)
+        {
+            event
+        } else {
+            let mut labels = commonfabric_core_kernel::LabelDictionary::new();
+            let actor = request.session.principal;
+            let supplied = labels.intern(client::supplied_label(subject(actor)))?;
+            let Some(mut event) =
+                commonfabric_core_abi::Core::pending_arguments(&message.arguments, &supplied)
+                    .filter(crate::resolve::valid_principals)
+            else {
+                return Ok(invalid);
+            };
+            // Pending arguments also permit external instance addresses. Only
+            // directory resolution can turn those into authenticated handles.
+            fn external(d: &commonfabric_core_exec::Datum) -> bool {
+                matches!(
+                    &*d.value,
+                    Value::Reference(commonfabric_core_exec::Reference::ExternalInstance(_))
+                ) || d.children().any(external)
+            }
+            if external(&event)
+                || crate::directory::files::admit(
+                    &mut event,
+                    actor,
+                    Some(read.store()),
+                    &mut labels,
+                )
+                .is_none()
+            {
+                return Ok(invalid);
+            }
+            read.worlds
+                .uploads
+                .insert(request.ingress(), (event.clone(), labels));
+            event
         };
         let Some(relations) = client::event_relations(plan, handler.argument_row_type, &event)
         else {
@@ -2535,7 +2700,11 @@ impl Bindings for BrowserBindings {
         )?;
         let projection = &mut *read.worlds.project(
             &verified,
-            self.reader(actor.principal, policy.instance),
+            self.viewer(
+                actor,
+                policy.instance,
+                columns::Source::Store(read.sequencer.store()),
+            ),
             &policy,
             read.labels,
             image.sequenced(),
@@ -2761,10 +2930,11 @@ impl Bindings for BrowserBindings {
         verified: commonfabric_core_exec::VerifiedPlan<'_>,
         request: &AdmittedRequest,
         overlay: &mut OverlayView,
-        labels: &LabelStore,
+        labels: &mut LabelStore,
         worlds: &mut Worlds,
     ) -> binding::Result<EventOverlay> {
         let hash = verified.hash();
+        let scoped = !verified.interface.field_scopes.is_empty();
         let result = self
             .evaluate(verified, request, overlay, labels, worlds)
             .map_err(|error| {
@@ -2774,6 +2944,11 @@ impl Bindings for BrowserBindings {
                     .map(|e| *e)
                     .unwrap_or(binding::Error::Format("Event preparation failed"))
             })?;
+        if scoped {
+            // Session-only edits do not advance a row version. Rehydrate
+            // from the accepted prefix before the next event in this batch.
+            worlds.invalidate_instance(request.target.instance);
+        }
         worlds.observe(&result);
         Ok(result)
     }
@@ -2822,6 +2997,11 @@ impl BrowserBindings {
         }
         self.publication
             .publish(&self.roots, self.root.as_ref().ok_or("Missing image")?);
+        self.columns.release(&self.directory_links, &report);
+        let changed_session = self.session_change.take().map(|(id, instance)| {
+            resources.worlds.invalidate_instance(instance);
+            id
+        });
         let mut session_edits = std::mem::take(&mut self.session_edits);
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
         let mut submitted = events.iter();
@@ -2859,12 +3039,7 @@ impl BrowserBindings {
                             .values_mut()
                             .filter(|d| d.subscription.instance == request.target.instance)
                         {
-                            demand.cache.park();
-                            for (key, value) in &edits {
-                                demand
-                                    .controls
-                                    .insert(key.clone(), (report.durable.batch, value.clone()));
-                            }
+                            demand.commit_controls(report.durable.batch, &edits);
                         }
                     }
                     let plan = self.assets.entries[&version].installed.verified();
@@ -2899,6 +3074,7 @@ impl BrowserBindings {
             // A local wish can lose its supplier without a row write.
             if !exports_changed
                 && report.changed.is_empty()
+                && changed_session != Some(id)
                 && !replies.contains_key(&id)
                 && events.iter().all(|event| is_refresh(&event.message))
             {
@@ -3040,7 +3216,7 @@ pub trait Bindings {
         plan: commonfabric_core_exec::VerifiedPlan<'_>,
         event: &AdmittedRequest,
         overlay: &mut OverlayView,
-        labels: &LabelStore,
+        labels: &mut LabelStore,
         worlds: &mut Worlds,
     ) -> binding::Result<EventOverlay>;
     fn release(
@@ -3082,6 +3258,16 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn subscription_requests(&self, id: SessionId) -> Vec<(u32, u32)> {
+        self.bindings
+            .peers
+            .get(&id)
+            .into_iter()
+            .flat_map(|peer| peer.demand.iter())
+            .map(|(&sub, demand)| (sub, demand.request_id))
+            .collect()
+    }
+
     pub(crate) fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
         self.bindings.peers.get(&id).is_some_and(|peer| {
             peer.demand.values().any(|d| {
@@ -3095,6 +3281,68 @@ impl ExecSpaceCore {
                         })
             })
         })
+    }
+
+    /// A review binds the root template and its session controls to the
+    /// subscription that actually delivered it on this connection.
+    pub(crate) fn mounted_controls(
+        &self,
+        id: SessionId,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) -> Option<crate::directory::application::Controls> {
+        let plan = self.assets.installed_plan(hash)?.installed.verified();
+        let view = crate::http::root_view(plan.executable())?;
+        let peer = self.bindings.peers.get(&id)?;
+        if let Some(demand) = peer.demand.values().find(|d| {
+            d.subscription.instance == instance
+                && d.subscription.plan == hash
+                && d.subscription.view == view
+                && d.withdrawn.is_none()
+        }) {
+            return Some(demand.control_values());
+        }
+        // A member window can bind its own template. Its parent controls
+        // belong to a different field namespace.
+        let member = Id::from_bytes(instance);
+        peer.demand
+            .iter()
+            .any(|(&sub, d)| {
+                d.withdrawn.is_none()
+                    && d.applied.get(&member) == Some(&hash)
+                    && peer.recipient.policy(sub).is_some_and(|policy| {
+                        policy.mounts.iter().flatten().any(|mount| {
+                            mount.instance == member && mount.plan == hash && mount.view == view
+                        })
+                    })
+            })
+            .then(Default::default)
+    }
+
+    /// Applies session edits from an authenticated writer before releasing
+    /// the batch to any of this session's mounts.
+    pub(crate) fn commit_controls(
+        &mut self,
+        id: SessionId,
+        instance: [u8; 32],
+        hash: PlanHash,
+        batch: u64,
+        edits: Option<&crate::directory::application::Controls>,
+    ) {
+        self.bindings.session_change = Some((id, instance));
+        if let Some(peer) = self.bindings.peers.get_mut(&id) {
+            for demand in peer.demand.values_mut() {
+                if let Some(edits) = edits
+                    && demand.subscription.instance == instance
+                    && demand.subscription.plan == hash
+                {
+                    demand.commit_controls(batch, edits);
+                } else {
+                    // An occurrence can be displayed through nested providers.
+                    demand.cache.park();
+                }
+            }
+        }
     }
 
     pub(crate) fn delivered_file(
@@ -3117,11 +3365,7 @@ impl ExecSpaceCore {
             )?;
             Some(crate::directory::files::Delivery {
                 hash: s.plan,
-                controls: demand
-                    .controls
-                    .iter()
-                    .map(|(k, (_, v))| (k.clone(), v.clone()))
-                    .collect(),
+                controls: demand.control_values(),
                 request: SubscribeMessage {
                     sub_id: sub,
                     request_id: demand.request_id,
@@ -3273,6 +3517,10 @@ impl ExecSpaceCore {
         &mut self.bindings.roots.sessions
     }
 
+    pub(crate) fn opening_actor(&mut self, actor: PrincipalId) {
+        self.bindings.opening_actor = Some(actor);
+    }
+
     /// Writers covered by `Everyone` can first appear after admission starts.
     pub(crate) fn prepare_writer(
         &mut self,
@@ -3282,6 +3530,15 @@ impl ExecSpaceCore {
     ) -> HostResult<()> {
         if self.update_reader(store, labels, actor)? {
             self.publish_authority(store, labels, &[])?;
+        } else if !self
+            .bindings
+            .supplied
+            .read()
+            .map_err(|_| "Supplier lock poisoned")?
+            .contains_key(&actor)
+        {
+            self.bindings
+                .register_principals(store, labels, &[], &[actor])?;
         }
         Ok(())
     }
@@ -3299,7 +3556,7 @@ impl ExecSpaceCore {
             return Ok(false);
         }
         if readable {
-            host.register_principals(store, labels, &[actor])?;
+            host.register_principals(store, labels, &[actor], &[actor])?;
             host.principals.push(actor);
         } else {
             host.principals.retain(|&p| p != actor);
@@ -3520,6 +3777,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             resources.sequencer.store().take_work();
         }
         self.refresh_installation(resources.sequencer.store())?;
+        resources.worlds.uploads.clear();
         let mut rejected = BTreeMap::new();
         if let Some(image) = &mut self.image {
             self.bindings
@@ -3544,6 +3802,10 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 }
             }
         };
+        resources
+            .worlds
+            .uploads
+            .retain(|id, _| !rejected.contains_key(id));
         if rejected.len() == events.len() {
             complete();
             return Ok(BatchDelivery {
@@ -3570,6 +3832,17 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         )?;
         let indexed = prepare.0.iter().any(|sites| !sites.is_empty());
         let generation = resources.sequencer.durable().generation;
+        let staged = if resources.worlds.uploads.is_empty() {
+            None
+        } else {
+            Some(std::cell::RefCell::new(
+                resources
+                    .sequencer
+                    .store()
+                    .read(|s| Ok(LabelStore::load(s)))??,
+            ))
+        };
+        let labels = std::cell::RefCell::new(&mut *resources.labels);
         let mut run = |queued: &QueuedEvent, overlay: &mut OverlayView<'_>| {
             let request = requests[&queued.ingress];
             #[cfg(test)]
@@ -3597,11 +3870,15 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 }
                 _ => &asset.installed,
             };
+            let mut classes = match &staged {
+                Some(snapshot) => snapshot.borrow_mut(),
+                None => std::cell::RefMut::map(labels.borrow_mut(), |l| *l),
+            };
             self.bindings.invoke(
                 installed.verified(),
                 request,
                 overlay,
-                resources.labels,
+                &mut classes,
                 resources.worlds,
             )
         };
@@ -3627,6 +3904,17 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         if indexed {
             options.derive = Some(&mut prepare);
         }
+        if let Some(snapshot) = &staged {
+            options.write_plane = Some(Box::new(|writer, records| {
+                if !records.is_empty() {
+                    return Err(binding::Error::Format("Unexpected upload plane record"));
+                }
+                labels
+                    .borrow()
+                    .commit_classes(writer, &snapshot.borrow())
+                    .map_err(|_| binding::Error::Format("Cannot commit upload labels"))
+            }));
+        }
         let report = match &mut self.image {
             Some(image) => resources
                 .sequencer
@@ -3640,6 +3928,10 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 return Err(error.into());
             }
         };
+        resources.worlds.uploads.clear();
+        if staged.is_some() {
+            **labels.borrow_mut() = LabelStore::open(resources.sequencer.store())?;
+        }
         complete();
         if let Some(observer) = &self.observer {
             observer(events.len(), resources.sequencer.store().take_work());

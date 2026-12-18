@@ -64,7 +64,11 @@ impl projection::Read<'_> {
         }
         let projection = &mut *worlds.project(
             &provider,
-            self.host.reader(self.actor.principal, policy.instance),
+            self.host.viewer(
+                self.actor,
+                policy.instance,
+                columns::Source::Store(self.store),
+            ),
             &policy,
             self.labels,
             self.root,
@@ -715,6 +719,56 @@ impl BrowserBindings {
         self.instance_inputs(instance).next().is_some()
     }
 
+    /// Collection rows can carry instance handles without a declared input
+    /// edge. Bind the local role only for live instances visible to this reader.
+    pub(super) fn bind_local_roles(
+        &self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        reader: &BrowserSession,
+        projection: &mut world::Projection,
+        visible: impl Fn(Id) -> bool,
+    ) -> HostResult<()> {
+        let Some(live) = &self.directory_instances else {
+            return Ok(());
+        };
+        let Some(role) = policy.viewer_role.filter(|r| r.can_read()) else {
+            return Ok(());
+        };
+        if !plan.reads_membership() || plan.interface.requires.is_empty() {
+            return Ok(());
+        }
+        let mut handles = BTreeSet::new();
+        let labels = &mut projection.dictionary;
+        let world = &mut projection.world;
+        for (key, row) in &world.rows {
+            let Some(relation) = plan.relations.get(&key.relation) else {
+                continue;
+            };
+            for (field, value) in &row.fields {
+                checked(commonfabric_core_exec::instances::visit_handles(
+                    plan,
+                    relation.fields[field].ty.ty,
+                    value,
+                    &row.existence,
+                    labels,
+                    &mut |id, _, _| {
+                        if live.contains(&id) && !world.instance_roles.contains_key(&id) {
+                            handles.insert(id);
+                        }
+                    },
+                ))?;
+            }
+        }
+        for id in handles.into_iter().filter(|&id| visible(id)) {
+            world.instance_roles.insert(
+                id,
+                (reader.principal.as_str().into(), role, labels.public()),
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn promote_instances(
         &self,
         image: &mut MemoryImage,
@@ -754,7 +808,7 @@ impl BrowserBindings {
         browser: &BrowserSession,
         policy: &BrowserPolicy,
         labels: &LabelStore,
-        overlay: Option<&OverlayView>,
+        source: columns::Source,
         visible: &dyn Fn(Id) -> bool,
         mut demand: Option<&mut Demand>,
         depth: usize,
@@ -829,11 +883,11 @@ impl BrowserBindings {
             };
             let mut guard = worlds.project(
                 &plan,
-                self.reader(actor.principal, edge.instance),
+                self.viewer(actor, edge.instance, source),
                 &nested,
                 labels,
                 root,
-                overlay,
+                source.overlay(),
             )?;
             self.compose_inputs(
                 &mut guard,
@@ -841,7 +895,7 @@ impl BrowserBindings {
                 browser,
                 &nested,
                 labels,
-                overlay,
+                source,
                 visible,
                 demand.as_deref_mut(),
                 depth + 1,

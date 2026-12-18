@@ -16,15 +16,15 @@ use commonfabric_core_ir::identity::{Cause, Partition, mint};
 use commonfabric_core_store::binding::{Reader, Snapshot};
 use std::{collections::BTreeSet, sync::Arc};
 
+#[derive(Clone)]
 pub(in crate::directory) struct Members(Arc<Catalog>);
 struct Catalog {
     assets: Arc<PlanAssets>,
     collections: BTreeMap<(PlanHash, InputId), MemberInput>,
     providers: BTreeMap<Id, (PlanHash, Vec<[u32; 3]>)>,
-}
-struct Providers {
-    catalog: Arc<Catalog>,
-    reader: Reader,
+    // Reuse the connection, never its snapshot. Opening a reader for every
+    // event would scan the SQLite schema even for an untouched collection.
+    reader: std::sync::Mutex<Reader>,
 }
 
 impl Members {
@@ -57,26 +57,21 @@ impl Members {
             assets: assets.clone(),
             collections,
             providers,
+            reader: std::sync::Mutex::new(store.reader()?),
         }))))
     }
-    pub(in crate::directory) fn source(
-        &self,
-        store: &Store,
-    ) -> HostResult<Box<dyn member::Source>> {
-        Ok(Box::new(Providers {
-            catalog: self.0.clone(),
-            reader: store.reader()?,
-        }))
+    pub(in crate::directory) fn source(&self) -> Box<dyn member::Source> {
+        Box::new(self.clone())
     }
 }
 
-impl member::Source for Providers {
+impl member::Source for Members {
     fn project(
         &mut self,
         request: member::Request<'_>,
         rows: &mut BTreeMap<RowKey, views::Row>,
     ) -> Result<(), Refusal> {
-        let catalog = &self.catalog;
+        let catalog = &self.0;
         let actor = PrincipalId(
             crate::auth::parse_did(&request.viewer)
                 .ok_or(Refusal::Refused)?
@@ -87,7 +82,10 @@ impl member::Source for Providers {
             .get(&(request.reader.hash(), request.input))
             .ok_or(Refusal::Missing)?;
         let collection = Id::from_bytes(binding.collection);
-        self.reader
+        catalog
+            .reader
+            .lock()
+            .map_err(|_| Refusal::Refused)?
             .read(|snapshot| {
                 let Ok(store) = LabelStore::load(snapshot) else {
                     return Ok(());

@@ -8,7 +8,7 @@ use crate::{
 };
 use commonfabric_core_exec::{Reference, Value};
 
-use crate::exec_core::PublishedSpaceHead;
+use crate::exec_core::{PublishedSpaceHead, columns::flag_key};
 use commonfabric_core_kernel::Label;
 use std::sync::Weak;
 
@@ -1384,50 +1384,6 @@ impl Child {
 
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_store::instances::StateKey;
-
-fn flag_key(plan: &ExecutablePlan, column: &FieldUse) -> SiteId {
-    let mut bytes = b"CF/directory/user-column/1".to_vec();
-    bytes.extend(column.relation.0.to_le_bytes());
-    bytes.extend(column.field.0.to_le_bytes());
-    SiteId(commonfabric_core_ir::bundle::content_hash(
-        &[&plan.header.lineage.0[..], &bytes].concat(),
-    ))
-}
-
-/// Only the full principal selects a durable override. A session override
-/// must never turn into an ordinary field of a shared occurrence.
-pub(super) fn flags(
-    snapshot: &binding::Snapshot,
-    plan: &ExecutablePlan,
-    principal: &[u8; 32],
-    rows: &mut [ConfirmedRow],
-) -> binding::Result<()> {
-    for (column, scope) in &plan.interface.field_scopes {
-        if *scope != Scope::PerUser || plan.relations[&column.relation].scope != Scope::PerSpace {
-            continue;
-        }
-        let ids = rows
-            .iter()
-            .filter(|r| r.relation == column.relation)
-            .map(|r| Id::from_bytes(r.row.id))
-            .collect::<Vec<_>>();
-        let key = StateKey {
-            site: flag_key(plan, column),
-            lineage: plan.header.lineage,
-            partition: principal,
-        };
-        for chunk in ids.chunks(256) {
-            let values = snapshot.owned_state(key, chunk)?;
-            for row in rows.iter_mut().filter(|r| r.relation == column.relation) {
-                if let Some(v) = values.get(&Id::from_bytes(row.row.id)) {
-                    row.row.fields.insert(column.field.0, v.value.clone());
-                    row.row.field_labels.insert(column.field.0, v.label);
-                }
-            }
-        }
-    }
-    Ok(())
-}
 
 impl Effects {
     pub(super) fn flag(

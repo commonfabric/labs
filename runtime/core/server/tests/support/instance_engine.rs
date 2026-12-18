@@ -36,6 +36,41 @@ export const Page = pattern((s:PatternState<State>)=>({
   [UI]: <button onClick={change(s)}>{s.title}</button>
 }));
 "#;
+const SCOPED: &str = r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,type PerSession,UI} from "@commonfabric/pattern-language";
+type State = {title:string;items:Default<{name:string;selected:PerUser<Default<boolean,false>>;open:PerSession<Default<boolean,false>>}[],[]>};
+const change = handler<{},State>((_,s)=>{
+  s.items.push({name:"item"});
+  for (const item of s.items) {
+    item.selected=true;
+    item.open=true;
+  }
+});
+export const Page = pattern((s:PatternState<State>)=>({
+  [UI]: <section><button onClick={change(s)}>{s.title}</button>
+    {s.items.map(item=><p>{item.open?"changed":item.selected?"selected":"clear"}</p>)}</section>
+}));
+"#;
+
+#[tokio::test]
+async fn occurrence_columns_use_the_engine_and_isolate_same_user_sessions() -> HostResult<()> {
+    exercise(SCOPED, false).await
+}
+
+#[tokio::test]
+async fn private_singletons_leave_the_public_view_on_the_engine() -> HostResult<()> {
+    let source = r#"
+import {pattern,handler,type Default,type PerUser,type PerSession,type Confidential,type PatternState,UI} from "@commonfabric/pattern-language";
+type Private = Confidential<Default<string,"restricted">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"OTHER"}]>;
+type State = {title:string; personal:PerUser<Private>; draft:PerSession<Private>};
+const change = handler<{},State>((_,s)=>{s.title="changed";});
+export const Page = pattern((s:PatternState<State>)=>({
+  [UI]: <button onClick={change(s)}>{s.title}</button>
+}));
+"#.replace("OTHER", key(2).did().as_ref());
+    exercise(&source, false).await
+}
+
 const ROSTER: &str = r#"
 import {pattern,members,myRole,type PatternState,UI} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{title:string}>)=>({
@@ -282,6 +317,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             }
             assert!(contains(&first.rows, ["first-title", "second-title"][i]));
             assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
+            assert!(!contains(&first.rows, "restricted"));
         }
         sockets.push(tab);
     }
@@ -368,8 +404,8 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             }
         }
     }
-    if source == CALL {
-        let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    if source == CALL || source == SCOPED {
         let count = observed.clone();
         shared
             .turn(space)
@@ -384,6 +420,8 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
                 });
                 Ok(())
             })?;
+    }
+    if source == CALL {
         let call = at(&address, Entity::Row(instances[1]), vec!["rename".into()])?;
         let result = client
             .call(&call, json!({}), [55; 32], &mut |_| Ok(false))
@@ -420,6 +458,15 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             frame.deltas.iter().any(|d| contains(&d.delta, "changed")),
             "{frame:?}"
         );
+        if source == SCOPED {
+            assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let (_tab, reply) = subscribe(instances[1], 1).await?;
+            let ServerMessage::First(first) = reply else {
+                panic!("{reply:?}")
+            };
+            assert!(contains(&first.rows, "selected"));
+            assert!(!contains(&first.rows, "changed"));
+        }
         let (_tab, reply) = subscribe(instances[0], 1).await?;
         let ServerMessage::First(first) = reply else {
             panic!("{reply:?}")
@@ -437,6 +484,15 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         })?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].owner, instances[1]);
+        if source == SCOPED {
+            let fields = &lock.fields[&lock.relations.active["entry#Page.items"]].active;
+            for name in ["selected", "open"] {
+                assert_eq!(
+                    rows[0].fields[&fields[name]],
+                    commonfabric_core_store::schema::Value::Bool(false)
+                );
+            }
+        }
     }
     drop(sockets);
     drop(client);

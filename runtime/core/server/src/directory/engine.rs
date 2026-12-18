@@ -14,29 +14,13 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, Scope, TemplateNode, VerbId};
+use commonfabric_core_ir::plan::{ExecutablePlan, HandlerId, VerbId};
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
 };
 use tokio::sync::mpsc;
-
-// A space action needs the result verb's receipt on the same directory
-// connection that will subsequently deliver a leave or a deletion.
-fn proposes_space_act(node: &TemplateNode) -> bool {
-    match node {
-        TemplateNode::Component { component, .. }
-            if component.index_key().eq_ignore_ascii_case(b"cf-space-act") =>
-        {
-            true
-        }
-        TemplateNode::Element { children, .. }
-        | TemplateNode::Fragment { children }
-        | TemplateNode::Component { children, .. } => children.iter().any(proposes_space_act),
-        _ => false,
-    }
-}
 
 struct Client {
     peer: Weak<Peer>,
@@ -254,6 +238,35 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    pub(super) fn mounted_controls(
+        &self,
+        peer: &Peer,
+        instance: SpaceId,
+        hash: commonfabric_core_ir::plan::PlanHash,
+    ) -> Option<super::application::Controls> {
+        let session = self.clients.get(&peer.id)?.session.acting.id;
+        self.core.borrow().mounted_controls(session, instance, hash)
+    }
+
+    pub(super) fn commit_controls(
+        &mut self,
+        peer: &Peer,
+        instance: SpaceId,
+        hash: commonfabric_core_ir::plan::PlanHash,
+        batch: u64,
+        edits: Option<&super::application::Controls>,
+    ) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            self.core.get_mut().commit_controls(
+                client.session.acting.id,
+                instance,
+                hash,
+                batch,
+                edits,
+            );
+        }
+    }
+
     pub(super) fn delivered_file(
         &self,
         peer: &Peer,
@@ -322,38 +335,6 @@ impl Engine {
             .filter(|c| c.peer.strong_count() > 0)
             .count()
     }
-}
-
-// Browser prediction needs whole singleton rows. When the viewer cannot
-// read a row or column, let the directory send only the checked projection.
-// Viewer-only preferences can still use local prediction.
-fn needs_user_projection(plan: &ExecutablePlan, peer: &Peer) -> bool {
-    use commonfabric_core_kernel::{Atom, can_access, make_principal};
-    let mut floors = plan
-        .relations
-        .values()
-        .filter(|relation| relation.scope == Scope::PerUser)
-        .flat_map(|relation| {
-            relation
-                .policies
-                .existence
-                .into_iter()
-                .chain(relation.policies.declared_floor)
-                .chain(relation.fields.values().filter_map(|field| field.floor))
-        })
-        .map(|id| &plan.policies[&id])
-        .filter(|policy| !policy.confidentiality.clauses.is_empty())
-        .peekable();
-    if floors.peek().is_none() {
-        return false;
-    }
-    let name = crate::auth::did(&peer.session.principal.0);
-    let facts = [Atom::User(name.clone())];
-    let viewer = make_principal(crate::lifecycle::now() / 1000, &facts);
-    floors.any(|policy| {
-        !crate::exec_core::audience(policy, &name, &BTreeMap::new())
-            .is_ok_and(|label| can_access(&viewer, &label))
-    })
 }
 
 #[derive(Default)]
@@ -445,6 +426,9 @@ struct Destinations {
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionColumns>>> {
+        Some(self.peer.upgrade()?.columns.clone())
+    }
     fn busy(&self) -> bool {
         !self.reads.lock().unwrap().busy.is_empty()
     }
@@ -514,85 +498,40 @@ impl crate::exec_core::DirectoryLinks for Destinations {
     }
 }
 
-// Nested templates have their own hole and field namespaces. Only the
-// directory's composed mount currently resolves their destinations.
-fn linked_child(live: &Live, installed: &super::views::InstancePlan) -> bool {
-    use commonfabric_core_ir::plan::SinkClass;
-    if installed.plan.sub_plans.is_empty() {
-        return false;
-    }
-    let Ok(assets) = live.application.assets(live.core.store(), installed.hash) else {
-        return true;
-    };
-    assets.entries.iter().any(|(hash, entry)| {
-        let child = entry.installed.verified();
-        *hash != installed.hash
-            && (!child.interface.opened_handlers.is_empty()
-                || child
-                    .templates
-                    .values()
-                    .flat_map(|t| t.holes.values())
-                    .any(|h| {
-                        matches!(
-                            h.sink,
-                            SinkClass::InsideLink
-                                | SinkClass::OutsideLink
-                                | SinkClass::BlobSource
-                                | SinkClass::Title
-                        )
-                    }))
-    })
+pub(super) enum Invocation {
+    Action,
+    Export(VerbId),
 }
 
-// Upload receipts are consumed by the directory at argument admission.
-fn accepts_files(plan: &ExecutablePlan) -> bool {
-    use commonfabric_core_ir::plan::TypeDef;
-    let mut todo: Vec<_> = plan
-        .handlers
-        .values()
-        .map(|h| h.argument_row_type)
-        .collect();
-    let mut seen = std::collections::BTreeSet::new();
-    while let Some(id) = todo.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        match &plan.types[id.0 as usize] {
-            TypeDef::Blob => return true,
-            TypeDef::Row { fields } => todo.extend(fields.values().map(|f| f.ty)),
-            TypeDef::Record { fields } => todo.extend(fields.values().map(|f| f.ty)),
-            TypeDef::Optional { value }
-            | TypeDef::Available { value }
-            | TypeDef::Array { element: value }
-            | TypeDef::Set { element: value } => todo.push(*value),
-            TypeDef::Map { key, value } => todo.extend([*key, *value]),
-            TypeDef::Union { cases } => todo.extend(cases.values().copied()),
-            _ => {}
-        }
-    }
-    false
-}
-
-// A row socket names verbs. Engine sockets can also call exports obtained
-// through directory resolution. A mounted UI owns its handler namespace,
-// including a retry sent before the delivery of any directory identifiers.
-pub(super) fn browser_handler(
+/// Selects the authenticated engine writer for reviewed actions and row
+/// verbs. A mounted browser uses its handler namespace for ordinary input.
+pub(super) fn invocation(
     live: &Live,
     peer: &Peer,
     event: &crate::protocol::EventMessage,
-) -> bool {
-    if !peer.engine || peer.session.acts_for || !peer.verified.unrestricted() {
-        return false;
-    }
-    if crate::exec_core::is_refresh(event) {
-        return true;
+    policy: &CreationPolicy,
+    sender: bool,
+) -> Option<Invocation> {
+    let export = Invocation::Export(VerbId(event.handler));
+    if sender || !peer.engine || peer.session.acts_for || !peer.verified.unrestricted() {
+        return Some(export);
     }
     let Ok(instance) = event.instance.as_slice().try_into() else {
-        return false;
+        return Some(export);
     };
     let Some(installed) = live.instance_plan(peer, instance, None) else {
-        return false;
+        return Some(export);
     };
+    // Only system verbs bind the worker or delegate to its signing key.
+    // A browser must pass the same checks as a directory client.
+    if live.application.effects.harness_target(instance).is_some()
+        || super::system::standalone(installed.hash)
+    {
+        return Some(export);
+    }
+    if crate::exec_core::is_refresh(event) {
+        return None;
+    }
     let classify = |plan: &ExecutablePlan| {
         !plan.interface.verbs.contains_key(&VerbId(event.handler))
             || plan.handlers.contains_key(&HandlerId(event.handler))
@@ -606,24 +545,32 @@ pub(super) fn browser_handler(
                         .unwrap()
                         .contains(live.core.space_id(), instance))
     };
-    if let Some(hash) = event.plan
+    let browser = if let Some(hash) = event.plan
         && hash != installed.hash.0
     {
-        return live
-            .core
+        live.core
             .executable_bytes(commonfabric_core_ir::plan::PlanHash(hash))
             .ok()
             .flatten()
             .and_then(|bytes| commonfabric_core_ir::plan::decode_executable(&bytes).ok())
             .is_some_and(|old| {
                 old.header.lineage == installed.plan.header.lineage && classify(&old)
-            });
+            })
+    } else {
+        classify(&installed.plan)
+    };
+    if !browser {
+        return Some(export);
     }
-    classify(&installed.plan)
+    let handler = HandlerId(event.handler);
+    (event.evidence.is_some()
+        || peer.verified.paired_bytes(event).is_some()
+        || policy.requires_review(&installed, handler)
+        || installed.plan.interface.opened_handlers.contains(&handler))
+    .then_some(Invocation::Action)
 }
 
-/// Checks the plans a direct input can reach before choosing the projection
-/// path or loading a viewer's Home.
+/// Checks reachable provider plans before loading a viewer's Home.
 pub(super) fn any_provider(
     live: &Live,
     peer: &Peer,
@@ -680,59 +627,53 @@ pub(super) fn any_provider(
     false
 }
 
-pub(super) fn handles(
-    live: &Live,
-    peer: &Peer,
-    message: &ClientMessage,
-    policy: &CreationPolicy,
-) -> bool {
+pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool {
+    use commonfabric_core_ir::plan::{SinkClass, ViewId};
     let directory = |sub| {
         live.subscribers
             .get(&peer.id)
             .is_some_and(|s| s.demands.contains_key(&sub))
     };
-    match message {
-        ClientMessage::Window(m) if directory(m.sub_id) => return false,
-        ClientMessage::Unsubscribe(m) if directory(m.sub_id) => return false,
-        _ => {}
+    let target = match message {
+        ClientMessage::Subscribe(m) => &m.instance,
+        ClientMessage::Event(m) => &m.instance,
+        ClientMessage::Window(m) => {
+            return !directory(m.sub_id)
+                && live.engine.as_ref().is_some_and(|e| e.has_client(peer));
+        }
+        ClientMessage::Unsubscribe(m) => {
+            return !directory(m.sub_id)
+                && live.engine.as_ref().is_some_and(|e| e.has_client(peer));
+        }
+        ClientMessage::DesignateRoot { .. } => return false,
+    };
+    if target == &live.instance {
+        return false;
     }
-    if let Some(id) = match message {
-        ClientMessage::Subscribe(m) => Some(&m.instance),
-        ClientMessage::Event(m) => Some(&m.instance),
-        _ => None,
-    } && id != &live.instance
-        && let Ok(instance) = id.as_slice().try_into()
-        && let Some(plan) = live.instance_plan(peer, instance, None)
-        // A reviewed write needs the directory mount from the subscription,
-        // including when the instance is the configured root.
-        && (!plan.plan.interface.reviewed_writers.is_empty()
-        // A row export needs its RowBinding even on a browser connection.
-        || matches!(message,ClientMessage::Subscribe(m) if plan.plan.interface.outputs.contains_key(&commonfabric_core_ir::plan::ViewId(m.view)))
-        || !plan.plan.interface.opened_handlers.is_empty()
-        || !plan.plan.interface.field_scopes.is_empty()
-        || any_provider(live,peer,instance,&plan.plan, |p| !p.interface.field_scopes.is_empty())
-        || accepts_files(&plan.plan)
-        || linked_child(live,&plan)
-        || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
-        // An indexed page of plain scalar rows carries confirmed storage
-        // keys for prediction and the directory's scan-limit disclosure.
-        || (plan.plan.relations.len() == 1
-            && plan.plan.relations.values().all(|r| !r.indexes.is_empty())
-            && plan.plan.templates.values().flat_map(|t|t.holes.values()).all(|h| !matches!(h.sink, commonfabric_core_ir::plan::SinkClass::InsideLink | commonfabric_core_ir::plan::SinkClass::BlobSource))
-            && !super::application::projected_windows(&plan.plan).is_empty())
-        || needs_user_projection(&plan.plan, peer)
-        || plan.plan.templates.values().any(|t| proposes_space_act(&t.root)))
+    let Some(installed) = target
+        .as_slice()
+        .try_into()
+        .ok()
+        .and_then(|instance| live.instance_plan(peer, instance, None))
+    else {
+        return true;
+    };
+    let plan = &installed.plan;
+    // A row export needs its RowBinding even on a browser connection.
+    if matches!(message, ClientMessage::Subscribe(m) if plan.interface.outputs.contains_key(&ViewId(m.view)))
     {
         return false;
     }
-    match message {
-        ClientMessage::Subscribe(m) => m.instance != live.instance,
-        ClientMessage::Event(m) => m.instance != live.instance,
-        ClientMessage::Unsubscribe(_) | ClientMessage::Window(_) => {
-            live.engine.as_ref().is_some_and(|e| e.has_client(peer))
-        }
-        ClientMessage::DesignateRoot { .. } => false,
-    }
+    // Plain indexed pages use the directory's bounded scan and its limit disclosure.
+    let indexed = plan.relations.len() == 1
+        && plan.relations.values().all(|r| !r.indexes.is_empty())
+        && plan
+            .templates
+            .values()
+            .flat_map(|t| t.holes.values())
+            .all(|h| !matches!(h.sink, SinkClass::InsideLink | SinkClass::BlobSource))
+        && !super::application::projected_windows(plan).is_empty();
+    !indexed
 }
 
 impl Live {
@@ -992,6 +933,38 @@ impl Live {
         Ok(self)
     }
 
+    // A caller can lose read access through its own committed action.
+    // Detach this space and include its subscription ends with the receipt.
+    pub(super) fn withdraw_reader(
+        self,
+        peer: &Peer,
+        policy: &CreationPolicy,
+        ended: &mut Vec<(u32, u32)>,
+    ) -> HostResult<Self> {
+        if !peer.access(&self).is_some_and(|r| r.can_read())
+            && let Some(engine) = &self.engine
+            && let Some(client) = engine.clients.get(&peer.id)
+        {
+            *ended = engine
+                .core
+                .borrow()
+                .subscription_requests(client.session.acting.id);
+            if let Some(relay) = peer.presence.get() {
+                relay.replace(peer.id, engine.id, Default::default());
+            }
+            {
+                let mut subs = peer.subs.lock().unwrap();
+                let mut rooms = peer.rooms.lock().unwrap();
+                for &(sub, _) in ended.iter() {
+                    subs.remove(&sub);
+                    rooms.retain(|e| e.sub_id != sub);
+                }
+            }
+            return self.disconnect(peer.id, policy);
+        }
+        Ok(self)
+    }
+
     pub(super) fn membership_changed(mut self, policy: &CreationPolicy) -> HostResult<Self> {
         let store = self.core.store();
         let change = store
@@ -1148,6 +1121,7 @@ impl Engine {
                 *ceiling,
             );
         }
+        core.opening_actor(actor);
         core.bind_directory_instances(&space)?;
         store = space.into_store()?;
         core.route_roots(
@@ -1212,8 +1186,7 @@ impl Engine {
             let source = self
                 .members
                 .as_ref()
-                .map(|m| m.source(&store))
-                .transpose()?;
+                .map(super::application::Members::source);
             let mut sequencer = match &mut state {
                 Some(state) if state.holds(&store)? => Sequencer::resume(&mut store, state),
                 _ => Sequencer::open(&mut store, BatchLimits::default())?,
@@ -1335,8 +1308,7 @@ impl Engine {
                 let source = self
                     .members
                     .as_ref()
-                    .map(|m| m.source(running.store()))
-                    .transpose()?;
+                    .map(super::application::Members::source);
                 let run = || running.step(queue, self.core.get_mut(), worlds, step);
                 if let Some(source) = source {
                     commonfabric_core_exec::client::member::with_source(source, run)?;
@@ -1534,8 +1506,7 @@ impl Interrupted {
                     let source = engine
                         .members
                         .as_ref()
-                        .map(|m| m.source(running.store()))
-                        .transpose()?;
+                        .map(super::application::Members::source);
                     let mut run = || running.retry(engine.core.get_mut(), worlds, event);
                     if let Some(source) = source {
                         commonfabric_core_exec::client::member::with_source(source, run)?;
@@ -1930,6 +1901,16 @@ mod recovery {
     }
 
     #[test]
+    fn upload_receipts_on_the_engine() -> HostResult<()> {
+        exercise(Case::Uploads)
+    }
+
+    #[test]
+    fn linked_child_releases_captured_collection_edits_to_engine_peers() -> HostResult<()> {
+        exercise(Case::Linked)
+    }
+
+    #[test]
     fn link_and_blob_mount_stays_on_the_engine_for_peer_edits() -> HostResult<()> {
         exercise(Case::Links)
     }
@@ -2059,7 +2040,9 @@ mod recovery {
     enum Case {
         NoteIo,
         EngineIo,
+        Uploads,
         LinkList,
+        Linked,
         Links,
         TwoBatches,
         Harness,
@@ -2070,7 +2053,10 @@ mod recovery {
         Publication,
     }
 
-    fn note(case: &Case) -> ExecutablePlan {
+    fn note(
+        case: &Case,
+        imports: &mut Vec<(commonfabric_core_ir::plan::PlanHash, Vec<u8>)>,
+    ) -> ExecutablePlan {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
@@ -2081,6 +2067,28 @@ mod recovery {
             const stamp = handler<void, Note>((_, s) => { s.entries.push({body:"edit"}); });
             export default pattern((s: PatternState<Note>) => ({
                 entries:s.entries.map(e=>e.body), stamp:stamp(s), [UI]:<div>{s.entries.map(e=><p>{e.body}</p>)}</div>
+            }));
+            "#
+        } else if matches!(case, Case::Uploads) {
+            r#"
+            import {pattern, handler, UI, type BlobRef, type Default, type PatternState} from "@commonfabric/pattern-language";
+            type State = { files: Default<{file:BlobRef}[],[]> };
+            const add = handler<{file:BlobRef}, State>(({file},s)=>{s.files.push({file});});
+            export const Gallery=pattern((s: PatternState<State>)=>({
+                add:add(s), [UI]:<div>{s.files.map(item=><img src={item.file} alt="file"/>)}</div>
+            }));
+            "#
+        } else if matches!(case, Case::Linked) {
+            r#"
+            import {pattern, handler, UI, TITLE, type Default, type PatternState} from "@commonfabric/pattern-language";
+            type Entry = { name: string };
+            type State = { entries: Default<Entry[], []> };
+            const Child=pattern((s: PatternState<{name: string}>)=>({
+                [TITLE]:"Item", [UI]:<a href="https://example.com">{s.name}</a>
+            }));
+            const add = handler<void, State>((_,s)=>{s.entries.push({name:"Added"});});
+            export const Parent=pattern((s: PatternState<State>)=>({
+                [UI]:<div><button onClick={add(s)}>Add</button>{s.entries.map(item=><Child name={item.name}/>)}</div>
             }));
             "#
         } else if matches!(case, Case::LinkList) {
@@ -2135,6 +2143,12 @@ mod recovery {
         else {
             panic!("{response:?}")
         };
+        imports.extend(executable.links.into_iter().map(|entry| {
+            (
+                commonfabric_core_ir::plan::PlanHash(entry.plan_hash),
+                entry.plan_bytes,
+            )
+        }));
         commonfabric_core_ir::plan::decode_executable(&executable.plan_bytes).unwrap()
     }
 
@@ -2234,9 +2248,13 @@ mod recovery {
         let id = key.did().digest();
         let principal = PrincipalId(id);
         let budget = matches!(case, Case::NoteIo | Case::EngineIo);
-        let links = matches!(case, Case::Links | Case::LinkList);
+        let mut imports = Vec::new();
+        let links = matches!(
+            case,
+            Case::Uploads | Case::Links | Case::LinkList | Case::Linked
+        );
         let plan = if budget || links || matches!(case, Case::Edits) {
-            note(&case)
+            note(&case, &mut imports)
         } else {
             let mut plan = fixture();
             scan_template(&mut plan, REL, ROW);
@@ -2267,7 +2285,10 @@ mod recovery {
             dir.path(),
             CreationPolicy {
                 default: Some(1),
-                before_invoke: batch.then_some(hook),
+                max_file_bytes: 1024,
+                max_pending_file_bytes: 1024,
+                upload_lifetime_ms: 60_000,
+                before_invoke: (batch || matches!(case, Case::Uploads)).then_some(hook),
                 ..Default::default()
             },
         )?;
@@ -2287,6 +2308,10 @@ mod recovery {
         let mut store = Store::open(
             super::super::sharded_path(&dir.path().join("data"), id).join("space.sqlite"),
         )?;
+        let child = imports
+            .first()
+            .map(|(_, bytes)| commonfabric_core_ir::plan::decode_executable(bytes).unwrap());
+        commonfabric_core_exec::space_instance::following::retain_imports(&mut store, imports)?;
         store.install_plan(&plan)?;
         let root = Instance {
             id: store.configured_instance(lineage)?,
@@ -2501,6 +2526,81 @@ mod recovery {
                 ServerMessage::First(_)
             ));
         }
+        if matches!(case, Case::Uploads) {
+            use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
+            let data = b"picture";
+            let reply = shared
+                .upload(
+                    shared.available(id).unwrap(),
+                    &writer,
+                    "image/png".into(),
+                    data,
+                )
+                .unwrap()
+                .unwrap();
+            let code = hex::decode(reply["receipt"].as_str().unwrap())?;
+            let file = BlobRef {
+                space: id,
+                hash: commonfabric_core_ir::bundle::content_hash(data),
+                size: data.len() as u64,
+                media_type: "image/png".into(),
+                upload: None,
+            };
+            let send = |n, code| {
+                let ClientMessage::Event(mut message) = event(n) else {
+                    unreachable!()
+                };
+                message.arguments =
+                    encode_arguments(&[(0, Argument::Blob(Box::new(file.clone()), code))].into())
+                        .unwrap();
+                dispatch(&writer, ClientMessage::Event(message))
+            };
+            let mut forged = code.clone();
+            forged[0] ^= 1;
+            send(3, forged)?;
+            let ServerMessage::Frame(refusal) = ServerMessage::decode(&first.try_recv()?.0)? else {
+                panic!()
+            };
+            assert!(refusal.deltas.is_empty());
+            assert!(
+                matches!(&refusal.replies[0].kind, crate::protocol::Outcome::Rejected { reason } if reason.class() == crate::protocol::ReasonClass::Invalid),
+                "{refusal:?}"
+            );
+            send(4, code)?;
+            let ServerMessage::Frame(frame) = ServerMessage::decode(&second.try_recv()?.0)? else {
+                panic!()
+            };
+            assert_eq!(frame.deltas.len(), 1);
+            assert_eq!(*attempts.lock().unwrap(), [(1, 4)]);
+            let turn = shared.available(id).unwrap();
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(live.subscribers.is_empty());
+            let store = live.core.store();
+            let labels = commonfabric_core_store::labels::LabelStore::open(store)?;
+            let rows = store.read(|s| {
+                s.scan_relation(commonfabric_core_store::schema::RelationKey {
+                    lineage,
+                    relation: *plan.relations.keys().next().unwrap(),
+                })
+            })?;
+            assert_eq!(rows.len(), 1);
+            let (column, commonfabric_core_store::schema::Value::Blob(stored)) =
+                rows[0].fields.first_key_value().unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(stored.hash, file.hash);
+            let evidence = commonfabric_core_exec::runtime::file_evidence(stored).unwrap();
+            assert!(
+                labels
+                    .class_shape(rows[0].field_labels[column])
+                    .unwrap()
+                    .integrity()
+                    .contains(&evidence)
+            );
+            assert!(store.file_claimed(&stored.upload.as_ref().unwrap().id)?);
+            return Ok(());
+        }
         if budget {
             use super::super::restore::AUXILIARY_IO;
             use commonfabric_core_store::binding::process_io;
@@ -2568,18 +2668,23 @@ mod recovery {
         }
         if links {
             use commonfabric_core_ir::plan::{SinkClass, TypeDef};
-            let mut sinks = vec![
-                SinkClass::InsideLink,
-                SinkClass::OutsideLink,
-                SinkClass::Title,
-            ];
+            let mut sinks = vec![SinkClass::OutsideLink, SinkClass::Title];
+            if !matches!(case, Case::Linked) {
+                sinks.push(SinkClass::InsideLink);
+            }
             if matches!(case, Case::Links) {
                 assert!(plan.types.iter().any(|t| matches!(t, TypeDef::Blob)));
                 sinks.push(SinkClass::BlobSource);
             }
+            let source = if matches!(case, Case::Linked) {
+                child.as_ref().unwrap()
+            } else {
+                &plan
+            };
             for sink in sinks {
                 assert!(
-                    plan.templates
+                    source
+                        .templates
                         .values()
                         .flat_map(|t| t.holes.values())
                         .any(|h| h.sink == sink),
@@ -2589,8 +2694,8 @@ mod recovery {
             let queue = {
                 let turn = shared.available(id).unwrap();
                 let live = turn.slot.live.as_ref().unwrap();
-                assert!(handles(live, &writer, &subscribe(), &shared.policy));
-                assert!(handles(live, &writer, &event(1), &shared.policy));
+                assert!(handles(live, &writer, &subscribe()));
+                assert!(handles(live, &writer, &event(1)));
                 assert!(live.subscribers.is_empty());
                 live.engine.as_ref().unwrap().queue.clone()
             };
@@ -2601,6 +2706,34 @@ mod recovery {
                     panic!("Expected incremental reader frame")
                 };
                 assert_eq!(frame.deltas.len(), 1);
+                if matches!(case, Case::Linked) {
+                    let table = &frame.dictionaries.identifiers;
+                    let mounts =
+                        commonfabric_core_abi::resolve::released_mounts(table, true).unwrap();
+                    assert_eq!(
+                        mounts.iter().filter(|id| *id == root.id.as_bytes()).count(),
+                        usize::from(n)
+                    );
+                    let outside = b"https://example.com";
+                    assert_eq!(
+                        table
+                            .windows(outside.len())
+                            .filter(|window| *window == outside)
+                            .count(),
+                        usize::from(n)
+                    );
+                    let value = "Added"
+                        .encode_utf16()
+                        .flat_map(u16::to_le_bytes)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        table
+                            .windows(value.len())
+                            .filter(|window| *window == value)
+                            .count(),
+                        usize::from(n)
+                    );
+                }
                 let turn = shared.available(id).unwrap();
                 let live = turn.slot.live.as_ref().unwrap();
                 assert!(Arc::ptr_eq(&queue, &live.engine.as_ref().unwrap().queue));

@@ -101,6 +101,8 @@ pub(super) type Routes = BTreeMap<([u8; 32], InterfaceId, Id), Option<PlanHash>>
 #[derive(Default)]
 pub(super) struct Edits {
     edited: BTreeSet<commonfabric_core_exec::RowKey>,
+    written: BTreeSet<(commonfabric_core_exec::RowKey, FieldId)>,
+    structural: bool,
     enqueues: Vec<Staged>,
     text: Vec<Staged>,
 }
@@ -115,6 +117,13 @@ impl Edits {
     ) -> HostResult<()> {
         let mut reordered = BTreeSet::new();
         for entry in &run.changes {
+            if !world.scoped_fields.is_empty() {
+                if let Change::Set(row, field, _) = &entry.change {
+                    self.written.insert((row.clone(), *field));
+                } else {
+                    self.structural = true;
+                }
+            }
             if entry.text.is_some() || matches!(&entry.change, Change::Create(..)) {
                 self.text.push(entry.clone());
             }
@@ -222,6 +231,14 @@ impl Edits {
                 _ => {}
             }
         }
+        let session_only = !self.structural
+            && !self.written.is_empty()
+            && self.written.iter().all(|(key, field)| {
+                plan.interface.field_scopes.get(&FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                }) == Some(&Scope::PerSession)
+            });
         for row_key in self.edited {
             let r = row_key.relation;
             let k = key(plan, r);
@@ -251,6 +268,14 @@ impl Edits {
             }
             let Some(data) = world.rows.get(&row_key) else {
                 if before.is_some() {
+                    if plan
+                        .interface
+                        .field_scopes
+                        .iter()
+                        .any(|(column, scope)| column.relation == r && *scope == Scope::PerUser)
+                    {
+                        result.remove_owned.push(row_key.id);
+                    }
                     result.deletes.push((k, id));
                 }
                 continue;
@@ -289,6 +314,61 @@ impl Edits {
                     row.field_labels.remove(&field.0);
                     continue;
                 }
+                let column = FieldUse {
+                    relation: r,
+                    field: *field,
+                };
+                if let Some(scope) = plan.interface.field_scopes.get(&column) {
+                    let def = &plan.relations[&r].fields[field];
+                    if self.written.contains(&(row_key.clone(), *field))
+                        || *scope == Scope::PerSession && initial.contains_key(&row_key)
+                    {
+                        let value = commonfabric_core_store::instances::Labeled {
+                            label: resolve(&value.label)?,
+                            value: checked(client::encode_field(plan, def.ty.ty, value))?,
+                        };
+                        match scope {
+                            Scope::PerUser => {
+                                result
+                                    .owned
+                                    .push(commonfabric_core_store::sequencer::OwnedWrite {
+                                        lineage: plan.header.lineage,
+                                        site: columns::flag_key(plan, &column),
+                                        owner: row_key.id,
+                                        value,
+                                    })
+                            }
+                            Scope::PerSession if host.directory_links.contains_key(&actor.id) => {
+                                host.columns.stage(
+                                    actor.id,
+                                    overlay.ingress(),
+                                    (
+                                        host.roots.space,
+                                        instance,
+                                        projection.plan.ok_or("Missing occurrence plan")?,
+                                        id,
+                                        column,
+                                    ),
+                                    value,
+                                );
+                            }
+                            _ => return Err("Unbound occurrence field".into()),
+                        }
+                    }
+                    // The shared occurrence stores only the declared default.
+                    let constant = def.default.ok_or("Missing occurrence default")?;
+                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
+                        return Err("Invalid occurrence default".into());
+                    };
+                    let default =
+                        commonfabric_core_exec::eval::constant_datum(value, &dictionary.public());
+                    row.fields.insert(
+                        field.0,
+                        checked(client::encode_field(plan, def.ty.ty, &default))?,
+                    );
+                    row.field_labels.insert(field.0, row.labels.existence);
+                    continue;
+                }
                 // Stage ordinary columns first. Each text edit consumes its
                 // predecessor's string, including a row created in this run.
                 let value = if edits.contains(&(&row_key, *field)) {
@@ -314,6 +394,9 @@ impl Edits {
                         ))?,
                     );
                 }
+            }
+            if session_only {
+                continue;
             }
             index_classes(&mut row, &plan.relations[&r], labels)?;
             result.upserts.push((k, row));
@@ -496,7 +579,11 @@ impl Transaction<'_, '_> {
             {
                 let projection = &mut *worlds.project(
                     &provider,
-                    host.reader(actor.principal, policy.instance),
+                    host.viewer(
+                        actor,
+                        policy.instance,
+                        columns::Source::Overlay(self.overlay),
+                    ),
                     &policy,
                     self.labels,
                     host.root.as_ref().ok_or("Missing image")?,

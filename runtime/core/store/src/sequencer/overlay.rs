@@ -63,6 +63,7 @@ impl BatchView<'_> {
 
 /// The handler's view of preceding accepted writes and on-demand derivation.
 pub struct OverlayView<'a> {
+    pub(super) owned: &'a [([u8; 32], super::OwnedWrite)],
     pub(super) current: &'a super::QueuedEvent,
     pub(super) replay_text: Option<&'a [super::PlaneRecord]>,
     pub(super) text: &'a [super::text::Operation],
@@ -75,6 +76,24 @@ pub struct OverlayView<'a> {
 }
 
 impl OverlayView<'_> {
+    /// Returns only accepted writes from the current principal's partition.
+    pub fn owned_writes(&self) -> impl Iterator<Item = &super::OwnedWrite> {
+        self.owned.iter().filter_map(|(principal, write)| {
+            (*principal == self.current.principal).then_some(write)
+        })
+    }
+
+    /// Session state follows the same accepted prefix as durable rows.
+    pub fn applied(&self, ingress: u64) -> bool {
+        self.predecessors
+            .iter()
+            .any(|(e, _)| e.ingress == ingress && e.outcome.applied())
+    }
+
+    pub fn ingress(&self) -> u64 {
+        self.current.ingress
+    }
+
     /// Restores collaborative metadata at the verified head of this batch.
     /// The caller must replay accepted predecessors before exposing the text.
     pub fn durable_snapshot(&self) -> &Snapshot<'_> {

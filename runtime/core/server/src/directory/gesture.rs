@@ -36,6 +36,25 @@ pub(super) struct EndorsedSurface<'a> {
 }
 
 impl super::CreationPolicy {
+    /// Resolves the review requirement in both the template's handler
+    /// namespace and the row client's exported verb namespace.
+    pub(super) fn requires_review(
+        &self,
+        installed: &super::views::InstancePlan,
+        handler: HandlerId,
+    ) -> bool {
+        let export = installed
+            .plan
+            .handlers
+            .get(&handler)
+            .and_then(|h| h.exported_verb);
+        installed.plan.interface.reviewed_writers.contains(&handler)
+            || self.reviewed_actions.iter().any(|surface| {
+                surface.matches(installed.hash, handler.0)
+                    || export.is_some_and(|verb| surface.matches(installed.hash, verb.0))
+            })
+    }
+
     /// Resolves the same endorsement at challenge and commit. An explicit
     /// binding restricts the inputs even when the whole plan is endorsed.
     pub(super) fn surface(

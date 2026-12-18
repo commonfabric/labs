@@ -35,13 +35,13 @@ export const Board=pattern((s:PatternState<State>)=>({
 const BOARD: &str = r#"
 import {
   pattern, handler, UI, TITLE, myRole, type Default, type PerSpace, type PerSession,
-  type PatternState, type Wish, type InstanceRef, type BlobRef, type TrustedActionWrite
+  type PatternState, type Wish, type InstanceRef, type BlobRef, type TrustedActionWrite, type Confidential, type CurrentPrincipal
 } from "@commonfabric/pattern-language";
 interface Card { name:string }
 type State = {
   cards: PerSpace<Default<{target:InstanceRef<Card>}[],[]>>;
   count: PerSpace<Default<number,0>>;
-  draft: PerSession<Default<string,"draft">>;
+  draft: PerSession<Confidential<Default<string,"draft">, readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>>;
   alias?: Wish<string,"home","alias">;
   items: PerSpace<Default<{rank:number}[],[]>>;
   files: PerSpace<Default<{file:BlobRef}[],[]>>;

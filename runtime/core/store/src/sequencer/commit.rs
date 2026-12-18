@@ -24,6 +24,8 @@ use super::{
 pub(super) struct PreparedBatch {
     pub(super) text: Vec<super::text::Operation>,
     pub(super) rows: BatchRows,
+    pub(super) owned: Vec<([u8; 32], super::OwnedWrite)>,
+    pub(super) remove_owned: Vec<commonfabric_core_ir::identity::Id>,
     pub(super) handler_row_writes: usize,
     pub(super) derived_row_writes: usize,
     pub(super) positions: SpacePositions,
@@ -171,6 +173,19 @@ impl PreparedBatch {
             } else {
                 report.refused += 1;
             }
+        }
+        for (principal, write) in &self.owned {
+            let key = crate::instances::StateKey {
+                lineage: write.lineage,
+                site: write.site,
+                partition: principal,
+            };
+            writer.handle_state(key, write.owner, &write.value, |_, _| {
+                Ok(write.value.clone())
+            })?;
+        }
+        for &id in &self.remove_owned {
+            writer.remove_owned(id)?;
         }
         write_firings(writer, batch, &self.rule_firings)?;
         write_outbox(writer, batch, &self.outbox)?;

@@ -245,12 +245,8 @@ impl Live {
             || plan.policies.values().any(|p| p.condition(atom_kind::REVIEWED_HANDLER).is_none())
             || !configured && (!plan.interface.requires.is_empty()
                 || plan.inputs.values().any(|i| i.wish.is_some()))
-            || plan.interface.reviewed_writers.contains(&handler)
+            || settings.requires_review(&installed, handler)
             || plan.interface.opened_handlers.contains(&handler)
-            || settings
-                .reviewed_actions
-                .iter()
-                .any(|s| s.matches(installed.hash, m.handler))
             || plan
                 .relations
                 .values()
@@ -454,10 +450,6 @@ impl Live {
                         - commonfabric_core_store::events::AdmissionConfig::default()
                             .retry_window_ms as f64
                 || m.created_at_ms > stamp as f64 + settings.clock_lead_ms.unwrap_or(60_000) as f64
-                || settings
-                    .reviewed_actions
-                    .iter()
-                    .any(|s| s.matches(installed.hash, m.handler))
                 || !peer.ids.lock().unwrap().permits(m)
             {
                 break;
@@ -469,7 +461,7 @@ impl Live {
                 .access(&self)
                 .is_none_or(|r| !r.can_write() || r < role)
                 || !self.core.admits_verb(actor, Some(role))
-                || plan.interface.reviewed_writers.contains(&handler)
+                || settings.requires_review(&installed, handler)
             {
                 break;
             }
@@ -1105,12 +1097,8 @@ impl Live {
                     time,
                     seed,
                 );
-                let missing_evidence = message.evidence.is_none()
-                    && (installed.plan.interface.reviewed_writers.contains(&handler)
-                        || settings
-                            .reviewed_actions
-                            .iter()
-                            .any(|s| s.matches(installed.hash, message.handler)));
+                let missing_evidence =
+                    message.evidence.is_none() && settings.requires_review(&installed, handler);
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
                 {
                     Err(ReasonClass::Evidence)
@@ -1331,7 +1319,16 @@ impl Live {
                             })
                             .transpose()?;
                         let mut decision = overlay.0.commit_decision.clone();
-                        let has_paired = paired.is_some();
+                        // Opening a browser can advance the writer epoch
+                        // after the setter warmed its directory session.
+                        // Reuse that claim for one atomic edit and review.
+                        if native
+                            && let Some(queue) = &mut self.engine
+                            && let Some(state) = &mut self.application.sequencing.state
+                            && state.take_newer_epoch(queue.paused().sequencing())
+                        {
+                            self.application.sequencing.positions.clear();
+                        }
                         let mut engine = if native {
                             Some(
                                 self.engine
@@ -1391,12 +1388,30 @@ impl Live {
                         changed = !report.changed.is_empty();
                         self.application.pending |= changed && queue.is_some();
                         let applied = applied(&receipt.disposition);
-                        let mut combine = std::collections::BTreeSet::new();
-                        if !has_paired {
-                            combine.insert(peer.id);
-                            if changed && self.engine.is_some() {
-                                combine.extend(self.subscribers.keys().copied());
+                        if applied {
+                            if let Some(flags) = session_columns
+                                && !flags.is_empty()
+                            {
+                                peer.columns.lock().expect("session flags").extend(flags);
+                                session_changed = true;
                             }
+                            if let Some(engine) = &mut self.engine
+                                && (session_changed
+                                    || ui.is_some_and(|ui| !ui.edits.borrow().is_empty()))
+                            {
+                                engine.commit_controls(
+                                    peer,
+                                    instance,
+                                    installed.hash,
+                                    report.durable.batch,
+                                    ui.map(|ui| ui.edits.borrow()).as_deref(),
+                                );
+                                session_changed = true;
+                            }
+                        }
+                        let mut combine = std::collections::BTreeSet::from([peer.id]);
+                        if changed && self.engine.is_some() {
+                            combine.extend(self.subscribers.keys().copied());
                         }
                         let (store, deliveries) = Self::install_batch_for(
                             &mut self.engine,
@@ -1422,19 +1437,10 @@ impl Live {
                     self.core = SpaceInstance::open(store, settings.sender_role)?;
                     settings.configure(&mut self.core);
                 }
-                if applied {
-                    if let (Some(ui), Some(controls)) = (ui, controls) {
-                        let edits = ui.edits.take();
-                        session_changed = !edits.is_empty();
-                        controls.lock().expect("live controls").extend(edits);
-                    }
-                    if branch.is_none()
-                        && let Some(flags) = session_columns
-                        && !flags.is_empty()
-                    {
-                        peer.columns.lock().expect("session flags").extend(flags);
-                        session_changed = true;
-                    }
+                if applied && let (Some(ui), Some(controls)) = (ui, controls) {
+                    let edits = ui.edits.take();
+                    session_changed |= !edits.is_empty();
+                    controls.lock().expect("live controls").extend(edits);
                 }
                 outcome
             }
@@ -1468,8 +1474,13 @@ impl Live {
             client_event_id: message.client_event_id.clone(),
             kind: outcome,
         };
+        let replies = self
+            .paired_reply(peer, message)?
+            .into_iter()
+            .chain([event])
+            .map(|outcome| (peer, outcome));
         self.release_frames(
-            [(peer, event)],
+            replies,
             frames,
             publication.is_some(),
             branch,
@@ -1483,6 +1494,37 @@ impl Live {
             }
         }
         Ok((self, None, None))
+    }
+
+    /// Delivers the sealed edit before the reviewed outcome in the frame
+    /// containing both writers' deltas.
+    pub(in crate::directory) fn paired_reply(
+        &mut self,
+        peer: &Peer,
+        message: &EventMessage,
+    ) -> HostResult<Option<crate::protocol::EventOutcome>> {
+        let Some(edit) = peer.verified.paired(message) else {
+            return Ok(None);
+        };
+        let target = EventTarget {
+            instance: edit.instance.as_slice().try_into()?,
+            handler: edit.handler,
+            owning_row: None,
+        };
+        let Some(receipt) = self.core.store().space_receipt(
+            peer.session.principal,
+            target,
+            &edit.client_event_id,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut kind = Outcome::Receipt(Box::new(receipt));
+        self.filter_receipt(peer, &edit, &mut kind)?;
+        Ok(Some(crate::protocol::EventOutcome {
+            client_event_id: edit.client_event_id,
+            kind,
+        }))
     }
 
     fn open_reply(&self, peer: &Peer, outcome: &mut Outcome) {
@@ -1576,9 +1618,9 @@ impl Live {
         branch: Option<u64>,
     ) -> Option<([u8; 32], InstancePlan, HandlerId, Role)> {
         let instance = m.instance.as_slice().try_into().ok()?;
-        let mut installed = self.instance_plan(peer, instance, branch)?;
+        let installed = self.instance_plan(peer, instance, branch)?;
         let bound = HandlerId(m.handler);
-        let (handler, required) = if peer.engine
+        if peer.engine
             && (branch.is_some()
                 || crate::exec_core::is_refresh(m)
                 || m.plan.is_some() && installed.plan.interface.reviewed_writers.contains(&bound)
@@ -1589,32 +1631,38 @@ impl Live {
                     .contains_key(&VerbId(m.handler))
                     && installed.plan.handlers.get(&bound).is_some_and(|h| h.bound))
         {
-            let id = branch.unwrap_or(0);
-            if !peer.verified.unrestricted()
-                || peer.session.acts_for
-                || m.plan != Some(installed.hash.0)
-            {
-                return None;
-            }
-            self.application
-                .mounts
-                .borrow()
-                .get(peer, id, instance, installed.hash)?;
-            installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
-            let handler = HandlerId(m.handler);
-            if !crate::exec_core::is_refresh(m) && !installed.plan.handlers.get(&handler)?.bound {
-                return None;
-            }
-            (
-                handler,
-                if branch.is_some() {
-                    Role::Owner
-                } else {
-                    verb_role(&installed.plan, handler).max(Role::Writer)
-                },
-            )
+            return self.authorize_mount(peer, m, branch, instance, installed);
+        }
+        let (handler, required) = verb_access(peer, m.handler, &installed.plan, Some(&self.core))?;
+        Some((instance, installed, handler, required))
+    }
+
+    /// Checks a bound action without interpreting a colliding verb number.
+    fn authorize_mount(
+        &self,
+        peer: &Peer,
+        message: &EventMessage,
+        branch: Option<u64>,
+        instance: SpaceId,
+        mut installed: InstancePlan,
+    ) -> Option<(SpaceId, InstancePlan, HandlerId, Role)> {
+        if !peer.engine
+            || !peer.verified.unrestricted()
+            || peer.session.acts_for
+            || message.plan != Some(installed.hash.0)
+        {
+            return None;
+        }
+        self.mounted_controls(peer, branch.unwrap_or(0), instance, installed.hash)?;
+        installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
+        let handler = HandlerId(message.handler);
+        if !crate::exec_core::is_refresh(message) && !installed.plan.handlers.get(&handler)?.bound {
+            return None;
+        }
+        let required = if branch.is_some() {
+            Role::Owner
         } else {
-            verb_access(peer, m.handler, &installed.plan, Some(&self.core))?
+            verb_role(&installed.plan, handler).max(Role::Writer)
         };
         Some((instance, installed, handler, required))
     }
@@ -1793,25 +1841,31 @@ fn resolved_input_bytes_match_the_browser_record() {
 }
 
 impl ExecSpaceCore {
-    /// Dispatches a directory invocation without changing its wire target.
-    /// The exported ID identifies the receipt even when the executable uses
-    /// a different handler number for argument resolution and execution.
-    pub(in crate::directory) fn dispatch_verb(
+    /// Keeps the signed wire target for claims, receipts, and retries.
+    /// A mounted handler and an exported verb can share a number while
+    /// naming different operations.
+    pub(in crate::directory) fn dispatch_invocation(
         live: Live,
         peer: &Peer,
         message: &EventMessage,
-        verb: VerbId,
+        invocation: crate::directory::engine::Invocation,
         policy: &CreationPolicy,
         registry: &Registry,
     ) -> HostResult<(Live, Option<Outcome>, Option<Publication>)> {
+        use crate::directory::engine::Invocation;
         let instance = message.instance.as_slice().try_into()?;
-        let target = live
-            .instance_plan(peer, instance, None)
-            .and_then(|installed| {
-                let (handler, required) =
-                    verb_access(peer, verb.0, &installed.plan, Some(&live.core))?;
-                Some((instance, installed, handler, required))
-            });
+        let target =
+            live.instance_plan(peer, instance, None)
+                .and_then(|installed| match invocation {
+                    Invocation::Action => {
+                        live.authorize_mount(peer, message, None, instance, installed)
+                    }
+                    Invocation::Export(verb) => {
+                        let (handler, required) =
+                            verb_access(peer, verb.0, &installed.plan, Some(&live.core))?;
+                        Some((instance, installed, handler, required))
+                    }
+                });
         let Some(target) = target else {
             return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
         };

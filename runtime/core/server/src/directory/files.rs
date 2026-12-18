@@ -146,7 +146,7 @@ fn verify(
 
 /// Only this transition turns untrusted event data into a storable file.
 /// RULING-PENDING(LABEL-105) The name keeps its ordinary argument label.
-pub(super) fn admit(
+pub(crate) fn admit(
     datum: &mut Datum,
     actor: PrincipalId,
     store: Option<&Store>,
