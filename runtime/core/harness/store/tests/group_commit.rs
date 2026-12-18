@@ -5,6 +5,7 @@
 use std::{
     sync::{Mutex, mpsc},
     task::{Context, Waker},
+    time::Duration,
 };
 
 use harness_store as store;
@@ -16,13 +17,21 @@ mod events;
 mod sqlite;
 
 static GATE: Mutex<Option<mpsc::Sender<mpsc::Sender<()>>>> = Mutex::new(None);
+const GATE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn synced() -> std::io::Result<()> {
     let gate = GATE.lock().unwrap().clone();
     if let Some(gate) = gate {
         let (release, wait) = mpsc::channel();
-        if gate.send(release).is_ok() {
-            let _ = wait.recv();
+        // Dropping the sender releases the writer. Report a timeout through
+        // SQLite's sync callback, which cannot unwind.
+        if gate.send(release).is_ok()
+            && wait.recv_timeout(GATE_TIMEOUT) == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the test did not release the WAL sync gate",
+            ));
         }
     }
     Ok(())
@@ -49,7 +58,9 @@ async fn agent_46_waiting_sessions_share_one_wal_sync_and_all_wait_for_it() {
     store
         .record(&sessions[0], vec![events::outcome(10)])
         .unwrap();
-    let first = arrived.recv().unwrap();
+    let first = arrived
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("writer did not reach the first WAL sync");
     let mut waits = Vec::new();
     for session in &sessions {
         store.record(session, vec![events::message(100)]).unwrap();
@@ -57,7 +68,9 @@ async fn agent_46_waiting_sessions_share_one_wal_sync_and_all_wait_for_it() {
     }
     sqlite::take();
     drop(first);
-    let batch = arrived.recv().unwrap();
+    let batch = arrived
+        .recv_timeout(GATE_TIMEOUT)
+        .expect("writer did not reach the batched WAL sync after the first was released");
     let before = store.commits();
     for wait in &mut waits {
         assert!(

@@ -16,6 +16,7 @@ use hyper_util::rt::TokioIo;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpStream,
+    runtime::{Handle, Id},
 };
 use tokio_rustls::{
     TlsConnector,
@@ -218,9 +219,16 @@ pub(crate) fn tls() -> Result<Arc<ClientConfig>, String> {
 
 type Sender = http1::SendRequest<Full<Bytes>>;
 
+// A suspended current-thread runtime cannot drive a socket handoff.
+#[derive(PartialEq, Eq)]
+struct PoolKey {
+    runtime: Id,
+    origin: String,
+}
+
 /// A parked socket watches for EOF until it expires or a request claims it.
 struct Idle {
-    origin: String,
+    key: PoolKey,
     claim: tokio::sync::oneshot::Sender<()>,
     socket: tokio::task::JoinHandle<Option<(Sender, Connection)>>,
 }
@@ -247,21 +255,26 @@ fn closes(headers: &HeaderMap) -> bool {
 }
 
 impl Pool {
-    fn take(&self, origin: &str) -> Option<Idle> {
+    fn take(&self, key: &PoolKey) -> Option<Idle> {
         let mut idle = self.0.lock().unwrap();
         idle.retain(|item| !item.claim.is_closed());
-        let index = idle.iter().rposition(|item| item.origin == origin)?;
+        let index = idle.iter().rposition(|item| item.key == *key)?;
         Some(idle.swap_remove(index))
     }
 
-    fn park(&self, origin: String, sender: Sender, mut connection: Connection) {
-        if !sender.is_ready() {
+    fn park(&self, key: PoolKey, sender: Sender, mut connection: Connection) {
+        // A reply can be drained on a different runtime from the one that opened it.
+        if !sender.is_ready() || Handle::current().id() != key.runtime {
             return;
         }
         let mut idle = self.0.lock().unwrap();
         idle.retain(|item| !item.claim.is_closed());
         if idle.len() >= MAX_IDLE
-            || idle.iter().filter(|item| item.origin == origin).count() >= MAX_PER_ORIGIN
+            || idle
+                .iter()
+                .filter(|item| item.key.origin == key.origin)
+                .count()
+                >= MAX_PER_ORIGIN
         {
             return;
         }
@@ -275,11 +288,7 @@ impl Pool {
                 result = claimed => result.ok().map(|()| (sender, connection)),
             }
         });
-        idle.push(Idle {
-            origin,
-            claim,
-            socket,
-        });
+        idle.push(Idle { key, claim, socket });
     }
 
     /// Sends a request to the exact origin served by `open`. The caller
@@ -295,9 +304,13 @@ impl Pool {
     where
         I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
     {
+        let key = PoolKey {
+            runtime: Handle::current().id(),
+            origin,
+        };
         let keep = !closes(request.headers());
         let mut reused = None;
-        if let Some(parked) = self.take(&origin)
+        if let Some(parked) = self.take(&key)
             && parked.claim.send(()).is_ok()
         {
             reused = tokio::time::timeout(connect, parked.socket)
@@ -342,7 +355,7 @@ impl Pool {
                         connection,
                         idle,
                         sender: Some(sender),
-                        recycle: reusable.then(|| (self.clone(), origin)),
+                        recycle: reusable.then(|| (self.clone(), key)),
                     });
                 }
                 Err(mut error) => {
@@ -380,7 +393,7 @@ pub struct Reply {
     idle: Duration,
     // The connection stays open for the body while the sender lives.
     sender: Option<Sender>,
-    recycle: Option<(Pool, String)>,
+    recycle: Option<(Pool, PoolKey)>,
 }
 
 impl Client {
@@ -454,11 +467,11 @@ impl Reply {
                     .map_err(|_| HttpError::Idle)?;
             match frame {
                 None => {
-                    if let Some((pool, origin)) = self.recycle.take()
+                    if let Some((pool, key)) = self.recycle.take()
                         && let (Some(sender), Some(connection)) =
                             (self.sender.take(), self.connection.take())
                     {
-                        pool.park(origin, sender, connection);
+                        pool.park(key, sender, connection);
                     }
                     return Ok(None);
                 }
@@ -584,8 +597,7 @@ mod tests {
         assert!(tls().is_ok());
     }
 
-    #[tokio::test]
-    async fn keep_alive_reuses_a_drained_connection_until_the_peer_requests_close() {
+    fn keep_alive_fixture() -> (harness_kit::http::Server, Client, Target) {
         use harness_kit::http::{Bind, Body, Reply, Request, Response, Server};
         let server = Server::start(
             Bind::Loopback,
@@ -613,17 +625,46 @@ mod tests {
             connect: limit,
             idle: limit,
         };
-        let send = async |path: &str| {
-            let mut reply = client
-                .send(&target, "POST", path, &[], vec![1])
-                .await
-                .unwrap();
-            reply.collect(128, || {}).await.unwrap()
-        };
+        (server, client, target)
+    }
+
+    async fn connection_id(client: &Client, target: &Target, path: &str) -> Vec<u8> {
+        let mut reply = client
+            .send(target, "POST", path, &[], vec![1])
+            .await
+            .unwrap();
+        reply.collect(128, || {}).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn keep_alive_reuses_a_drained_connection_until_the_peer_requests_close() {
+        let (_server, client, target) = keep_alive_fixture();
+        let send = |path| connection_id(&client, &target, path);
 
         let first = send("/").await;
         assert_eq!(first, send("/close").await);
         assert_ne!(first, send("/").await);
+    }
+
+    #[test]
+    fn a_shared_client_reuses_connections_only_on_their_own_runtime() {
+        let (_server, client, target) = keep_alive_fixture();
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let first = runtime();
+        let second = runtime();
+        let send = || connection_id(&client, &target, "/");
+
+        // Each runtime stops driving its parked socket outside block_on.
+        let a = first.block_on(send());
+        let b = second.block_on(send());
+        assert_ne!(a, b);
+        assert_eq!(a, first.block_on(send()));
+        assert_eq!(b, second.block_on(send()));
     }
 
     #[tokio::test]
