@@ -76,6 +76,7 @@ pub(super) enum Binding {
     EventPath(String, Vec<String>),
     Verb(HandlerId),
     Dialog(Map<String, Binding>),
+    ProtectedComparatorCapture,
 }
 
 #[derive(Clone)]
@@ -165,6 +166,23 @@ impl Frame {
             trace: Trace::new(),
             allocations: Default::default(),
         }
+    }
+
+    // Helpers and comparators use separate value slots but share allocation
+    // identities, including the contents of records and nested collections.
+    pub(super) fn take_call_heap(&mut self, caller: &mut Frame) {
+        self.next_allocation = caller.next_allocation.clone();
+        self.array_from_sources = caller.array_from_sources.clone();
+        self.heap = std::mem::take(&mut caller.heap);
+    }
+
+    pub(super) fn restore_call_heap(&mut self, caller: &mut Frame) {
+        for binding in caller.env.values_mut() {
+            if let Binding::Local(value) | Binding::Mutable(_, value) = binding {
+                self.refresh(value);
+            }
+        }
+        caller.heap = std::mem::take(&mut self.heap);
     }
 
     pub(super) fn fresh_allocation(&self) -> Allocations {
@@ -1180,6 +1198,9 @@ impl<'a> Lower<'a, '_> {
                     ))
                 }
                 Binding::EventField(name) => self.event_field(f, &name, s),
+                Binding::ProtectedComparatorCapture => Err(f.fail(
+                    "A comparator in an `Array.from` mapper cannot capture the source `Map` or `Set`.",
+                )),
                 _ => Err(f.fail("read a named scalar field")),
             };
         }
@@ -2235,10 +2256,7 @@ impl<'a> Lower<'a, '_> {
         values: Vec<Binding>,
         signature: &Ty,
     ) -> Result<Option<Value>> {
-        // Calls have separate value slots but share the caller's allocations.
-        inner.next_allocation = f.next_allocation.clone();
-        inner.array_from_sources = f.array_from_sources.clone();
-        inner.heap = std::mem::take(&mut f.heap);
+        inner.take_call_heap(f);
         let mut arguments = vec![];
         let captures = self.graph.captures(&key, body)?;
         let mut capture = |inner: &mut Frame, v: &Value| {
@@ -2321,12 +2339,7 @@ impl<'a> Lower<'a, '_> {
             inner.returns = Some(self.scalar(ret)?);
         }
         let result = self.body(&mut inner, body)?;
-        for binding in f.env.values_mut() {
-            if let Binding::Local(value) | Binding::Mutable(_, value) = binding {
-                inner.refresh(value);
-            }
-        }
-        f.heap = std::mem::take(&mut inner.heap);
+        inner.restore_call_heap(f);
         f.branch.extend(inner.branch.clone());
         let ty = result
             .as_ref()

@@ -2567,10 +2567,11 @@ fn loop_result(body: &Block) -> Option<&ValueId> {
     })
 }
 
-// An unused arm can still write through a captured alias. Only collections
-// allocated inside the arm are private, including in nested builder loops.
-fn writes_captured(block: &Block, mut private: Set<ValueId>) -> bool {
+// Stop at the first write through a captured alias. Otherwise report
+// whether every path yields a collection private to this scope.
+fn collection_effect(block: &Block, mut private: Set<ValueId>) -> std::ops::ControlFlow<(), bool> {
     use Operation::*;
+    use std::ops::ControlFlow::{Break, Continue};
     let mut next = block.parameters.len() as u32;
     for ins in &block.instructions {
         let forwarded = |args: &[ValueId]| {
@@ -2580,44 +2581,50 @@ fn writes_captured(block: &Block, mut private: Set<ValueId>) -> bool {
                 .map(|(i, _)| ValueId(i as u32))
                 .collect::<Set<_>>()
         };
-        let writes = |arm: &Arm| writes_captured(&arm.body, forwarded(&arm.arguments));
-        let mut private_result = false;
-        let observable = match &ins.operation {
-            Block { arm } => writes(arm),
-            If { yes, no, .. } => writes(yes) || writes(no),
-            Switch { arms, default, .. } => arms.values().chain(default.as_deref()).any(writes),
+        let effect = |arm: &Arm| collection_effect(&arm.body, forwarded(&arm.arguments));
+        let private_result = match &ins.operation {
+            Block { arm } => effect(arm)?,
+            // Visit both arms for writes even when the first yields a captured value.
+            If { yes, no, .. } => effect(yes)? & effect(no)?,
+            Switch { arms, default, .. } => {
+                let mut all_private = true;
+                for arm in arms.values().chain(default.as_deref()) {
+                    all_private &= effect(arm)?;
+                }
+                all_private
+            }
             Loop { initial, body } => {
                 let mut locals = forwarded(initial);
                 // A reducer can replace its accumulator with a captured value.
                 if let Exit::Branch { target } = &body.exit {
                     locals.retain(|id| target.arguments.get(id.0 as usize) == Some(id));
                 }
-                private_result = loop_result(body).is_some_and(|id| locals.contains(id));
-                writes_captured(body, locals)
+                let private_result = loop_result(body).is_some_and(|id| locals.contains(id));
+                collection_effect(body, locals)?;
+                private_result
             }
-            op => collection_target(op).is_some_and(|id| !private.contains(&id)),
+            // Helper arguments include closure captures and can alias a receiver.
+            Call { .. } => return Break(()),
+            op if collection_target(op).is_some_and(|id| !private.contains(&id)) => {
+                return Break(());
+            }
+            op => function::allocates_collection(op) || matches!(op, MapSet { .. } | SetAdd { .. }),
         };
-        if observable {
-            return true;
-        }
         if ins.result.is_some() {
-            if private_result
-                || function::allocates_collection(&ins.operation)
-                || matches!(ins.operation, MapSet { .. } | SetAdd { .. })
-            {
+            if private_result {
                 private.insert(ValueId(next));
             }
             next += 1;
         }
     }
-    false
+    Continue(matches!(&block.exit, Exit::Yield { value: Some(id) } if private.contains(id)))
 }
 
 // A later read can observe a mutation even when the result of the
 // enclosing conditional or loop is unused.
 fn mutates_collection(op: &Operation, live: &Set<ValueId>) -> bool {
     use Operation::*;
-    let writes = |arm: &Arm| writes_captured(&arm.body, Set::new());
+    let writes = |arm: &Arm| collection_effect(&arm.body, Set::new()).is_break();
     match op {
         // `toReversed` and `toSorted` operate on private copies. Only
         // a read of the copy or the result can observe the reordering.
@@ -2626,19 +2633,16 @@ fn mutates_collection(op: &Operation, live: &Set<ValueId>) -> bool {
         // search. The Set constructor adds to the set returned by its guard.
         // A callback can also write to a separate captured collection.
         Loop { initial, body } => {
-            // A nested builder may allocate its array inside this loop,
-            // in which case there is no matching input slot.
-            let used = |id: &ValueId| {
-                initial
-                    .get(id.0 as usize)
-                    .is_some_and(|arg| live.contains(arg))
-            };
-            let returned = loop_result(body);
-            body.contains_op(|op| match op {
-                ArrayPush { array, .. } => used(array),
-                SetAdd { set, .. } if Some(set) == returned => used(set),
-                _ => collection_target(op).is_some(),
-            })
+            let mut private = Set::new();
+            if let Some(&id) = loop_result(body)
+                && let Some(arg) = initial.get(id.0 as usize)
+                && !live.contains(arg)
+                && let Exit::Branch { target } = &body.exit
+                && target.arguments.get(id.0 as usize) == Some(&id)
+            {
+                private.insert(id);
+            }
+            collection_effect(body, private).is_break()
         }
         Block { arm } => writes(arm),
         If { yes, no, .. } => writes(yes) || writes(no),
@@ -2661,7 +2665,10 @@ fn needs_iteration(block: &Block, initial: &[ValueId], live: &Set<ValueId>) -> b
         Operation::MapSet { map, .. } => initial
             .get(map.0 as usize)
             .is_none_or(|id| live.contains(id)),
-        Operation::LocalSet { .. } | Operation::Switch { .. } | Operation::Loop { .. } => true,
+        Operation::Call { .. }
+        | Operation::LocalSet { .. }
+        | Operation::Switch { .. }
+        | Operation::Loop { .. } => true,
         Operation::If { yes, no, .. } => {
             needs_iteration(&yes.body, initial, live) || needs_iteration(&no.body, initial, live)
         }
@@ -2706,7 +2713,12 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
             retained.push(false);
             continue;
         }
+        // Keep a call that made its enclosing arm or loop observable even
+        // when the callback discards the helper's return value.
+        let nested_call = matches!(block.exit, Exit::Yield { .. } | Exit::Branch { .. })
+            && matches!(ins.operation, Operation::Call { .. });
         let used = ins.result.is_none()
+            || nested_call
             || live.contains(&ValueId(next as u32))
             || mutates_collection(&ins.operation, &live);
         retained.push(used);

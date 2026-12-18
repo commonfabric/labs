@@ -4970,32 +4970,145 @@ fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
 }
 
 #[test]
-fn projection_drops_branch_local_set_from_unrelated_output() {
+fn projection_keeps_a_conditional_helper_write_to_a_captured_set() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{flag: boolean}>) => {
+        const seen = new Set<string>();
+        const mark = (xs: Set<string>) => { xs.add("x"); return "x"; };
+        const unused = s.flag ? EXPR : 0;
+        return { present: seen.has("x") };
+    });"#;
+    for expr in [
+        "new Set([mark(seen)]).size",
+        "[1].map(x => { const ignored = mark(seen); return x; }).length",
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("EXPR", expr)));
+        let projection = plan
+            .functions
+            .iter()
+            .find(|f| {
+                f.body
+                    .contains_op(|op| matches!(op, Operation::SetHas { .. }))
+            })
+            .expect("projection reads the set");
+        let calls_mark = projection.body.contains_op(|op| {
+            let Operation::Call { function, .. } = op else {
+                return false;
+            };
+            plan.functions[function.0 as usize]
+                .body
+                .contains_op(|op| matches!(op, Operation::SetAdd { .. }))
+        });
+        assert!(calls_mark, "{expr}");
+    }
+}
+
+#[test]
+fn projection_keeps_a_map_callback_write_when_one_arm_aliases_a_captured_set() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{flag: boolean}>) => {
+        const seen = new Set<string>();
+        const unused = [1].map(x => (s.flag ? seen : new Set<string>()).add("x").size);
+        return { present: seen.has("x") };
+    });"#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.functions.iter().any(|f| {
+        f.body
+            .contains_op(|op| matches!(op, Operation::SetHas { .. }))
+            && f.body
+                .contains_op(|op| matches!(op, Operation::SetAdd { .. }))
+    }));
+}
+
+#[test]
+fn for_of_traces_appended_scalars_into_later_writes() {
+    check_found_write(
+        &["mode"],
+        "{ value: string }",
+        r#"const xs: string[] = ["seed"];
+  for (const value of xs) {
+    if (value === "seed") xs.push(mode);
+    s.found.push({ value });
+  }"#,
+    );
+}
+
+fn check_projection_inputs(expr: &str, expected: &[&str]) {
     use commonfabric_core_ir::plan::{InputId, ViewInput};
     let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
-    export const App = pattern((s: PatternState<{flag: boolean; key: string; count: number}>) => {
-        const n = s.flag ? EXPR : 0;
+    export const App = pattern((s: PatternState<{flag: boolean; other: boolean; key: string; count: number}>) => {
+        const n = EXPR;
         return { n, count: s.count };
     });"#;
+    let (compiled, plan) = accepted(&request(&source.replace("EXPR", expr)));
+    let binding = |name: &str| ViewInput::Binding {
+        input: InputId(compiled.updated_lock.exports.active[&format!("input:entry#App.{name}")]),
+    };
+    let inputs = |name: &str| {
+        let (id, _) = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, output)| output.name.current == name.into())
+            .unwrap();
+        &plan.queries[&plan.views[id].query].inputs
+    };
+    assert_eq!(inputs("count"), &[binding("count")].into());
+    assert_eq!(
+        inputs("n"),
+        &expected.iter().map(|name| binding(name)).collect()
+    );
+}
+
+#[test]
+fn projection_drops_branch_local_set_from_unrelated_output() {
     for expr in ["new Set([s.key]).size", "new Set([s.key]).add(s.key).size"] {
-        let (compiled, plan) = accepted(&request(&source.replace("EXPR", expr)));
-        let binding = |name: &str| ViewInput::Binding {
-            input: InputId(
-                compiled.updated_lock.exports.active[&format!("input:entry#App.{name}")],
-            ),
-        };
-        let inputs = |name: &str| {
-            let (id, _) = plan
-                .interface
-                .outputs
-                .iter()
-                .find(|(_, output)| output.name.current == name.into())
-                .unwrap();
-            &plan.queries[&plan.views[id].query].inputs
-        };
-        assert_eq!(inputs("count"), &[binding("count")].into());
-        assert_eq!(inputs("n"), &[binding("flag"), binding("key")].into());
+        check_projection_inputs(&format!("s.flag ? {expr} : 0"), &["flag", "key"]);
     }
+}
+
+#[test]
+fn projection_drops_a_private_set_selected_by_a_nested_conditional() {
+    check_projection_inputs(
+        "s.flag ? (s.other ? new Set<string>() : new Set<string>()).add(s.key).size : 0",
+        &["flag", "other", "key"],
+    );
+}
+
+#[test]
+fn projection_drops_a_private_set_built_in_a_map_callback() {
+    check_projection_inputs(
+        "[1].map(x => s.flag ? new Set([s.key]).size : 0)",
+        &["flag", "key"],
+    );
+}
+
+fn comparator_in_mapper(items: &str, receiver: &str) -> CompileRequest {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export const App = pattern((s: PatternState<{}>) => {
+        const set = new Set([1, 2]);
+        const values = Array.from(set, n => ITEMS.toSorted((a, b) => {
+            RECEIVER.delete(2);
+            return 0;
+        }).length);
+        return { values };
+    });"#;
+    request(&source.replace("ITEMS", items).replace("RECEIVER", receiver))
+}
+
+#[test]
+fn array_from_mapper_cannot_mutate_its_source_through_a_comparator_parameter() {
+    for (items, receiver) in [("[set, set]", "a"), ("[{set}, {set}]", "b.set")] {
+        let error = refused(&comparator_in_mapper(items, receiver), "PLAN-61");
+        assert!(error.message.contains("`Array.from` mapper"), "{error:?}");
+    }
+    accepted(&comparator_in_mapper("[new Set([1]), new Set([2])]", "a"));
+}
+
+#[test]
+fn array_from_mapper_cannot_mutate_its_source_through_a_comparator_capture() {
+    let error = refused(&comparator_in_mapper("[set, set]", "set"), "PLAN-61");
+    assert!(error.message.contains("`Array.from` mapper"), "{error:?}");
 }
 
 #[test]

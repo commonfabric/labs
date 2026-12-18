@@ -4,6 +4,12 @@ use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use function::Projection::{Element, Field};
 
+pub(super) struct ComparatorArray<'f> {
+    caller: &'f mut Frame,
+    array: &'f Value,
+    wrapped: Option<TypeId>,
+}
+
 #[derive(Default)]
 struct WalkOptions {
     reverse: bool,
@@ -176,6 +182,11 @@ impl<'a> Lower<'a, '_> {
         let (mut inner, reads, update) = loop {
             let mut body = inner.clone();
             let mut item = item.clone();
+            // Appended scalars carry their influences on the array itself.
+            if live_length {
+                body.include_writes(&mut item.trace, &array.allocations);
+                body.branch.extend(item.trace.iter().cloned());
+            }
             item.allocations = body.project(&array.allocations, Element);
             body.refresh(&mut item);
             if let Some(acc) = &mut carried {
@@ -407,7 +418,7 @@ impl<'a> Lower<'a, '_> {
         file: &str,
         cb: &'a Expression<'a>,
         ty: TypeId,
-        wrapped: Option<TypeId>,
+        mut source: Option<ComparatorArray<'_>>,
     ) -> Result<(FunctionId, Trace)> {
         let (module, body) = match cb.get_inner_expression() {
             Expression::ArrowFunctionExpression(a) => (file.to_owned(), Body::arrow(a)),
@@ -429,16 +440,35 @@ impl<'a> Lower<'a, '_> {
             }
         };
         let mut f = self.frame(&module, true);
+        let mut elements = function::Allocations::default();
+        if let Some(ComparatorArray { caller, array, .. }) = &mut source {
+            elements = caller.project(&array.allocations, Element);
+            // Comparators accept only scalar literal captures. Preserve the
+            // mapper diagnostic for a reference to its protected source.
+            if !caller.array_from_sources.is_empty() {
+                for (key, binding) in &caller.env {
+                    match binding {
+                        Binding::Local(v) | Binding::Mutable(_, v)
+                            if !v.allocations.ids.is_disjoint(&caller.array_from_sources) => {}
+                        Binding::ProtectedComparatorCapture => {}
+                        _ => continue,
+                    }
+                    f.env
+                        .insert(key.clone(), Binding::ProtectedComparatorCapture);
+                }
+            }
+            f.take_call_heap(caller);
+        }
         let number = self.ty(TypeDef::Number);
         f.returns = Some(number);
         let params = body
             .params
             .items
             .iter()
-            .map(|_| f.param(ty))
+            .map(|_| f.param(ty).with_allocations(elements.clone()))
             .collect::<Vec<_>>();
         for (p, v) in body.params.items.iter().zip(params) {
-            let v = if let Some(element) = wrapped {
+            let v = if let Some(element) = source.as_ref().and_then(|s| s.wrapped) {
                 f.column(&v, 0, element)
             } else {
                 v
@@ -450,6 +480,9 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("return a comparison"))?;
         let mut trace = value.trace;
         trace.extend(f.branch.iter().cloned());
+        if let Some(source) = source {
+            f.restore_call_heap(source.caller);
+        }
         Ok((self.finish(f, number, false)?, trace))
     }
 
@@ -1481,8 +1514,16 @@ impl<'a> Lower<'a, '_> {
                     let mut wrapped = self.map_values(f, array, wrapper, |this, inner, v| {
                         Ok(this.value_record(inner, wrapper, &[v]))
                     })?;
-                    let (compare, trace) =
-                        self.comparator(&f.file, comparator, wrapper, Some(element))?;
+                    let (compare, trace) = self.comparator(
+                        &f.file.clone(),
+                        comparator,
+                        wrapper,
+                        Some(ComparatorArray {
+                            caller: f,
+                            array: &wrapped,
+                            wrapped: Some(element),
+                        }),
+                    )?;
                     wrapped.trace.extend(trace);
                     let sorted = f.push(
                         wrapped.ty,
@@ -1497,7 +1538,16 @@ impl<'a> Lower<'a, '_> {
                         Ok(inner.column(&v, 0, element))
                     });
                 }
-                let (compare, trace) = self.comparator(&f.file, comparator, element, None)?;
+                let (compare, trace) = self.comparator(
+                    &f.file.clone(),
+                    comparator,
+                    element,
+                    Some(ComparatorArray {
+                        caller: f,
+                        array: &array,
+                        wrapped: None,
+                    }),
+                )?;
                 array.trace.extend(trace);
                 return Ok(f
                     .push(
