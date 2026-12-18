@@ -609,7 +609,8 @@ client hold anything.
 | Key | Kept by the page only where the person's unlock supplies it (open question). Otherwise the file is not encrypted, and the browser profile and the device's disk encryption are what protect it | The keychain, for this device only, readable after first unlock. The file has the platform's file protection as well | The platform's secret service where there is one. Otherwise the file is not encrypted, has mode `0600`, and the client says so once |
 | Loss of the file | The browser may delete an origin's storage under pressure, and some delete it after a period without a visit. The client asks for persistent storage when its queue first holds an unsent event | Not deleted by the system | Not deleted by the system |
 | Unsettled events | In `events`, written through the worker that holds the file | In `events` | In `events` |
-| Starting with no network | A service worker serves the build's files | The application's own binary | The binary |
+| Starting with no network | A service worker serves the build's files | The application's own binary, and for a web view the application's own files (CLIENT-119) | The binary |
+| Widgets and extensions | None | Do not open the file. The application writes a widget a snapshot of public values (CLIENT-127 to CLIENT-131) | None |
 
 - **REPLICA-49.** In a browser, one worker at a time holds a replica's
   file, decided by a lock the browser grants and named by the reader. It
@@ -822,7 +823,9 @@ process.
   module needs.
 - [Client and rendering](09-client-and-rendering.md) gains the fields
   `extent`, `held`, and the hold's kind on `subscribe` and `window`, the
-  message `released`, and the states of a view.
+  message `released`, and the states of a view. It places the replica in
+  the native host of an application that draws in web views, and keeps a
+  widget from opening it.
 - [Lifecycle and migration](13-lifecycle-and-migration.md) gives the
   comparison of two plans by field identifier.
 - [Connection and compatibility](17-connection-and-compatibility.md) names
@@ -870,8 +873,10 @@ Each is built as proposed, behind a setting that is off by default
 - **One core for several surfaces.** REPLICA-58 sends two instances the
   same deltas. One core that serves every tab or window of a reader
   would have one session, one memory image, and one queue. It needs an
-  owner that outlives a tab, and in an application with webviews it is
-  the native process. The replica's tables do not change for it.
+  owner that outlives a tab. An application with web views has one, its
+  own process, and CLIENT-122 specifies one core there. For the tabs of a
+  browser the question is open. The replica's tables do not change for
+  it.
 - **Showing another instance's pending events.** REPLICA-7 writes no
   prediction to a row, so one tab does not show what another has pending.
   It could, by reading the other's records in `events` and predicting

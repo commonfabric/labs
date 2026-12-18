@@ -5,8 +5,10 @@ browser: the browser host and the core beside it, the messages between a
 client and a server, how a template becomes elements and how deltas change
 them, how a person's own gesture shows before the server answers, how a first
 screen arrives in one response, and how a trusted action and a guest frame
-work. Review it with knowledge of the shell, the renderer, and the `cf-*`
-component library.
+work. It also says how a native application draws the same views in web
+views with the core in its own process, and what a widget of such an
+application is given. Review it with knowledge of the shell, the renderer,
+and the `cf-*` component library.
 
 ## Scope
 
@@ -103,6 +105,106 @@ dedicated worker.
 
 Behavior is claimed for this module only where a browser test exercises it
 against the registered components (T-CLIENT-1).
+
+### A native host with web views
+
+A native application that draws a pattern's views is an engine client
+(CONN-1). Where it draws them with the `cf-*` components it draws them in
+web views, and the parts of the client are placed differently from a
+browser's.
+
+- **CLIENT-117.** Such an application has a _native host_ and, in each web
+  view, a _render host_. The native host runs in the application's process.
+  It holds the core's native build, the session, the signing key, and the
+  replica, and it does what CLIENT-3 to CLIENT-5 and CLIENT-7 state of the
+  browser host and its worker. No web view holds a core, a socket, or a
+  replica.
+- **CLIENT-118.** A render host does four of the five things of CLIENT-1.
+  It applies change lists to elements, binds the `cf-*` components to holes
+  through handles, turns DOM events into gestures, and hosts guest frames.
+  It carries no bytes between a socket and a core, because it has neither.
+  CLIENT-2, CLIENT-9, and CLIENT-11 hold for a render host as they are
+  written for the browser host. A render host is the browser host's
+  rendering code, bound to the native host where the browser host is bound
+  to its worker.
+- **CLIENT-119.** A render host's files are files of the application, from
+  the same build as the core the application links. A web view loads them
+  with no request to a network. A view therefore opens with no connection
+  (REPLICA-13), and a render host never draws for a core of another build.
+- **CLIENT-120.** A render host sends the native host one message per
+  gesture. The native host enters the core with it and answers with the
+  change list of the prediction, which the render host applies when it
+  arrives (CLIENT-10). The native host sends a render host the changes that
+  come from the server as one message, at most once per frame. Each message
+  is one buffer. No message is sent per row, per hole, or per element. The
+  native host counts the messages in each direction beside the count of
+  entries that CLIENT-3 requires.
+- **CLIENT-121.** The native host sends a render host a message of server
+  changes only after the render host has reported the one before it
+  applied. It takes the render host's changes from the core when it sends,
+  so everything that changed in the meantime is in that one message. A web
+  view that is not painting reports nothing and is sent nothing. When it
+  paints again it is sent one message that brings it current.
+- **CLIENT-122.** One core serves every web view of a reader in the
+  application, and the application is one client instance (REPLICA-53). It
+  has one session, one memory image, and one queue of pending events for
+  the reader. The core records which render host holds each mounted root
+  and gives the native host the changes of each render host apart. A
+  template is registered with each render host that draws it. A profile is
+  a reader of its own (IDENT-12), with a core and a replica of its own.
+- **CLIENT-123.** A view that the application draws with its own controls,
+  and not in a web view, is given its values by the same core in the
+  process. It crosses no bridge and opens no session of its own.
+- **CLIENT-124.** No web view holds a private key, a delegation, or a
+  session's token. The native host signs every event, burst, and seal. It
+  makes the requests that go outside the socket: a render host asks it for
+  a guest's file by plan hash and specifier (CLIENT-105) and gives it the
+  bytes of an upload, and the native host sends the request with the
+  session's token.
+- **CLIENT-125.** The native host keeps each guest frame's label
+  (CLIENT-75), from what it sent the render host for that frame. A render
+  host states the frame an event or a presence value came from, and the
+  native host applies that frame's label before it predicts the event or
+  sends it.
+- **CLIENT-126.** The surface of CLIENT-73 is drawn by the render host,
+  outside any pattern's box. When a person confirms in it, the render host
+  reports the action node, its target path, and the facts of the gesture.
+  The native host takes every other field of the evidence of CLIENT-65 from
+  what the core gave that render host: the template hash, the disclosed
+  values, the rendered positions, and `render_seq`. It then signs the
+  evidence. A render host's report cannot change what the evidence says
+  was shown.
+
+### Widgets and extensions
+
+An operating system starts an application's widget, or an extension such
+as a share sheet, in a process of its own, for a short time, and in some
+places while the device is locked.
+
+- **CLIENT-127.** A widget or an extension is not a client. It links no
+  core, opens no session, holds no key and no delegation, and does not
+  open the replica.
+- **CLIENT-128.** The application gives a widget a _snapshot_: a file, in
+  storage the application shares with the widget, that holds the values
+  the widget draws and the time they were written. The application writes
+  a snapshot whole, in place of the one before it, when the values change,
+  and then asks the operating system to draw the widget again.
+- **CLIENT-129.** A snapshot holds public values only. A value is public
+  where its label has no confidentiality and the `everyone` entry of its
+  space gives a role that reads it (SPACE-11). A label with no
+  confidentiality is not enough, because a value with none is governed by
+  the roles of its space. The native host checks every value before it
+  writes, the label with the kernel and the entry from the member relation
+  it holds, and a value it cannot decide is not public. Where any value is
+  not public it writes no snapshot and removes the one before it. The
+  reason is that a widget is drawn where no session decides who is
+  looking.
+- **CLIENT-130.** A widget sends no event. A gesture on a widget opens the
+  application at an address (ADDR-21), and the application acts there as
+  the client it is.
+- **CLIENT-131.** The application removes a snapshot when REPLICA-40
+  removes the rows it was written from. When a person signs out, it removes
+  every snapshot of that reader with the replica.
 
 ### The protocol
 
@@ -1397,11 +1499,16 @@ presence.
 | Evidence of a gesture on one item of a list authorizes the same action on another item that shows the same values | CLIENT-65, CLIENT-80 | T-CLIENT-20 | D-023 |
 | The kept components import today's runtime, so bundling one brings it all to the client, and a text field submits during composition or keeps stale text after a reset | CLIENT-11, CLIENT-12 | T-CLIENT-15, T-CLIENT-20 | D-024 |
 | A first screen over HTTP races a frame on the socket and moves the client back, and every move between spaces carries a filled change list the running client does not need | CLIENT-59, CLIENT-79 | T-CLIENT-20 | D-029 |
+| A page in a web view holds the session's signing key and signs whatever script in it asks for | CLIENT-124 | T-CLIENT-34 | |
+| Each web view of an application runs a core and a session of its own, so rows are held once per view and a gesture in one view is not predicted in another | CLIENT-122 | T-CLIENT-34 | |
+| A widget shows a value on a locked device that only members of its space may read, because the value's label has no confidentiality | CLIENT-129 | T-CLIENT-35 | |
+| A widget goes on showing a reader's values after the person signed out | CLIENT-131 | T-CLIENT-35 | |
 
 ## Tests
 
 Every test in this section runs in a browser against a server in another
-process, with the registered `cf-*` components.
+process, with the registered `cf-*` components. T-CLIENT-33 to T-CLIENT-35
+run in a native application in place of a browser.
 
 - **T-CLIENT-1. Real components.** A template with a button, a text input,
   and a list mounts the registered custom elements. A value typed in the
@@ -1759,6 +1866,37 @@ process, with the registered `cf-*` components.
   admission and after commit of a piggybacked burst recover cleanly under
   `burst_id` and `client_event_id` without duplicating text or re-signing
   old gesture evidence.
+- **T-CLIENT-33. The bridge of a native host.** In an application with a
+  web view and a native handler that returns what it is sent, a page
+  measures the time from sending a message to receiving its answer, for
+  buffers of 64 bytes to 1 MiB, at 60 and 120 messages a second, with the
+  application's main thread idle and with it busy, and with 1, 4, and 16
+  web views open. It measures a message from the native side to the page
+  the same way. The run reports the median and the 95th percentile of each
+  on a Mac, on a phone with a 120 Hz display, and on a tablet. This test
+  runs before a native host is built, and its result decides the open
+  question on the bridge.
+- **T-CLIENT-34. A native host.** A recorded sequence of server messages
+  and gestures is given to the native build through the native host and to
+  the WebAssembly build through the browser host, and the two produce the
+  same change lists. With two web views on one reader, a gesture in one is
+  drawn in both before the server answers, the process holds each row
+  once, and each web view is sent only the changes of its own mounts. A
+  web view that is hidden for ten seconds of deliveries receives one
+  message when it is shown. A search of each web view's storage and script
+  state finds no private key, no delegation, and no session token. With
+  the network off, a view opens and draws from the replica with no
+  request. A render host changed to draw other values in a reviewed
+  surface than the core sent produces evidence that states the values
+  the core sent. T-CLIENT-18 is met with the gesture measured in the web view.
+- **T-CLIENT-35. A widget's snapshot.** A view whose values are all public
+  yields a snapshot that holds them and the time, and a change to one
+  writes a new snapshot. A view with one value that has a confidentiality
+  yields none, and so does a view with one value that has none in a space
+  with no `everyone` entry. A snapshot that existed before such a value
+  arrived is removed, and one is removed when the `everyone` entry is.
+  The widget's process opens no socket and does not open the replica.
+  Signing out removes every snapshot of the reader.
 
 ## Interfaces to other modules
 
@@ -1767,8 +1905,8 @@ process, with the registered `cf-*` components.
 - [Compiler and plan](03-compiler-and-plan.md) encodes templates, lists each
   event binding's lookups and session-scope reads, and reports which handlers
   can be predicted.
-- [Core execution](04-core-execution.md) provides the WebAssembly build and
-  its entry points.
+- [Core execution](04-core-execution.md) provides the WebAssembly build,
+  the native build a native host links, and their entry points.
 - [Data model](05-data-model.md) defines identity, scopes, and state owned by
   a row.
 - [Store and commit](06-store-and-commit.md) records client event
@@ -1840,5 +1978,34 @@ Three items remain open in that table.
   the bridge has no message by which it asks its host to. A pattern that wants
   one draws the link beside the frame.
 - **The reference client hardware** for CLIENT-61 is not named.
+- **The cost of the bridge to a web view.** A gesture in a web view crosses
+  to the application's process and back before the screen changes
+  (CLIENT-120), where a browser's gesture crosses to a worker. No
+  measurement of that crossing exists for current devices at 60 to 120
+  messages a second, for its 95th percentile, or under a busy main thread.
+  T-CLIENT-33 measures it. If it does not fit one frame, the alternatives
+  are a second core in the web view that only predicts, or the browser's
+  arrangement with the replica alone held natively.
+- **How a web view is sent bytes.** Web views differ by platform in what
+  crosses without a copy and without encoding as text. Which mechanism
+  carries a gesture, a frame's changes, and a file on each platform is
+  chosen from T-CLIENT-33's result and is not part of this module.
+- **Changes per render host.** CLIENT-122 has the core give the changes of
+  each render host apart. The entry points return one change list for
+  everything mounted. Either the entries name a render host, or the native
+  host splits a change list by the mount each command addresses. The first
+  also serves one core for the tabs of a browser
+  ([Client replica](30-client-replica.md#open-questions)).
+- **A reviewed surface apart from pattern content.** CLIENT-126 draws the
+  surface in the web view that draws the pattern. A web view of its own
+  for it, or a control the application draws itself, would take the page
+  out of what the evidence depends on. The second is decision Q22.
+- **A widget that acts.** CLIENT-130 lets a widget open the application
+  and nothing else. Some platforms let a widget run an action in the
+  application's process without showing it. Whether that action may send
+  an event, and what gesture evidence it has, is not specified.
+- **A widget for values that are not public.** CLIENT-129 writes public
+  values only. A platform that states whether the device is unlocked, and
+  storage that is unreadable while it is locked, would allow more.
 - **Which component attributes take typed object values**, such as a style
   object, is settled with the component library's owners.

@@ -282,7 +282,13 @@ defined once, here or in the module that owns it, and the module is named.
   WebAssembly for the browser.
 - **Host.** What surrounds the core and gives it bytes: the server host
   ([11](11-server-host.md)) or the browser host
-  ([09](09-client-and-rendering.md)).
+  ([09](09-client-and-rendering.md)). In a native application that draws
+  in web views, the _native host_ surrounds the core in the application's
+  process, and a _render host_ in each web view applies change lists and
+  holds no core.
+- **Snapshot.** The file of public values an application writes for its
+  widget, which is not a client
+  ([09](09-client-and-rendering.md#widgets-and-extensions)).
 - **Plan verifier.** The part of the core that checks a plan before it is
   installed.
 - **Reference interpreter.** The small interpreter whose behavior is the
