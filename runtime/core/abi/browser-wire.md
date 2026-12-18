@@ -48,6 +48,12 @@ editor continues to send carets over the collaborative text transport.
 
 ### Several sessions on one connection (CONN-24)
 
+`welcome` tag 7 holds the deployment's 3,309-byte signature over
+`cf-row/welcome`, a zero byte, the client's nonce and the session's principal.
+Tag 15 holds the deployment's 1,952-byte public key in the first `welcome` of a
+connection and is absent from a later one. The server description holds the same
+key and a signature as the hexadecimal members `key` and `signature`.
+
 A `welcome` may state the positive u32 session limit in tag 8. Without it the
 client uses one session. To open another session, send `further` (kind 30, empty
 field list, `43524142011e0400000000000000`). Only one handshake can be pending.

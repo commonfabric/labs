@@ -8,15 +8,15 @@ use std::{
 
 use commonfabric_core_address::Authority;
 use commonfabric_core_identity::{
-    Delegation, MlDsa65Did, PUBLIC_KEY_LEN, ReadDelegation, Scope, SigningKey, verify_chain,
-    verify_principal_signature,
+    Delegation, MlDsa65Did, PUBLIC_KEY_LEN, PublicKey, ReadDelegation, Scope, SigningKey,
+    verify_chain, verify_signature,
 };
 use commonfabric_core_protocol::session::{
     self, ClientKind, Control, Further, Limits, Open, Routing,
 };
 use commonfabric_core_protocol::{
     lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND},
-    lifecycle::{description_bytes, open_proof, renew_bytes, welcome_bytes},
+    lifecycle::{open_proof, renew_bytes, verify_description, welcome_bytes},
     protocol::{Refusal, ServerMessage},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -222,15 +222,7 @@ async fn discover(authority: &str, tls: bool, config: &ClientConfig) -> Result<J
         .header("host", authority)
         .body(Full::default())?;
     let mut body = response_json(http(authority, tls, config, request).await?).await?;
-    let signature = body
-        .as_object_mut()
-        .and_then(|m| m.remove("signature"))
-        .ok_or("Unsigned description")?;
-    verify_principal_signature(
-        body["identity"].as_str().ok_or("Missing identity")?,
-        &description_bytes(authority, &body),
-        &hex::decode(signature.as_str().ok_or("Missing signature")?)?,
-    )?;
+    verify_description(authority, &mut body)?;
     Ok(body)
 }
 
@@ -868,6 +860,8 @@ struct Connection {
     limit: Option<u32>,
     /// The keys the server holds for this connection (CONN-8).
     presented: BTreeSet<MlDsa65Did>,
+    /// The deployment's key, from the connection's first `welcome`.
+    server_key: Option<PublicKey>,
 }
 
 impl Connection {
@@ -890,6 +884,7 @@ impl Connection {
             leases: BTreeMap::new(),
             limit: None,
             presented: BTreeSet::new(),
+            server_key: None,
         };
         tokio::spawn(async move {
             if let Err(error) = connection.run(rx).await
@@ -1058,16 +1053,27 @@ impl Connection {
                 retry_window_ms,
                 limits,
                 token,
+                server_key,
                 server_signature,
                 offers,
             })) => {
                 let opening = self.opening.as_mut().ok_or("Unexpected welcome")?;
                 let proof = opening.proof.take().ok_or("Missing challenge")?;
-                verify_principal_signature(
-                    self.deployment.as_str(),
+                // The first `welcome` of a connection carries the
+                // deployment's key, and a later one relies on it.
+                let server_key: PublicKey = match server_key {
+                    Some(key) => key.try_into().map_err(|_| "Invalid deployment key")?,
+                    None => self.server_key.ok_or("Missing deployment key")?,
+                };
+                if verify_signature(
+                    &server_key,
                     &welcome_bytes(&proof.client_nonce, &principal),
                     &server_signature,
-                )?;
+                )? != self.deployment
+                {
+                    return Err("Unexpected deployment key".into());
+                }
+                self.server_key = Some(server_key);
                 if principal != proof.principal.as_str()
                     || opening.further != (id != 0)
                     || self.leases.contains_key(&id)
@@ -1143,7 +1149,7 @@ impl Connection {
 #[cfg(test)]
 mod wake_tests {
     use super::*;
-    use commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN;
+    use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 
     #[tokio::test]
     async fn wake_uses_discovery_and_operator_post_without_opening_a_socket_session() {
@@ -1163,11 +1169,12 @@ mod wake_tests {
             crate::parse_lenient(&format!("cf://example.com/{}", server.did()), None).unwrap();
         let worker = std::thread::spawn(move || {
             let mut description = json!({"identity":server.did().as_str()});
-            description["signature"] = json!(hex::encode(
-                server
-                    .try_sign(&description_bytes(&host, &description))
-                    .unwrap()
-            ));
+            commonfabric_core_protocol::lifecycle::sign_description(
+                &server,
+                &host,
+                &mut description,
+            )
+            .unwrap();
             for (method, reply) in [
                 ("GET /.well-known/cf-server HTTP/1.1", description),
                 (

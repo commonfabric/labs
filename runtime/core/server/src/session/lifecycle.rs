@@ -307,11 +307,7 @@ impl Deployment {
                 "proposals":PROPOSALS.compiled.updated_lock.lineage,
             });
         }
-        let proof = self
-            .key
-            .try_sign(&description_bytes(authority, &body))
-            .ok()?;
-        body["signature"] = json!(hex(&proof));
+        sign_description(&self.key, authority, &mut body).ok()?;
         Some(body)
     }
 
@@ -396,9 +392,9 @@ impl Deployment {
         {
             return Err(Box::new(refuse(Refused::UpdateRequired, vec![])));
         }
-        let proof = self
+        let signature = self
             .key
-            .try_sign(&welcome_bytes(&m.client_nonce, &acting))
+            .try_sign_bare(&welcome_bytes(&m.client_nonce, &acting))
             .map_err(|_| refuse(Refused::Unavailable, vec![]))?;
         let public_id = random()?;
         let token = random()?;
@@ -467,7 +463,8 @@ impl Deployment {
                 events_per_second: self.config.events_per_second,
             },
             token,
-            server_signature: proof.to_vec(),
+            server_key: keys.first_welcome().then(|| self.key.public_key().to_vec()),
+            server_signature: signature.to_vec(),
         };
         drop(registry);
         if presence.is_some()

@@ -155,8 +155,9 @@ fn welcome_message(
             events_per_second: 1,
         },
         token: [3 + session as u8; 32],
+        server_key: Some(server.public_key().to_vec()),
         server_signature: server
-            .try_sign(&welcome_bytes(&open.client_nonce, principal.as_str()))?
+            .try_sign_bare(&welcome_bytes(&open.client_nonce, principal.as_str()))?
             .to_vec(),
     })
 }

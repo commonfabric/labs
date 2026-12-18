@@ -15,6 +15,7 @@ import {
   issueDelegation,
   type Scope,
   SigningKey,
+  welcomeStatement,
 } from "../../../client/src/identity/mod.ts";
 import { boundWelcome, savedDevice } from "../../test/device.fixture.ts";
 import { reviewedAction } from "./confirmation.ts";
@@ -71,7 +72,6 @@ describe("DeviceIdentity", () => {
       offers: ["base"],
       requires: [],
     });
-    const encode = new TextEncoder();
     const welcome = {
       kind: "welcome" as const,
       principal: root.did,
@@ -80,11 +80,10 @@ describe("DeviceIdentity", () => {
       retryWindowMs: 1n,
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
-      serverSignature: server.sign(Uint8Array.of(
-        ...encode.encode("cf-row/welcome\0"),
-        ...handshake.message.clientNonce,
-        ...encode.encode(root.did),
-      )),
+      serverKey: server.publicKey,
+      serverSignature: server.signBare(
+        welcomeStatement(handshake.message.clientNonce, root.did),
+      ),
     };
     expect(() => handshake.accept({ ...welcome, principal: server.did }))
       .toThrow();

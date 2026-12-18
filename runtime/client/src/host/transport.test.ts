@@ -2,7 +2,12 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { openStatement, SigningKey, verifySignature } from "../identity/mod.ts";
+import {
+  openStatement,
+  SigningKey,
+  verifySignature,
+  welcomeStatement,
+} from "../identity/mod.ts";
 import { deliveryFragment } from "../protocol/binary.ts";
 import {
   type Bytes,
@@ -129,12 +134,8 @@ async function challenge(
   ).toBe(key.did);
   const renewalNonce = crypto.getRandomValues(new Uint8Array(16));
   const serverSignature =
-    (fault === "signature" ? new SigningKey() : deployment).sign(
-      Uint8Array.of(
-        ...utf8.encode("cf-row/welcome\0"),
-        ...open.clientNonce,
-        ...utf8.encode(key.did),
-      ),
+    (fault === "signature" ? new SigningKey() : deployment).signBare(
+      welcomeStatement(open.clientNonce, key.did),
     );
   const welcome = encodeControl({
     kind: "welcome",
@@ -145,6 +146,7 @@ async function challenge(
     retryWindowMs: 100n,
     limits: { message: 100000, window: 100, eventsPerSecond: 10 },
     token: new Uint8Array(32),
+    serverKey: deployment.publicKey,
     serverSignature,
   });
   server.send(

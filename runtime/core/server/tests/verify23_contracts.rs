@@ -37,7 +37,7 @@ use commonfabric_core_exec::space_instance::{
 };
 use commonfabric_core_identity::{
     Covered, Delegation, DelegationId, Kind, MlDsa65Did, ReadDelegation, ReadsFor, Revocation,
-    Role as Ceiling, Scope, Target, verify_principal_signature,
+    Role as Ceiling, Scope, Target,
 };
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_server::{
@@ -48,7 +48,7 @@ use commonfabric_core_server::{
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
-        description_bytes, open_proof, welcome_bytes,
+        open_proof, verify_description, verify_welcome,
     },
     protocol::{call::Value, *},
 };
@@ -248,7 +248,7 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
     let (status, body) = socket::get(server.addr, "/.well-known/cf-server").await;
     assert_eq!(status, 200);
     let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let proof = body.as_object_mut().unwrap().remove("signature").unwrap();
+    verify_description(&server.addr.to_string(), &mut body).unwrap();
     assert_eq!(body["socket"], "/ws");
     assert_eq!(body["identity"], did(&id(99)));
     assert_eq!(
@@ -256,12 +256,6 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
         json!(["base", "acts-for-write-bound", "lock-edits", "d52-compact"])
     );
     assert_eq!(body["requires"], json!(["base"]));
-    verify_principal_signature(
-        key(99).did().as_str(),
-        &description_bytes(&server.addr.to_string(), &body),
-        &hex::decode(proof.as_str().unwrap()).unwrap(),
-    )
-    .unwrap();
     let (mut s, open) = challenge(server.addr).await;
     s.send(Message::Binary(
         b"CRAB\x01\xfe\x03\0\0\0abc".as_slice().into(),
@@ -277,6 +271,7 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
     let reply = exchange(&mut s, bytes).await;
     let Some(Control::Welcome {
         principal,
+        server_key,
         server_signature,
         ..
     }) = Control::decode(&reply)
@@ -284,9 +279,11 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
         panic!("welcome")
     };
     assert_eq!(principal, did(&id(1)));
-    verify_principal_signature(
+    verify_welcome(
         key(99).did().as_str(),
-        &welcome_bytes(&[7; 16], &principal),
+        &[7; 16],
+        &principal,
+        server_key.as_deref().unwrap(),
         &server_signature,
     )
     .unwrap();

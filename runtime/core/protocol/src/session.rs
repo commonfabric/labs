@@ -177,6 +177,10 @@ pub enum Control {
         retry_window_ms: u64,
         limits: Limits,
         token: [u8; 32],
+        /// The deployment's public key, [`PUBLIC_KEY_BYTES`] long. A
+        /// connection's first `welcome` carries it and a later one does not.
+        server_key: Option<Vec<u8>>,
+        /// The signature alone, [`SIGNATURE_BYTES`] long, made with that key.
         server_signature: Vec<u8>,
     },
     Refused {
@@ -226,9 +230,6 @@ impl<'a> Fields<'a> {
     }
     fn array<const N: usize>(&self, tag: u8) -> Result<[u8; N]> {
         self.get(tag)?.try_into().map_err(|_| Error::Encoding)
-    }
-    fn proof(&self, tag: u8) -> Result<Vec<u8>> {
-        self.exact(tag, PROOF_BYTES)
     }
     fn exact(&self, tag: u8, len: usize) -> Result<Vec<u8>> {
         let bytes = self.get(tag)?;
@@ -307,7 +308,7 @@ impl Control {
         let last_tag = match kind {
             13 => 5,
             14 => 12,
-            15 => 12,
+            15 => 15,
             16 => 3,
             17 => 1,
             18 | 19 => 2,
@@ -405,7 +406,12 @@ impl Control {
                     })
                 })?,
                 token: f.array(6)?,
-                server_signature: f.proof(7)?,
+                server_key: f
+                    .0
+                    .contains_key(&15)
+                    .then(|| f.exact(15, PUBLIC_KEY_BYTES))
+                    .transpose()?,
+                server_signature: f.exact(7, SIGNATURE_BYTES)?,
             },
             16 => Self::Refused {
                 reason: match f.array(1)? {
@@ -518,6 +524,7 @@ impl Control {
                 retry_window_ms,
                 limits,
                 token,
+                server_key,
                 server_signature,
             } => {
                 add(1, principal.as_bytes());
@@ -542,6 +549,9 @@ impl Control {
                 }
                 if let Some(p) = presence {
                     add(12, &p.encode()?);
+                }
+                if let Some(key) = server_key {
+                    add(15, key);
                 }
                 15
             }

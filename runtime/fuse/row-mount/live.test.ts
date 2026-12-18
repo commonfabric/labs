@@ -26,12 +26,16 @@ describe("row mount connections", () => {
       const { host, pathname } = new URL(request.url);
       if (pathname === "/.well-known/cf-server") {
         const body = { identity: deployment.did, socket: "/socket" };
-        const signature = deployment.sign(
+        const signature = deployment.signBare(
           encoder.encode(
             "cf-row/description\0" + host + "\0" + JSON.stringify(body),
           ),
         );
-        return Response.json({ ...body, signature: signature.toHex() });
+        return Response.json({
+          ...body,
+          key: deployment.publicKey.toHex(),
+          signature: signature.toHex(),
+        });
       }
       const { socket, response } = Deno.upgradeWebSocket(request, {
         protocol: "cf-row-v1",

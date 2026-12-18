@@ -13,7 +13,7 @@ use commonfabric_core_abi::source::{LockMode, SourceBundle, SourceMessage};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_server::{
     auth::PROTOCOL,
-    lifecycle::{open_proof, welcome_bytes},
+    lifecycle::{open_proof, verify_welcome},
     protocol::{
         ClientMessage, DecodeError, EventMessage, Outcome, Positions, ServerMessage,
         SubscribeMessage, UnsubscribeMessage, ViewWindow, WindowMessage,
@@ -122,6 +122,7 @@ impl RowDriver {
             .unwrap();
         let Control::Welcome {
             principal,
+            server_key,
             server_signature,
             token,
             ..
@@ -130,9 +131,11 @@ impl RowDriver {
             panic!("Missing welcome")
         };
         assert_eq!(principal, key.did().as_str());
-        commonfabric_core_identity::verify_principal_signature(
+        verify_welcome(
             server,
-            &welcome_bytes(&client_nonce, &principal),
+            &client_nonce,
+            &principal,
+            server_key.as_deref().unwrap(),
             &server_signature,
         )
         .unwrap();

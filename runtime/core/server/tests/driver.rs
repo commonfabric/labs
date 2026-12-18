@@ -511,11 +511,15 @@ mod vectors {
                 retry_window_ms,
                 limits,
                 token,
+                server_key,
                 server_signature,
             } => {
                 let mut value = json!({"kind":"welcome","principal":principal,"expires":expires.to_string(),"renewalNonce":hex(renewal_nonce),"retryWindowMs":retry_window_ms.to_string(),"limits":limits,"token":hex(token),"serverSignature":hex(server_signature)});
                 if !offers.is_empty() {
                     value["offers"] = json!(offers);
+                }
+                if let Some(key) = server_key {
+                    value["serverKey"] = json!(hex(key));
                 }
                 value
             }

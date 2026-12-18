@@ -37,6 +37,7 @@ import {
   verifyChain,
   verifyRevocation,
   verifySignature,
+  welcomeStatement,
 } from "../../client/src/identity/mod.ts";
 import {
   browserDeployment,
@@ -96,14 +97,16 @@ function deployment(tamper = false) {
     builds: [{ manifest: path }, { manifest: "old" }],
     identity: key.did,
   };
-  const signature = key.sign(
+  const signature = key.signBare(
     encoder.encode(
       "cf-row/description\0" + origin.host + "\0" + JSON.stringify(body),
     ),
   ).toHex();
   const data = new Map<string, Bytes>([[path, bytes], [
     "/.well-known/cf-server",
-    encoder.encode(JSON.stringify({ ...body, signature })),
+    encoder.encode(
+      JSON.stringify({ ...body, key: key.publicKey.toHex(), signature }),
+    ),
   ]]);
   for (const file of manifest.files) data.set(file.path, files[file.name]);
   if (tamper) files["worker.js"][0] ^= 1;
@@ -631,12 +634,9 @@ describe("Compiled-row shell", () => {
       retryWindowMs: 1n,
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
-      serverSignature: server.sign(
-        Uint8Array.of(
-          ...encoder.encode("cf-row/welcome\0"),
-          ...open.clientNonce,
-          ...encoder.encode(root.did),
-        ),
+      serverKey: server.publicKey,
+      serverSignature: server.signBare(
+        welcomeStatement(open.clientNonce, root.did),
       ),
     };
     expect(() => handshake.accept({ ...welcome, principal: device.did }))

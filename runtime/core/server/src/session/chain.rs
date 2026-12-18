@@ -145,25 +145,35 @@ pub struct Verified {
 
 /// The public keys one connection has presented, by the identifier of each
 /// (CONN-8). A later `open` on the connection names one of them by its
-/// identifier and does not send it again.
+/// identifier and does not send it again. The server's own key goes the
+/// other way once, in the connection's first `welcome` (CONN-9).
 #[derive(Clone, Default)]
-pub struct Keys(std::collections::BTreeMap<MlDsa65Did, PublicKey>);
+pub struct Keys {
+    presented: std::collections::BTreeMap<MlDsa65Did, PublicKey>,
+    welcomed: bool,
+}
 
 impl Keys {
     /// Bounds what one connection makes the server hold.
     const LIMIT: usize = 64;
 
     fn present(&mut self, key: PublicKey) -> Result<(), Refused> {
-        self.0
+        self.presented
             .insert(commonfabric_core_identity::did_from_public_key(&key), key);
-        if self.0.len() > Self::LIMIT {
+        if self.presented.len() > Self::LIMIT {
             return Err(Refused::Authentication);
         }
         Ok(())
     }
 
     fn get(&self, id: &MlDsa65Did) -> Option<PublicKey> {
-        self.0.get(id).copied()
+        self.presented.get(id).copied()
+    }
+
+    /// Returns whether the connection has yet to receive a `welcome`, and
+    /// records that it now has one.
+    pub(super) fn first_welcome(&mut self) -> bool {
+        !std::mem::replace(&mut self.welcomed, true)
     }
 }
 

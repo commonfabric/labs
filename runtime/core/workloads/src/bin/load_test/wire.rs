@@ -1,10 +1,10 @@
 //! One signed Row socket per actor, with a durable receipt for each edit.
 use super::fixture::{Fixture, Room};
 use commonfabric_core_client::{Id, Result, now, random};
-use commonfabric_core_identity::{SigningKey, verify_principal_signature};
+use commonfabric_core_identity::SigningKey;
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
-    lifecycle::{PROTOCOL, open_proof, welcome_bytes},
+    lifecycle::{PROTOCOL, open_proof, verify_welcome},
     protocol::{ClientMessage, EventMessage, ServerMessage, SubscribeMessage, ViewWindow},
     session::{ClientKind, Control, Open},
 };
@@ -59,15 +59,18 @@ pub async fn login(url: &str, key: SigningKey) -> Result<Socket> {
         .await?;
     let Some(Control::Welcome {
         principal,
+        server_key,
         server_signature,
         ..
     }) = Control::decode(&receive(&mut s).await?.into_data())
     else {
         return Err("Login refused".into());
     };
-    verify_principal_signature(
+    verify_welcome(
         &identity,
-        &welcome_bytes(&client_nonce, &principal),
+        &client_nonce,
+        &principal,
+        server_key.as_deref().unwrap(),
         &server_signature,
     )?;
     if principal != key.did().as_str() {

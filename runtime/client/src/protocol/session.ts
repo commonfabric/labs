@@ -73,6 +73,14 @@ export interface Welcome extends Session {
     presence?: PresenceLimits;
   };
   token: Bytes;
+
+  /**
+   * The deployment's public key, 1,952 bytes. A connection's first `welcome`
+   * carries it and a later one does not.
+   */
+  serverKey?: Bytes;
+
+  /** The raw ML-DSA-65 signature made with that key, 3,309 bytes. */
   serverSignature: Bytes;
 }
 
@@ -122,7 +130,6 @@ const tags = {
 };
 const keyBytes = 1952;
 const signatureBytes = 3309;
-const proofBytes = keyBytes + signatureBytes;
 const didBytes = 57;
 /** One key for each link of a chain and one for a read grant. */
 const maxOpenKeys = 5;
@@ -231,7 +238,6 @@ export function encodeControl(m: Control): Bytes {
       );
       put(6, m.token);
       put(7, m.serverSignature);
-      if (m.interaction) put(14, m.interaction);
       if (m.offers?.length) put(9, names(m.offers));
       optionalU32(10, m.limits.maxEventBytes);
       optionalU32(11, m.limits.maxValueBytes);
@@ -248,7 +254,9 @@ export function encodeControl(m: Control): Bytes {
           }),
         );
       }
+      if (m.serverKey) put(15, m.serverKey);
       optionalU32(8, m.maxSessions);
+      if (m.interaction) put(14, m.interaction);
       break;
     case "refused":
       put(1, Uint8Array.of(refusals.indexOf(m.reason)));
@@ -284,11 +292,11 @@ export function decodeControl(bytes: Bytes): Control {
   const { kind, body } = readEnvelope(bytes);
   const lastTag = kind === tags.further
     ? 0
-    : [5, 12, 12, 3, 1, 2, 2][kind - 13];
+    : [5, 12, 15, 3, 1, 2, 2][kind - 13];
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
-    if (tag < 1 || (tag > lastTag && !(kind === 15 && tag === 14))) return;
+    if (tag < 1 || tag > lastTag || (kind === 15 && tag === 13)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate session field");
     fields.set(tag, b);
   });
@@ -438,7 +446,8 @@ export function decodeControl(bytes: Bytes): Control {
           }),
         ),
         token: field(6, 32),
-        serverSignature: field(7, proofBytes),
+        ...(fields.has(15) && { serverKey: field(15, keyBytes) }),
+        serverSignature: field(7, signatureBytes),
       };
     }
     case 16: {

@@ -16,7 +16,7 @@ use commonfabric_core_abi::{Core, session::*};
 use commonfabric_core_exec::roles::{Role, SpaceRoles};
 use commonfabric_core_identity::{
     Covered, Delegation, DelegationId, Kind, MlDsa65Did, Revocation, Role as Ceiling, Scope,
-    SigningKey, Target, verify_principal_signature,
+    SigningKey, Target,
 };
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{Atom, Label};
@@ -25,7 +25,7 @@ use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL},
     http::serve_directory,
-    lifecycle::{SessionConfig, Sessions, chain::*, open_bytes, renew_bytes, welcome_bytes},
+    lifecycle::{SessionConfig, Sessions, chain::*, open_bytes, renew_bytes, verify_welcome},
     protocol::{ReasonClass, ServerMessage},
 };
 use commonfabric_core_store::{
@@ -626,13 +626,16 @@ impl Server {
         let reply = receive(&mut socket).await;
         if let Control::Welcome {
             principal,
+            server_key,
             server_signature,
             ..
         } = &reply
         {
-            verify_principal_signature(
+            verify_welcome(
                 &identity,
-                &welcome_bytes(&[7; 16], principal),
+                &[7; 16],
+                principal,
+                server_key.as_deref().unwrap(),
                 server_signature,
             )
             .unwrap();

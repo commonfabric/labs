@@ -2,7 +2,7 @@
 
 use commonfabric_core_protocol::{
     presence::*,
-    session::{Control, Limits, PROOF_BYTES, Routing},
+    session::{Control, Limits, Routing, SIGNATURE_BYTES},
     wire::Writer,
 };
 
@@ -114,7 +114,8 @@ fn welcome_negotiates_all_five_bounds_atomically() {
             events_per_second: 2,
         },
         token: [0; 32],
-        server_signature: vec![0; PROOF_BYTES],
+        server_key: None,
+        server_signature: vec![0; SIGNATURE_BYTES],
     };
     let limits = PresenceLimits {
         max_presence_bytes: 256,

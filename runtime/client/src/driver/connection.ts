@@ -10,8 +10,8 @@ import {
   type Scope,
   type SigningKey,
   verifyChain,
-  verifyPrincipalSignature,
   verifyReadsFor,
+  verifyWelcome,
 } from "../identity/mod.ts";
 import {
   type Bytes,
@@ -193,6 +193,9 @@ export class Connection {
   /** Identifiers of the keys the server holds for this connection. */
   readonly #presented = new Set<string>();
 
+  /** The deployment's key, from the connection's first `welcome`. */
+  #serverKey?: Bytes;
+
   /** Constructs an instance on a new or externally authenticated socket. */
   constructor(socket: WebSocket, identity?: string) {
     this.#socket = socket;
@@ -368,12 +371,15 @@ export class Connection {
     if (
       message.kind !== "welcome" || message.principal !== opening.principal ||
       opening.further !== (session !== 0) || this.#leases.has(session) ||
-      !verifyPrincipalSignature(
+      !verifyWelcome(
         this.#identity,
-        signed("welcome", opening.nonce, message.principal),
+        opening.nonce,
+        message.principal,
+        message.serverKey ?? this.#serverKey,
         message.serverSignature,
       )
     ) throw new Error("Invalid authenticated welcome");
+    this.#serverKey ??= message.serverKey;
     if (!opening.anchor) throw new Error("Missing session challenge");
     for (const id of opening.presents) this.#presented.add(id);
     opening.interaction = checkedWelcome(

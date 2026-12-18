@@ -12,7 +12,7 @@ import {
   parseDid,
   proveOpen,
   type SigningKey,
-  verifyPrincipalSignature,
+  verifyWelcome,
 } from "../identity/mod.ts";
 import {
   checkedWelcome,
@@ -645,9 +645,11 @@ export function authenticateSocket(
       if (nonce && anchor && !active && message.kind === "welcome") {
         if (
           message.principal !== key.did ||
-          !verifyPrincipalSignature(
+          !verifyWelcome(
             identity,
-            signed("welcome", nonce, message.principal),
+            nonce,
+            message.principal,
+            message.serverKey,
             message.serverSignature,
           )
         ) {

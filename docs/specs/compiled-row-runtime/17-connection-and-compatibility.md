@@ -69,13 +69,14 @@ named features.
   | Builds | For each engine-client build the server serves: its identifier, the formats and profiles its core runs, and its manifest (CONN-20) |
   | Server build | An identifier of the server's own build, for diagnosis. No client compares it (CONN-5) |
   | Valid for | How long a client may keep the description |
-  | Signature | By the deployment's key, over the other parts and the authority |
+  | Key | The deployment's public key, which its identity is derived from. The signature does not cover it |
+  | Signature | By that key, alone, over the authority and every part but the key |
 
 - **CONN-4.** The description depends only on the deployment's identity, build
   and configuration. It reveals no user space or member information: no count, no name, no position, and no time other than its
   own lifetime. Two deployments with the same build and configuration
-  serve equal descriptions apart from the identity, the authority, and
-  the signature. A check that a deployment is alive is a separate
+  serve equal descriptions apart from the identity, the key, the
+  authority, and the signature. A check that a deployment is alive is a separate
   location that returns the same body for every caller.
 - **CONN-23.** A server has one form. It serves the spaces in its directory,
   each made by `create`
@@ -221,8 +222,12 @@ reads them only after it has sent `welcome`.
   signed interactions (CONN-26), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
   deployment's key over the client's nonce and the session's principal.
-  A client that holds the deployment's identity verifies the signature
-  and ends the connection where it fails.
+  The signature is a field of its own, with no key ahead of it. A
+  connection's first `welcome` carries the deployment's public key in
+  another field, and a later `welcome` on that connection does not. A
+  client that holds the deployment's identity checks that the key is the
+  one the identity is derived from, verifies the signature with it, and
+  ends the connection where either fails.
 - **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
@@ -301,7 +306,8 @@ struct Welcome {
     limits: Limits,
     micro_mac_key: [u8; 32],
     token: Vec<u8>,
-    server_signature: Signature,
+    server_key: Option<[u8; 1952]>, // in a connection's first welcome
+    server_signature: [u8; 3309], // made with it, with no key ahead of it
 }
 ```
 
