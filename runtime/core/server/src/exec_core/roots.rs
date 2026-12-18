@@ -762,30 +762,26 @@ impl Roots {
         let Some(auth) = self.sessions.get(&actor.id).filter(|v| v.has_read_grant()) else {
             return Ok(());
         };
-        let direct = crate::describe::clearance(actor.principal, labels);
-        let delegated = self
-            .reader(actor)
-            .map(|p| crate::describe::clearance(p, labels));
-        for id in classes.filter(|&id| id != 0) {
-            let shape = labels.class_shape(id).ok_or("Missing label class")?;
-            if !direct.allows(shape)
-                && (!delegated.as_ref().is_some_and(|c| c.allows(shape))
-                    || !auth.admits_read_label(&portable_class(labels, id)?))
-            {
-                return Err("Read outside delegation scope".into());
-            }
-        }
-        Ok(())
+        check_local_labels(
+            auth,
+            (auth.covers(&self.space)
+                && auth.cap().can_read()
+                && role(actor.principal, &self.roles).is_some_and(Role::can_read))
+            .then_some(actor.principal),
+            self.reader(actor),
+            labels,
+            crate::lifecycle::now() / 1000,
+            classes,
+        )
     }
 
-    pub fn attach(
-        &self,
-        actor: ActingSession,
-        plan: &ExecutablePlan,
-        world: &mut World,
-    ) -> WishInputs {
-        // A cached projection can be reused by a session with a different
-        // read grant. Discard only previously supplied home parameters.
+    /// Releases session-specific roots and Home values before cache admission.
+    pub(super) fn detach(plan: &ExecutablePlan, world: &mut World) {
+        world.wishes = Default::default();
+        Self::clear_home_parameters(plan, world);
+    }
+
+    fn clear_home_parameters(plan: &ExecutablePlan, world: &mut World) {
         world.query_parameters.retain(|(id, param), _| {
             !plan.queries[id].parameters.iter().any(|p| {
                 let ParameterSource::Input { input } = p.source else {
@@ -798,6 +794,15 @@ impl Roots {
                         .is_some_and(|w| w.source == WishSource::Home)
             })
         });
+    }
+
+    pub fn attach(
+        &self,
+        actor: ActingSession,
+        plan: &ExecutablePlan,
+        world: &mut World,
+    ) -> WishInputs {
+        Self::clear_home_parameters(plan, world);
         world.wishes.reset(self.space);
         if let Some(root) = self.local.get(&actor.principal.0) {
             world.wishes.designate(self.space, root.clone());
@@ -1072,4 +1077,119 @@ impl BrowserBindings {
         }
         Ok(())
     }
+}
+
+/// Checks local classes before Home facts participate in evaluation.
+pub(crate) fn check_local_labels(
+    auth: &Verified,
+    direct: Option<PrincipalId>,
+    reader: Option<PrincipalId>,
+    labels: &LabelStore,
+    time: u64,
+    classes: impl Iterator<Item = u32>,
+) -> HostResult<()> {
+    if direct.is_none() && reader.is_none() {
+        return Err("No local reader".into());
+    }
+    let mut classes = classes.filter(|&id| id != 0).peekable();
+    if classes.peek().is_none() {
+        return Ok(());
+    }
+    let direct = direct.map(|p| crate::describe::clearance_at(p, labels, time));
+    let delegated = reader.map(|p| crate::describe::clearance_at(p, labels, time));
+    for id in classes {
+        let shape = labels.class_shape(id).ok_or("Missing label class")?;
+        let label = portable_class(labels, id)?;
+        let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
+        let via_person =
+            delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
+        if !own && !via_person {
+            return Err("Read outside delegation scope".into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostResult<()> {
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: PrincipalId([9; 32]),
+    };
+    let mut source = fixture::fixture();
+    let input = InputId(0);
+    source.inputs.insert(
+        input,
+        InputDef {
+            ty: fixture::INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+            scope: None,
+            wish: Some(WishSpec {
+                source: WishSource::Home,
+                name: "count".into(),
+            }),
+        },
+    );
+    let query = source.queries.get_mut(&fixture::QUERY).unwrap();
+    let param = (fixture::QUERY, ParameterId(0));
+    query.parameters.push(Parameter {
+        id: param.1,
+        ty: fixture::INT,
+        source: ParameterSource::Input { input },
+    });
+    query.viewer_dependent = true;
+    query.inputs.insert(ViewInput::Binding { input });
+    source.views.get_mut(&fixture::VIEW).unwrap().inputs = query.inputs.clone();
+    let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+    let snapshot = |generation| {
+        Arc::new(Snapshot {
+            generation,
+            role_revision: 0,
+            revisions: Default::default(),
+            refused: Default::default(),
+            assets: Default::default(),
+            hash: plan.hash(),
+            identity: SpaceIdentity::new(&[1; 32]),
+            policy: Default::default(),
+            classes: Default::default(),
+            rows: SnapshotRows::Dynamic {
+                rows: vec![],
+                lock: None,
+            },
+        })
+    };
+    let roots = Roots::default();
+    let home = snapshot(1);
+    let old = Arc::downgrade(&home);
+    roots.homes.park(actor.principal.0, home);
+    let mut cache = Worlds::default();
+    let image = MemoryImage::new(Default::default());
+    let labels = LabelStore::default();
+    let policy = BrowserPolicy::default();
+    let supplied = {
+        let mut projection = cache.project(
+            &plan,
+            actor.principal,
+            &policy,
+            &labels,
+            image.sequenced(),
+            None,
+        )?;
+        roots.attach(actor, &source, &mut projection.world);
+        assert_eq!(old.strong_count(), 2);
+        let value = Datum::new(
+            commonfabric_core_exec::Value::Int(1),
+            projection.dictionary.public(),
+        );
+        let supplied = std::rc::Rc::downgrade(&value.value);
+        projection.world.query_parameters.insert(param, value);
+        supplied
+    };
+    assert_eq!(cache.mark_projection(), Some(false));
+    roots.homes.park(actor.principal.0, snapshot(2));
+    assert!(old.upgrade().is_none());
+    assert!(supplied.upgrade().is_none());
+    Ok(())
 }

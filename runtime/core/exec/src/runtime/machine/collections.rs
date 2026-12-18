@@ -497,7 +497,8 @@ impl Machine<'_, '_, '_> {
             (MapEntries { .. }, Value::Map(entries)) => {
                 let label = self.operation_label()?;
                 let pairs = crate::map_vec(entries, |(k, v)| {
-                    Datum::new(Value::Array(vec![k.clone(), v.clone()]), label.clone())
+                    let pair = Value::Record([(0, k.clone()), (1, v.clone())].into());
+                    Datum::new(pair, label.clone())
                 });
                 return self.array_result(pairs);
             }
@@ -633,7 +634,7 @@ impl Machine<'_, '_, '_> {
 
     fn index_key(&mut self, index: &mut CollectionIndex, key: &Datum, position: usize) -> Step<()> {
         // Covers a B-tree slot at minimum occupancy and variable-length keys.
-        self.allocate(192 + key.value.allocation_bytes())?;
+        self.allocate(192 + key.value.key_payload().allocation_bytes())?;
         let key = ScalarKey::new(&key.value).ok_or_else(Failure::invalid_value)?;
         remember_first(index, key, position);
         Ok(())

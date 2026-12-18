@@ -32,6 +32,7 @@ fn tools() -> ToolList {
         ("read_order", "Read an order", ToolEffect::Read, Some("order")),
         ("read_recipe", "Read a recipe", ToolEffect::Read, Some("recipe")),
     ].into_iter().map(|(name, title, effect, kind)| DescribedTool {
+        sink: None,
         label: Some(Label::default()),
         descriptor: ToolDescriptor {
             name: harness_records::ToolName::new(name).expect("valid tool name"),

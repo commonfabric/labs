@@ -1263,6 +1263,57 @@ fn large_packed_prior_values_are_retained_by_hash_after_update_and_delete() {
 }
 
 #[test]
+fn branch_declarations_follow_local_installs_and_external_replacements() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("declarations");
+    let mut store = Store::open(&path)?;
+    assert!(store.retained_declarations()?.is_empty());
+    let mut installed = plan();
+    store.install_plan(&installed)?;
+    assert_eq!(
+        store.retained_declarations()?[0].relations,
+        installed.relations
+    );
+
+    installed.relations.remove(&DERIVED.relation);
+    let bytes = commonfabric_core_ir::plan::encode_executable(&installed)?;
+    Connection::open(&path)?.execute("UPDATE plans SET executable = ?", [bytes])?;
+    assert_eq!(
+        store.retained_declarations()?[0].relations,
+        installed.relations
+    );
+    Ok(())
+}
+
+#[test]
+fn render_rewinds_the_first_retained_change_without_reopening_trimmed_batches() -> Result<()> {
+    use commonfabric_core_store::log::{rebuild_at_positions, rebuild_render, trim_batch_log};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("render"));
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
+    let mut edit = |e: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(1, 0, e.ingress as i64)));
+    seq.submit(vec![event(1)], &mut edit, BatchOptions::default())?;
+    let rendered = rows(seq.store());
+    seq.submit(vec![event(2)], &mut edit, BatchOptions::default())?;
+    while trim_batch_log(&mut store, 2)? < 2 {}
+    store.read(|s| {
+        assert!(read_batch(s, 0, 1)?.is_none());
+        assert!(rebuild_at_batch(s, 0, 1, &[RELATION]).is_err());
+        assert_eq!(rebuild_at_positions(s, 0, 1, None, &[RELATION])?, rendered);
+        // A member source can be discovered only after loading its interface version.
+        let mut render = rebuild_render(s, 0, 1, None, &[])?;
+        assert_eq!(render.batch, 1);
+        assert_eq!(
+            render.source(s, RELATION, &id(1))?,
+            Some(rendered[&RELATION][&id(1)].clone())
+        );
+        assert!(rebuild_at_positions(s, 0, 0, None, &[RELATION]).is_err());
+        Ok(())
+    })
+}
+
+#[test]
 fn position_reads_reject_a_stale_generation_after_restore() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("restored-history");

@@ -1,4 +1,4 @@
-/** Quick Add captures the rubric's scales at submission for one session. */
+/** Quick Add captures the rubric's scales at submission for each user. */
 
 import {
   type Default,
@@ -7,6 +7,7 @@ import {
   pattern,
   type PatternState,
   type PerSession,
+  type PerUser,
 } from "@commonfabric/pattern-language";
 
 /** Scale information sent to the model for one dimension. */
@@ -57,13 +58,13 @@ type Input = {
   draft: PerSession<Default<string, "">>;
 
   /** Description being analyzed. */
-  submitted: PerSession<Default<string, "">>;
+  submitted: PerUser<Default<string, "">>;
 
   /** A new submission after dismissal can retry an unchanged description. */
-  attempt: PerSession<Default<number, 0>>;
+  attempt: PerUser<Default<number, 0>>;
 
   /** Instructions for the current analysis. */
-  system: PerSession<Default<string, "">>;
+  system: PerUser<Default<string, "">>;
 };
 
 /** Describes the available labels and numeric ranges in rubric order. */

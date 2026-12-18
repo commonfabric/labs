@@ -623,23 +623,31 @@ export class RowDriver {
     handler: 1 | 2 | 4 | 5 | 6;
     arguments: Bytes;
     createdAtMs: number;
+    dispose(): void;
   }, clientEventId?: string) {
-    const { space, handler, createdAtMs } = action;
-    if (space !== this.#space) throw new Error("Wrong reviewed space");
-    const args = action.arguments.slice();
-    const instance = await this.spaceInstance();
-    const event = {
-      ...this.event(handler, args, clientEventId, { instance }),
-      createdAtMs,
-    };
-    return this.#exchange(
-      event,
-      (m) =>
-        m.kind === "frame"
-          ? m.outcomes.find((o) => o.clientEventId === event.clientEventId)
-          : undefined,
-      true,
-    );
+    let args: Bytes | undefined;
+    try {
+      const { space, handler, createdAtMs } = action;
+      if (space !== this.#space) throw new Error("Wrong reviewed space");
+      args = action.arguments;
+      action.dispose();
+      const instance = await this.spaceInstance();
+      const event = {
+        ...this.event(handler, args, clientEventId, { instance }),
+        createdAtMs,
+      };
+      return await this.#exchange(
+        event,
+        (m) =>
+          m.kind === "frame"
+            ? m.outcomes.find((o) => o.clientEventId === event.clientEventId)
+            : undefined,
+        true,
+      );
+    } finally {
+      args?.fill(0);
+      action.dispose();
+    }
   }
 
   /** Looks up a main invocation on any session of its principal. */

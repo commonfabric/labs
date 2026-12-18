@@ -28,7 +28,6 @@ export function invalidReview(
     { seq: first.seq, bindings: [] },
     { subId: first.subId, view: root.rootViewId },
     first.positions,
-    Uint8Array.of(1),
     JSON.stringify({
       gesture_time: Date.now(),
       user_inputs: {},
@@ -126,7 +125,9 @@ export async function instantiate(
   const fields = new Map<number, ResultValue>();
   for (const [id, kind] of inputs) {
     if (kind === "text") fields.set(id, { kind, value: "" });
-    else if (kind === "int") fields.set(id, { kind, value: 0n });
+    else if (kind === "principal") {
+      fields.set(id, { kind: "text", value: driver.principal });
+    } else if (kind === "int") fields.set(id, { kind, value: 0n });
     else if (kind === "bool") fields.set(id, { kind, value: false });
     else if (kind === "number") fields.set(id, { kind, value: 0 });
   }

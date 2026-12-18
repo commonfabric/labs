@@ -1,11 +1,38 @@
 //! A query returns one projected row for a scalar output or a JSX frame.
 //! The template and event bindings refer only to fields of that projection.
 use super::*;
+use commonfabric_core_ir::plan::Function;
 mod application;
 mod guest;
 mod list;
 mod selection;
 mod style;
+
+const COLLECTION_MUTATION: &str =
+    "A keyed JSX list cannot replay a source across a collection mutation or local assignment.";
+
+pub(super) enum ComputedBound {
+    Query(QueryArgument, Option<Parameter>, Trace),
+    Snapshot(&'static str),
+}
+
+pub(super) struct ProjectionSnapshot {
+    base: Frame,
+    params: Vec<Parameter>,
+    start: (usize, usize),
+}
+
+impl ProjectionSnapshot {
+    fn new(f: &Frame, params: &[Parameter]) -> Self {
+        // Frame clones share the allocation counter, which advances as
+        // enclosing guards allocate their own collections.
+        Self {
+            base: f.clone(),
+            params: params.to_vec(),
+            start: f.callback_start(),
+        }
+    }
+}
 
 struct Projection {
     item: bool,
@@ -963,6 +990,7 @@ impl<'a> Lower<'a, '_> {
             inner.branch.extend(condition.trace.iter().cloned());
             self.narrow_wish(&mut inner, test, index == 1)?;
             let root = build(self, &mut inner, &mut arm, index)?;
+            f.merge_bindings(&inner);
             self.install_template(Some(&inner), id, root, &mut arm)?;
             // The renderer refreshes the active arm through its selector,
             // including when only a value inside that arm changes.
@@ -1464,50 +1492,45 @@ impl<'a> Lower<'a, '_> {
         mut f: Frame,
         e: &'a Expression<'a>,
         next: Option<ParameterId>,
-    ) -> Result<(QueryArgument, Option<Parameter>, Trace)> {
+    ) -> Result<ComputedBound> {
         self.graph.budget.charge(
             &f.file,
             64 * (1 + f.types.len() + f.env.len() + f.block.instructions.len()),
         )?;
         self.fork_projection(&mut f);
+        let start = f.callback_start();
         let value = self.expr(&mut f, e)?;
+        let wrote_capture = f.wrote_capture(start);
         if self.plan.types[value.ty.0 as usize] != TypeDef::Number {
             return Err(f.fail("use a numeric slice bound"));
         }
         f.block.exit = Exit::Return {
             value: Some(value.id),
         };
-        let live = compact_block(&mut f.block, None)?;
-        let parameter =
-            match f.block.parameters.len() {
-                0 => None,
-                1 => {
-                    let (name, slot) = f
-                        .slots
-                        .iter()
-                        .find(|(_, v)| live.contains_key(&v.id))
-                        .ok_or_else(|| f.fail("use a scalar input for the slice bound"))?;
-                    let state = self
-                        .state
-                        .get(name)
-                        .filter(|s| s.field.is_some())
-                        .ok_or_else(|| f.fail("use a scalar input for the slice bound"))?;
-                    Some(Parameter {
-                        id: next.unwrap_or(ParameterId(slot.id.0)),
-                        ty: slot.ty,
-                        source: ParameterSource::Input { input: state.input },
-                    })
-                }
-                _ => return Err(f.fail(
-                    "use at most one scalar input per list slice bound, or slice an array snapshot",
-                )),
-            };
+        let live = compact_block(&self.plan.functions, &mut f.block, None)?;
+        let count = f.block.parameters.len();
+        let parameter = f.slots.iter().find_map(|(name, slot)| {
+            let state = self.state.get(name)?;
+            (state.field.is_some() && live.contains_key(&slot.id)).then_some(Parameter {
+                id: next.unwrap_or(ParameterId(slot.id.0)),
+                ty: slot.ty,
+                source: ParameterSource::Input { input: state.input },
+            })
+        });
         let function = self.finish(f, value.ty, false)?;
+        if wrote_capture {
+            return Ok(ComputedBound::Snapshot(COLLECTION_MUTATION));
+        }
+        if count > 1 || count == 1 && parameter.is_none() {
+            return Ok(ComputedBound::Snapshot(
+                "Use at most one scalar input per list slice bound, or slice an array snapshot.",
+            ));
+        }
         let argument = match &parameter {
             Some(p) => QueryArgument::ComputeWithParameter { id: p.id, function },
             None => QueryArgument::Compute { function },
         };
-        Ok((argument, parameter, value.trace))
+        Ok(ComputedBound::Query(argument, parameter, value.trace))
     }
 
     pub(super) fn member_inputs(&mut self, root: &str) -> Result<()> {
@@ -1816,7 +1839,7 @@ impl<'a> Lower<'a, '_> {
                 .values()
                 .any(|(_, t, _)| matches!(t,Ty::Author(name) if name=="members"))
         {
-            self.projection = Some((f.clone(), parameters.clone()));
+            self.projection = Some(ProjectionSnapshot::new(&f, &parameters));
         }
         let base = f;
         let mut first = true;
@@ -1946,7 +1969,9 @@ impl<'a> Lower<'a, '_> {
             } else if let Some(returned) = caller
                 && self.caller_collection(&f, returned, &parameters)?
             {
-                let saved = self.projection.replace((f.clone(), parameters.clone()));
+                let saved = self
+                    .projection
+                    .replace(ProjectionSnapshot::new(&f, &parameters));
                 let result = self.pipeline_output(&mut f, returned, query, &path)?;
                 self.projection = saved;
                 result
@@ -2171,7 +2196,12 @@ impl<'a> Lower<'a, '_> {
                 sources.push(v.edge);
                 Map::new()
             } else {
-                compact(&mut f.block, &mut inputs, &mut parameters)?
+                compact(
+                    &self.plan.functions,
+                    &mut f.block,
+                    &mut inputs,
+                    &mut parameters,
+                )?
             };
             // A response projection also depends on its request and the
             // stored row selected by the request key.
@@ -2288,7 +2318,7 @@ impl<'a> Lower<'a, '_> {
                 });
                 sources.insert(i, QueryEdge { node, row_type: ty });
             }
-            if prefix == 0 && !indexed && template.is_none() {
+            if prefix == 0 && !indexed && template.is_none() && !f.has_writes() {
                 self.select_sources(
                     &base,
                     output,
@@ -2511,14 +2541,15 @@ impl<'a> Lower<'a, '_> {
     }
 }
 
-/// A projection has pure expressions and value-producing arms. Trace its returned row
-/// backwards so an unrelated column cannot introduce a binding or a label.
+/// Traces a projection's returned row and local mutations backwards so an
+/// unrelated column cannot introduce a binding or a label.
 pub(super) fn compact(
+    functions: &[Function],
     block: &mut Block,
     inputs: &mut Set<ViewInput>,
     parameters: &mut Vec<Parameter>,
 ) -> Result<Map<ValueId, ValueId>> {
-    let ids = compact_block(block, None)?;
+    let ids = compact_block(functions, block, None)?;
     parameters.retain_mut(|p| {
         if let Some(new) = ids.get(&ValueId(p.id.0)) {
             p.id = ParameterId(new.0);
@@ -2536,32 +2567,184 @@ pub(super) fn compact(
     Ok(ids)
 }
 
-// An item parameter shifts the enclosing slots. Look up the loop's
-// actual arguments when checking which aggregates the projection uses.
-fn needs_iteration(block: &Block, initial: &[ValueId], live: &Set<ValueId>) -> bool {
-    // A failed optional unwrap is part of its value expression. Keep a
-    // statement guard, but a dead map's value need not be computed per row.
+fn collection_target(op: &Operation) -> Option<ValueId> {
+    use Operation::*;
+    match op {
+        ArrayPush { array, .. }
+        | ArraySet { array, .. }
+        | ArrayPop { array }
+        | ArrayShift { array }
+        | ArraySplice { array, .. }
+        | ArrayReverse { array }
+        | ArrayFill { array, .. }
+        | ArraySort { array, .. } => Some(*array),
+        MapSet { map, .. } | MapDelete { map, .. } | MapClear { map } => Some(*map),
+        SetAdd { set, .. } | SetDelete { set, .. } | SetClear { set } => Some(*set),
+        _ => None,
+    }
+}
+
+// The loop guard leaves with the current accumulator, even for empty input.
+fn loop_result(body: &Block) -> Option<&ValueId> {
+    body.instructions.iter().find_map(|i| {
+        if let Operation::If { yes, .. } = &i.operation
+            && let Exit::Branch { target } = &yes.body.exit
+            && target.kind == BranchKind::Leave
+            && let [result] = target.arguments.as_slice()
+        {
+            return yes.arguments.get(result.0 as usize);
+        }
+        None
+    })
+}
+
+/// A collection is private when all its aliases are confined to the
+/// computation being discarded. Elements of a fresh array can still be shared.
+struct ProjectionEffects<'a> {
+    functions: &'a [Function],
+    visiting: Set<FunctionId>,
+    check_writes: bool,
+}
+
+impl<'a> ProjectionEffects<'a> {
+    fn new(functions: &'a [Function]) -> Self {
+        Self {
+            functions,
+            visiting: Set::new(),
+            check_writes: true,
+        }
+    }
+
+    /// Replacing a whole frame can discard its private collections. The
+    /// allocation analysis checks their writes against each replayed source.
+    fn can_replace_frame(mut self, frame: &Frame) -> bool {
+        self.check_writes = false;
+        frame.last_unknown_write == 0 && self.block(&frame.block, Set::new()).is_continue()
+    }
+
+    fn call_has_effects(&mut self, function: FunctionId, private: Set<ValueId>) -> bool {
+        if !self.visiting.insert(function) {
+            return true;
+        }
+        let body = &self.functions[function.0 as usize].body;
+        let observable = self.block(body, private).is_break();
+        self.visiting.remove(&function);
+        observable
+    }
+
+    /// Stop at a fault or a write through a shared alias. Otherwise report
+    /// whether every path yields a private collection.
+    fn block(
+        &mut self,
+        block: &Block,
+        mut private: Set<ValueId>,
+    ) -> std::ops::ControlFlow<(), bool> {
+        if matches!(block.exit, Exit::Fault { .. }) {
+            return std::ops::ControlFlow::Break(());
+        }
+        let mut next = block.parameters.len() as u32;
+        for ins in &block.instructions {
+            let local = self.operation(&ins.operation, &|id| private.contains(id))?;
+            if ins.result.is_some() {
+                if local {
+                    private.insert(ValueId(next));
+                }
+                next += 1;
+            }
+        }
+        std::ops::ControlFlow::Continue(
+            matches!(&block.exit, Exit::Yield { value: Some(id) } if private.contains(id)),
+        )
+    }
+
+    fn operation(
+        &mut self,
+        op: &Operation,
+        private: &dyn Fn(&ValueId) -> bool,
+    ) -> std::ops::ControlFlow<(), bool> {
+        use Operation::*;
+        use std::ops::ControlFlow::{Break, Continue};
+        let forwarded = |args: &[ValueId]| {
+            args.iter()
+                .enumerate()
+                .filter(|(_, arg)| private(arg))
+                .map(|(i, _)| ValueId(i as u32))
+                .collect::<Set<_>>()
+        };
+        let mut effect = |arm: &Arm| self.block(&arm.body, forwarded(&arm.arguments));
+        let local = match op {
+            Block { arm } => effect(arm)?,
+            // Visit both arms for effects even when the first yields a captured value.
+            If { yes, no, .. } => effect(yes)? & effect(no)?,
+            Switch { arms, default, .. } => {
+                let mut all_private = true;
+                for arm in arms.values().chain(default.as_deref()) {
+                    all_private &= effect(arm)?;
+                }
+                all_private
+            }
+            Loop { initial, body } => {
+                let mut locals = forwarded(initial);
+                // A reducer can replace its accumulator with a captured value.
+                if let Exit::Branch { target } = &body.exit {
+                    locals.retain(|id| target.arguments.get(id.0 as usize) == Some(id));
+                }
+                let private_result = loop_result(body).is_some_and(|id| locals.contains(id));
+                self.block(body, locals)?;
+                private_result
+            }
+            Call {
+                function,
+                arguments,
+            } => {
+                if self.call_has_effects(*function, forwarded(arguments)) {
+                    return Break(());
+                }
+                false
+            }
+            // The sort receiver is a shallow copy. Both comparator parameters
+            // can refer to collections that predate the copy.
+            ArraySort { compare, .. } if self.call_has_effects(*compare, Set::new()) => {
+                return Break(());
+            }
+            op if self.check_writes && collection_target(op).is_some_and(|id| !private(&id)) => {
+                return Break(());
+            }
+            op => {
+                function::allocates_collection(op)
+                    || matches!(
+                        op,
+                        MapSet { .. } | SetAdd { .. } | ArrayReverse { .. } | ArraySort { .. }
+                    )
+            }
+        };
+        Continue(local)
+    }
+}
+
+// A failed optional unwrap is part of its value expression. Keep a
+// statement guard, but a dead map's value need not be computed per row.
+fn needs_iteration(block: &Block) -> bool {
     if matches!(block.exit, Exit::Return { .. } | Exit::Fault { .. })
         || block.exit == Exit::InvalidValue && block.result.is_none()
     {
         return true;
     }
     block.instructions.iter().any(|i| match &i.operation {
-        Operation::MapSet { map, .. } => initial
-            .get(map.0 as usize)
-            .is_none_or(|id| live.contains(id)),
-        Operation::ArrayPush { .. } | Operation::SetAdd { .. } => true,
         Operation::LocalSet { .. } | Operation::Switch { .. } | Operation::Loop { .. } => true,
-        Operation::If { yes, no, .. } => {
-            needs_iteration(&yes.body, initial, live) || needs_iteration(&no.body, initial, live)
-        }
+        Operation::If { yes, no, .. } => needs_iteration(&yes.body) || needs_iteration(&no.body),
+        Operation::Block { arm } => needs_iteration(&arm.body),
         _ => false,
     })
 }
 
 /// Compacts forwarded arguments along with the receiving block. Unchanged
 /// loop arguments on the back edge alone do not keep a parameter alive.
-fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId, ValueId>> {
+fn compact_block(
+    functions: &[Function],
+    block: &mut Block,
+    keep: Option<ValueId>,
+) -> Result<Map<ValueId, ValueId>> {
     let mut live = Set::from_iter(keep);
     match &block.exit {
         Exit::Return { value } | Exit::Yield { value } => live.extend(value),
@@ -2578,43 +2761,22 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
         }
         _ => return Err(Error::error("", "PLAN-61", "unsupported projection exit")),
     }
-    let mut next = block.parameters.len()
-        + block
-            .instructions
-            .iter()
-            .filter(|i| i.result.is_some())
-            .count();
-    let mut retained = vec![];
-    for ins in block.instructions.iter_mut().rev() {
-        if ins.result.is_some() {
-            next -= 1
-        }
-        if ins.result.is_none()
-            && let Operation::Loop { initial, body } = &ins.operation
-            && !needs_iteration(body, initial, &live)
-        {
-            retained.push(false);
-            continue;
-        }
-        let used = ins.result.is_none()
-            || live.contains(&ValueId(next as u32))
-            || matches!(
-                ins.operation,
-                Operation::MapSet { .. } | Operation::ArrayPush { .. } | Operation::SetAdd { .. }
-            );
-        retained.push(used);
-        if !used {
-            continue;
-        }
-        if ins.result.is_some() {
-            live.insert(ValueId(next as u32));
-        }
+    // A dead slot can alias a live collection. A fresh allocation is
+    // private at its first use if no later operation reads it. An earlier
+    // use could have stored it in a record or another collection.
+    let mut first_use = Map::new();
+    let mut next = block.parameters.len() as u32;
+    for (index, ins) in block.instructions.iter_mut().enumerate() {
+        // An arm or loop initially forwards every slot. Prune those
+        // arguments before counting uses so unused forwarding does not
+        // make a fresh accumulator look shared.
         let arm = |a: &mut Arm| -> Result<()> {
-            let ids = compact_block(&mut a.body, None)?;
+            let ids = compact_block(functions, &mut a.body, None)?;
             prune(&mut a.arguments, &ids);
             Ok(())
         };
         match &mut ins.operation {
+            Operation::Block { arm: a } => arm(a)?,
             Operation::If { yes, no, .. } => {
                 arm(yes)?;
                 arm(no)?;
@@ -2628,10 +2790,47 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
                 }
             }
             Operation::Loop { initial, body } => {
-                let ids = compact_block(body, None)?;
+                let ids = compact_block(functions, body, None)?;
                 prune(initial, &ids);
             }
             _ => {}
+        }
+        operands(&mut ins.operation, |arg| {
+            if let Some(first) = first_use.get_mut(arg) {
+                *first = index.min(*first);
+            }
+        })?;
+        if ins.result.is_some() {
+            if function::allocates_collection(&ins.operation) {
+                first_use.insert(ValueId(next), usize::MAX);
+            }
+            next += 1;
+        }
+    }
+    let mut effects = ProjectionEffects::new(functions);
+    let mut retained = vec![];
+    for (index, ins) in block.instructions.iter_mut().enumerate().rev() {
+        if ins.result.is_some() {
+            next -= 1
+        }
+        // Projection sorts always reorder a copy, including the array of
+        // wrapped row handles built by a mapping loop.
+        let private = |id: &ValueId| {
+            !live.contains(id)
+                && (first_use.get(id) == Some(&index)
+                    || matches!(&ins.operation, Operation::ArraySort { array, .. } if array == id))
+        };
+        let used = match &ins.operation {
+            Operation::Loop { body, .. } if ins.result.is_none() => needs_iteration(body),
+            Operation::Call { .. } if ins.result.is_none() => false,
+            _ => ins.result.is_none() || live.contains(&ValueId(next)),
+        } || effects.operation(&ins.operation, &private).is_break();
+        retained.push(used);
+        if !used {
+            continue;
+        }
+        if ins.result.is_some() {
+            live.insert(ValueId(next));
         }
         operands(&mut ins.operation, |v| {
             live.insert(*v);
@@ -2663,6 +2862,16 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
     Ok(ids)
 }
 
+pub(super) fn compact_helper(
+    functions: &[Function],
+    block: &mut Block,
+    arguments: &mut Vec<ValueId>,
+) -> Result<()> {
+    let ids = compact_block(functions, block, None)?;
+    prune(arguments, &ids);
+    Ok(())
+}
+
 fn prune<T>(slots: &mut Vec<T>, ids: &Map<ValueId, ValueId>) {
     let mut index = 0;
     slots.retain(|_| {
@@ -2676,6 +2885,7 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
     match op {
         RowSeek { values, .. } => values.iter_mut().for_each(visit),
         Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+        Block { arm } => arm.arguments.iter_mut().for_each(visit),
         If { condition, yes, no } => {
             visit(condition);
             yes.arguments
@@ -2719,6 +2929,18 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
             map: left,
             key: right,
         }
+        | MapHas {
+            map: left,
+            key: right,
+        }
+        | MapDelete {
+            map: left,
+            key: right,
+        }
+        | SetDelete {
+            set: left,
+            value: right,
+        }
         | SetHas {
             set: left,
             value: right,
@@ -2754,7 +2976,12 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | RowGet { row: value, .. }
         | RecordGet { record: value, .. }
         | SetValues { set: value }
+        | MapEntries { map: value }
         | SetSize { set: value }
+        | SetClear { set: value }
+        | MapClear { map: value }
+        | ArrayPop { array: value }
+        | ArrayShift { array: value }
         | Embedding { text: value, .. }
         | LocalSet { value, .. }
         | UnionGet { union: value, .. }
@@ -2799,6 +3026,37 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         } => {
             visit(array);
             captures.iter_mut().for_each(visit)
+        }
+        ArraySet {
+            array,
+            index,
+            value,
+        } => {
+            visit(array);
+            visit(index);
+            visit(value)
+        }
+        ArraySplice {
+            array,
+            start,
+            delete,
+            insert,
+        } => {
+            visit(array);
+            visit(start);
+            visit(delete);
+            insert.iter_mut().for_each(visit)
+        }
+        ArrayFill {
+            array,
+            value,
+            start,
+            end,
+        } => {
+            visit(array);
+            visit(value);
+            visit(start);
+            end.iter_mut().for_each(visit)
         }
         ArraySlice { array, start, end } => {
             visit(array);

@@ -381,6 +381,9 @@ struct Lines {
     frames: Vec<String>,
     /// Each line that was no JSON.
     malformed: Vec<String>,
+    /// A final JSON prefix without a line terminator. A SIGKILL can
+    /// interrupt the writer anywhere inside a control frame.
+    truncated: Option<String>,
     /// Whether the harness's standard output has ended.
     ended: bool,
 }
@@ -434,8 +437,19 @@ impl Connection {
         thread::spawn({
             let shared = shared.clone();
             move || {
-                for line in BufReader::new(reader).lines() {
-                    let Ok(line) = line else { break };
+                let mut reader = BufReader::new(reader);
+                loop {
+                    let mut line = String::new();
+                    let Ok(1..) = reader.read_line(&mut line) else {
+                        break;
+                    };
+                    let whole = line.ends_with('\n');
+                    if whole {
+                        line.pop();
+                        if line.ends_with('\r') {
+                            line.pop();
+                        }
+                    }
                     let arrived = crate::clock::now();
                     match serde_json::from_str(&line) {
                         Ok(value) => {
@@ -449,6 +463,9 @@ impl Connection {
                             {
                                 lines.frames.push(line);
                             }
+                        }
+                        Err(error) if !whole && error.is_eof() => {
+                            shared.lock().truncated = Some(line)
                         }
                         Err(_) => shared.lock().malformed.push(line),
                     }
@@ -533,12 +550,17 @@ impl Connection {
     /// Each way a message of this connection, sent or received, breaks its
     /// committed schema (T-RUN-8). A line sent as text is not among them.
     pub fn breaches(&self) -> Vec<String> {
+        self.frame_breaches(false)
+    }
+
+    fn frame_breaches(&self, killed: bool) -> Vec<String> {
         let lines = self.shared.lock();
         let mut breaches = self.breaches.clone();
         breaches.extend(
             lines
                 .malformed
                 .iter()
+                .chain(lines.truncated.iter().filter(|_| !killed))
                 .map(|line| format!("the harness sent a line that is no JSON: {line}")),
         );
         breaches.extend(lines.received.iter().filter_map(|message| {
@@ -1122,7 +1144,14 @@ impl Session for BinarySession {
     fn start_again(&mut self) -> Result<(), DriverError> {
         self.process.ended();
         self.groups_earlier.push(self.process.child.id());
-        self.breaches.extend(self.process.connection.breaches());
+        let killed = self
+            .process
+            .child
+            .try_wait()
+            .map_err(failed)?
+            .is_some_and(|status| status.signal() == Some(9));
+        self.breaches
+            .extend(self.process.connection.frame_breaches(killed));
         let received = self.process.connection.received();
         self.held.extend(events_of(&received).cloned());
         for message in received {
@@ -1212,5 +1241,20 @@ impl Session for BinarySession {
             .map(|group| left_running(*group))
             .sum::<std::io::Result<usize>>()
             .map_err(failed)
+    }
+}
+
+#[test]
+fn a_kill_excuses_only_an_unterminated_json_prefix() {
+    for (input, violations) in [
+        ("{\"event\":", 0),
+        ("{\"event\":\n", 1),
+        ("!invalid", 1),
+        ("!invalid\n{\"event\":", 1),
+    ] {
+        let connection = Connection::new(std::io::sink(), input.as_bytes());
+        connection.until(STOP_LIMIT, |_| None::<()>);
+        assert!(!connection.breaches().is_empty());
+        assert_eq!(connection.frame_breaches(true).len(), violations);
     }
 }

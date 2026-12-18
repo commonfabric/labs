@@ -11,8 +11,9 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -25,6 +26,8 @@ const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 /// One HTTP request as it arrived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
+    /// The accepted socket, numbered from zero within this server.
+    pub connection: u64,
     /// The method, as written.
     pub method: String,
     /// The request target: the path, with the query where there is one.
@@ -348,7 +351,12 @@ impl Drop for Server {
 }
 
 fn accept(listener: Listener, handler: Arc<dyn Handler>, stopping: Arc<AtomicBool>) {
-    loop {
+    // A script can hold every active request until another arrives.
+    // Grow to that concurrency, then reuse workers for subsequent sockets.
+    // Only the acceptor owns the idle list, so stopping it wakes idle workers.
+    type Socket = (u64, Connection);
+    let idle = Arc::new(Mutex::new(Vec::<mpsc::Sender<Socket>>::new()));
+    for id in 0.. {
         let connection = match &listener {
             Listener::Tcp(listener) => listener.accept().map(|(stream, _)| {
                 // A response is written whole, so nothing is gained by
@@ -364,23 +372,46 @@ fn accept(listener: Listener, handler: Arc<dyn Handler>, stopping: Arc<AtomicBoo
             return;
         }
         if let Ok(connection) = connection {
+            if let Some(worker) = idle.lock().unwrap().pop() {
+                let _ = worker.send((id, connection));
+                continue;
+            }
             let handler = handler.clone();
-            thread::spawn(move || serve(connection, handler.as_ref()));
+            let workers = Arc::downgrade(&idle);
+            thread::spawn(move || {
+                let mut socket = (id, connection);
+                loop {
+                    serve(socket.0, socket.1, handler.as_ref());
+                    let (send, receive) = mpsc::channel();
+                    if let Some(workers) = workers.upgrade() {
+                        workers.lock().unwrap().push(send);
+                    } else {
+                        return;
+                    }
+                    let Ok(next) = receive.recv() else { return };
+                    socket = next;
+                }
+            });
         }
     }
 }
 
-fn serve(connection: Connection, handler: &dyn Handler) {
+fn closes(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("connection")
+            && value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("close"))
+    })
+}
+
+fn serve(id: u64, connection: Connection, handler: &dyn Handler) {
     let Ok(mut writer) = connection.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(connection);
-    // A read that fails or ends is a peer that closed, which ends the
-    // connection's thread and nothing else.
-    while let Ok(Some(request)) = read_request(&mut reader) {
-        let closes = request
-            .header("connection")
-            .is_some_and(|value| value.eq_ignore_ascii_case("close"));
+    while let Ok(Some(request)) = read_request(id, &mut reader) {
+        let closing = closes(&request.headers);
         let peer = Peer {
             connection: reader.get_ref(),
         };
@@ -401,7 +432,7 @@ fn serve(connection: Connection, handler: &dyn Handler) {
         if let Some(request) = tracked {
             handler.written(request, sent && !incomplete);
         }
-        if !sent || closes || incomplete {
+        if !sent || closing || closes(&response.headers) || incomplete {
             break;
         }
     }
@@ -477,7 +508,7 @@ fn read_body(reader: &mut impl BufRead, headers: &[(String, String)]) -> io::Res
     Ok(body)
 }
 
-fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
+fn read_request(connection: u64, reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     let Some(line) = read_line(reader)? else {
         return Ok(None);
     };
@@ -488,6 +519,7 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
     let headers = read_headers(reader)?;
     let body = read_body(reader, &headers)?;
     Ok(Some(Request {
+        connection,
         method: method.to_owned(),
         target: target.to_owned(),
         headers,
@@ -542,14 +574,22 @@ fn write_response(writer: &mut impl Write, response: &Response) -> io::Result<()
         Body::Chunks(chunks) => {
             head.push_str("transfer-encoding: chunked\r\n\r\n");
             writer.write_all(head.as_bytes())?;
-            for chunk in chunks.iter().filter(|chunk| !chunk.is_empty()) {
+            let mut chunks = chunks.iter().filter(|chunk| !chunk.is_empty()).peekable();
+            if chunks.peek().is_none() {
+                writer.write_all(b"0\r\n\r\n")?;
+            }
+            while let Some(chunk) = chunks.next() {
                 let mut message = format!("{:x}\r\n", chunk.len()).into_bytes();
                 message.extend_from_slice(chunk);
                 message.extend_from_slice(b"\r\n");
+                // A stream reader can stop at the final event. Send the
+                // HTTP terminator with it so the socket can be reused.
+                if chunks.peek().is_none() {
+                    message.extend_from_slice(b"0\r\n\r\n");
+                }
                 writer.write_all(&message)?;
                 writer.flush()?;
             }
-            writer.write_all(b"0\r\n\r\n")?;
         }
     }
     writer.flush()

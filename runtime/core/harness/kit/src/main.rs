@@ -9,7 +9,7 @@ mod floors;
 mod support;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn main() {
+fn main() -> std::process::ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(unix)]
     if arguments.first().is_some_and(|arg| arg == "floors") {

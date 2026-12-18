@@ -531,6 +531,61 @@ fn t_addr_3_the_same_field_address_selects_each_principals_state() {
 }
 
 #[test]
+fn event_admission_checks_each_principal_in_the_installed_handler_arguments() {
+    use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+    use commonfabric_core_server::{protocol::EventMessage, resolve::SessionIds};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, root) = setup_with(&dir.path().join("space"), |plan| {
+        let principal = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Principal);
+        let roster = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Array { element: principal });
+        let args = plan.handlers[&fixture::HANDLER].argument_row_type;
+        plan.types[args.0 as usize] = TypeDef::Row {
+            fields: [
+                (FieldId(0), fixture::field(principal)),
+                (FieldId(1), fixture::field(roster)),
+            ]
+            .into(),
+        };
+    });
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    let r = resolver(&authority, &roles, WRITER);
+    let mut ids = SessionIds::default();
+    ids.sent(SPACE, *root.id.as_bytes());
+    let admit = |principal, roster| {
+        let event = EventMessage {
+            space: SPACE.to_vec(),
+            instance: root.id.as_bytes().to_vec(),
+            handler: fixture::HANDLER.0,
+            plan: Some(root.plan.0),
+            client_event_id: vec![5; 32],
+            created_at_ms: 0.,
+            arguments: encode_arguments(&[(0, principal), (1, Argument::Array(roster))].into())
+                .unwrap(),
+            evidence: None,
+            session_values: vec![0; 4],
+            owning_row: None,
+            dependencies: vec![],
+        };
+        r.event_arguments(&store, &ids, &event).map(|_| ())
+    };
+    let owner = || Argument::Principal(did(&OWNER.0).as_str().into());
+    let reader = || Argument::Principal(did(&READER.0).as_str().into());
+    let invalid = || Argument::Principal("did:peer:3zQm".into());
+    assert_eq!(admit(owner(), vec![owner(), reader()]), Ok(()));
+    assert_eq!(
+        [
+            admit(invalid(), vec![reader()]),
+            admit(owner(), vec![reader(), invalid()]),
+        ],
+        [Err(ReasonClass::Invalid); 2]
+    );
+}
+
+#[test]
 fn t_addr_6_event_text_is_inert_and_declared_references_check_readability() {
     use commonfabric_core_exec::{Datum, Reference, Value};
     use commonfabric_core_kernel::LabelDictionary;

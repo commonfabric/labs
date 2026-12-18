@@ -80,9 +80,27 @@ pub(crate) struct RetainedPlans {
     assets: Arc<PlanAssets>,
 }
 
+impl RetainedPlans {
+    pub(crate) fn for_root(&self, root: PlanHash) -> Option<Arc<PlanAssets>> {
+        (self.root == root).then(|| self.assets.clone())
+    }
+}
+
 pub(crate) struct PlanAsset {
     pub(crate) bytes: Bytes,
     pub(crate) installed: InstalledPlan,
+    executable: std::sync::OnceLock<Arc<ExecutablePlan>>,
+}
+
+impl PlanAsset {
+    /// Keeps the directory's shared executable alive for the lifetime of its verification.
+    pub(crate) fn executable(&self, bytes: &[u8]) -> Option<Arc<ExecutablePlan>> {
+        (self.bytes.as_ref() == bytes).then(|| {
+            self.executable
+                .get_or_init(|| Arc::new(self.installed.verified().executable().clone()))
+                .clone()
+        })
+    }
 }
 
 /// The native compiler writes named files alongside the executable hashes.
@@ -242,6 +260,10 @@ impl PlanAssets {
                 .iter()
                 .map(|hash| &assets.entries[hash].installed)
                 .collect();
+            #[cfg(feature = "measure")]
+            crate::directory::measurement::record(
+                crate::directory::measurement::Observation::PlanVerification,
+            );
             let installed = InstalledPlan::install_with_imports(
                 &encode_executable(&executable)?,
                 ready,
@@ -252,6 +274,7 @@ impl PlanAssets {
                 ready,
                 PlanAsset {
                     bytes: Bytes::from(bytes),
+                    executable: Default::default(),
                     installed,
                 },
             );
@@ -1152,7 +1175,7 @@ pub async fn serve(
             biased;
             _ = &mut shutdown => break,
             Some(_) = http.join_next() => {},
-            (stream, peer) = Listener::accept(&mut listener) => {
+            (stream, peer) = accept_stream(&mut listener) => {
                 let router = router.clone().layer(Extension(ConnectInfo(peer)));
                 http.spawn(serve_connection(stream, router, stopping.clone()));
             }
@@ -1177,6 +1200,23 @@ pub async fn serve(
     state.directory.shutdown().await;
     tokio::task::spawn_blocking(move || drop(state)).await?;
     Ok(())
+}
+
+/// Sends consecutive WebSocket frames without waiting for the first frame's ACK.
+async fn accept_stream(listener: &mut TcpListener) -> (TcpStream, SocketAddr) {
+    let (stream, peer) = Listener::accept(listener).await;
+    let _ = stream.set_nodelay(true);
+    (stream, peer)
+}
+
+#[tokio::test]
+async fn accepted_streams_disable_nagle() {
+    let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream, _) = accept_stream(&mut listener).await;
+    assert!(stream.nodelay().unwrap());
 }
 
 /// Serves one HTTP connection with graceful shutdown until its task is aborted.
@@ -1245,6 +1285,7 @@ pub(crate) fn lookup_pool() -> HostResult<LookupPool> {
         pool.workers.push(
             std::thread::Builder::new()
                 .name("row-directory".into())
+                .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     use tokio::sync::mpsc::error::TryRecvError;
                     let _guard = runtime.enter();

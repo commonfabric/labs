@@ -12,6 +12,7 @@ import {
   type RowDelivery,
   spaceArguments,
   spaceVerbs,
+  type StructuralType,
 } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -26,6 +27,7 @@ import {
 import { parseDid, SigningKey } from "../../row-client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { HistoryScrubberController, type HistoryView } from "../src/row/mod.ts";
+import { outputText } from "../src/row/projected-rows.ts";
 import { invite, withDirectory } from "./row-shell-directory.ts";
 
 /** Builds a history on a second instance and opens it through the product shell. */
@@ -197,6 +199,52 @@ function choices(rows: RowDelivery) {
     });
   });
 }
+
+describe("outputText()", () => {
+  it("preserves decimal precision and bounds the length of large scales", () => {
+    const format = (coefficient: bigint, scale: number) =>
+      outputText({ kind: "scalar", name: "decimal" }, {
+        kind: "decimal",
+        coefficient,
+        scale,
+      });
+    expect(format(-5n, 2)).toBe("-0.05");
+    expect(format(1234567890123456780n, 2)).toBe("12345678901234567.80");
+    expect(format(3n, 0)).toBe("3");
+    expect(format(7n, 1000000)).toBe("7e-1000000");
+  });
+
+  it("shows named choices and their released payloads in history", () => {
+    const type: StructuralType = {
+      kind: "union",
+      fields: [
+        {
+          id: 3,
+          name: "Available",
+          label: "",
+          optional: false,
+          type: { kind: "scalar", name: "unit" },
+        },
+        {
+          id: 7,
+          name: "Held",
+          label: "",
+          optional: false,
+          type: { kind: "scalar", name: "string" },
+        },
+      ],
+    };
+    expect(outputText(type, { kind: "enum", value: 3 })).toBe("Available");
+    expect(
+      outputText(type, {
+        kind: "union",
+        tag: 7,
+        value: { kind: "text", value: "Ada" },
+      }),
+    ).toBe("Held · Ada");
+    expect(outputText(type, { kind: "union", tag: 3 })).toBe("Available");
+  });
+});
 
 describe("HistoryScrubberController", () => {
   it("replaces untouched previews and releases the last one on disconnect", async () => {

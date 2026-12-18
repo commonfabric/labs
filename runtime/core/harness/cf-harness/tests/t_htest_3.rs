@@ -60,23 +60,25 @@ fn t_htest_3_a_read_step_and_an_idle_session() {
         })
         .unwrap();
     sqlite::install(None);
-    let session = serve(&world, |client| {
+    let (session, first) = serve(&world, |client| {
         let session = client.open(None).unwrap().session;
-        measure(&world, client, &session, 0, 0, &rx);
-        session
+        let first = measure(&world, client, &session, 0, 0, &rx);
+        (session, first)
     });
     let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(first.check(&world));
     let mut total = 1;
     let mut work = Vec::new();
     for (batch, size) in [10, 1000, 10000].into_iter().enumerate() {
         let populated = runtime.block_on(seed(&world, &session, total, size));
         total = size;
         sqlite::checkpoint(world.store().parent().unwrap());
+        let mut steps = Vec::new();
         serve(&world, |client| {
             let keys: Vec<_> = populated.iter().map(|(id, _)| id.as_str()).collect();
             client.connect(None, &keys).unwrap();
             for (index, (id, last)) in populated.into_iter().enumerate() {
-                work.push(measure(
+                steps.push(measure(
                     &world,
                     client,
                     &id,
@@ -86,6 +88,10 @@ fn t_htest_3_a_read_step_and_an_idle_session() {
                 ));
             }
         });
+        for step in steps {
+            work.push(step.instructions);
+            runtime.block_on(step.check(&world));
+        }
     }
     // An index range scan can return one row and still walk the log.
     // Allow the variation of landing at the end of the index.
@@ -141,7 +147,7 @@ fn measure(
     index: usize,
     replacement: u64,
     rx: &mpsc::Receiver<()>,
-) -> usize {
+) -> ReadStep {
     let first = index * 2;
     let prompt = "p".repeat(256 * 1024);
     sqlite::take();
@@ -175,7 +181,7 @@ fn measure(
     assert!(world.gateway.wait_for_step(first + 1, LIMIT));
     let step = sqlite::take();
     assert_eq!(step.syncs, 2);
-    assert!(step.written() > 0);
+    let through = client.get(session).unwrap().next_position;
     let requests = world.gateway.recorded();
     assert_eq!(requests.len(), first + 2);
     for request in &requests[first..] {
@@ -192,7 +198,82 @@ fn measure(
     assert_eq!(events[0]["kind"], "run-completed");
     let follow = sqlite::take();
     assert_eq!((follow.rows, follow.scans), (1, 0));
-    read.instructions
+    ReadStep {
+        session: session.clone(),
+        from: next,
+        through,
+        written: step.written(),
+        instructions: read.instructions,
+    }
+}
+
+struct ReadStep {
+    session: SessionId,
+    from: u64,
+    through: u64,
+    written: u64,
+    instructions: usize,
+}
+
+impl ReadStep {
+    async fn check(&self, world: &World) {
+        let root = world.store();
+        let store = harness_store::Store::open(root.parent().unwrap(), Default::default()).unwrap();
+        let events = store
+            .events(&self.session, self.from, self.through - self.from)
+            .unwrap();
+        let bytes = events
+            .iter()
+            .map(|e| serde_json::to_vec(e).unwrap().len() as u64)
+            .sum::<u64>();
+        self.budget(self.written, bytes);
+
+        // Replay the measured step's two durable batches over the HTEST-4
+        // window, including the cost of draining the WAL to the database.
+        let response = events
+            .iter()
+            .position(|e| matches!(e.body, harness_records::EventBody::ModelMessage(_)))
+            .unwrap();
+        let rows: Vec<_> = events
+            .into_iter()
+            .map(|e| harness_store::NewEvent {
+                time: e.time,
+                turn: e.turn,
+                run: e.run,
+                labels: e.labels,
+                body: e.body,
+            })
+            .collect();
+        let (message, outcomes) = rows.split_at(response + 1);
+        assert!(
+            outcomes
+                .iter()
+                .any(|e| matches!(e.body, harness_records::EventBody::ToolCallOutcome(_)))
+        );
+        sqlite::checkpoint(root.parent().unwrap());
+        sqlite::take();
+        let mut bytes = 0;
+        for _ in 0..100 {
+            for batch in [message, outcomes] {
+                for event in store.record(&self.session, batch.to_vec()).unwrap() {
+                    bytes += serde_json::to_vec(&event).unwrap().len() as u64;
+                }
+                store.sync().await.unwrap();
+            }
+        }
+        sqlite::checkpoint(root.parent().unwrap());
+        let window = sqlite::take();
+        assert!(window.wal > 0 && window.database > 0 && window.syncs >= 200);
+        self.budget(window.written(), bytes);
+    }
+
+    fn budget(&self, written: u64, bytes: u64) {
+        assert!(
+            written > 0 && written <= 4 * bytes,
+            "{}: {written} written for {bytes} event bytes",
+            self.session
+        );
+    }
 }
 
 /// Seed fresh histories at each size so the measured turns all start with

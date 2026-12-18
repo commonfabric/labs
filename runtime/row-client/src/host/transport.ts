@@ -11,6 +11,7 @@ import {
 import {
   checkedWelcome,
   decodeFailure,
+  interactionFeatures,
   type Session,
   sessionAnchor,
   signInvocation,
@@ -478,7 +479,7 @@ const utf8 = new TextEncoder();
 
 /** Fetches a fresh description without credentials and verifies the pinned
  * deployment before following its same-authority socket location. */
-export async function sessionSocket(base: string, identity: string) {
+export async function directorySocket(base: string, identity: string) {
   const origin = new URL(base);
   const response = await fetch(new URL("/.well-known/cf-server", origin), {
     credentials: "omit",
@@ -504,7 +505,19 @@ export async function sessionSocket(base: string, identity: string) {
     throw new Error("Unexpected deployment socket");
   }
   socket.protocol = origin.protocol === "https:" ? "wss:" : "ws:";
-  return new WebSocket(socket, "cf-row-v1");
+  const homeRoot: unknown = description.system_patterns?.home_root;
+  if (
+    homeRoot !== undefined &&
+    (typeof homeRoot !== "string" || !/^[0-9a-f]{64}$/.test(homeRoot))
+  ) {
+    throw new Error("Invalid Home lineage");
+  }
+  return { socket: new WebSocket(socket, "cf-row-v1"), homeRoot };
+}
+
+/** Opens the session endpoint from a verified deployment description. */
+export async function sessionSocket(base: string, identity: string) {
+  return (await directorySocket(base, identity)).socket;
 }
 
 function signed(domain: string, nonce: Bytes, suffix = "") {
@@ -591,13 +604,10 @@ export function authenticateSocket(
           clientNonce: nonce,
           signingKey: key.did,
           signature,
-          understands: [
-            ...new Set([
-              ...(options.understands ?? ["base", "presence"]),
-              "d52",
-            ]),
-          ],
-          requires: options.requires ?? ["base"],
+          ...interactionFeatures(
+            options.understands ?? ["base", "presence"],
+            options.requires,
+          ),
           scope: options.scope,
           chain: options.chain ? [...options.chain] : [],
           client: options.client,
@@ -607,7 +617,7 @@ export function authenticateSocket(
         }));
         return;
       }
-      if (nonce && !active && message.kind === "welcome") {
+      if (nonce && anchor && !active && message.kind === "welcome") {
         if (
           message.principal !== key.did ||
           !verifyPrincipalSignature(
@@ -618,13 +628,10 @@ export function authenticateSocket(
         ) {
           throw new Error("Invalid deployment signature");
         }
+        const binding = checkedWelcome(bytes, 0, anchor, message.offers);
         schedule(message.expires, message.renewalNonce);
-        if (message.interaction && anchor) {
-          const binding = checkedWelcome(bytes, 0, anchor);
-          bindSigningSocket(socket, message, binding, key, options.spaceKeys);
-        }
+        bindSigningSocket(socket, message, binding, key, options.spaceKeys);
         active = true;
-        welcomes.set(socket, message);
         ready.resolve(message);
         return;
       }

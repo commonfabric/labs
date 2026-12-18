@@ -101,7 +101,7 @@ async function checkSnapshot(a: Page, b: Page) {
   await button(a, "Show fewer").click();
   await cards.nth(50).waitFor({ state: "detached" });
   await cards.nth(2).getByRole("button", { name: "Open" }).click();
-  await a.locator('a[target="_blank"]').first().waitFor();
+  await button(a, "Remove link").first().waitFor();
   await a.getByRole("button", { name: /^#389 / }).click();
   await a.getByRole("button", { name: /^#3 / }).click();
   await button(a, "← Topics").click();
@@ -207,6 +207,14 @@ async function exercise() {
   await click("Close editor");
   await click("Edit body");
   await button(a, "Save").waitFor();
+  // The control can mount before the saved draft reaches it.
+  await a.waitForFunction(
+    (expected) =>
+      document.querySelector<{ value: string } & Element>(
+        'cf-textarea[aria-label="Body"]',
+      )?.value === expected,
+    body,
+  );
   expect(await field(a, "Body").inputValue()).toEqual(body);
   await click("Close editor");
   await fill("URL", "invalid");
@@ -217,25 +225,20 @@ async function exercise() {
   await fill("Label", "Planting guide");
   await button(a, "Add link").and(a.locator('[title="Planting guide"]'))
     .click();
-  const guide = a.getByRole("link", { name: "Planting guide" });
-  await guide.waitFor();
-  const url = "https://example.org/garden";
-  expect(await guide.getAttribute("href")).toBe(url);
-  expect(await guide.getAttribute("target")).toBe("_blank");
-  expect(await guide.getAttribute("rel")).toBe("noopener noreferrer");
-  // Exercise Chrome navigation without contacting a third party.
-  await a.context().route(
-    url,
-    (route) =>
-      route.fulfill({ body: "Garden guide", contentType: "text/plain" }),
-  );
-  const opened = a.waitForEvent("popup");
-  await guide.click();
-  const popup = await opened;
-  await popup.getByText("Garden guide").waitFor();
-  expect(popup.url()).toBe(url);
-  expect(await popup.evaluate(() => globalThis.opener === null)).toBe(true);
-  await popup.close();
+  // LABEL-109 withholds the destination in this private selection.
+  // CLIENT-110 keeps the caption and removes the interactive anchor.
+  const checkResource = async (page: Page, present = true) => {
+    // With the anchor withheld, the caption and author share a container.
+    await page.getByText("Planting guide").waitFor({
+      state: present ? "visible" : "detached",
+    });
+    const links = page.locator("strong").filter({ hasText: /^Links · / })
+      .locator("..");
+    await links.waitFor();
+    expect(await links.locator('a, [role="link"], [href]').count()).toBe(0);
+    expect(await links.innerHTML()).not.toContain("https://example.org/garden");
+  };
+  await checkResource(a);
   expect(
     await field(a, "Comment").evaluate((node) => node.getAttribute("rows")),
   ).toBe("3");
@@ -249,9 +252,7 @@ async function exercise() {
   expect(await b.locator("article cf-markdown strong").innerText()).toBe(
     "basil",
   );
-  expect(
-    await b.getByRole("link", { name: "Planting guide" }).getAttribute("href"),
-  ).toBe(url);
+  await checkResource(b);
   expect(await field(b, "Comment").inputValue()).toEqual("");
   await field(b, "Agent name").fill("Luna");
   await field(b, "Comment").fill("I have six.");
@@ -266,9 +267,10 @@ async function exercise() {
   await capture(a, "narrow");
   await a.setViewportSize({ width: 960, height: 980 });
   await click("Remove link");
-  await a.getByText("Planting guide", { exact: true }).waitFor({
-    state: "detached",
-  });
+  for (const page of [a, b]) {
+    await button(page, "Remove link").waitFor({ state: "detached" });
+    await checkResource(page, false);
+  }
   await button(a, "Remove comment").first().click();
   await b.locator("cf-markdown em").filter({ hasText: "pots" }).waitFor({
     state: "detached",

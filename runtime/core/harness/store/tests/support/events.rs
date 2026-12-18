@@ -13,6 +13,7 @@ pub fn snapshot(id: &str, key: Option<&str>) -> Snapshot {
         idempotency_key: key.map(IdempotencyKey::from),
         profile_name: None,
         profile: Profile {
+            prompt_confidentiality: None,
             instructions: None,
             model: ModelChoice {
                 gateway: "gateway".into(),

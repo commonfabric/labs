@@ -93,6 +93,71 @@ pub(super) struct Snapshot {
     pub(super) policy: client::BrowserPolicy,
 }
 
+impl Snapshot {
+    fn project_references(
+        &self,
+        plan: &commonfabric_core_exec::VerifiedPlan,
+        source: &Pattern,
+        names: &Map<String, Shape>,
+        items: &[Datum],
+        labels: &mut LabelDictionary,
+    ) -> Result<Json> {
+        items
+            .iter()
+            .map(|item| self.project_reference(plan, source, names, item, labels))
+            .collect::<Result<_>>()
+            .map(Json::Array)
+    }
+
+    /// Resolves a delivered row reference under the same session
+    /// and display clearances as the query that returned it.
+    fn project_reference(
+        &self,
+        plan: &commonfabric_core_exec::VerifiedPlan,
+        source: &Pattern,
+        names: &Map<String, Shape>,
+        item: &Datum,
+        labels: &mut LabelDictionary,
+    ) -> Result<Json> {
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(
+            plan,
+            &self.world,
+            &self.session,
+            &self.identity,
+            &bindings,
+            &authority,
+        );
+        let Value::Reference(commonfabric_core_exec::Reference::Row(key)) = &*item.value else {
+            return Err("expected a row reference".into());
+        };
+        let relation = &plan.relations[&key.relation];
+        let ids = source
+            .names
+            .get(&ScopeName::Field(key.relation.0))
+            .ok_or("missing row names")?;
+        let selected = names
+            .keys()
+            .map(|name| {
+                let &id = ids.get(name).ok_or("missing row column")?;
+                Ok(FieldUse {
+                    relation: key.relation,
+                    field: FieldId(id),
+                })
+            })
+            .collect::<Result<PlanKeys<_>>>()?;
+        let row = views::pack_reference(&evaluator, &self.display, key, labels, &selected)
+            .map_err(debug)?;
+        let mut values = PlanTable::new();
+        for (&id, field) in &row.fields {
+            let ty = &relation.fields[&FieldId(id)].ty;
+            values.insert(id, field.restore(plan, ty, labels).map_err(debug)?);
+        }
+        value::project_columns(plan, relation.row_type, names, ids, &values)
+    }
+}
+
 fn partition(scope: Scope, actor: u32) -> u32 {
     if scope == Scope::PerSpace { 0 } else { actor }
 }
@@ -392,6 +457,7 @@ impl Runner<'_> {
             handle: id,
             interface,
             role,
+            audience: self.labels.public(),
             label,
         };
         frame
@@ -596,11 +662,12 @@ impl Runner<'_> {
         index: usize,
         view: ViewId,
         params: Option<Json>,
-    ) -> Result<QueryOutput> {
-        let mut projection = self.projection(actor, index, view, params)?;
+    ) -> Result<(QueryOutput, Snapshot)> {
+        let (mut projection, snapshot) = self.projection(actor, index, view, params)?;
         let query = self.instances[index].plan.verified().views[&view].query;
         projection
             .remove(&(query, 0))
+            .map(|output| (output, snapshot))
             .ok_or_else(|| "missing delivered view".into())
     }
 
@@ -610,7 +677,7 @@ impl Runner<'_> {
         index: usize,
         view: ViewId,
         params: Option<Json>,
-    ) -> Result<views::Delivered> {
+    ) -> Result<(views::Delivered, Snapshot)> {
         if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
             return Err("read refused: not-found".into());
         }
@@ -692,12 +759,19 @@ impl Runner<'_> {
             };
             // The renderer selects the active arms and list windows at this snapshot.
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
-            views::check(evaluator, &request, snap.display, &image, &mut self.labels)
-                .map_err(|e| format!("display refused: {e:?}"))?;
+            views::check(
+                evaluator,
+                &request,
+                snap.display.clone(),
+                &image,
+                &mut self.labels,
+            )
+            .map_err(|e| format!("display refused: {e:?}"))?;
         } else {
             read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
         }
-        views::restore(&plan, &image, &mut self.labels).map_err(debug)
+        let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
+        Ok((delivered, snap))
     }
 
     pub(super) fn read(
@@ -708,43 +782,102 @@ impl Runner<'_> {
     ) -> Result<Json> {
         let index = target.instance;
         let plan = self.instances[index].plan.verified();
-        let (&view, out) = plan
+        let (&view, _) = plan
             .interface
             .outputs
             .iter()
             .find(|(_, o)| text(&o.name.current) == target.name)
             .ok_or("missing export")?;
-        let field = out
-            .fields
-            .values()
-            .next()
-            .ok_or("missing output field")?
-            .field;
-        let output = self.query(actor, index, view, params)?;
-        let shape = &self.instances[index].source.outputs[&target.name];
+        let (output, snap) = self.query(actor, index, view, params)?;
+        let source = self.instances[index].source;
         let plan = self.instances[index].plan.verified();
-        let shape = match shape {
+        let out = &plan.interface.outputs[&view];
+        let shape = match &source.outputs[&target.name] {
             Shape::Query(_, r) => r.as_ref(),
             s => s,
         };
-        let TypeDef::Row { fields } = &plan.types[plan.views[&view].row_type.0 as usize] else {
-            return Err("missing view row".into());
-        };
-        let ty = fields[&field].ty;
         let q = &plan.queries[&plan.views[&view].query];
-        if let Shape::Array(item) = shape
-            && (matches!(q.identity, ElementIdentity::Input { .. }) || output.rows.len() != 1)
-        {
+        // Maps and windows deliver one row per element. A scalar projection
+        // can instead carry the entire array in a single column.
+        let operator = &q.nodes[q.output.node.0 as usize].operator;
+        let (item, many) = match shape {
+            Shape::Array(item)
+                if matches!(operator, Operator::Map { .. } | Operator::Window { .. }) =>
+            {
+                (item.as_ref(), true)
+            }
+            _ => (shape, false),
+        };
+        // A stored row and a record window export their columns individually.
+        // A single column can also carry a whole record or a reference to it.
+        let column = out.fields.values().next();
+        let whole_item = out.fields.len() == 1
+            && !plan.relations.values().any(|r| r.row_type == out.row_type)
+            && column.is_some_and(|c| {
+                c.name == out.name
+                    && match plan.types[c.ty.ty.0 as usize] {
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { .. },
+                        } => true,
+                        TypeDef::Record { .. } => !matches!(operator, Operator::Window { .. }),
+                        _ => false,
+                    }
+            });
+        let ids = out
+            .fields
+            .values()
+            .map(|c| (text(&c.name.current), c.field.0))
+            .collect();
+        let mut project = |row: &OutputRow| {
+            if !whole_item && let Shape::Record(names) = item {
+                return value::project_columns(
+                    &plan,
+                    out.row_type,
+                    names,
+                    &ids,
+                    row.fields().map_err(debug)?,
+                );
+            }
+            let column = column.ok_or("missing output field")?;
+            let ty = column.ty.ty;
+            let datum = row.field(column.field).map_err(debug)?;
+            if let Shape::Record(names) = item
+                && let TypeDef::Reference {
+                    kind: RefKind::RowRef { .. },
+                } = plan.types[ty.0 as usize]
+            {
+                return snap.project_reference(&plan, source, names, datum, &mut self.labels);
+            }
+            if let Shape::Optional(inner_shape) = item
+                && let Shape::Record(names) = inner_shape.as_ref()
+                && let TypeDef::Optional { value } = plan.types[ty.0 as usize]
+                && let TypeDef::Reference {
+                    kind: RefKind::RowRef { .. },
+                } = plan.types[value.0 as usize]
+                && let Value::Some(inner) = &*datum.value
+            {
+                return snap.project_reference(&plan, source, names, inner, &mut self.labels);
+            }
+            if let (Shape::Array(inner), Value::Array(items), TypeDef::Array { element }) =
+                (item, &*datum.value, &plan.types[ty.0 as usize])
+                && let Shape::Record(names) = inner.as_ref()
+                && matches!(
+                    plan.types[element.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                )
+            {
+                return snap.project_references(&plan, source, names, items, &mut self.labels);
+            }
+            value::project(&plan, ty, datum, item)
+        };
+        if many {
             return Ok(Json::Array(
-                output
-                    .rows
-                    .iter()
-                    .map(|row| value::project(&plan, ty, row.field(field).map_err(debug)?, item))
-                    .collect::<Result<_>>()?,
+                output.rows.iter().map(project).collect::<Result<_>>()?,
             ));
         }
-        let row = output.rows.first().ok_or("missing output row")?;
-        value::project(&plan, ty, row.field(field).map_err(debug)?, shape)
+        project(output.rows.first().ok_or("missing output row")?)
     }
 
     // Use field IDs from the installed verb. Omitting an optional field
@@ -950,7 +1083,7 @@ impl Runner<'_> {
             .next()
             .ok_or("missing output field")?
             .field;
-        let output = self.query(actor, index, view, params)?;
+        let (output, _) = self.query(actor, index, view, params)?;
         if let Some(Some(relation)) = scanned {
             let row = output.rows.get(i).ok_or("missing row")?;
             return Ok(Datum::new(
@@ -1571,4 +1704,846 @@ fn argument_payload(frame: &[u8]) -> Option<&[u8]> {
     // Handler, creation time, and an absent owning row.
     let mut rest = body.get(4 + 8..)?.strip_prefix(&[0])?;
     blob(&mut rest)
+}
+
+#[cfg(test)]
+fn compile_scenario(pattern: &str, test: &str) -> TestPlan {
+    use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
+
+    compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.tsx".into(), pattern.into()),
+            ("main.test.ts".into(), test.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap()
+}
+
+#[cfg(test)]
+fn check_created_titles(body: &str) {
+    use commonfabric_core_reference::plan_exec as reference;
+
+    let plan = compile_scenario(
+        &r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { titles: string[]; note?: string }[] };
+const add = handler<{ note?: string }, State>((draft, s) => {
+  BODY
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#
+            .replace("BODY", body),
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("create a row", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [ada.sends(app.add, {})];
+});"#,
+    );
+    let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    let snap = runner.snapshot(0, 0).unwrap();
+    let decl = runner.instances[0].declaration(0).unwrap();
+    let handler = decl.handler("add").unwrap();
+    let items = decl.relation("items").unwrap();
+    let titles = decl.field(items, "titles").unwrap();
+    let labels = &mut runner.labels;
+    let public = labels.public();
+
+    // Only membership and `titles` have a write policy. Creating a row
+    // without a note must succeed without consulting a policy for it.
+    let write = WritePolicy {
+        ceiling: public.clone(),
+        integrity: None,
+    };
+    let world = World {
+        destinations: [
+            (Destination::Membership(items), write.clone()),
+            (Destination::Field(items, titles), write),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let write = reference::WritePolicy {
+        ceiling: public.clone(),
+        integrity: None,
+    };
+    let oracle = reference::World {
+        destinations: [
+            (reference::Destination::Membership(items), write.clone()),
+            (reference::Destination::Field(items, titles), write),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let event = Datum::new(Value::Record(Default::default()), public.clone());
+    let input = reference::Datum::new(reference::Value::Record(Map::new()), public);
+    let actual = Evaluator::new(
+        &decl.plan,
+        &world,
+        &snap.session,
+        &snap.identity,
+        &Map::new(),
+        &Map::new(),
+    )
+    .trace_handler(handler, vec![event], 1, labels, FUEL)
+    .unwrap();
+    let expected = reference::interpret_handler(
+        decl.plan.executable(),
+        handler,
+        vec![input],
+        &reference::Environment {
+            world: &oracle,
+            clearance: snap.session.clearance(),
+            reader: None,
+            library: &Map::new(),
+            identity: &snap.identity,
+            ingress: 1,
+        },
+        labels,
+        FUEL,
+    )
+    .unwrap();
+    assert_eq!(actual.result.unwrap().label, expected.result.unwrap().label);
+    assert_eq!(actual.changes.len(), 1);
+    assert_eq!(expected.changes.len(), 1);
+    assert_eq!(actual.changes[0].label, expected.changes[0].label);
+    let (Change::Create(key, row), reference::Change::Create(other_key, other)) =
+        (&actual.changes[0].change, &expected.changes[0].change)
+    else {
+        panic!("expected row creation");
+    };
+    assert_eq!(key.relation, items);
+    assert_eq!(other_key.relation, items);
+    assert_eq!(key.id, other_key.id);
+    assert_eq!(row.existence, other.existence);
+    assert_eq!(row.fields.len(), 1);
+    assert_eq!(other.fields.len(), 1);
+    assert_eq!(row.fields[&titles].label, other.fields[&titles].label);
+    let (Value::Array(values), reference::Value::Array(others)) =
+        (&*row.fields[&titles].value, &*other.fields[&titles].value)
+    else {
+        panic!("expected title arrays");
+    };
+    assert_eq!(values.len(), 1);
+    assert_eq!(others.len(), 1);
+    assert_eq!(values[0].label, others[0].label);
+    assert_eq!(*values[0].value, Value::Text("open".into()));
+    assert_eq!(*others[0].value, reference::Value::Text("open".into()));
+    assert_eq!(actual.fuel_used, expected.fuel_used);
+    assert_eq!(actual.fuel_label, expected.fuel_label);
+}
+
+#[test]
+fn projection_faults_only_when_the_void_guard_throws() {
+    let plan = compile_scenario(
+        r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+export default pattern((s: PatternState<{ bad: boolean }>) => {
+  const guard = (bad: boolean): void => { if (bad) throw new Error("bad"); };
+  guard(s.bad);
+  return { ok: true };
+});"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("guard a projection", t => {
+  const ada = t.owner("Ada");
+  const good = App({ bad: false });
+  const bad = App({ bad: true });
+  return [ada.sees(good.ok, true), ada.sees(bad.ok, true)];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    runner.step(&test.steps[0].action).unwrap();
+    assert_eq!(
+        runner.step(&test.steps[1].action).unwrap_err(),
+        "query refused: Refused"
+    );
+}
+
+#[test]
+fn a_guard_before_a_slice_can_refuse_the_page() {
+    let plan = compile_scenario(
+        r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+interface State { bad: boolean; items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  const guard = (bad: boolean): void => { if (bad) throw new Error("bad"); };
+  guard(s.bad);
+  return { page: s.items.slice(0, 1) };
+});"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("guard a page", t => {
+  const ada = t.owner("Ada");
+  const good = App({ bad: false, items: [{ title: "first" }, { title: "second" }] });
+  const bad = App({ bad: true, items: [{ title: "first" }, { title: "second" }] });
+  return [
+    ada.sees(good.page, [{ title: "first" }]),
+    ada.sees(bad.page, [{ title: "first" }]),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    runner.step(&test.steps[0].action).unwrap();
+    assert_eq!(
+        runner.step(&test.steps[1].action).unwrap_err(),
+        "query refused: Refused"
+    );
+}
+
+#[test]
+fn collection_replay_shares_a_captured_set_across_filter_rows() {
+    let pattern = r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+interface State { items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  const seen = new Set<string>();
+  const mark = (xs: Set<string>, title: string) => xs.add(title).size;
+  return { page: s.items.filter(r => COUNT === 1) };
+});"#;
+    let scenario = r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("share the set across rows", t => {
+  const ada = t.owner("Ada");
+  const app = App({ items: [{ title: "x" }, { title: "y" }] });
+  return [ada.sees(app.page, [{ title: "x" }])];
+});"#;
+    for count in ["seen.add(r.title).size", "mark(seen, r.title)"] {
+        let plan = compile_scenario(&pattern.replace("COUNT", count), scenario);
+        let test = &plan.tests[0];
+        let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+        runner.step(&test.steps[0].action).unwrap();
+    }
+}
+
+#[cfg(test)]
+fn check_first_item_page(body: &str) {
+    let pattern = r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+interface State { items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  BODY
+});"#;
+    let scenario = r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("return only the first item", t => {
+  const ada = t.owner("Ada");
+  const app = App({ items: [{ title: "x" }, { title: "z" }] });
+  return [ada.sees(app.page, [{ title: "x" }])];
+});"#;
+    let plan = compile_scenario(&pattern.replace("BODY", body), scenario);
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    runner.step(&test.steps[0].action).unwrap();
+}
+
+#[test]
+fn collection_replay_keeps_the_slice_bound_before_a_local_assignment() {
+    check_first_item_page(
+        "let limit = 1;
+  const page = s.items.slice(0, limit);
+  [2].forEach(n => { limit = n; });
+  return { page };",
+    );
+}
+
+#[test]
+fn collection_replay_destructures_named_filter_parameters() {
+    check_first_item_page(
+        r#"const match = ({ title }: { title: string }) => title === "x";
+  const page = s.items.filter(match);
+  return { page };"#,
+    );
+}
+
+#[test]
+fn collection_replay_keeps_the_index_after_a_destructured_parameter() {
+    check_first_item_page(
+        r#"const match = ({ title }: { title: string }, i: number) => title === "x" && i === 0;
+  return { page: s.items.filter(match) };"#,
+    );
+}
+
+#[cfg(test)]
+fn check_conditional_page(expression: &str) {
+    let pattern = r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+interface State { enabled: boolean; items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  const end = (enabled: boolean): number => {
+    if (!enabled) throw new Error("off");
+    return 1;
+  };
+  return { page: EXPRESSION };
+});"#;
+    let scenario = r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("slice only when enabled", t => {
+  const ada = t.owner("Ada");
+  const off = App({ enabled: false, items: [{ title: "x" }] });
+  const on = App({ enabled: true, items: [{ title: "x" }, { title: "y" }] });
+  return [ada.sees(off.page, []), ada.sees(on.page, [{ title: "x" }])];
+});"#;
+    let plan = compile_scenario(&pattern.replace("EXPRESSION", expression), scenario);
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+}
+
+#[test]
+fn collection_replay_skips_the_slice_bound_when_disabled() {
+    check_conditional_page("s.enabled ? s.items.slice(0, end(s.enabled)) : []");
+}
+
+#[test]
+fn collection_replay_types_an_empty_consequent_from_the_slice() {
+    check_conditional_page("!s.enabled ? [] : s.items.slice(0, 1)");
+}
+
+#[test]
+fn collection_snapshot_widens_set_elements() {
+    check_first_item_page(
+        "const a = new Set<number>();
+  a.add(1);
+  const b = new Set<number | undefined>(a);
+  return { page: s.items.slice(0, b.size) };",
+    );
+}
+
+#[test]
+fn collection_snapshot_widens_spread_elements() {
+    check_first_item_page(
+        "const a = new Set<number>();
+  a.add(1);
+  const b: (number | undefined)[] = [...a];
+  return { page: s.items.slice(0, b.at(0) ?? 0) };",
+    );
+}
+
+#[test]
+fn collection_replay_preserves_slice_bound_writes_before_filtering() {
+    check_first_item_page(
+        r#"const seen = new Set<string>();
+  seen.add("y");
+  return { page: s.items.slice(0, seen.add("x").size).filter(r => seen.has(r.title)) };"#,
+    );
+}
+
+#[test]
+fn collection_replay_preserves_a_bound_that_reads_rows_and_writes_a_capture() {
+    check_first_item_page(
+        r#"const seen = new Set<string>();
+  return { page: s.items.slice(0, seen.add(s.items.length === 2 ? "x" : "z").size).filter(r => seen.has(r.title)) };"#,
+    );
+}
+
+#[test]
+fn collection_replay_preserves_guard_writes_before_slicing() {
+    check_first_item_page(
+        r#"const seen = new Set<string>();
+  return { page: seen.add("x").size === 1 ? s.items.slice(0, seen.size) : [] };"#,
+    );
+}
+
+#[test]
+fn collection_replay_preserves_a_named_filter_returned_by_alias() {
+    check_first_item_page(
+        r#"const match = (r: { title: string }) => r.title === "x";
+  const page = s.items.filter(match);
+  return { page };"#,
+    );
+}
+
+#[test]
+fn collection_replay_preserves_an_indexed_filter_returned_by_alias() {
+    check_first_item_page("const page = s.items.filter((r, i) => i === 0); return { page };");
+}
+
+#[test]
+fn collection_replay_renders_a_keyed_filter_after_an_earlier_add() {
+    let plan = compile_scenario(
+        r#"import { pattern, PatternState, UI } from "@commonfabric/pattern-language";
+interface State { items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  const seen = new Set<string>();
+  seen.add("x");
+  const page = s.items.filter(r => seen.has(r.title));
+  return { [UI]: <ul role="list" aria-label="Page">{page.map(r => <li>{r.title}</li>)}</ul> };
+});"#,
+        r#"import { test, control } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("filter after adding the title", t => {
+  const ada = t.owner("Ada");
+  const app = App({ items: [{ title: "y" }, { title: "x" }] });
+  return [ada.sees(control("list", "Page").textContent, "x")];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    runner.step(&test.steps[0].action).unwrap();
+}
+
+#[test]
+fn a_filtered_page_reads_a_captured_set_before_a_later_add() {
+    let pattern = r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+interface State { items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  const seen = new Set<string>();
+  const page = s.items.filter(r => seen.has(r.title)).slice(0, 1);
+  MUTATION
+  return { page };
+});"#;
+    let scenario = r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("filter before adding the title", t => {
+  const ada = t.owner("Ada");
+  const app = App({ items: [{ title: "x" }] });
+  return [ada.sees(app.page, [])];
+});"#;
+    for mutation in [
+        r#"seen.add("x");"#,
+        r#"const mark = (): void => { seen.add("x"); };
+  if (s.items.length > 0) mark();"#,
+    ] {
+        let plan = compile_scenario(&pattern.replace("MUTATION", mutation), scenario);
+        let test = &plan.tests[0];
+        let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+        runner.step(&test.steps[0].action).unwrap();
+    }
+}
+
+#[test]
+fn both_engines_visit_appended_items_in_for_of() {
+    check_created_titles(
+        r#"const xs = [1];
+  let seen = 0;
+  for (const n of xs) {
+    seen += n;
+    if (n === 1) xs.push(2);
+  }
+  s.items.push({ titles: [seen === 3 ? "open" : "missing"] });"#,
+    );
+}
+
+#[test]
+fn both_engines_use_the_initial_length_for_array_map() {
+    check_created_titles(
+        r#"const xs = [1];
+  const mapped = xs.map(n => { if (n === 1) xs.push(2); return n; });
+  s.items.push({ titles: [xs.length === 2 && mapped.length === 1 ? "open" : "missing"] });"#,
+    );
+}
+
+#[test]
+fn both_engines_match_signed_zero_in_union_keyed_sets_and_maps() {
+    check_created_titles(
+        r#"const set = new Set<number | string>();
+  const map = new Map<number | string, boolean>();
+  set.add(-0);
+  map.set(-0, true);
+  const found = set.has(0) && map.has(0) && (map.get(0) ?? false);
+  set.add(0);
+  map.set(0, false);
+  const updated = !(map.get(-0) ?? true);
+  const removed = set.delete(0) && map.delete(0) && !set.has(-0) && !map.has(-0);
+  s.items.push({ titles: [found && updated && removed ? "open" : "missing"] });"#,
+    );
+}
+
+#[test]
+fn both_engines_match_optional_scalar_keys_from_map_get() {
+    check_created_titles(
+        r#"const src = new Map<string, string>();
+  src.set("k", "x");
+  const key = src.get("k");
+  const seen = new Map<string | undefined, boolean>();
+  const set = new Set<string | undefined>();
+  seen.set("x", true);
+  set.add("x");
+  const found = seen.has(key) && set.has(key) && (seen.get(key) ?? false);
+  seen.set(key, false);
+  set.add(key);
+  const updated = !(seen.get("x") ?? true);
+  const removed = seen.delete(key) && set.delete(key) && !seen.has("x") && !set.has("x");
+  s.items.push({ titles: [found && updated && removed ? "open" : "missing"] });"#,
+    );
+}
+
+#[test]
+fn both_engines_preserve_the_array_selected_by_map_get() {
+    check_created_titles(
+        r#"let titles: string[] = [];
+  const lookup = new Map<string, string[]>();
+  lookup.set("key", titles);
+  const selected = lookup.get("key") ?? ["fallback"];
+  selected.push("open");
+  s.items.push({ titles });"#,
+    );
+}
+
+#[test]
+fn both_engines_omit_undefined_fields_before_checking_create_policies() {
+    check_created_titles(r#"s.items.push({ titles: ["open"], note: draft.note });"#);
+}
+
+#[cfg(test)]
+fn check_optional_array_push(selection: &str) {
+    let plan = compile_scenario(
+        &r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { title: string }[] };
+const add = handler<{ mode: string }, State>(({ mode }, s) => {
+  let titles: string[] = [];
+  const lookup = new Map<string, string[]>();
+  lookup.set("key", titles);
+  const selected = SELECTION ?? ["fallback"];
+  selected.push(mode);
+  s.items.push({ title: titles.join(",") });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#
+            .replace("SELECTION", selection),
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("push through an optional array", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, { mode: "open" }),
+    ada.sees(app.items, [{ title: "open" }]),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+}
+
+#[test]
+fn map_get_preserves_the_selected_array_for_push() {
+    check_optional_array_push(r#"lookup.get("key")"#);
+}
+
+#[test]
+fn array_at_preserves_the_selected_array_for_push() {
+    check_optional_array_push("[titles].at(0)");
+}
+
+#[test]
+fn array_spread_snapshots_membership_and_shares_nested_arrays() {
+    let plan = compile_scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { found: { titles: string[]; groups: string[][] }[] };
+const add = handler<{ mode: string }, State>((draft, s) => {
+  const insert = (xs: string[], key: string): string => {
+    xs.push(key);
+    return "closed";
+  };
+  let titles: string[] = [];
+  const groups = [titles];
+  const copy = [...groups, ["last"]];
+  s.found.push({ titles: [...titles, insert(titles, draft.mode)], groups: copy });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), found: s.found }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("shallow array spread", t => {
+  const ada = t.owner("Ada");
+  const app = List({ found: [] });
+  return [
+    ada.sends(app.add, { mode: "open" }),
+    ada.sees(app.found, [{ titles: ["closed"], groups: [["open"], ["last"]] }]),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+}
+
+#[test]
+fn collection_snapshots_keep_scalar_keys_and_share_map_values() {
+    let plan = compile_scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { found: {
+  spread: string[]; copy: string[]; values: string[][]; pairs: string[][]; deleted: boolean[]
+}[] };
+const add = handler<{ mode: string }, State>((draft, s) => {
+  let titles: string[] = [];
+  const groups = new Set<string>();
+  groups.add(draft.mode);
+  const spread = [...groups, "last"];
+  const copy = Array.from(new Set([draft.mode]));
+  const lookup = new Map<string, string[]>();
+  lookup.set("first", titles);
+  const values = Array.from(lookup.values());
+  const entries = [...lookup.entries()];
+  groups.add("later");
+  lookup.set("later", ["other"]);
+  titles.push(draft.mode);
+  const pairs = entries.map(([k, v]) => [k, ...v]);
+  const deleted = [
+    groups.delete(draft.mode), groups.has(draft.mode), groups.delete(draft.mode),
+    lookup.delete("first"), lookup.has("first"), lookup.delete("first")
+  ];
+  s.found.push({ spread, copy, values, pairs, deleted });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), found: s.found }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("shallow collection snapshots", t => {
+  const ada = t.owner("Ada");
+  const app = List({ found: [] });
+  return [
+    ada.sends(app.add, { mode: "open" }),
+    ada.sees(app.found, [{
+      spread: ["open", "last"], copy: ["open"],
+      deleted: [true, false, false, true, false, false],
+      values: [["open"]], pairs: [["first", "open"]],
+    }]),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+}
+
+#[test]
+fn local_and_inline_rows_commit_the_same_values_and_field_labels() {
+    let pattern = r#"import {Confidential, Default, handler, MaxConfidentiality, pattern, PatternState, Principal, UserRole} from "@commonfabric/pattern-language";
+type State = {
+  recipient: Principal;
+  secret: Confidential<string, readonly [UserRole<"recipient">]>;
+  items: MaxConfidentiality<Default<{title:string; done:boolean}[], []>, readonly [UserRole<"recipient">]>;
+};
+const inline = handler<void, State>((_, s) => {
+  s.items.push({title:s.secret, done:false});
+});
+const local = handler<void, State>((_, s) => {
+  const next = {title:s.secret, done:false};
+  s.items.push(next);
+});
+export default pattern((s:PatternState<State>) => ({
+  inline:inline(s), local:local(s), items:s.items
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("append", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const app = List({recipient:ada, secret:"draft"});
+  return [
+    ada.sends(app.inline, undefined),
+    ada.sends(app.local, undefined),
+    ada.sees(app.items, [{title:"draft",done:false},{title:"draft",done:false}]),
+    ben.sees(app.items, []),
+  ];
+});"#;
+    let plan = compile_scenario(pattern, test);
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let (denied, allowed) = test.steps.split_last().unwrap();
+    for step in allowed {
+        runner.step(&step.action).unwrap();
+    }
+    let refusal = runner.step(&denied.action).unwrap_err();
+    assert_eq!(refusal, "query refused: Refused");
+    let snap = runner.snapshot(0, 0).unwrap();
+    let source = runner.instances[0].source;
+    let rows: Vec<_> = snap
+        .world
+        .rows
+        .iter()
+        .filter(|(k, _)| source.names[&ScopeName::Field(k.relation.0)].contains_key("title"))
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1.existence, rows[1].1.existence);
+    let columns = &source.names[&ScopeName::Field(rows[0].0.relation.0)];
+    for name in ["title", "done"] {
+        let field = FieldId(columns[name]);
+        assert_eq!(
+            rows[0].1.fields[&field].label,
+            rows[1].1.fields[&field].label
+        );
+    }
+    let title = &rows[0].1.fields[&FieldId(columns["title"])];
+    assert!(
+        !runner
+            .labels
+            .resolve(&title.label)
+            .unwrap()
+            .confidentiality()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_default_selected_by_confidential_absence_keeps_the_source_label() {
+    let plan = compile_scenario(
+        r#"import { Confidential, Default, handler, MaxConfidentiality, pattern, PatternState, Principal, UserRole } from "@commonfabric/pattern-language";
+type Readers = readonly [UserRole<"recipient">];
+type State = {
+  recipient: Principal;
+  secret?: Confidential<number, Readers>;
+  items: MaxConfidentiality<Default<{ priority: Default<number, 1> }[], []>, Readers>;
+};
+const add = handler<void, State>((_, s) => {
+  const next = { priority: s.secret };
+  s.items.push(next);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("private priority", t => {
+  const ada = t.owner("Ada");
+  const app = List({ recipient: ada });
+  return [
+    ada.sends(app.add, undefined),
+    ada.sees(app.items, [{ priority: 1 }]),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+    let snap = runner.snapshot(0, 0).unwrap();
+    let source = runner.instances[0].source;
+    let priority = snap
+        .world
+        .rows
+        .iter()
+        .find_map(|(key, row)| {
+            let columns = &source.names[&ScopeName::Field(key.relation.0)];
+            row.fields.get(&FieldId(*columns.get("priority")?))
+        })
+        .unwrap();
+    assert!(
+        !runner
+            .labels
+            .resolve(&priority.label)
+            .unwrap()
+            .confidentiality()
+            .is_empty()
+    );
+}
+
+#[test]
+fn direct_row_exports_require_the_viewers_resolved_fields() {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_server::exec_core::composition::State;
+
+    let plan = compile_scenario(
+        r#"import { Default, handler, pattern, PatternState, PerSession, PerUser } from "@commonfabric/pattern-language";
+type Item = {
+  title: string;
+  note: PerUser<Default<string, "">>;
+  draft?: PerSession<string>;
+  tag?: PerUser<string>;
+};
+type State = { items: Item[] };
+const add = handler<{}, State>((_, s) => {
+  s.items.push({ title: "shared", note: "mine", draft: "editing" });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const notes = test("personal notes", t => {
+  const ada = t.owner("Ada");
+  const second = ada.session("second");
+  const ben = t.reader("Ben");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sees(app.items, [{ title: "shared", note: "mine", draft: "editing" }]),
+    second.sees(app.items, [{ title: "shared", note: "mine" }]),
+    ben.sees(app.items, [{ title: "shared", note: "" }]),
+  ];
+});"#,
+    );
+    let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    let ada = runner.snapshot(0, 0).unwrap();
+    let second = runner.snapshot(1, 0).unwrap();
+    let ben = runner.snapshot(2, 0).unwrap();
+    let instance = &runner.instances[0];
+    let decl = instance.declaration(0).unwrap();
+    let labels = &mut runner.labels;
+    let mut state = State::new(&decl, Id::from_bytes(instance.id), Map::new(), labels).unwrap();
+    let frame = state
+        .snapshot_for(&decl, &ada.browser, &ada.policy, labels)
+        .unwrap();
+    let event = Datum::new(Value::Record(Default::default()), labels.public());
+    let run = frame
+        .run(
+            &decl,
+            &ada.identity,
+            labels,
+            decl.handler("add").unwrap(),
+            event,
+            1,
+        )
+        .unwrap();
+    state.commit(&decl, frame, &run).unwrap();
+
+    let relation = decl.relation("items").unwrap();
+    let names = Map::from([
+        ("title".into(), Shape::String),
+        ("note".into(), Shape::String),
+        ("draft".into(), Shape::Optional(Box::new(Shape::String))),
+        ("tag".into(), Shape::Optional(Box::new(Shape::String))),
+    ]);
+    for (mut snap, expected) in [
+        (
+            ada,
+            json!([{ "title": "shared", "note": "mine", "draft": "editing" }]),
+        ),
+        (second, json!([{ "title": "shared", "note": "mine" }])),
+        (ben, json!([{ "title": "shared", "note": "" }])),
+    ] {
+        let frame = state
+            .snapshot_for(&decl, &snap.browser, &snap.policy, labels)
+            .unwrap();
+        snap.world = frame.world;
+        snap.session = frame.session;
+        let key = snap
+            .world
+            .rows
+            .keys()
+            .find(|key| key.relation == relation)
+            .unwrap();
+        let items = [Datum::new(
+            Value::Reference(Reference::Row(key.clone())),
+            labels.public(),
+        )];
+        assert_eq!(
+            snap.project_references(&decl.plan, instance.source, &names, &items, labels)
+                .unwrap(),
+            expected
+        );
+        for name in ["note", "draft", "tag"] {
+            let ids = &instance.source.names[&ScopeName::Field(relation.0)];
+            let address = FieldUse {
+                relation,
+                field: FieldId(ids[name]),
+            };
+            assert!(snap.world.scoped_fields.remove(&address));
+            assert_eq!(
+                snap.project_references(&decl.plan, instance.source, &names, &items, labels)
+                    .unwrap_err(),
+                "Refused"
+            );
+            snap.world.scoped_fields.insert(address);
+        }
+    }
 }

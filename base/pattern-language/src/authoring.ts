@@ -254,7 +254,11 @@ export type Verb<Event> = IsStoredType<Event> extends true
   ? ((event: Event) => void) & { readonly [verb]: true }
   : InvalidVerb;
 
-/** RULING-PENDING(LANG-125) Reads only the viewer's own role in a view. */
+/**
+ * Reads the viewer's role in this space or the space containing `ref`.
+ * A reader, writer, or owner gets the space's label. A sender's role and
+ * a refusal are confidential to the viewer. The label of `ref` also applies.
+ */
 export function myRole(ref?: object): "sender" | "reader" | "writer" | "owner" {
   return readPlainRole(ref);
 }

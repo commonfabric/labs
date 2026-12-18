@@ -11,10 +11,7 @@ use harness_records::{Event, SessionId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{Created, Shared, StoreError, StoreOptions, Tail, files, key, kind_name, lock};
-
-/// Maximum commands that can join a transaction already in progress.
-const LATE_COMMAND_LIMIT: usize = 256;
+use crate::{Created, Shared, StoreError, StoreOptions, Tail, files, key, kind_name};
 
 /// The size of one frame of the write-ahead log: a page and its header.
 const FRAME_BYTES: u64 = 4096 + 24;
@@ -31,7 +28,19 @@ impl Row {
         Ok(Self {
             position: event.position,
             kind: kind_name(event.body.kind()),
-            body: crate::encode(event)?,
+            // A message that releases queued prompts stays directly
+            // readable by the partial index in the store schema.
+            body: match &event.body {
+                harness_records::EventBody::ModelMessage(message)
+                    if message.raw.as_ref().is_none_or(|raw| raw.through.is_none()) =>
+                {
+                    crate::block::encode(crate::encode(event)?)
+                }
+                harness_records::EventBody::ToolCallOutcome(_) => {
+                    crate::block::encode(crate::encode(event)?)
+                }
+                _ => crate::encode(event)?,
+            },
         })
     }
 }
@@ -189,7 +198,7 @@ impl Writer {
                 }
                 other => other,
             };
-            if self.shared.halted.load(Ordering::Acquire) || lock(&self.shared.failure).is_some() {
+            if self.shared.halted.load(Ordering::Acquire) || self.shared.failure.get().is_some() {
                 // Dropping a command drops its reply, which tells the caller
                 // that waits for it that the writer has stopped.
                 continue;
@@ -198,23 +207,40 @@ impl Writer {
             std::thread::sleep(std::time::Duration::from_millis(
                 self.faults.commit_delay_ms,
             ));
-            // With one FIFO reader, a single length snapshot covers every
-            // waiting command. Read lazily so a sync can join its append,
-            // but bound late arrivals so they cannot postpone the commit.
-            // A removal ends the batch and commits alone.
-            let remaining = if matches!(first, Command::Remove { .. }) {
-                0
-            } else {
-                queue.len() + LATE_COMMAND_LIMIT
+            // Include the opening backlog and one refill. If different
+            // sessions are already sharing this commit, keep accepting
+            // ready commands while applying that refill. Bound the extra
+            // work so continuous arrivals cannot starve a sync.
+            let alone = matches!(first, Command::Remove { .. });
+            let mut remaining = if alone { 0 } else { queue.len() };
+            let mut drained = alone;
+            let mut session = match &first {
+                Command::Append { no, .. } => Some(*no),
+                _ => None,
             };
-            let rest = (0..remaining).map_while(|_| {
+            let mut shared = false;
+            let mut extra = 512usize;
+            let rest = std::iter::from_fn(|| {
+                if remaining == 0 && !drained {
+                    remaining = queue.len();
+                    drained = true;
+                }
+                if remaining > 0 {
+                    remaining -= 1;
+                } else if shared {
+                    extra = extra.checked_sub(1)?;
+                } else {
+                    return None;
+                }
                 let command = queue.try_recv().ok()?;
                 if matches!(command, Command::Remove { .. }) {
                     pending = Some(command);
-                    None
-                } else {
-                    Some(command)
+                    return None;
                 }
+                if let Command::Append { no, .. } = &command {
+                    shared |= *session.get_or_insert(*no) != *no;
+                }
+                Some(command)
             });
             let mut batch = std::iter::once(first).chain(rest);
             let mut owed = Vec::new();
@@ -242,7 +268,7 @@ impl Writer {
                         StoreError::Failed(detail) => detail,
                         other => other.to_string(),
                     };
-                    *lock(&self.shared.failure) = Some(detail);
+                    let _ = self.shared.failure.set(detail);
                     // Replies are in command order. A duplicate survives
                     // rollback only if the ID predates this transaction.
                     let mut inserted = HashSet::new();
@@ -465,11 +491,12 @@ impl Writer {
         if metadata.len() < self.checkpoint_bytes {
             return;
         }
-        // A reader that holds the log open keeps it from being truncated.
+        // Reuse allocated WAL pages on restart. A reader holding the log
+        // open can keep the checkpoint from completing.
         // The next commit tries again.
         let _ = self
             .connection
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            .query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| {
                 row.get::<_, i64>(0)
             });
     }

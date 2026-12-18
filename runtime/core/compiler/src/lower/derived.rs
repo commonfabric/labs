@@ -165,6 +165,15 @@ impl Lower<'_, '_> {
                 Set::new(),
             )
         };
+        // Compaction retains the payload and its guards, including reads
+        // through helpers that the source checker cannot see.
+        if parameters.iter().any(|p| {
+            matches!(p.source, ParameterSource::Input { input }
+            if self.plan.inputs[&input].scope == Some(Scope::PerSession))
+        }) {
+            return Err(self.graph.error(file, span, "CLIENT-56",
+                "Reactive rules cannot read `PerSession` state. Use `PerUser` or `PerSpace` state, or submit the draft from an event handler."));
+        }
         let row = projection.push(
             row_type,
             Operation::Call {

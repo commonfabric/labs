@@ -7,6 +7,7 @@ use std::{
     num::NonZeroU64,
 };
 
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{
     bundle::content_hash,
     identity::{Cause, Derivation, IdentityKey, SiteId, SpaceIdentity, mint},
@@ -15,7 +16,9 @@ use commonfabric_core_ir::{
         RelationId, RelationSource, RuleBudget, RuleId, RuleTrigger,
     },
 };
-use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary, Principal, can_access};
+use commonfabric_core_kernel::{
+    Atom, IntegrityAtom, Label, LabelDictionary, Principal, can_access,
+};
 use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Result, Row, RowLabels},
@@ -256,6 +259,50 @@ pub struct DerivedRequests {
     previous: BTreeSet<DerivedRequestKey>,
     usage: BTreeMap<LabelClassId, Usage>,
     errors: BTreeMap<DerivedRequestKey, (DerivedFailure, i64)>,
+}
+
+// A browser presents both user facts for its subject. Other conditions,
+// such as expiry, can restrict access without naming another reader.
+fn sole_reader(label: &Label) -> Option<&str> {
+    let mut audiences = label.confidentiality.iter().filter_map(|clause| {
+        let users: BTreeSet<_> = clause
+            .iter()
+            .filter_map(|atom| match atom {
+                Atom::User(name) | Atom::DisplayableToUser(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        (!users.is_empty()).then_some(users)
+    });
+    let mut common = audiences.next()?;
+    for users in audiences {
+        common.retain(|name| users.contains(name));
+    }
+    if common.len() == 1 {
+        common.pop_first()
+    } else {
+        None
+    }
+}
+
+#[test]
+fn private_audience_counts_only_users_common_to_every_roster() {
+    let alice = Atom::User("Alice".into());
+    let bob = Atom::User("Bob".into());
+    let mut label = Label::default();
+    assert_eq!(sole_reader(&label), None);
+    label.confidentiality.push(vec![alice.clone(), bob.clone()]);
+    assert_eq!(sole_reader(&label), None);
+    label
+        .confidentiality
+        .push(vec![alice.clone(), Atom::DisplayableToUser("Bob".into())]);
+    assert_eq!(sole_reader(&label), None);
+    label
+        .confidentiality
+        .push(vec![alice.clone(), Atom::Service("model".into())]);
+    assert_eq!(sole_reader(&label), Some("Alice"));
+    label.confidentiality.push(vec![bob]);
+    assert_eq!(sole_reader(&label), None);
 }
 
 fn labels(class: LabelClassId) -> RowLabels {
@@ -555,12 +602,44 @@ impl DerivedRequests {
                 .get()
                 .max(budget.interval_seconds.saturating_mul(1000));
         let mut charges = BTreeMap::<LabelClassId, Usage>::new();
+        // A standing rule can create several readers' partitions in one batch.
+        // Resolve each class once so the row issuer and durable owner agree.
+        let mut partitions = BTreeMap::new();
+        let mut partition_principals = BTreeMap::new();
+        for class in current
+            .keys()
+            .map(|key| key.label_class)
+            .collect::<BTreeSet<_>>()
+        {
+            let Some(source) = source_label(&dictionary, class)
+                .filter(|label| sink.is_some_and(|s| s.fits(label)))
+            else {
+                continue;
+            };
+            let Some(reader) = sole_reader(&source) else {
+                partitions.insert(class, (0, None));
+                continue;
+            };
+            let Ok(reader) = reader.parse::<MlDsa65Did>() else {
+                continue;
+            };
+            let issuer = reader.digest();
+            let partition = u32::from_le_bytes(issuer[..4].try_into().unwrap()).max(1);
+            if partition_principals
+                .insert(partition, issuer)
+                .is_some_and(|owner| owner != issuer)
+            {
+                return Err(Error::Format("Conflicting derived partition owners"));
+            }
+            partitions.insert(class, (partition, Some(issuer)));
+        }
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
         let report = check.submit(
             &mut seq,
             vec![event],
             BatchOptions {
                 coarse_time_ms: time,
+                partition_principals,
                 ..Default::default()
             },
             |event, view| {
@@ -576,12 +655,10 @@ impl DerivedRequests {
                         errors.insert(key, DerivedFailure::MissingPayer);
                         continue;
                     };
-                    if !sink.is_some_and(|s| {
-                        source_label(&dictionary, input.class).is_some_and(|label| s.fits(&label))
-                    }) {
+                    let Some(&(partition, issuer)) = partitions.get(&input.class) else {
                         errors.insert(key, DerivedFailure::Sink(Failure::Denied));
                         continue;
-                    }
+                    };
                     if now.saturating_sub(input.changed) < binding.debounce_ms {
                         continue;
                     }
@@ -619,8 +696,8 @@ impl DerivedRequests {
                         Row {
                             id,
                             owner: key.instance,
-                            partition: 0,
-                            issuer: None,
+                            partition,
+                            issuer,
                             labels: labels(input.class),
                             expiry: None,
                             version: 0,

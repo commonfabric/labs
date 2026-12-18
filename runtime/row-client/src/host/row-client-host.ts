@@ -590,7 +590,6 @@ export class RowClientHost {
           epoch === this.#recoveryEpoch &&
           this.#subscriptions.get(sub.view.subId) === sub
         ) {
-          const bytes = encodeSignedGestureEvidence(proof);
           this.submit(
             event,
             render
@@ -598,10 +597,9 @@ export class RowClientHost {
                 render,
                 sub.view,
                 positions,
-                bytes,
                 proof.payload,
               )
-              : bytes,
+              : encodeSignedGestureEvidence(proof),
           );
         }
       }).catch(() =>

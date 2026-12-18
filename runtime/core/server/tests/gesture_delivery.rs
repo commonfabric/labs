@@ -1639,6 +1639,14 @@ fn t_space_13_ten_rooms_and_copy_to_an_outside_field() {
         client::materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
     let public = labels.public();
     let handler = *plan.handlers.keys().next().unwrap();
+    let viewer = labels
+        .intern(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                principal.clone(),
+            )]],
+            integrity: vec![],
+        })
+        .unwrap();
     let mut rooms = vec![];
     for n in 1..=10u8 {
         let mut store = Store::open_in_memory().unwrap();
@@ -1689,7 +1697,11 @@ fn t_space_13_ten_rooms_and_copy_to_an_outside_field() {
         );
         rooms.push(commonfabric_core_exec::eval::OutputRow {
             id,
-            record: room.clone(),
+            record: if n == 1 {
+                Datum::new(Value::Reference(Reference::Handle(id)), viewer.clone())
+            } else {
+                room.clone()
+            },
             order: commonfabric_core_exec::runtime::QueryOrder::Ordinal(n as u64).into(),
         });
         let args = vec![
@@ -1706,6 +1718,54 @@ fn t_space_13_ten_rooms_and_copy_to_an_outside_field() {
         } else {
             assert_eq!(fault, RunFault::ReadRefused);
         }
+    }
+    // A collection read observes the labels of all its rows. Isolate each
+    // handle to check the audience of the role independently of the others.
+    let roles = compile(
+        r#"import {myRole,pattern,type Members,type PatternState} from '@commonfabric/pattern-language';
+        interface Room {}
+        export const Rooms=pattern((s:PatternState<{rooms:Members<Room>}>)=>({
+            roles:s.rooms.map(room=>({role:myRole(room)}))
+        }));"#,
+    );
+    let role_plan = decode_executable(&roles.plan_bytes).unwrap();
+    let verified = commonfabric_core_verify::verify_plan(&role_plan).unwrap();
+    let input = *role_plan.inputs.keys().next().unwrap();
+    let query = role_plan.views.values().next().unwrap().query;
+    for (i, room) in rooms.iter().enumerate() {
+        let bindings = [(input, vec![room.clone()])].into();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
+        let result = eval
+            .query(query, &[], &mut labels, 100000, &mut Default::default())
+            .unwrap();
+        let roles = result.rows[0].fields().unwrap().values().next().unwrap();
+        let Value::Array(items) = &*roles.value else {
+            panic!("{roles:?}")
+        };
+        let Value::Record(fields) = &*items[0].value else {
+            panic!("{items:?}")
+        };
+        let role = &fields[&0];
+        let expected = if let Some((_, members)) = world.instance_members.get(&room.id) {
+            assert_eq!(*role.value, Value::Enum(1));
+            labels.join_ids(&room.record.label, &members.label).unwrap()
+        } else if i == 8 {
+            assert_eq!(*role.value, Value::Enum(2));
+            viewer.clone()
+        } else {
+            assert_eq!(*role.value, Value::Reason(UnavailableReason::Refused));
+            viewer.clone()
+        };
+        assert!(
+            labels.equivalent_ids(&role.label, &expected).unwrap(),
+            "room {i}: {:?} expected {:?}",
+            labels.resolve(&role.label),
+            labels.resolve(&expected)
+        );
+        assert!(!labels.can_write_ids(&role.label, &public).unwrap());
     }
     let source = r#"import {members,pattern,type Members,type PatternState} from '@commonfabric/pattern-language';
         interface Room {}

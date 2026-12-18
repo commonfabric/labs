@@ -1,7 +1,7 @@
 //! Owns the space store and crosses into the core once per turn.
 
 #[path = "editors.rs"]
-mod editors;
+pub(crate) mod editors;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
@@ -141,6 +141,11 @@ pub trait SpaceCore {
 
     /// Publishes the image after a successful source commit.
     fn pattern_committed(&mut self) {}
+
+    /// Completes derived index maintenance before admitting the next turn.
+    fn refresh_indexes(&mut self, _store: &mut Store) -> HostResult<()> {
+        Ok(())
+    }
 
     /// Grants source access only for plans this session may receive (LABEL-96).
     fn may_receive_plan(
@@ -746,6 +751,7 @@ impl Running {
             subscribed,
             worlds,
         };
+        let pattern = matches!(turn, Turn::Pattern(_));
         match turn {
             Turn::Pattern(command) => {
                 command.run(worker.sequencer, worker.core, queue.limits.batch_bytes())?
@@ -781,6 +787,9 @@ impl Running {
             Turn::View(request) => worker.view(queue, request, false)?,
         }
         worker.refresh_editors(&[], &[]);
+        if pattern {
+            core.refresh_indexes(store)?;
+        }
 
         Ok(true)
     }

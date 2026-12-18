@@ -560,14 +560,13 @@ fn pack_output(
                 } else {
                     datum
                 };
-                // A successful indexed lookup can yield its reference directly.
-                // Preserve the optional column's shape across the wire codec.
+                // A present sparse record member becomes an explicit
+                // optional when exported as a standalone column.
                 let present;
-                let datum = if display_only.contains(&FieldId(id))
-                    && matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
+                let datum = if matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
                     && !matches!(*datum.value, Value::Undefined | Value::Some(_))
                 {
-                    present = Datum::new(Value::Some(datum.clone()), labels.public());
+                    present = Datum::new(Value::Some(datum.clone()), datum.label.clone());
                     &present
                 } else {
                     datum
@@ -656,8 +655,20 @@ fn application_support(
     Ok(support)
 }
 
-// Applications follow shared rows. Member views select bound fields from the
-// provider's own partition. Both clearances must admit the whole selection.
+/// Packs the requested columns of a delivered row in the session's partition.
+/// Both session and display clearances must admit the entire selection.
+pub fn pack_reference(
+    evaluator: &Evaluator,
+    display: &Clearance,
+    key: &RowKey,
+    labels: &mut LabelDictionary,
+    selected: &PlanKeys<FieldUse>,
+) -> Result<Row, Refusal> {
+    support_row(evaluator, display, key, labels, Some(selected))
+}
+
+// Application references can follow only shared rows. Member views and
+// direct exports select columns in the session's own partition.
 pub(super) fn support_row(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -694,21 +705,26 @@ pub(super) fn support_row(
         }
     }
     let mut fields = PlanTable::new();
-    for (&field, value) in &target.fields {
-        if selected.is_some_and(|s| {
-            !s.contains(&FieldUse {
-                relation: key.relation,
-                field,
-            })
-        }) {
+    // Absence is observable and carries the same declared floor as a value.
+    for (&field, column) in &plan.relations[&key.relation].fields {
+        let address = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if selected.is_some_and(|s| !s.contains(&address)) {
             continue;
         }
-        let ty = &plan.relations[&key.relation].fields[&field].ty;
+        if plan.interface.field_scopes.contains_key(&address)
+            && !evaluator.world.scoped_fields.contains(&address)
+        {
+            return Err(Refusal::Refused);
+        }
+        let ty = &column.ty;
         let value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
-            Some(value),
+            target.fields.get(&field),
             labels,
         )?;
         for c in clearances {
@@ -1412,7 +1428,7 @@ fn single_record(body: &Block, slot: ValueId) -> Option<ValueId> {
 
 // Arm parameters can forward an input that the selected branch never reads.
 // Only suppress a view refresh if no other operation consumes the draft.
-fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<ValueId>) -> bool {
+pub(crate) fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<ValueId>) -> bool {
     use Operation::*;
     for (i, instruction) in body.instructions.iter().enumerate() {
         let here = ValueId((body.parameters.len() + i) as u32);
@@ -1428,6 +1444,9 @@ fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<ValueId>) -> b
             RecordGet { record, .. } => *record != input,
             NumberArithmetic { left, right, .. }
             | NumberCompare { left, right, .. }
+            | IntCompare { left, right, .. }
+            | BoolEq { left, right }
+            | EnumEq { left, right }
             | RefEq { left, right } => *left != input && *right != input,
             RequireIntegrity { value, meets } => *value != input && *meets != input,
             ArrayLen { array } => *array != input,
@@ -1452,7 +1471,15 @@ fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<ValueId>) -> b
             return false;
         }
     }
-    !matches!(body.exit,Exit::Yield{value:Some(v)}|Exit::Return{value:Some(v)} if v==input)
+    match &body.exit {
+        Exit::Yield { value } | Exit::Return { value } => *value != Some(input),
+        Exit::Branch { target } => !target.arguments.contains(&input),
+        Exit::BranchIf { condition, yes, no } => {
+            *condition != input && !yes.arguments.contains(&input) && !no.arguments.contains(&input)
+        }
+        Exit::Fault { reason } => *reason != input,
+        Exit::InvalidValue => true,
+    }
 }
 
 // An editor whose guarded value is copied from a session column already

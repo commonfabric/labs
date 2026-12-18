@@ -24,6 +24,10 @@ pub(super) struct Restore {
     pub authority: Vec<AuthorityRecord>,
     pub revocations: Vec<Vec<u8>>,
     attempts: Vec<Attempt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    streaming: bool,
+    plane_counts: std::collections::BTreeMap<String, u64>,
+    consumed_nonces: std::collections::BTreeSet<Vec<u8>>,
     retry_ingresses: std::collections::BTreeSet<i64>,
 }
 
@@ -270,6 +274,20 @@ fn capture_plane(db: &Connection, log: &Connection) -> HostResult<()> {
 }
 
 fn capture_retries(db: &Connection, log: &Connection, instance: [u8; 32]) -> HostResult<()> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reviewed_origins')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let mut query = db.prepare(
+            "SELECT ingress,principal,target,retry_key,batch,outcome
+            FROM reviewed_origins JOIN events USING(ingress)",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            Origin::read(row)?.capture(log)?;
+        }
+    }
     let mut query = db.prepare(
         "SELECT ingress,principal,target,retry_key,batch,outcome FROM events
         WHERE retry_key IS NOT NULL AND outcome IS NOT NULL AND substr(target,1,32)=?",
@@ -353,6 +371,11 @@ fn capture_changes(
     instance: [u8; 32],
     authority: &[AuthorityRecord],
 ) -> HostResult<()> {
+    capture_records(db, log, authority)?;
+    capture_retries(db, log, instance)
+}
+
+fn authority_cursor(db: &Connection, log: &Connection) -> HostResult<u64> {
     let identity: [u8; 32] =
         db.query_row("SELECT v FROM meta WHERE k='store_instance_id'", [], |r| {
             r.get(0)
@@ -367,12 +390,29 @@ fn capture_changes(
     let prior: u64 = log.query_row("SELECT coalesce(max(position),0) FROM history", [], |r| {
         r.get(0)
     })?;
-    for change in authority.iter().filter(|r| r.position > prior) {
+    Ok(prior)
+}
+
+fn append_history<'a>(
+    log: &Connection,
+    records: impl Iterator<Item = &'a AuthorityRecord>,
+) -> HostResult<()> {
+    for change in records {
         log.execute(
             "INSERT INTO history VALUES(?,?)",
             params![change.position, rmp_serde::to_vec_named(change)?],
         )?;
     }
+    Ok(())
+}
+
+fn capture_records(
+    db: &Connection,
+    log: &Connection,
+    authority: &[AuthorityRecord],
+) -> HostResult<()> {
+    let prior = authority_cursor(db, log)?;
+    append_history(log, authority.iter().filter(|r| r.position > prior))?;
     for (table, column) in STATEMENTS {
         let mut stmt = db.prepare(&format!("SELECT issuer,{column},statement FROM {table}"))?;
         let mut rows = stmt.query([])?;
@@ -396,8 +436,7 @@ fn capture_changes(
             claim(row)?,
         )?;
     }
-    capture_plane(db, log)?;
-    capture_retries(db, log, instance)
+    capture_plane(db, log)
 }
 
 // Compare the independent checkpoint before the active database can repair
@@ -411,6 +450,22 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     )?;
     if bound < state.ingress || gap < state.journal_gap_gen {
         return Ok(false);
+    }
+    if !state.consumed_nonces.is_subset(&consumed_nonces(log)?) {
+        return Ok(false);
+    }
+    for (table, _) in PLANE {
+        let first = u64::from(matches!(table, "grants" | "policies"));
+        let (count, min, max): (u64, Option<u64>, Option<u64>) = log.query_row(
+            "SELECT count(*),min(id),max(id) FROM plane WHERE kind=?",
+            [table],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if count < state.plane_counts.get(table).copied().unwrap_or_default()
+            || count > 0 && (min != Some(first) || max != Some(first + count - 1))
+        {
+            return Ok(false);
+        }
     }
     let mut rows = log.prepare(
         "SELECT r.ingress FROM retries r JOIN lookup_keys k USING(ingress,principal) ORDER BY r.ingress",
@@ -477,8 +532,24 @@ fn retain_retries(log: &Connection, state: &mut Restore) -> HostResult<()> {
     Ok(())
 }
 
+fn consumed_nonces(log: &Connection) -> HostResult<std::collections::BTreeSet<Vec<u8>>> {
+    let mut stmt = log.prepare("SELECT nonce FROM consumed WHERE consumed IS NOT NULL")?;
+    Ok(stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
+    state.consumed_nonces.extend(consumed_nonces(log)?);
     retain_retries(log, state)?;
+    for (table, _) in PLANE {
+        let count: u64 =
+            log.query_row("SELECT count(*) FROM plane WHERE kind=?", [table], |row| {
+                row.get(0)
+            })?;
+        let expected = state.plane_counts.entry(table.to_owned()).or_default();
+        *expected = (*expected).max(count);
+    }
     let mut history = log.prepare("SELECT record FROM history ORDER BY position")?;
     let mut rows = history.query([])?;
     let mut n = 0;
@@ -524,6 +595,257 @@ fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
     Ok(())
 }
 
+/// Holds the journal WAL open across a writer's turns. The independent
+/// checkpoint marks the live interval before the first append and records
+/// the complete retry set when the writer closes.
+pub(super) struct Journal {
+    path: PathBuf,
+    log: Connection,
+    // Keep the schema and statement cache warm without holding a read transaction.
+    source: Connection,
+    // A clean close can certify only the interval this writer observed.
+    incomplete: bool,
+    frame_bytes: u64,
+    pending: bool,
+    checkpoint: CheckpointResult,
+}
+
+type CheckpointResult = std::sync::Arc<std::sync::Mutex<Option<Checkpoint>>>;
+
+/// A passive result belongs to this connection's data version. A commit
+/// can restart the WAL at frame one without shrinking the file.
+struct Checkpoint {
+    db: Connection,
+    version: i64,
+    log: u64,
+    remaining: u64,
+}
+
+fn data_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.pragma_query_value(None, "data_version", |row| row.get(0))
+}
+
+/// Returns the logical frame counts only when SQLite acquired the checkpoint lock.
+fn passive(db: &Connection) -> HostResult<Option<(u64, u64)>> {
+    let (busy, log, done): (i32, i64, i64) =
+        db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if busy != 0 || done < 0 || done > log {
+        return Ok(None);
+    }
+    Ok(Some((log as u64, (log - done) as u64)))
+}
+
+/// SQLite can backfill the entire log in one call. Run oversized attempts
+/// outside the writer turn and invalidate the result on any intervening write.
+pub(super) struct Passive {
+    db: Connection,
+    checkpoint: CheckpointResult,
+}
+
+impl Passive {
+    pub(super) fn run(self) -> HostResult<()> {
+        let version = data_version(&self.db)?;
+        if let Some((log, remaining)) = passive(&self.db)? {
+            *self.checkpoint.lock().unwrap() = Some(Checkpoint {
+                db: self.db,
+                version,
+                log,
+                remaining,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Journal {
+    // Arm before entering the space transaction. Any error return leaves the
+    // interval uncertified, even if later calls succeed and the writer closes.
+    pub(super) fn begin(active: &mut Option<Self>, store: &binding::Store) -> HostResult<bool> {
+        let journal = match active {
+            Some(journal) => journal,
+            None => {
+                let Some(path) = location(store.path())? else {
+                    return Ok(false);
+                };
+                let mut state = checkpoint_state(&path)?;
+                let incomplete = state.streaming;
+                state.streaming = true;
+                replace(&path, &serde_json::to_vec(&state)?)?;
+                let log = entries(&path)?;
+                log.execute_batch(
+                    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA fullfsync=ON; PRAGMA synchronous=FULL;",
+                )?;
+                active.insert(Self {
+                    path,
+                    frame_bytes: log
+                        .pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?
+                        + 24,
+                    pending: false,
+                    checkpoint: Default::default(),
+                    log,
+                    source: reader(store.path())?,
+                    incomplete,
+                })
+            }
+        };
+        Ok(std::mem::replace(&mut journal.incomplete, true))
+    }
+
+    pub(super) fn complete(slot: &mut Option<Self>, previous: bool) {
+        if let Some(journal) = slot {
+            journal.incomplete = previous;
+        }
+    }
+
+    pub(super) fn append(
+        slot: &mut Option<Self>,
+        store: &binding::Store,
+        batch: u64,
+    ) -> HostResult<()> {
+        #[cfg(feature = "measure")]
+        {
+            super::measurement::record(super::measurement::Observation::JournalAppend(true));
+        }
+        let result = Self::append_batch(slot, store, batch);
+        #[cfg(feature = "measure")]
+        super::measurement::record(super::measurement::Observation::JournalAppend(false));
+        result
+    }
+
+    fn append_batch(slot: &mut Option<Self>, store: &binding::Store, batch: u64) -> HostResult<()> {
+        let Some(journal) = slot else { return Ok(()) };
+        let db = &journal.source;
+        let tx = journal.log.transaction()?;
+        // Leave changes membership and reviewed application calls consume
+        // grants. Administrative statements and nonces use capture_records.
+        let prior = authority_cursor(db, &tx)?;
+        append_history(&tx, store.authority_records_after(prior)?.iter())?;
+        capture_plane(db, &tx)?;
+        // The completed_batch index covers both invocations of a paired
+        // commit. Recovery can also find them by the durable ingress marks.
+        let mut count = 0;
+        {
+            let mut query = db.prepare(
+                "SELECT ingress,principal,target,retry_key,batch,outcome FROM events
+                WHERE batch=? AND retry_key IS NOT NULL AND outcome IS NOT NULL",
+            )?;
+            let mut rows = query.query([batch])?;
+            while let Some(row) = rows.next()? {
+                Origin::read(row)?.capture(&tx)?;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Err("Missing retry record for restore journal".into());
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Ingress reservations and dispatch records append through independent
+    // connections. Check the shared WAL when the space turn ends.
+    pub(super) fn needs_maintenance(&self) -> bool {
+        self.pending || self.frames().is_ok_and(|frames| frames >= 512)
+    }
+
+    fn frames(&self) -> HostResult<u64> {
+        let size = fs::metadata(self.path.with_extension("entries-wal"))?.len();
+        Ok(size.saturating_sub(32).div_ceil(self.frame_bytes))
+    }
+
+    /// Bounds the remaining checkpoint work under the space turn. A pinned
+    /// reader leaves maintenance pending for the next sweep.
+    pub(super) fn maintain(&mut self, budget: u64) -> HostResult<Option<Passive>> {
+        // The allocation only bounds the cost of a fresh PASSIVE. It can
+        // cover several generations and says nothing about backfill progress.
+        let allocation = self.frames()?;
+        self.pending = allocation != 0;
+        let prior = self.checkpoint.lock().unwrap().take();
+        if !self.pending {
+            return Ok(None);
+        }
+        let _frames = if allocation <= budget {
+            self.log.busy_timeout(std::time::Duration::ZERO)?;
+            let result = passive(&self.log);
+            self.log.busy_timeout(std::time::Duration::from_secs(5))?;
+            let Some((log, remaining)) = result? else {
+                return Ok(None);
+            };
+            if remaining > budget {
+                return Ok(None);
+            }
+            log
+        } else if let Some(prior) = prior
+            && prior.remaining <= budget
+            && data_version(&prior.db)? == prior.version
+        {
+            prior.log
+        } else {
+            let db = Connection::open_with_flags(
+                self.path.with_extension("entries"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?;
+            db.busy_timeout(std::time::Duration::ZERO)?;
+            db.execute_batch("PRAGMA fullfsync=ON; PRAGMA synchronous=FULL;")?;
+            return Ok(Some(Passive {
+                db,
+                checkpoint: self.checkpoint.clone(),
+            }));
+        };
+        self.log.busy_timeout(std::time::Duration::ZERO)?;
+        let result = self
+            .log
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i32>(0)
+            });
+        self.log.busy_timeout(std::time::Duration::from_secs(5))?;
+        if result? == 0 {
+            self.pending = false;
+            // Pay the new WAL header sync in the same maintenance turn.
+            self.log
+                .execute("INSERT OR REPLACE INTO origin SELECT * FROM origin", [])?;
+            #[cfg(feature = "measure")]
+            super::measurement::record(super::measurement::Observation::JournalFrames(_frames));
+        }
+        Ok(None)
+    }
+
+    fn finish(&self) -> HostResult<()> {
+        if self.incomplete {
+            return Ok(());
+        }
+        let mut state = checkpoint_state(&self.path)?;
+        merge(&self.log, &mut state)?;
+        // Compare the independent grant head before certifying the interval.
+        // A missing tail has no following record to expose a discontinuity.
+        let grants: u64 =
+            self.source
+                .query_row("SELECT coalesce(max(id),0) FROM grants", [], |r| r.get(0))?;
+        if state
+            .plane_counts
+            .get("grants")
+            .copied()
+            .unwrap_or_default()
+            < grants
+            || !covers(&self.log, &state)?
+        {
+            return Err("Incomplete restore journal".into());
+        }
+        state.streaming = false;
+        replace(&self.path, &serde_json::to_vec(&state)?)
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish() {
+            eprintln!("Cannot checkpoint restore journal: {error}");
+        }
+    }
+}
+
 /// Mirrors the committed authority change before the directory publishes it.
 pub(super) fn capture(store: &binding::Store, instance: [u8; 32]) -> HostResult<()> {
     let Some(path) = location(store.path())? else {
@@ -538,12 +860,9 @@ pub(super) fn capture(store: &binding::Store, instance: [u8; 32]) -> HostResult<
         return Ok(());
     }
     let mut state = checkpoint_state(&path)?;
-    let count = state.retry_ingresses.len();
-    retain_retries(&tx, &mut state)?;
+    merge(&tx, &mut state)?;
     tx.commit()?;
-    if count != state.retry_ingresses.len() {
-        replace(&path, &serde_json::to_vec(&state)?)?;
-    }
+    replace(&path, &serde_json::to_vec(&state)?)?;
     Ok(())
 }
 
@@ -963,6 +1282,9 @@ impl super::Directory {
                     .reader
                     .read(|s| s.predecessor_settled(actor, target, &prior))?);
             }
+            if shared.fenced(space) {
+                return Ok(false);
+            }
             let file =
                 super::layout::locate(&shared.root.join("data"), space)?.join("space.sqlite");
             if !file.try_exists()? {
@@ -1038,12 +1360,15 @@ impl super::Directory {
             covers(&reader(&sidecar)?, &state)?
         } else {
             state.ingress == 0
+                && state.plane_counts.values().all(|&n| n == 0)
+                && state.consumed_nonces.is_empty()
                 && state.retry_ingresses.is_empty()
                 && state.attempts.is_empty()
                 && state.revocations.is_empty()
                 && state.journal_gap_gen == 0
         };
         let stale = !covered
+            || state.streaming
             || counter(&source, "ingress_bound")? > state.ingress
             || counter(&source, "generation")? > generation
             || !path.try_exists()?;
@@ -1074,8 +1399,11 @@ impl super::Directory {
         }
         if !covered {
             state.retry_ingresses.clear();
+            state.consumed_nonces.clear();
+            state.plane_counts.clear();
         }
         merge(&log, &mut state)?;
+        state.streaming = false;
         let last: u64 = log.query_row("SELECT coalesce(max(generation),0) FROM gaps", [], |r| {
             r.get(0)
         })?;
@@ -1283,6 +1611,79 @@ mod tests {
 }
 
 #[test]
+fn restore_checkpoint_respects_the_frame_budget() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("restore");
+    let log = entries(&path)?;
+    log.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO origin VALUES(1,zeroblob(32));")?;
+    let other = entries(&path)?;
+    assert_eq!(
+        other.pragma_query_value(None, "wal_autocheckpoint", |r| r.get::<_, u32>(0))?,
+        0
+    );
+    other.execute("INSERT INTO history VALUES(1,zeroblob(65536))", [])?;
+    let mut journal = Journal {
+        frame_bytes: log.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))? + 24,
+        log,
+        path,
+        source: Connection::open_in_memory()?,
+        incomplete: true,
+        pending: true,
+        checkpoint: Default::default(),
+    };
+    let frames = journal.frames()?;
+    assert!(frames > 1);
+    journal.maintain(frames - 1)?.unwrap().run()?;
+    assert!(journal.pending);
+    assert_eq!(journal.frames()?, frames);
+    assert!(journal.maintain(frames - 1)?.is_none());
+    assert!(!journal.pending);
+    assert_eq!(journal.frames()?, 1);
+    assert_eq!(
+        other.query_row("SELECT length(record) FROM history", [], |r| r
+            .get::<_, u32>(0))?,
+        65536
+    );
+    Ok(())
+}
+
+#[test]
+fn oversized_journal_recovers_after_a_pinned_reader() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("restore");
+    let log = entries(&path)?;
+    log.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO origin VALUES(1,zeroblob(32));")?;
+    let reader = entries(&path)?;
+    reader.execute_batch("BEGIN; SELECT * FROM origin;")?;
+    let page = log.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?;
+    log.execute("INSERT INTO history VALUES(1,zeroblob(?))", [page * 4100])?;
+    let mut journal = Journal {
+        path,
+        log,
+        source: Connection::open_in_memory()?,
+        incomplete: true,
+        frame_bytes: page + 24,
+        pending: true,
+        checkpoint: Default::default(),
+    };
+    assert!(journal.frames()? > 4096);
+    journal.maintain(4096)?.unwrap().run()?;
+    assert!(journal.pending);
+    let retry = journal.maintain(4096)?.unwrap();
+    journal.log.execute("INSERT INTO bounds VALUES(42)", [])?;
+    reader.execute_batch("COMMIT")?;
+    retry.run()?;
+    assert!(journal.maintain(4096)?.is_none());
+    assert!(!journal.pending);
+    assert_eq!(journal.frames()?, 1);
+    assert_eq!(
+        reader.query_row("SELECT bound FROM bounds", [], |r| r.get::<_, u64>(0))?,
+        42
+    );
+    Ok(())
+}
+
+#[test]
 fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
     let dir = tempfile::tempdir()?;
     let log = entries(&dir.path().join("log"))?;
@@ -1299,5 +1700,118 @@ fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
         params![record.position, rmp_serde::to_vec(&record)?],
     )?;
     assert!(covers(&log, &state)?);
+    Ok(())
+}
+
+#[test]
+fn reused_wal_recovers_after_reader_release_and_bounds_the_next_large_write() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("restore");
+    let log = entries(&path)?;
+    log.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO origin VALUES(1,zeroblob(32));")?;
+    let reader = entries(&path)?;
+    let page = log.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?;
+    let mut journal = Journal {
+        path,
+        log,
+        source: Connection::open_in_memory()?,
+        incomplete: true,
+        frame_bytes: page + 24,
+        pending: true,
+        checkpoint: Default::default(),
+    };
+    let large = "INSERT INTO history VALUES(?,zeroblob(?))";
+    journal.log.execute(large, [1, page * 4200])?;
+    journal.maintain(4096)?.unwrap().run()?;
+    // SQLite restarts at frame one while keeping the allocation on disk.
+    journal.log.execute("INSERT INTO bounds VALUES(42)", [])?;
+    reader.execute_batch("BEGIN; SELECT * FROM bounds;")?;
+    journal.log.execute("INSERT INTO bounds VALUES(43)", [])?;
+    if let Some(job) = journal.maintain(4096)? {
+        job.run()?;
+    }
+    assert!(journal.pending);
+    reader.execute_batch("COMMIT")?;
+    for _ in 0..3 {
+        if let Some(job) = journal.maintain(4096)? {
+            job.run()?;
+        } else if !journal.pending {
+            break;
+        }
+    }
+    assert!(!journal.pending, "released reader still blocks truncation");
+    journal.log.execute(large, [2, page * 4200])?;
+    journal.maintain(4096)?.unwrap().run()?;
+    journal.log.execute(large, [3, page * 4100])?;
+    journal
+        .maintain(4096)?
+        .expect("reused pages need passive backfill outside the turn")
+        .run()?;
+    assert!(journal.maintain(4096)?.is_none());
+    assert!(!journal.pending);
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
+    use commonfabric_core_store::outbox::{Binding, Reservation};
+
+    let root = tempfile::tempdir()?;
+    let (directory, id) = super::application::test_directory(root.path())?;
+    let shared = &directory.shared;
+    let mut turn = shared.turn(id).await;
+    turn.slot.wake(shared, id)?;
+    let live = turn.slot.live.as_mut().unwrap();
+    let worker = &mut live.application;
+    let previous = Journal::begin(&mut worker.journal, live.core.store())?;
+    let journal = worker.journal.as_ref().unwrap();
+    capture_changes(
+        &journal.source,
+        &journal.log,
+        live.instance,
+        &live.core.store().authority_records()?,
+    )?;
+    Journal::complete(&mut worker.journal, previous);
+    let path = worker.journal.as_ref().unwrap().path.clone();
+    assert!(!worker.needs_maintenance());
+
+    for dispatch in [false, true] {
+        let mut checkpoints = 0;
+        for number in 1..=1050 {
+            if dispatch {
+                let attempt = Attempt {
+                    number,
+                    reservation: Reservation {
+                        idempotency_key: [1; 32],
+                        sink_id: [2; 32],
+                        digest: [3; 32],
+                        principal: id,
+                        binding: Binding {
+                            grant: [4; 32],
+                            idempotent: true,
+                            response_label: Default::default(),
+                            instance: [5; 32],
+                            handler: 0,
+                            owning_row: None,
+                        },
+                        reserved_at_ms: 0,
+                    },
+                    egress: None,
+                };
+                capture_attempt(&path, &attempt, &[])?;
+            } else {
+                append_bound(&path, u64::from(number))?;
+            }
+            if worker.needs_maintenance() {
+                assert!(worker.maintain(&mut live.core)?.is_none());
+                checkpoints += 1;
+            }
+            assert!(
+                worker.journal.as_ref().unwrap().frames()? < 512,
+                "dispatch={dispatch}"
+            );
+        }
+        assert!(checkpoints >= 2);
+    }
     Ok(())
 }

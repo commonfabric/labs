@@ -187,8 +187,7 @@ function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
     write.bool(value);
   } else if (typeof value === "bigint") {
     if (BigInt.asIntN(64, value) !== value) {
-      write.u8(0);
-      return;
+      throw new RangeError("Gesture integer out of range");
     }
     write.u8(2);
     write.u64(BigInt.asUintN(64, value));
@@ -202,8 +201,19 @@ function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
     write.u8(5);
     write.blob(new Uint8Array(value));
   } else if (value instanceof Map) {
+    const fields: [number, unknown][] = [];
+    for (const [field, item] of value) {
+      if (
+        typeof field !== "number" || !Number.isInteger(field) ||
+        field < 0 || field > 0xffff_ffff
+      ) {
+        throw new RangeError("Invalid gesture record field");
+      }
+      fields.push([field, item]);
+    }
+    fields.sort(([a], [b]) => a - b);
     write.u8(9);
-    write.list([...value], ([field, item]) => {
+    write.list(fields, ([field, item]) => {
       write.u32(field);
       writeValue(write, item, depth + 1);
     });
@@ -213,7 +223,7 @@ function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
     write.u8(8);
     write.list(value, (item: unknown) => writeValue(write, item, depth + 1));
   } else {
-    write.u8(0);
+    throw new RangeError("Unsupported gesture value");
   }
 }
 

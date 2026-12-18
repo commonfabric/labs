@@ -597,6 +597,7 @@ impl ExecSpaceCore {
                 assets.entries[&root.plan].installed.verified().executable(),
             )?;
             self.configure_directory(assets, vec![PrincipalId(space)], seed);
+            self.bind_directory_instances(core);
             self.bindings.preflight(store)?;
             self.image = self.bindings.load(store)?;
         } else {
@@ -1053,7 +1054,7 @@ impl ExecSpaceCore {
             resources
                 .worlds
                 .mark_changed(report.changed.iter().copied());
-            resources.worlds.committed(head.generation, head.batch);
+            resources.worlds.committed(report);
         }
         self.bindings.root = Some(image.sequenced().clone());
         self.bindings.release_batch(

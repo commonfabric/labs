@@ -11,7 +11,7 @@ fn position(row: &Row) -> (bool, &[u8], [u8; 32]) {
 }
 
 impl Source<'_> {
-    fn classes(&self, index: Index, now: i64) -> Result<Vec<u32>, Refusal> {
+    pub(in crate::eval) fn classes(&self, index: Index, now: i64) -> Result<Vec<u32>, Refusal> {
         match self {
             Source::Loaded(image) => image
                 .live_classes(index, now)

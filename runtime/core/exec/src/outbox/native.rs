@@ -145,7 +145,7 @@ impl Request {
         })
     }
 
-    /// Only public data may cross the viewer to installer boundary.
+    /// HTTP requests require a public payload, including all nested fields.
     pub fn public(payload: &Datum, labels: &LabelDictionary, demand: bool) -> Option<Vec<u8>> {
         if !public_data(payload, labels) || (demand && Self::idle(payload)) {
             return None;
@@ -172,6 +172,22 @@ impl Request {
             return None;
         }
         Some(Self::encode_fields(fields, labels.public())?.bytes)
+    }
+
+    pub fn is_generation(payload: &Datum) -> bool {
+        matches!(present(payload), Value::Record(fields) if matches!(fields.len(), 5 | 7))
+    }
+
+    /// Authenticated demand may carry a labeled model prompt. HTTP
+    /// requests continue to use the public method and path checks.
+    pub fn generation(payload: &Datum) -> Option<Vec<u8>> {
+        let Value::Record(fields) = present(payload) else {
+            return None;
+        };
+        if !Self::is_generation(payload) || Self::idle(payload) {
+            return None;
+        }
+        Some(Self::encode_fields(fields, payload.label.clone())?.bytes)
     }
 
     pub fn encode(payload: &Datum, labels: &mut LabelDictionary) -> Option<Self> {
@@ -349,24 +365,35 @@ impl Slot<'_> {
     ) {
         let datum = |v| Datum::new(v, label.clone());
         let mut record = PlanTable::from([(1, datum(Value::Bool(status.is_none())))]);
-        match status {
-            Some(Ok(v)) => {
-                let value = datum(v);
-                let ty = self.plan.inputs[&self.input].ty;
-                if let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize]
-                    && fields
-                        .get(&2)
-                        .is_some_and(|field| client::valid_input(self.plan, field, &value))
-                {
+        let ty = self.plan.inputs[&self.input].ty;
+        let member = |id, value| {
+            let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] else {
+                return None;
+            };
+            let field = fields.get(&id)?;
+            let mut value = datum(value);
+            if matches!(
+                self.plan.types[field.ty.0 as usize],
+                TypeDef::Optional { .. }
+            ) && !matches!(*value.value, Value::Some(_) | Value::Undefined)
+            {
+                value = datum(Value::Some(value));
+            }
+            client::valid_input(self.plan, field, &value).then_some(value)
+        };
+        if let Some(status) = status {
+            let result =
+                status.and_then(|value| member(2, value).ok_or_else(|| "Decode".to_owned()));
+            match result {
+                Ok(value) => {
                     record.insert(2, value);
-                } else {
-                    record.insert(0, datum(Value::Text("Decode".into())));
+                }
+                Err(error) => {
+                    if let Some(value) = member(0, Value::Text(error.as_str().into())) {
+                        record.insert(0, value);
+                    }
                 }
             }
-            Some(Err(e)) => {
-                record.insert(0, datum(Value::Text(e.as_str().into())));
-            }
-            None => {}
         }
         self.bind(world, FieldId(11), datum(Value::Record(record)));
     }

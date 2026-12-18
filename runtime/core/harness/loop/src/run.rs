@@ -54,8 +54,8 @@ const NOT_RUN: &str = "The call was not run, because its run ended first.";
 pub(crate) struct Grant {
     /// A child must stop by its parent's deadline, even when it starts later.
     pub(crate) deadline: Timestamp,
-    /// The evidence of the direct commands of the parent's turn.
-    pub(crate) evidence: Vec<PromptEvidence>,
+    /// The parent's released prompt bindings.
+    pub(crate) bindings: Vec<PromptEvidence>,
     /// The `delegate` call.
     pub(crate) delegate: CallId,
     /// The effect class the `delegate` call passed the gate as: the widest
@@ -79,6 +79,7 @@ pub(crate) struct Response {
     pub(crate) time: Timestamp,
     /// The conversation's label as it stood at the response (AGENT-29).
     pub(crate) conversation: Label,
+    pub(crate) label_assumed: bool,
     pub(crate) text: Option<String>,
     pub(crate) calls: Vec<ResponseCall>,
     /// How many of the calls have an outcome. Outcomes are recorded in the
@@ -91,8 +92,8 @@ pub(crate) struct Response {
 pub(crate) struct RunState {
     /// When the turn started.
     pub(crate) started: Option<Timestamp>,
-    /// The evidence of the turn's direct commands (AGENT-30).
-    pub(crate) evidence: Vec<PromptEvidence>,
+    /// The turn's released prompt bindings (AGENT-54).
+    pub(crate) bindings: Vec<PromptEvidence>,
     /// The evidence of the parts a caller added that no response of the
     /// model has followed yet, each with the position of its event. A
     /// command authorizes the calls of a response to a request that held
@@ -172,7 +173,7 @@ impl RunState {
         match &event.body {
             EventBody::TurnStarted(started) => {
                 self.started = Some(event.time);
-                self.evidence.extend(evidence_of(&started.parts));
+                self.bindings.extend(evidence_of(&started.parts));
             }
             EventBody::TurnMessage(message) => match message.source {
                 MessageSource::Caller => {
@@ -237,7 +238,7 @@ impl RunState {
                         .iter()
                         .take_while(|(position, _)| *position < through)
                         .count();
-                    self.evidence
+                    self.bindings
                         .extend(self.arrived.drain(..held).map(|(_, evidence)| evidence));
                 }
                 self.step += 1;
@@ -255,6 +256,10 @@ impl RunState {
                 self.response = Some(Response {
                     id: message.response.clone(),
                     time: event.time,
+                    label_assumed: event
+                        .labels
+                        .as_ref()
+                        .is_none_or(|labels| labels.label_assumed),
                     conversation: event
                         .labels
                         .as_ref()
@@ -640,13 +645,21 @@ impl Run {
         *conversation = labels::join(&conversation, label);
     }
 
-    /// The evidence that authorizes the run's calls: its own turn's, or for
-    /// a child the evidence of its parent's turn (AGENT-30, AGENT-55).
-    pub(crate) fn evidence(&self) -> Vec<PromptEvidence> {
+    /// The slots that influenced this response, inherited on delegation.
+    pub(crate) fn bindings(&self) -> &[PromptEvidence] {
         match &self.grant {
-            Some(grant) => grant.evidence.clone(),
-            None => self.state.evidence.clone(),
+            Some(grant) => &grant.bindings,
+            None => &self.state.bindings,
         }
+    }
+
+    /// Only verified direct commands authorize calls (AGENT-30, AGENT-55).
+    pub(crate) fn evidence(&self) -> Vec<PromptEvidence> {
+        self.bindings()
+            .iter()
+            .filter(|e| e.influence.0.role == PromptRole::DirectCommand.into())
+            .cloned()
+            .collect()
     }
 
     /// Adds an event to those the run appends next. `label` is the label of
@@ -658,6 +671,7 @@ impl Run {
             run: Some(self.flight.run.clone()),
             body,
             labels: Some(EventLabels {
+                label_assumed: self.live.assumed(),
                 event: label,
                 conversation: self.conversation(),
             }),
@@ -673,7 +687,11 @@ impl Run {
         }
         let events = std::mem::take(&mut self.pending);
         let recorded = self.h.setup().store.record(&self.live.id, events)?;
-        for event in &recorded {
+        self.apply_recorded(&recorded)
+    }
+
+    fn apply_recorded(&mut self, recorded: &[Event]) -> Step<()> {
+        for event in recorded {
             let applied = self.fold(event).and_then(|()| {
                 let files = &self.files;
                 self.context.apply(event, &|content| files.value(content))
@@ -685,8 +703,17 @@ impl Run {
 
     /// Waits until everything the run has recorded is durable (AGENT-46).
     pub(crate) async fn sync(&mut self) -> Step<()> {
-        self.flush()?;
-        self.h.setup().store.sync().await?;
+        // Queue the barrier immediately after the append. Folding the
+        // events can overlap the writer, but dispatch still waits for it.
+        let store = &self.h.setup().store;
+        let recorded = if self.pending.is_empty() {
+            Vec::new()
+        } else {
+            store.record(&self.live.id, std::mem::take(&mut self.pending))?
+        };
+        let committed = store.sync();
+        self.apply_recorded(&recorded)?;
+        committed.await?;
         Ok(())
     }
 
@@ -727,6 +754,11 @@ impl Run {
         if bytes.len() as u64 <= self.h.setup().options.inline_bytes {
             return Ok(Content::Inline(value.clone()));
         }
+        self.json_file(bytes).await
+    }
+
+    /// Stores an already encoded JSON value above the inline limit.
+    pub(crate) async fn json_file(&self, bytes: Vec<u8>) -> Step<Content> {
         let file = self
             .files
             .store
@@ -1123,6 +1155,8 @@ impl Run {
         if !decided {
             self.push(
                 EventBody::Decision(Decision {
+                    reason: None,
+                    warning: None,
                     check: Check::Destination,
                     subject: Subject::ModelRequest(attempt.clone()),
                     verdict: if enforcing(mode) {
@@ -1434,10 +1468,9 @@ impl Run {
         );
         // The context takes the service's count from the event, as a
         // context read from the log does.
-        self.flush()?;
         #[cfg(feature = "faults")]
         if self.has(crate::config::Defect::SyncSkipped) {
-            return Ok(());
+            return self.flush();
         }
         self.sync().await
     }
@@ -1676,16 +1709,13 @@ fn blank(response: &ModelResponse) -> bool {
 pub(crate) fn last_report(
     store: &harness_store::Store,
     session: &SessionId,
-) -> Result<Option<(TerminalReport, Label)>, harness_store::StoreError> {
+) -> Result<Option<(TerminalReport, EventLabels)>, harness_store::StoreError> {
     let Some(stored) = store.session(session)? else {
         return Ok(None);
     };
     let last = store.events(session, stored.next_position.saturating_sub(1), 1)?;
     Ok(last.into_iter().next().and_then(|event| {
-        let conversation = event
-            .labels
-            .map(|labels| labels.conversation)
-            .unwrap_or_default();
+        let conversation = event.labels?;
         match event.body {
             EventBody::RunCompleted(ended)
             | EventBody::RunFailed(ended)

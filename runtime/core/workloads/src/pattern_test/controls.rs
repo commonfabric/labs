@@ -561,7 +561,7 @@ impl Runner<'_> {
                 .get(&format!("{root}.[UI]"))
                 .ok_or("pattern has no view")?,
         );
-        let projection = self.projection(actor, index, view, None)?;
+        let (projection, _) = self.projection(actor, index, view, None)?;
         Ok((view, projection))
     }
 

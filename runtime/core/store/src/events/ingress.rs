@@ -27,6 +27,10 @@ pub struct IngressBlock {
 }
 
 impl IngressBlock {
+    pub(super) fn remaining(&self) -> IngressId {
+        self.bound - self.cursor
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.cursor == self.bound
     }

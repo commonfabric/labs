@@ -69,6 +69,16 @@ impl Edit {
         &self.changes
     }
 
+    /// Heap storage owned by the changes and their UTF-16 insertions.
+    pub fn heap_bytes(&self) -> usize {
+        self.changes.capacity() * size_of::<Change>()
+            + self
+                .changes
+                .iter()
+                .map(|change| change.insert.capacity() * size_of::<u16>())
+                .sum::<usize>()
+    }
+
     pub fn apply(&self, text: &[u16]) -> Result<Vec<u16>, Error> {
         if text.len() != self.len as usize {
             return Err(Error::Invalid);

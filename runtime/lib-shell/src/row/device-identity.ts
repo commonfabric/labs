@@ -16,6 +16,7 @@ import {
 import { bindSigningSocket } from "../../../row-client/src/host/transport.ts";
 import {
   checkedWelcome,
+  interactionFeatures,
   sessionAnchor,
 } from "../../../row-client/src/trusted/interaction.ts";
 import { RowDriver } from "../../../row-client/src/driver/mod.ts";
@@ -39,7 +40,7 @@ import {
   confirmAction,
   type Review,
 } from "../../../row-client/src/trusted/review.ts";
-import { confirmInShell } from "./confirmation.ts";
+import { confirmInShell, reviewedAction } from "./confirmation.ts";
 import { signingKeyFromSeed } from "./recovery-phrase.ts";
 
 /** Converts an authenticated space or principal DID to its wire digest. */
@@ -53,7 +54,11 @@ export { didFromDigest, RowDriver };
 
 /** Creates a new key for a space, retaining only its signed genesis. */
 export function newSpace(principal: string, root?: string) {
-  const key = new SigningKey();
+  return signGenesis(new SigningKey(), principal, root);
+}
+
+/** Signs a genesis with the key that names its space. */
+export function signGenesis(key: SigningKey, principal: string, root?: string) {
   const genesis = {
     ...(root ? { root } : {}),
     space: spaceDigest(key.did),
@@ -322,8 +327,7 @@ export class DeviceIdentity {
       ...(core
         ? { clientKind: "engine" as const, core }
         : { clientKind: "row" as const }),
-      understands: [...new Set([...understands, "d52"])],
-      requires: ["base"],
+      ...interactionFeatures(understands),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.did,
       signature: this.#key.sign(
@@ -345,17 +349,23 @@ export class DeviceIdentity {
         ) {
           throw new Error("Invalid device session");
         }
-        if (socket && welcome.interaction) {
-          const anchor = sessionAnchor(
-            identity,
-            challenge.nonce,
-            clientNonce,
-            this.#key.publicKey,
-          );
+        const anchor = sessionAnchor(
+          identity,
+          challenge.nonce,
+          clientNonce,
+          this.#key.publicKey,
+        );
+        const binding = checkedWelcome(
+          encodeControl(welcome),
+          0,
+          anchor,
+          welcome.offers,
+        );
+        if (socket) {
           bindSigningSocket(
             socket,
             welcome,
-            checkedWelcome(encodeControl(welcome), 0, anchor),
+            binding,
             this.#key,
             [],
             identity,
@@ -459,12 +469,23 @@ export class DeviceIdentity {
     action: { space: string; verbId: ReviewedVerb; arguments: Bytes },
     describe: (verb: ReviewedVerb, args: Bytes) => string,
   ) {
-    const [proof] = await this.reviewBatch(
-      [action],
-      "Confirm space action — " + actions[action.verbId],
-      action.space + "\n" + describe(action.verbId, action.arguments.slice()),
-    );
-    return proof;
+    const { space, verbId } = action;
+    const bytes = action.arguments.slice();
+    const terms = bytes.slice();
+    try {
+      const details = space + "\n" + describe(verbId, terms);
+      const gesture = await confirmInShell(
+        "Confirm space action — " + actions[verbId],
+        details,
+        () => this.#now(),
+      );
+      return reviewedAction(space, verbId, bytes, Number(gesture));
+    } catch (error) {
+      bytes.fill(0);
+      throw error;
+    } finally {
+      terms.fill(0);
+    }
   }
 
   /** A single trusted gesture can authorize several separate grants. */
@@ -478,22 +499,19 @@ export class DeviceIdentity {
     details: string,
   ) {
     if (!details.trim()) throw new Error("Missing review details");
-    const frozen = actions.map(({ space, verbId, arguments: args }) => ({
-      space,
-      handler: verbId,
-      bytes: args.slice(),
-    }));
-    const gesture = await confirmInShell(title, details, () => this.#now());
-    return frozen.map(({ space, handler, bytes }) =>
-      Object.freeze({
-        space,
-        handler,
-        get arguments() {
-          return bytes.slice();
-        },
-        createdAtMs: Number(gesture),
-      })
-    );
+    const frozen = [];
+    try {
+      for (const { space, verbId, arguments: args } of actions) {
+        frozen.push({ space, verbId, bytes: args.slice() });
+      }
+      const gesture = await confirmInShell(title, details, () => this.#now());
+      return frozen.map(({ space, verbId, bytes }) =>
+        reviewedAction(space, verbId, bytes, Number(gesture))
+      );
+    } catch (error) {
+      for (const { bytes } of frozen) bytes.fill(0);
+      throw error;
+    }
   }
 
   /** Releases the transient signer before any public statement is recorded. */

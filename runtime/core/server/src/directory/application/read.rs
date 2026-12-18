@@ -516,6 +516,12 @@ impl Read {
             let mut dependencies = BTreeSet::new();
             let mut scan = None;
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
+                #[cfg(feature = "measure")]
+                if delta {
+                    crate::directory::measurement::record(
+                        crate::directory::measurement::Observation::Refresh(live.core.space_id()),
+                    );
+                }
                 let mut projection =
                     live.projection_of(peer, self.instance, &installed, skip, named, &windows)?;
                 if scan.is_some() {
@@ -895,6 +901,18 @@ impl Read {
         self.dependencies = dependencies;
         self.positions = positions;
         self.recipient = next;
+        self.recipient
+            .share_views(sub, &mut live.application.last_view.borrow_mut());
+        #[cfg(feature = "measure")]
+        if let Ok(Some(meter)) =
+            live.with_space_engine(|core| {
+                Ok(crate::queue::SpaceCore::pattern_image(core)
+                    .map(|image| image.accounting().meter()))
+            })
+        {
+            use crate::directory::measurement::{Observation, record};
+            record(Observation::Arena(live.core.space_id(), meter));
+        }
         Some(Released::Ready(bytes))
     }
 
@@ -1000,15 +1018,22 @@ impl Read {
         eval.prepared_search = prepared.as_ref();
         let template = installed.plan.views[&view].template.is_some();
 
-        let mut image =
-            match mounted.image(live, &subscription, &eval, &display, &mut labels, template)? {
-                Ok(image) => image,
-                Err(reached) => {
-                    let visible = reached.visible(&world, &display, &mut labels);
-                    *failure = Some((reached, visible));
-                    return None;
-                }
-            };
+        let mut image = match mounted.image(
+            live,
+            &subscription,
+            &eval,
+            &display,
+            &mut labels,
+            template,
+            None,
+        )? {
+            Ok(image) => image,
+            Err(reached) => {
+                let visible = reached.visible(&world, &display, &mut labels);
+                *failure = Some((reached, visible));
+                return None;
+            }
+        };
         self.destinations.borrow_mut().release(
             live,
             peer,
@@ -1194,7 +1219,8 @@ impl Preview {
         );
         let template = plan.views[&read.slot].template.is_some();
         let mut image =
-            super::ui::view_image(plan, &request, &eval, &display, &mut labels, template).ok()?;
+            super::ui::view_image(plan, &request, &eval, &display, &mut labels, template, None)
+                .ok()?;
         // A new internal destination needs a fresh authority lookup.
         let mut needs_address = false;
         views::release_links(

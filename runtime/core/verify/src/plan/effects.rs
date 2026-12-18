@@ -146,6 +146,61 @@ impl Schema<'_> {
         }
         for (&id, rule) in &self.plan.rules {
             let query = self.durable_query(rule.query)?;
+            // CLIENT-56 also applies to submitted plans without author source.
+            let session_field = |field: &FieldUse| {
+                self.plan.interface.field_scopes.get(field) == Some(&Scope::PerSession)
+                    || self
+                        .plan
+                        .relations
+                        .get(&field.relation)
+                        .is_some_and(|r| r.scope == Scope::PerSession)
+            };
+            for input in &query.inputs {
+                let session = match input {
+                    ViewInput::Relation { relation }
+                    | ViewInput::NextExpiry { relation }
+                    | ViewInput::Members {
+                        collection: CollectionSource::Relation { relation },
+                        ..
+                    } => self.relation(*relation)?.scope == Scope::PerSession,
+                    ViewInput::Binding { input }
+                    | ViewInput::MirrorPosition { input }
+                    | ViewInput::Members {
+                        collection: CollectionSource::Binding { input },
+                        ..
+                    } => self.input(*input)?.scope == Some(Scope::PerSession),
+                    ViewInput::BindingRelation { input, relation } => {
+                        self.input(*input)?.scope == Some(Scope::PerSession)
+                            || self.relation(*relation)?.scope == Scope::PerSession
+                    }
+                    ViewInput::ThroughField { target, field } => {
+                        self.relation(*target)?.scope == Scope::PerSession || session_field(field)
+                    }
+                    ViewInput::Override { field }
+                    | ViewInput::Members {
+                        collection: CollectionSource::Field { field },
+                        ..
+                    } => session_field(field),
+                    _ => false,
+                };
+                require(!session, InvalidRule)?;
+            }
+            for function in query.dependencies(self.plan).1 {
+                let reads = &self.function(function)?.effects.reads;
+                require(!reads.fields.iter().any(session_field), InvalidRule)?;
+                for &relation in &reads.relations {
+                    require(
+                        self.relation(relation)?.scope != Scope::PerSession,
+                        InvalidRule,
+                    )?;
+                }
+                for &input in &reads.inputs {
+                    require(
+                        self.input(input)?.scope != Some(Scope::PerSession),
+                        InvalidRule,
+                    )?;
+                }
+            }
             let handler = self.durable_handler(rule.handler)?;
             if let RulePrincipal::Writer {
                 scope,

@@ -233,7 +233,9 @@ async function withPatterns(
       "127.0.0.1:0",
       "--creator-key",
       key,
-      ...(enableSenders ? ["--any-creator-limit", "1"] : []),
+      // A new writer registers a personal space before linking a device.
+      "--any-creator-limit",
+      "1",
     ]);
     const reviewed = new Map<string, { lock: string; hash: string }>();
     if (enableSenders || reviewedSources.length) {
@@ -559,7 +561,8 @@ it("T-CLIENT-27 reviews the proposed grant in Chrome and delivers one owner even
         JSON.stringify({ subject: recipient }),
       );
       await open(room);
-      await page.getByText("owner", { exact: true }).waitFor();
+      await page.getByRole("main").getByText("owner", { exact: true })
+        .waitFor();
       await page.locator("cf-space-act button").first().click({
         timeout: 6500,
       });
@@ -604,6 +607,48 @@ async function waitForVisit(page: Page, address: string) {
     state: "attached",
   });
 }
+
+it("previews a recorded output and reads the pattern source in Chrome", () =>
+  withPatterns(async ({ page, cli, install, open }) => {
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    try {
+      await cli("home", "setup", entry);
+      await Deno.writeTextFile(
+        file,
+        `
+        import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+        interface Shelf { title: Default<string,"First edition"> }
+        const revise = handler<void, Shelf>((_,s)=>{s.title="Second edition";});
+        export default pattern((s:PatternState<Shelf>)=>({
+          books: [{title: s.title}],
+          [UI]: <button onClick={revise(s)}>{s.title}</button>
+        }));
+      `,
+      );
+      const room = await install(file, "root");
+      await open(room);
+      await waitForVisit(page, room);
+      const button = (name: string) =>
+        page.getByRole("button", { name, exact: true });
+      await button("First edition").click();
+      await button("Second edition").waitFor();
+      await page.getByRole("link", { name: "History" }).click();
+      const main = page.locator("main");
+      await main.getByText(/Second edition/).waitFor();
+      await button("Step back").click();
+      await main.getByText(/First edition/).waitFor();
+      await button("Return to Live").click();
+      await main.getByText(/Second edition/).waitFor();
+      await page.getByRole("link", { name: "Inspector" }).click();
+      await main.getByText("output · books", { exact: true }).click();
+      await main.locator("details[open] pre").waitFor();
+      await button("Show source history").click();
+      await main.locator(":scope > pre").filter({ hasText: "interface Shelf" })
+        .waitFor();
+    } finally {
+      await Deno.remove(file);
+    }
+  }));
 
 it("T-CLIENT-27 discloses and changes access for everyone in Chrome", () =>
   withPatterns(async ({ page, cli, install, open, recipient }) => {
@@ -922,6 +967,29 @@ for (const restart of [false, true]) {
       ),
   );
 }
+
+it("T-LANG-26 lets a writer use role-dependent buttons and guest inputs", () =>
+  withPatterns(async ({ page, install, open, writer }) => {
+    const room = await install(
+      "runtime/core/cf/tests/fixtures/my-role/main.tsx",
+      "root",
+    );
+    await writer(room);
+    await open(room);
+    const guest = page.frameLocator("cf-iframe iframe");
+    await guest.getByText("true", { exact: true }).waitFor();
+    const press = async (name: string) => {
+      await page.getByRole("button", { name, exact: true }).click();
+      await settled(page);
+    };
+    await press("Add");
+    await press("Choose");
+    await page.getByText("Draft pear", { exact: true }).waitFor();
+    await press("Remove");
+    await page.reload();
+    await page.getByText("Selected pear", { exact: true }).waitFor();
+    await page.getByText("Items 0", { exact: true }).waitFor();
+  }));
 
 it("T-LANG-26 and T-CLIENT-27 promote a writer on an open Chrome connection", () =>
   withPatterns(async ({ page, install, open, writer }) => {
@@ -1302,6 +1370,11 @@ async function holdHome(page: Page, did: string) {
   return { reading: reading.promise, release: resume.resolve };
 }
 
+function spacesPicker(page: Page) {
+  return page.getByRole("navigation", { name: "Space navigation" })
+    .getByRole("button", { name: "My Spaces" });
+}
+
 describe("row-assets", () => {
   it("renders an exported view while Home is still loading", () =>
     withPatterns(async ({ page, install, writer, open }) => {
@@ -1338,6 +1411,7 @@ describe("row-assets", () => {
       } finally {
         home.release();
       }
+      await spacesPicker(page).click();
       await page.locator("aside").getByRole("link", { name: did, exact: true })
         .waitFor();
       expect(
@@ -1366,18 +1440,29 @@ describe("row-assets", () => {
       await open(room);
       const counter = page.getByRole("heading", { name: "Simple Counter" });
       await counter.waitFor();
+      const picker = spacesPicker(page);
+      await picker.focus();
+      await page.keyboard.press("Enter");
       const listing = page.locator("aside").getByRole("link", {
         name: did,
         exact: true,
       });
       await listing.waitFor();
       expect(await listing.count()).toBe(1);
-      expect(await page.locator("aside").innerText()).toContain("· writer");
+      expect(await page.locator("aside").innerText()).toContain("writer");
+      expect(await listing.getAttribute("aria-current")).toBe("location");
+      await page.keyboard.press("Escape");
+      await listing.waitFor({ state: "hidden" });
+      expect(await picker.evaluate((el) => el === document.activeElement)).toBe(
+        true,
+      );
       expect(events.length).toBeGreaterThan(0);
       expect(events).not.toContain(spaceDigest(did));
       events.length = 0;
+      await page.setViewportSize({ width: 375, height: 740 });
       await page.reload();
       await counter.waitFor();
+      await picker.click();
       await listing.waitFor();
       expect(await listing.count()).toBe(1);
       expect(events).toEqual([]);

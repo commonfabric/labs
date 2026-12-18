@@ -38,7 +38,7 @@ impl Ui {
             Some(if plan.inputs.is_empty() {
                 Vec::new()
             } else {
-                install::bindings(store, plan).ok()?.inputs
+                install::local_bindings(store, plan).ok()?.inputs
             })
         } else {
             None
@@ -342,11 +342,235 @@ impl Live {
     }
 }
 
-pub(super) fn collection(
+pub(super) enum Members<'a> {
+    Configured(crate::exec_core::Provider<'a>),
+    Directory(crate::exec_core::composition::Collection),
+}
+impl Members<'_> {
+    pub(super) fn bindings(&self) -> &dyn commonfabric_core_exec::eval::QueryBindings {
+        match self {
+            Self::Configured(p) => p,
+            Self::Directory(c) => c,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn collection<'a>(
+    classes: &LabelStore,
+    views: &BTreeSet<ViewId>,
     live: &Live,
+    peer: &Peer,
     installed: &InstancePlan,
-    labels: &LabelDictionary,
-) -> Option<Option<crate::exec_core::composition::Collection>> {
+    labels: &mut LabelDictionary,
+    eval: &Evaluator<'a>,
+    assets: &'a crate::http::PlanAssets,
+    branch: Option<(&commonfabric_core_store::history::Branch, &context::Rows)>,
+    mut historical: Option<&mut HistoricalRender>,
+    dependencies: &mut BTreeSet<[u8; 32]>,
+) -> Option<Option<Members<'a>>> {
+    if installed.ui.as_ref().is_some_and(Ui::configured)
+        && inputs::member_input(&installed.plan).is_some()
+    {
+        let store = live.core.store();
+        let principal = peer.session.principal;
+        if installed.branch.is_some() != branch.is_some() {
+            return None;
+        }
+        let actor = peer
+            .access(live)
+            .filter(|r| r.can_read())
+            .map(|_| peer.session.principal);
+        let reader = peer.reader(live);
+        let time = live
+            .reader
+            .borrow()
+            .snapshot_time()
+            .unwrap_or_else(|| now() / 1000);
+        let seed = install::local_bindings(live.core.store(), &installed.plan).ok()?;
+        let render_positions = historical.as_ref().map(|render| render.positions);
+        let provider = crate::exec_core::Provider::configured(
+            eval,
+            assets,
+            classes,
+            views,
+            labels,
+            &seed,
+            |collection, order, dictionary| {
+                let read = |snapshot: &commonfabric_core_store::binding::Snapshot| {
+                    let batch = installed
+                        .branch
+                        .as_ref()
+                        .map(|(view, _)| view.base_batch)
+                        .or_else(|| historical.as_ref().map(|render| render.state.batch));
+                    let removed = installed
+                        .branch
+                        .as_ref()
+                        .map_or(&[][..], |(_, image)| image.removed.as_slice());
+                    snapshot.projected_interfaces_where(
+                        collection,
+                        order,
+                        batch,
+                        |instance| {
+                            let id = Id::from_bytes(*instance);
+                            !removed.contains(instance)
+                                && match batch {
+                                    Some(batch) => live.core.instance_at(id, batch),
+                                    None => live.core.live_instance(id),
+                                }
+                        },
+                        |source, row| {
+                            let key = source.key();
+                            let id = &source.row;
+                            let mut resolve = || {
+                                if let Some(render) = historical.as_deref_mut() {
+                                    return render.state.source(snapshot, key, id);
+                                }
+                                if let Some((branch, contextual)) = branch {
+                                    // Contextual edits live in the directory branch log. The
+                                    // projection has already applied its current policy checks.
+                                    if key.lineage == installed.plan.header.lineage
+                                        && installed.plan.relations.contains_key(&key.relation)
+                                        && context::contextual(&installed.plan, key.relation)
+                                    {
+                                        return Ok(contextual.get(&(key, *id)).cloned());
+                                    }
+                                    let clearance =
+                                        crate::describe::clearance_at(principal, classes, time);
+                                    branch
+                                        .member_source(store, principal, &clearance, key, id)
+                                        .map_err(|_| {
+                                            commonfabric_core_store::binding::Error::Format(
+                                                "Unreadable branch member",
+                                            )
+                                        })
+                                } else {
+                                    snapshot.get(key, id)
+                                }
+                            };
+                            commonfabric_core_exec::members::Projection::stored(
+                                eval,
+                                dictionary,
+                                classes,
+                                source,
+                                resolve()?.as_ref(),
+                                row,
+                            )
+                        },
+                        |view, columns, row| {
+                            // The version already contains the main view at this batch.
+                            // Only a branch needs to apply its private edits.
+                            if render_positions.is_some() {
+                                return Ok(true);
+                            }
+                            use commonfabric_core_store::binding::Error;
+                            let unavailable = || Error::Format("Unavailable member export");
+                            let asset = assets.installed_plan(PlanHash(row.plan));
+                            let mut child = live
+                                .instance_with_asset(
+                                    peer,
+                                    row.instance,
+                                    installed.branch.as_ref().map(|(v, _)| v.branch_id),
+                                    |_| asset,
+                                )
+                                .ok_or_else(unavailable)?;
+                            if child.hash.0 != row.plan || child.branch.is_none() {
+                                return Err(unavailable());
+                            }
+                            child.ui = Some(
+                                Ui::load(store, &child.plan, row.instance)
+                                    .ok_or_else(unavailable)?,
+                            );
+                            let mut execution = live.execution();
+                            execution.member_asset = asset;
+                            let mut data = execution
+                                .project_for(principal, Some(peer), row.instance, &child, false)
+                                .ok_or_else(unavailable)?;
+                            let verified = match asset {
+                                Some(asset) => asset.installed.verified(),
+                                None => commonfabric_core_verify::verify_plan(&child.plan)
+                                    .map_err(|_| unavailable())?,
+                            };
+                            let (session, _) = data
+                                .policy
+                                .session(&data.session, 0, &data.labels)
+                                .map_err(|_| unavailable())?;
+                            let bindings = Default::default();
+                            let authority = Default::default();
+                            let evaluator = Evaluator::new(
+                                &verified,
+                                &data.world,
+                                &session,
+                                &live.application.identity,
+                                &bindings,
+                                &authority,
+                            );
+                            commonfabric_core_exec::members::Projection::reproject(
+                                &evaluator,
+                                ViewId(view),
+                                &mut data.labels,
+                                classes,
+                                columns,
+                                row,
+                            )
+                        },
+                    )
+                };
+                // Evaluating a branch export borrows the live reader for its child.
+                if branch.is_some() {
+                    store.reader()?.read(read)
+                } else {
+                    live.reader.borrow_mut().read(read)
+                }
+            },
+            |classes, id| {
+                crate::exec_core::roots::check_local_labels(
+                    &peer.verified,
+                    actor,
+                    reader,
+                    classes,
+                    time,
+                    std::iter::once(id),
+                )
+            },
+            &mut |member, interface, field, labels| {
+                let id = *member.instance.as_bytes();
+                let asset = assets.installed_plan(member.plan)?;
+                let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
+                let mut child = if render_positions.is_some() && ui.configured() {
+                    live.historical_member(peer, member, asset)?
+                } else {
+                    live.instance_with_asset(
+                        peer,
+                        id,
+                        installed.branch.as_ref().map(|(v, _)| v.branch_id),
+                        |_| Some(asset),
+                    )?
+                };
+                child.ui = Some(ui);
+                let mut execution = live.execution();
+                execution.member_asset = Some(asset);
+                execution.render_positions = render_positions;
+                let mut data = execution.project_for(principal, Some(peer), id, &child, true)?;
+                // Publications identify the instance owning the relation. Keep
+                // upstream bindings too, including keys outside the visible slice.
+                dependencies.insert(id);
+                dependencies.append(&mut data.dependencies);
+                let provider = asset.installed.verified();
+                let address = member
+                    .resolve_text(eval.plan(), &provider, &data.world, interface, field, false)
+                    .ok()?;
+                let (caller, _) = data.policy.session(&data.session, 0, &data.labels).ok()?;
+                let value = data
+                    .world
+                    .project_text(&mut data.labels, caller.clearance(), &provider, address)
+                    .ok()?;
+                commonfabric_core_exec::across::transfer(&value, &data.labels, labels).ok()
+            },
+        )
+        .ok()?;
+        return Some(Some(Members::Configured(provider)));
+    }
     if !is_directory(installed) {
         return Some(None);
     }
@@ -354,14 +578,14 @@ pub(super) fn collection(
         return Some(None);
     };
     let program = compose::Program::load(live, installed)?;
-    Some(Some(
+    Some(Some(Members::Directory(
         crate::exec_core::composition::Collection::new(
             &program.declaration(),
             input,
             labels.public(),
         )
         .ok()?,
-    ))
+    )))
 }
 
 type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
@@ -817,7 +1041,7 @@ impl Browser {
         delta: bool,
     ) -> Option<read::Rendered> {
         let plan = installed.plan.as_ref();
-        let mut windows = windows::Windows::default();
+        let mut windows = windows::Windows::new(installed);
         let saved = apply_controls(
             &self.controls,
             plan,
@@ -855,13 +1079,44 @@ impl Browser {
         );
         eval.prepared_search = prepared.as_ref();
         let project = project_windows(installed, assets)?;
-        let members = collection(live, installed, labels)?;
+        let assets_for_members;
+        let members = if inputs::member_input(plan).is_some() {
+            assets_for_members = windows.assets(live, installed.hash)?;
+            let mut views = super::reads::mounted(plan, request.view, false)?.0;
+            views.insert(request.view);
+            collection(
+                &projection.classes,
+                &views,
+                live,
+                peer,
+                installed,
+                labels,
+                &eval,
+                &assets_for_members,
+                projection
+                    .member_branch
+                    .as_ref()
+                    .map(|b| (b, &projection.contextual)),
+                projection.historical.as_deref_mut(),
+                dependencies,
+            )?
+        } else {
+            None
+        };
+        let mut scoped;
+        if let Some(Members::Configured(provider)) = &members
+            && !provider.deferred.is_empty()
+        {
+            scoped = eval.world.clone();
+            scoped.deferred.extend_from_slice(&provider.deferred);
+            eval.world = &scoped;
+        }
         if let Some(members) = &members {
-            eval.query_bindings = Some(members);
+            eval.query_bindings = Some(members.bindings());
         }
         let mut image = projection
             .mounted
-            .image(live, request, &eval, &display, labels, project)?
+            .image(live, request, &eval, &display, labels, project, None)?
             .inspect_err(|&error| *failure = Some((error, error.visible(world, &display, labels))))
             .ok()?;
         windows.origins = projection.origins;
@@ -1234,6 +1489,7 @@ impl ReadFailure {
 }
 
 impl MountedSearch {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn image(
         &self,
         live: &Live,
@@ -1242,9 +1498,18 @@ impl MountedSearch {
         display: &commonfabric_core_kernel::Clearance,
         labels: &mut LabelDictionary,
         directory: bool,
+        selected: Option<&BTreeSet<ViewId>>,
     ) -> Option<Result<views::Image, ReadFailure>> {
         let mut render = |evaluator: &Evaluator| {
-            view_image(eval.plan(), request, evaluator, display, labels, directory)
+            view_image(
+                eval.plan(),
+                request,
+                evaluator,
+                display,
+                labels,
+                directory,
+                selected,
+            )
         };
         if self.sites.is_empty() {
             return Some(render(eval));
@@ -1277,6 +1542,7 @@ pub(super) fn view_image(
     display: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
     directory: bool,
+    selected: Option<&BTreeSet<ViewId>>,
 ) -> Result<views::Image, ReadFailure> {
     let params = request
         .params
@@ -1286,6 +1552,15 @@ pub(super) fn view_image(
     let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
     let mut image = views::Image::new();
     let walked = views::walk(plan, request, |id, nested| {
+        if let Some(window) = nested
+            && selected.is_some_and(|set| !set.contains(&id))
+        {
+            image.insert(
+                (id, views::window_id(plan, window)?),
+                views::Output::default(),
+            );
+            return Ok(vec![]);
+        }
         let query = plan.views[&id].query;
         let args = if nested.is_none()
             || plan.queries[&query]
@@ -1476,6 +1751,179 @@ mod tests {
     }
 
     #[test]
+    fn direct_generation_exports_round_trip_through_the_client_image() {
+        use commonfabric_core_exec::{Value as Data, outbox::native};
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
+export const Note=pattern((_s:PatternState<{}>)=>{
+    const reply=generateText({prompt:"hello"});
+    return {suggestion:reply.result,error:reply.error};
+});
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let policy = BrowserPolicy::default();
+        let (session, display) = policy.session(&link_member(1), 0, &labels).unwrap();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let id = *plan.rules.keys().next().unwrap();
+        let slot = native::Slot {
+            plan: &plan,
+            instance: policy.instance,
+            input: native::input(&plan, id).unwrap(),
+            relation: RelationId(id.0),
+        };
+        for (status, name, expected) in [
+            (Ok(Data::Text("yes".into())), "suggestion", "yes"),
+            (Err("Denied".into()), "error", "Denied"),
+            (Ok(Data::Bool(false)), "error", "Decode"),
+        ] {
+            let mut world =
+                client::materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
+            slot.status(&mut world, Some(status), labels.public());
+            let bindings = Default::default();
+            let authority = Default::default();
+            let eval = Evaluator::new(
+                &verified, &world, &session, &identity, &bindings, &authority,
+            );
+            let view = ViewId(lock.views.active[&format!("entry#Note.{name}")]);
+            let query = plan.views[&view].query;
+            let output = eval
+                .query(query, &[], &mut labels, 100000, &mut Default::default())
+                .unwrap();
+            let packed = views::pack(&eval, &display, view, &output, &mut labels).unwrap();
+            let delivered =
+                views::restore(&plan, &[((view, 0), packed)].into(), &mut labels).unwrap();
+            let row = &delivered[&(query, 0)].rows[0];
+            let field = row.fields().unwrap().values().next().unwrap();
+            let Data::Some(inner) = &*field.value else {
+                panic!("missing {name}")
+            };
+            assert_eq!(*inner.value, Data::Text(expected.into()));
+        }
+    }
+
+    #[test]
+    fn generation_status_round_trips_sparse_members_and_private_labels() {
+        use commonfabric_core_exec::{Value as Data, outbox::native};
+        use commonfabric_core_kernel::Atom;
+        let (plan, _) = compile_links(
+            r#"
+import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
+export const Note=pattern((_s:PatternState<{}>)=>({suggestion:generateText({prompt:"hello"}).result}));
+"#,
+        );
+        let id = *plan.rules.keys().next().unwrap();
+        let input = native::input(&plan, id).unwrap();
+        let slot = native::Slot {
+            plan: &plan,
+            instance: [1; 32],
+            input,
+            relation: RelationId(id.0),
+        };
+        let ty = FieldType {
+            ty: plan.inputs[&input].ty,
+            optional: false,
+            requires_integrity: None,
+        };
+        let mut labels = LabelDictionary::new();
+        let private = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(link_member(1).principal)]],
+                ..Default::default()
+            })
+            .unwrap();
+        for label in [labels.public(), private] {
+            for (pending, member) in [
+                (true, None),
+                (false, None),
+                (false, Some((0, "Denied"))),
+                (false, Some((2, "yes"))),
+            ] {
+                let mut world = World::default();
+                match member {
+                    None if !pending => slot.idle(&mut world, label.clone()),
+                    _ => slot.status(
+                        &mut world,
+                        member.map(|(id, text)| {
+                            if id == 0 {
+                                Err(text.into())
+                            } else {
+                                Ok(Data::Text(text.into()))
+                            }
+                        }),
+                        label.clone(),
+                    ),
+                }
+                let (key, column) = &world.inputs[&input];
+                let datum = &world.rows[key].fields[column];
+                let packed = views::Field::pack(&plan, &ty, datum, &labels).unwrap();
+                let restored = packed.restore(&plan, &ty, &mut labels).unwrap();
+                assert_eq!(restored.label, label);
+                let Data::Record(fields) = &*restored.value else {
+                    panic!()
+                };
+                assert_eq!(*fields[&1].value, Data::Bool(pending));
+                assert_eq!(fields.len(), 1 + usize::from(member.is_some()));
+                assert!(fields.values().all(|v| v.label == label));
+                if let Some((id, text)) = member {
+                    assert_eq!(*fields[&id].value, Data::Text(text.into()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generation_status_wraps_explicit_optional_members_once() {
+        use commonfabric_core_exec::{Datum, Value as Data, outbox::native};
+        let (mut plan, _) = compile_links(
+            r#"
+import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
+export const Note=pattern((_s:PatternState<{}>)=>({suggestion:generateText({prompt:"hello"}).result}));
+"#,
+        );
+        let id = *plan.rules.keys().next().unwrap();
+        let input = native::input(&plan, id).unwrap();
+        let status = plan.inputs[&input].ty;
+        // Exercise the explicit Optional schema as well as the compiler's sparse members.
+        let optional = TypeId(plan.types.len() as u32);
+        let TypeDef::Record { fields } = &mut plan.types[status.0 as usize] else {
+            panic!()
+        };
+        let value = fields[&2].ty;
+        for field in [0, 2] {
+            fields.get_mut(&field).unwrap().ty = optional;
+        }
+        plan.types.push(TypeDef::Optional { value });
+        let slot = native::Slot {
+            plan: &plan,
+            instance: [1; 32],
+            input,
+            relation: RelationId(id.0),
+        };
+        let label = LabelDictionary::new().public();
+        let text = Data::Text("yes".into());
+        for (status, field, expected) in [
+            (Ok(text.clone()), 2, "yes"),
+            (Ok(Data::Some(Datum::new(text, label.clone()))), 2, "yes"),
+            (Err("Denied".into()), 0, "Denied"),
+            (Ok(Data::Bool(false)), 0, "Decode"),
+        ] {
+            let mut world = commonfabric_core_exec::World::default();
+            slot.status(&mut world, Some(status), label.clone());
+            let (key, column) = &world.inputs[&input];
+            let Data::Record(fields) = &*world.rows[key].fields[column].value else {
+                panic!()
+            };
+            let Data::Some(inner) = &*fields[&field].value else {
+                panic!()
+            };
+            assert_eq!(*inner.value, Data::Text(expected.into()));
+        }
+    }
+
+    #[test]
     fn session_filters_select_distinct_pages_for_one_principal() {
         use commonfabric_core_store::schema::RelationKey;
         let (plan, lock) = compile_links(
@@ -1599,7 +2047,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                 let eval = Evaluator::new(
                     &verified, &world, &session, &identity, &bindings, &authority,
                 );
-                view_image(&plan, &request, &eval, &display, &mut labels, true).unwrap()
+                view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap()
             };
             let full = evaluate(scan());
             let narrowed = evaluate(page.unwrap_or_else(scan));
@@ -1805,7 +2253,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
             let bindings = Default::default();
             let authority = Default::default();
             let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
-            view_image(&plan, &request, &eval, &display, &mut labels, true)
+            view_image(&plan, &request, &eval, &display, &mut labels, true, None)
         };
         let full = evaluate(false);
         let narrowed = evaluate(true);
@@ -2077,7 +2525,7 @@ export const Links=pattern((s:PatternState<State>)=>({
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
             let mut image =
-                view_image(&plan, &request, &eval, &display, &mut labels, true).unwrap();
+                view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display.clone(), &image, &mut labels).unwrap();
             views::release_links(&plan, &mut image, |_| unreachable!(), outside_url);
             let mut actual = vec![];
@@ -2288,7 +2736,8 @@ export const Links=pattern((s:PatternState<State>)=>({
                 params: vec![],
                 window: Default::default(),
             };
-            let mut image = view_image(plan, &request, &eval, &display, &mut labels, true).unwrap();
+            let mut image =
+                view_image(plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display, &image, &mut labels).unwrap();
             let mut resolved = vec![];
             views::release_links(

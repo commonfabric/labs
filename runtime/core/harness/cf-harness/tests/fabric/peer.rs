@@ -1,19 +1,19 @@
 //! Signed loopback peer for cases a production bakery cannot force, such
 //! as a disconnect between a commit and the delivery of its receipt.
 
+#[path = "../support/peer_session.rs"]
+mod peer_session;
+
 use super::*;
 use commonfabric_core_address::{Address, Authority, Entity, parse_strict};
-use commonfabric_core_identity::{
-    Delegation, Kind, Scope, SigningKey, session_anchor, space_digest,
-};
+use commonfabric_core_identity::{Delegation, Kind, Scope, SigningKey};
 use commonfabric_core_ir::plan::{LineageId, PlanHash, WorkCounts};
-use commonfabric_core_kernel::trusted::interaction::Verifier;
 use commonfabric_core_protocol::{
     describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
-    interaction::{self, Action, Body, Signed},
-    lifecycle::{PROTOCOL, WRITE_BOUND, description_bytes, welcome_bytes},
+    interaction::{Action, Authority as EventAuthority, Signed},
+    lifecycle::{D52_COMPACT, PROTOCOL, WRITE_BOUND, description_bytes, welcome_bytes},
     outcome::{self, Disposition, ObservationLabel, Shown, Value as Data},
-    outcome_query::{OutcomeQuery, Settled, SettledState},
+    outcome_query::{OutcomeQuery, Settled, SettledState, installation_target},
     payload::{evidence, server},
     protocol::{
         ClientMessage, EventMessage, EventOutcome, FirstMessage, FrameMessage, Outcome,
@@ -22,7 +22,7 @@ use commonfabric_core_protocol::{
     resolve::{self, Resolve, Resolved, ResolvedMessage},
     session::{Closing, Control, Limits, Refused},
     source::{Diagnostic, SaveResult, Severity, SourceMessage},
-    wire::{Reader, Writer},
+    wire::Writer,
 };
 use harness_loop::{Call, Canceled, Files, Opening, Progress, Provider};
 use harness_records::{
@@ -138,8 +138,8 @@ impl Peer {
         .unwrap();
     }
 
-    fn open(&self, case: Case) -> (Socket, Verifier) {
-        self.discover(&["base", WRITE_BOUND]);
+    fn open(&self, case: Case) -> (Socket, Id) {
+        self.discover(&peer_session::OFFERS);
         let (stream, _) = self.listener.accept().unwrap();
         stream.set_read_timeout(Some(LIMIT)).unwrap();
         let mut ws = tungstenite::accept_hdr(stream, |_: &Request, mut r: Response| {
@@ -148,11 +148,11 @@ impl Peer {
             Ok(r)
         })
         .unwrap();
-        let mut offers = vec!["base".into(), WRITE_BOUND.into()];
+        let mut offers = peer_session::OFFERS.map(String::from).to_vec();
         send(
             &mut ws,
             Control::Challenge {
-                nonce: [1; 16],
+                nonce: peer_session::CHALLENGE,
                 identity: self.server.did().to_string(),
                 time: now(),
                 offers: offers.clone(),
@@ -166,7 +166,9 @@ impl Peer {
         };
         assert_eq!(open.signing_key, self.agent.did().as_str());
         assert_eq!(open.chain.len(), 1);
-        assert!(open.requires.iter().any(|s| s == WRITE_BOUND));
+        for feature in peer_session::OFFERS {
+            assert!(open.requires.iter().any(|s| s == feature));
+        }
         assert_eq!(
             Scope::decode(open.scope.as_ref().unwrap()).unwrap().reads,
             Some(if matches!(case, Case::Parent | Case::Paired) {
@@ -175,16 +177,7 @@ impl Peer {
                 vec![]
             })
         );
-        let verifier = Verifier {
-            slot: 0,
-            anchor: session_anchor(
-                self.server.did().as_str(),
-                &[1; 16],
-                &open.client_nonce,
-                self.agent.public_key(),
-            ),
-            space_digest: space_digest(self.owner.public_key()),
-        };
+        let binding = peer_session::binding(&self.server, &self.agent, &open.client_nonce);
         if case == Case::Refused {
             send(
                 &mut ws,
@@ -196,7 +189,7 @@ impl Peer {
                 .encode()
                 .unwrap(),
             );
-            return (ws, verifier);
+            return (ws, binding.session_anchor);
         }
         if case == Case::MissingWelcome {
             offers.retain(|name| name != WRITE_BOUND);
@@ -206,18 +199,6 @@ impl Peer {
             .server
             .try_sign(&welcome_bytes(&open.client_nonce, &principal))
             .unwrap();
-        let binding = interaction::Session {
-            session_slot: verifier.slot,
-            session_anchor: verifier.anchor,
-            welcome: Some(interaction::Limits {
-                micro_mac_key: [7; 32],
-                seal_age_ms: 500,
-                max_unsealed_frames: 2,
-                max_unsealed_bytes: 1024,
-                seal_deadline_ms: 1000,
-                render_validity_ms: 60000,
-            }),
-        };
         let welcome = Control::Welcome {
             offers,
             principal,
@@ -241,11 +222,11 @@ impl Peer {
         .encode()
         .unwrap();
         send(&mut ws, binding.attach(&welcome).unwrap());
-        (ws, verifier)
+        (ws, binding.session_anchor)
     }
 
     fn run(&self, case: Case) {
-        let (mut ws, mut verifier) = self.open(case);
+        let (mut ws, mut anchor) = self.open(case);
         let mut seq = 0;
         let mut calls = vec![];
         let mut queries = vec![];
@@ -255,6 +236,26 @@ impl Peer {
         while let Ok(Message::Binary(bytes)) = ws.read() {
             seq += 1;
             let reply = if let Some(r) = Resolve::decode(&bytes) {
+                if Resolve::requests_coordinates(&bytes) {
+                    let space = self.owner.did().digest();
+                    let reply = ResolvedMessage {
+                        seq,
+                        request_id: r.request_id,
+                        result: Resolved::Found {
+                            kind: resolve::Kind::Space,
+                            space,
+                            entity: space,
+                            canonical: r.address,
+                        },
+                    }
+                    .encode()
+                    .unwrap();
+                    send(
+                        &mut ws,
+                        peer_session::with_key(&reply, &self.owner, Some(&plan.0)),
+                    );
+                    continue;
+                }
                 let entity = match parse_strict(&r.address).unwrap().entity().unwrap() {
                     Entity::SpaceInstance => ADMIN,
                     Entity::Row(id) => *id,
@@ -276,7 +277,7 @@ impl Peer {
                 .encode()
                 .unwrap()
             } else if let Some(d) = Describe::decode(&bytes) {
-                let described = Described {
+                let description = Described {
                     seq,
                     request_id: d.request_id,
                     lineage: lineage(d.instance),
@@ -294,17 +295,7 @@ impl Peer {
                 }
                 .encode()
                 .unwrap();
-                // DESCRIBED field 16 supplies the space key for signed calls and saves.
-                let (kind, mut fields) = Reader::message(&described).unwrap();
-                let mut reply = Writer::message(kind);
-                reply.u64(fields.u64().unwrap()).unwrap();
-                reply.u32(fields.u32().unwrap() + 1).unwrap();
-                reply.bytes(fields.rest()).unwrap();
-                reply.byte(16).unwrap();
-                let key = self.owner.public_key();
-                reply.len(key.len()).unwrap();
-                reply.bytes(key).unwrap();
-                reply.finish_fields()
+                peer_session::with_key(&description, &self.owner, None)
             } else if let Some(q) = OutcomeQuery::decode(&bytes) {
                 queries.push(q.client_event_id);
                 let state = match case {
@@ -345,11 +336,8 @@ impl Peer {
                     assert!(case.approved());
                     assert_eq!(q.target, EventMessage::target_for(SHOP, 3, None));
                 } else if case == Case::RecoverSave {
-                    assert_eq!(saves, [q.client_event_id]);
-                    assert_eq!(
-                        q.target,
-                        commonfabric_core_protocol::outcome_query::installation_target(None)
-                    );
+                    assert_eq!(q.target, installation_target(None));
+                    assert_eq!(Some(&q.client_event_id), saves.first());
                 } else {
                     assert_eq!(Some(&q.client_event_id), calls.first());
                 }
@@ -361,37 +349,30 @@ impl Peer {
                 .encode()
                 .unwrap()
             } else if let Ok(signed) = Signed::decode(&bytes) {
-                assert_eq!(signed.space, self.owner.public_key().as_slice());
-                signed
-                    .verify(&verifier, self.agent.public_key(), ADMIN, plan.0, None)
-                    .unwrap();
-                let Body::Invoke(invocation) = signed.body else {
-                    panic!("Expected invocation")
-                };
-                let id: Id = invocation.client_event_id.try_into().unwrap();
+                let request_id = signed.request_id;
+                let invocation = peer_session::verify(signed, anchor, &self.agent, &self.owner);
                 match invocation.action {
                     Action::Save(save) => {
-                        let request_id = signed.request_id;
-                        saves.push(id);
+                        saves.push(invocation.client_event_id.try_into().unwrap());
+                        // Decode the signed bundle through the source protocol.
+                        let mut w = Writer::message(8);
+                        w.u32(request_id).unwrap();
+                        w.len(32).unwrap();
+                        w.bytes(&self.owner.did().digest()).unwrap();
+                        w.bytes(&save.bundle).unwrap();
+                        w.byte(save.compile_options[0]).unwrap();
+                        w.byte(0).unwrap();
+                        let Some(SourceMessage::SavePattern { bundle, .. }) =
+                            SourceMessage::decode(&w.finish_message().unwrap())
+                        else {
+                            panic!("Expected a source bundle")
+                        };
+                        assert_eq!(bundle.modules["bad.tsx"], "invalid source");
                         if case == Case::RecoverSave && saves.len() == 1 {
                             self.cancel.cancel();
                             seq -= 1;
                             continue;
                         }
-                        // Decode the signed bundle with the source codec.
-                        let mut message = Writer::message(8);
-                        message.u32(request_id).unwrap();
-                        message.u32(32).unwrap();
-                        message.bytes(&self.owner.did().digest()).unwrap();
-                        message.bytes(&save.bundle).unwrap();
-                        message.byte(save.compile_options[0]).unwrap();
-                        message.byte(0).unwrap();
-                        let Some(SourceMessage::SavePattern { bundle, .. }) =
-                            SourceMessage::decode(&message.finish_message().unwrap())
-                        else {
-                            panic!("Expected source bundle")
-                        };
-                        assert_eq!(bundle.modules["bad.tsx"], "invalid source");
                         SourceMessage::SavePatternResult {
                             seq,
                             request_id,
@@ -411,7 +392,7 @@ impl Peer {
                         .unwrap()
                     }
                     Action::Event(e) => {
-                        assert_eq!(e.authority, interaction::Authority::Ordinary);
+                        assert_eq!(e.authority, EventAuthority::Ordinary);
                         if case == Case::Paired {
                             use commonfabric_core_protocol::argument::{
                                 Argument, encode_arguments,
@@ -420,6 +401,7 @@ impl Peer {
                             assert_eq!(e.arguments, encode_arguments(&args).unwrap());
                         }
                         assert_eq!(e.plan_hash, plan.0);
+                        let id: Id = invocation.client_event_id.try_into().unwrap();
                         calls.push(id);
                         if case == Case::Instances {
                             let (instance, handler) = [
@@ -468,7 +450,7 @@ impl Peer {
                             && calls.len() == 1
                         {
                             drop(ws);
-                            (ws, verifier) = self.open(case);
+                            (ws, anchor) = self.open(case);
                             seq = 0;
                             continue;
                         }
@@ -926,7 +908,7 @@ fn t_tool_14_only_the_person_places_an_order() {
 #[test]
 fn t_tool_13_16_missing_write_bound_stops_at_discovery() {
     let (peer, profile) = Peer::start(&["order"]);
-    let worker = thread::spawn(move || peer.discover(&["base"]));
+    let worker = thread::spawn(move || peer.discover(&["base", D52_COMPACT]));
     let world = World::new(vec![], profile);
     assert!(world.serve().client.open(None).is_err());
     worker.join().unwrap();
@@ -1012,7 +994,7 @@ fn t_tool_13_a_different_deployment_cannot_open_the_session() {
     let (peer, mut profile) = Peer::start(&["order"]);
     profile["providers"][0]["source"]["built_in"]["settings"]["deployment"] =
         json!(peer.owner.did().as_str());
-    let worker = thread::spawn(move || peer.discover(&["base", WRITE_BOUND]));
+    let worker = thread::spawn(move || peer.discover(&peer_session::OFFERS));
     let world = World::new(vec![], profile);
     assert!(world.serve().client.open(None).is_err());
     worker.join().unwrap();
@@ -1268,6 +1250,7 @@ impl Direct {
 
     fn call<'a>(&'a self, tool: &'a ToolName, input: &'a Value) -> Call<'a> {
         Call {
+            ifc: None,
             context: &self.context,
             tool,
             input,
@@ -1326,6 +1309,7 @@ async fn t_tool_13_expired_lease_and_new_turn_refusal_differ_from_transport_loss
         direct
             .provider
             .invoke(Call {
+                ifc: None,
                 context: &context,
                 ..call
             })

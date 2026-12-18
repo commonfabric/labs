@@ -1211,6 +1211,7 @@ async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_
     tools.push(tool_with(descriptor("shift", ToolEffect::Read), |_| {
         let mut returned = outcome("shifted", Some(Label::default()));
         returned.described = vec![harness_records::DescribedTool {
+            sink: None,
             descriptor: descriptor("shift", ToolEffect::Change),
             label: Some(Label::default()),
         }];
@@ -1418,5 +1419,102 @@ async fn run_13_a_restore_is_given_a_child_profile_that_holds_a_secret() {
             .turn(&session, vec![part(PromptRole::Context, "go")])
             .await;
         assert_eq!(child_requests(&world).len() > before, started, "{value}");
+    }
+}
+
+#[tokio::test]
+async fn an_assumed_label_follows_delegation_in_both_directions() {
+    for parent_reads in [true, false] {
+        let mut p = parent();
+        let mut h = helper(&["peek"]);
+        for profile in [&mut p, &mut h] {
+            profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+            profile.providers[0].trust = harness_records::TrustKind::Unvouched;
+            profile.providers[0].default_label = Some(Label::default());
+        }
+        let world = world(
+            p,
+            h,
+            vec![tool_with(descriptor("peek", ToolEffect::Read), |_| {
+                Ok(outcome("unmeasured", None))
+            })],
+        );
+        let read = calls(&[("peek", json!({}))]);
+        let child = delegate("summarize");
+        let first = if parent_reads {
+            [read, child]
+        } else {
+            [child, read]
+        };
+        world
+            .script
+            .push(first.into_iter().chain([says("sealed"), says("done")]));
+        let session = world.open("parent").await;
+        world
+            .turn(&session, vec![part(PromptRole::Context, "report")])
+            .await;
+        let child = child_of(&world, &session).unwrap();
+        for id in [child, session] {
+            // A child's sealed answer remains text, even when the
+            // observation carried an assumed label.
+            assert!(world.store.handles(&id).unwrap().is_empty());
+            let events = world.events(&id);
+            assert!(
+                events
+                    .last()
+                    .unwrap()
+                    .labels
+                    .as_ref()
+                    .unwrap()
+                    .label_assumed
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_childs_own_prompt_limits_its_parents_next_write() {
+    for declared in [true, false] {
+        let mut p = parent();
+        let mut h = helper(&["peek"]);
+        p.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+        p.ceiling = secret("ada");
+        h.ceiling = p.ceiling.clone();
+        if declared {
+            h.prompt_confidentiality = Some(harness_records::Confidentiality(
+                secret("ada").0.confidentiality,
+            ));
+        }
+        let world = world(p, h, kit_tools());
+        world.kit.sinks.lock().unwrap().insert(
+            "change".into(),
+            harness_records::Sink {
+                confidentiality: harness_records::Confidentiality(vec![]),
+                integrity: vec![],
+            },
+        );
+        world.script.support.lock().unwrap().service = secret("ada");
+        world.script.push([
+            delegate("summarize"),
+            says("private"),
+            calls(&[("change", json!({}))]),
+            says("done"),
+        ]);
+        let session = world.open("parent").await;
+        world
+            .turn(&session, vec![part(PromptRole::Context, "report")])
+            .await;
+        assert!(world.kit.invoked_of("change").is_empty());
+        let reason = if declared {
+            harness_records::write_reason::EXCEEDS
+        } else {
+            harness_records::write_reason::UNKNOWN
+        };
+        assert!(
+            world
+                .decisions(&session)
+                .iter()
+                .any(|d| d.reason.as_deref() == Some(reason))
+        );
     }
 }

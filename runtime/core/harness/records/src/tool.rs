@@ -55,6 +55,7 @@ pub enum ToolEffect {
     /// Every call changes nothing.
     Read,
     /// Every call changes something the deployment holds.
+    #[serde(alias = "write")]
     Change,
     /// Every call changes something outside the deployment.
     External,
@@ -427,7 +428,11 @@ pub struct StatedOrigin {
 /// its label joins the conversation's, and a tool whose description is above
 /// the ceiling is not offered (AGENT-28).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "CatalogRow")]
 pub struct DescribedTool {
+    /// Only a change may carry a host-declared sink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink: Option<crate::Sink>,
     /// The descriptor.
     #[serde(flatten)]
     pub descriptor: ToolDescriptor,
@@ -437,10 +442,34 @@ pub struct DescribedTool {
     pub label: Option<Label>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct CatalogRow {
+    #[serde(flatten)]
+    descriptor: ToolDescriptor,
+    label: Option<Label>,
+    #[schemars(with = "Option<crate::Sink>")]
+    sink: Option<Value>,
+}
+
+impl From<CatalogRow> for DescribedTool {
+    fn from(row: CatalogRow) -> Self {
+        let sink = row
+            .sink
+            .filter(|_| row.descriptor.effect == ToolEffect::Change)
+            .and_then(|value| crate::Sink::try_from(value).ok());
+        Self {
+            descriptor: row.descriptor,
+            label: row.label,
+            sink,
+        }
+    }
+}
+
 impl From<ToolDescriptor> for DescribedTool {
     fn from(descriptor: ToolDescriptor) -> Self {
         Self {
             descriptor,
+            sink: None,
             label: None,
         }
     }
@@ -460,6 +489,14 @@ impl std::fmt::Debug for AttachmentData {
 /// The outcome of a tool call, as a provider returns it (TOOL-6).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolOutcome {
+    /// The provider used a fallback for at least one observation in the
+    /// view. Even a public fallback does not establish its confidentiality.
+    #[serde(
+        default,
+        alias = "labelAssumed",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub label_assumed: bool,
     /// The disposition.
     pub disposition: Disposition,
     /// What the model may be shown, within the tool's bound on size.
@@ -507,6 +544,7 @@ impl ToolOutcome {
     /// An outcome with the disposition `disposition` and nothing else.
     pub fn of(disposition: Disposition) -> Self {
         Self {
+            label_assumed: false,
             disposition,
             view: None,
             attachment_data: Vec::new(),

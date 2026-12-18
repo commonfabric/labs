@@ -88,6 +88,13 @@ pub(super) struct Trace {
 }
 
 impl Trace {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.labels.capacity() * size_of::<Option<TimedLabel>>()
+            + self.branches.capacity() * size_of::<bool>()
+            + self.relations.capacity() * size_of::<RelationId>()
+            + self.sources.capacity() * size_of::<(RowKey, FieldId)>()
+    }
+
     /// Rechecks the current viewer before probing. Identity-dependent
     /// representation evidence needs the per-row machine's witness table.
     pub(super) fn check(&self, e: &Evaluator<'_>, labels: &mut LabelDictionary) -> Option<()> {

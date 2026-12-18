@@ -1,11 +1,60 @@
 /** Renders a released directory projection and its argument-free actions. */
 
-import { spaceArguments } from "@commonfabric/row-client/protocol";
+import {
+  type ResultValue,
+  spaceArguments,
+  type StructuralType,
+} from "@commonfabric/row-client/protocol";
 
 import type { HistoryDelivery } from "./history-scrubber.ts";
 
-/** Displays scalar fields as text in the order supplied by the projection. */
-export function projectedRows(app: HTMLElement) {
+/** Uses the field names from the description at the selected position. */
+export function outputText(type: StructuralType, value: ResultValue): string {
+  if (type.kind === "optional") return outputText(type.element, value);
+  if (
+    type.kind === "union" && (value.kind === "enum" || value.kind === "union")
+  ) {
+    const tag = value.kind === "enum" ? value.value : value.tag;
+    const variant = type.fields.find((field) => field.id === tag);
+    if (!variant) return "—";
+    return value.kind === "union" && value.value
+      ? variant.name + " · " + outputText(variant.type, value.value)
+      : variant.name;
+  }
+  if (value.kind === "decimal") {
+    const { coefficient, scale } = value;
+    if (!scale) return String(coefficient);
+    // Bound padding even when the wire scale exceeds the width of an i64.
+    if (scale > 19) return coefficient + "e-" + scale;
+    const sign = coefficient < 0n ? "-" : "";
+    const digits = String(coefficient < 0n ? -coefficient : coefficient)
+      .padStart(scale + 1, "0");
+    return sign + digits.slice(0, -scale) + "." + digits.slice(-scale);
+  }
+  if (type.kind === "array" && value.kind === "array") {
+    return value.items.map((item) =>
+      item ? outputText(type.element, item) : "—"
+    ).join("\n") || "[]";
+  }
+  if (type.kind === "record" && value.kind === "record") {
+    return type.fields.flatMap((field) => {
+      const item = value.fields.get(field.id);
+      if (!item) return [];
+      const text = outputText(field.type, item);
+      return [/^\d+$/u.test(field.name) ? text : field.name + " " + text];
+    }).join(" · ") || "{}";
+  }
+  if (
+    "value" in value && value.value !== undefined &&
+    typeof value.value !== "object"
+  ) {
+    return String(value.value);
+  }
+  return "—";
+}
+
+/** A history preview of an output has no associated actions. */
+export function projectedRows(app: HTMLElement, output = false) {
   const list = document.createElement("ol");
   const notice = document.createElement("p");
   const commands = document.createElement("div");
@@ -25,7 +74,7 @@ export function projectedRows(app: HTMLElement) {
       commands.replaceChildren();
       notice.textContent = "";
       app.replaceChildren(commands, list, notice);
-      for (const verb of description.exports) {
+      for (const verb of output ? [] : description.exports) {
         if (
           verb.kind !== "verb" || verb.callable === "doesNotMeet" ||
           verb.event.kind !== "record" || verb.event.fields.length
@@ -64,7 +113,9 @@ export function projectedRows(app: HTMLElement) {
           cell.dataset.field = String(id);
           cell.replaceChildren();
           item.append(cell);
-          if (
+          if (output && value) {
+            cell.textContent = outputText(column.field.type, value);
+          } else if (
             value && "value" in value && typeof value.value !== "object"
           ) {
             cell.textContent = String(value.value);

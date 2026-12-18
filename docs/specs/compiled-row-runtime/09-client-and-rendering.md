@@ -801,8 +801,10 @@ collaboration were compared against the real-time targets:
   `(template_hash, action_node, instance, owning_row)` in the memory image
   (retrieving historical values at that batch from retained `batch_log`
   entries under STORE-31 where needed and recording the verified slice in
-  `batch_log`'s `Events` entry so audit and replay survive later trims) and
-  recomputes both `snapshot_digest` (covering the bindings'
+  `batch_log`'s `Events` entry so audit and replay survive later trims).
+  For configured members the reconstruction uses the interface versions
+  and source rows at the same render batch. The core recomputes both
+  `snapshot_digest` (covering the bindings'
   canonical label records, component provenance, and integrity thresholds
   under §3.8.1 and §3.8.4) and `discloses_digest`, as the owner has ruled
   ([Rulings needed](08-labels-and-policy.md#rulings-needed)). If both match

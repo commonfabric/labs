@@ -7,6 +7,40 @@ use commonfabric_core_oplib::{search, vector};
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
+// The compiled member loop pairs each handle with its exported fields.
+// It copies even unused columns. Forward a refused leaf through that copy
+// only when no other instruction or branch can inspect this slot. A later
+// field read (including a predicate or sort key) still refuses.
+#[cfg(not(target_arch = "wasm32"))]
+fn member_copy(frame: &Frame<'_>) -> bool {
+    use Operation::*;
+    if !matches!(
+        frame.block.instructions[frame.next - 1].operation,
+        RowGet { .. }
+    ) {
+        return false;
+    }
+    let leaf = ValueId(frame.slots.len() as u32);
+    let Exit::Branch { target } = &frame.block.exit else {
+        return false;
+    };
+    if target.arguments.contains(&leaf) {
+        return false;
+    }
+    let mut copied = false;
+    for instruction in &frame.block.instructions[frame.next..] {
+        match &instruction.operation {
+            RowGet { row, .. } if *row != leaf => {}
+            RecordNew { fields } => copied |= fields.iter().any(|e| e.value == leaf),
+            ArrayPush { array, value } if *array != leaf && *value != leaf => {}
+            Constant { .. } => {}
+            IntArithmetic { left, right, .. } if *left != leaf && *right != leaf => {}
+            _ => return false,
+        }
+    }
+    copied
+}
+
 impl Machine<'_, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn constant(&mut self, id: ConstantId) -> Step<Datum> {
@@ -98,6 +132,10 @@ impl Machine<'_, '_, '_> {
                             .iter()
                             .any(|(_, leaf)| std::rc::Rc::ptr_eq(&leaf.value, &item.value)) =>
                 {
+                    self.charge((frame.block.instructions.len() - frame.next) as u64)?;
+                    if member_copy(frame) {
+                        return self.select_field(item);
+                    }
                     Err(Failure::read_refused())
                 }
                 Some(item) => self.select_field(item),
@@ -248,6 +286,8 @@ impl Machine<'_, '_, '_> {
                 Value::Some(value) => {
                     return self.select(value.clone());
                 }
+                // Map and array lookups use the selected datum directly.
+                _ if value.alias.is_some() => return self.select(value),
                 value => value.clone(),
             },
             UnionTag { .. } => {
@@ -622,35 +662,13 @@ impl Machine<'_, '_, '_> {
                     return Err(Failure::invalid_plan());
                 }
                 let _ = self.arg(frame, *viewer)?;
-                let session = self.environment.session;
-                let label = session.viewer_label(self.labels)?;
+                let reference = reference.map(|id| self.arg(frame, id)).transpose()?;
+                let (role, label) = self.environment.world.my_role(
+                    self.environment.session,
+                    reference.as_ref().map(|d| d.value.as_ref()),
+                    self.labels,
+                )?;
                 self.operand(&label)?;
-                let role = if let Some(id) = reference {
-                    let datum = self.arg(frame, *id)?;
-                    let world = self.environment.world;
-                    match &*datum.value {
-                        Value::Reference(Reference::Row(key)) => match world.references.get(key) {
-                            Some(read) => read.viewer_role(session).ok(),
-                            None => session.viewer_role,
-                        },
-                        Value::Reference(Reference::Handle(id)) => world
-                            .instance_roles
-                            .get(id)
-                            .and_then(|(reader, role)| session.is_reader(reader).then_some(*role))
-                            .or_else(|| {
-                                world
-                                    .member_values
-                                    .keys()
-                                    .any(|(member, _, _)| member == id)
-                                    .then_some(session.viewer_role)
-                                    .flatten()
-                            }),
-                        Value::Record(_) => session.viewer_role,
-                        _ => None,
-                    }
-                } else {
-                    session.viewer_role
-                };
                 match role {
                     Some(role) => crate::runtime::membership::role_value(role),
                     None => Value::Reason(UnavailableReason::Refused),

@@ -67,7 +67,7 @@ struct Lower<'a, 'b> {
     active: Set<Key>,
     sites: Map<(String, u32), String>,
     lists: Map<(String, u32), String>,
-    projection: Option<(Frame, Vec<Parameter>)>,
+    projection: Option<view::ProjectionSnapshot>,
     request_parameters: Vec<Parameter>,
     tools: Set<HandlerId>,
     tool_signatures: Map<HandlerId, (Ty, Ty)>,

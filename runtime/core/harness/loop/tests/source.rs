@@ -167,6 +167,7 @@ fn t_agent_1_the_source_holds_no_tool_name() {
     const PROFILE_FIELDS: &[&str] = &[
         "mounts",
         "enforcement",
+        "prompt_confidentiality",
         "working_directory",
         "session",
         "profile",

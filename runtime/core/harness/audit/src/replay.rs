@@ -47,7 +47,7 @@ impl Records {
     /// A message arriving while the model is answering cannot authorize
     /// the calls in that answer. A child receives the parent's authority
     /// at the response that delegated to it, even in a live export.
-    pub(super) fn authority(&self, call: &CallId) -> Result<Vec<PromptEvidence>> {
+    pub(super) fn bindings(&self, call: &CallId) -> Result<Vec<PromptEvidence>> {
         if let Some(grant) = &self.grant {
             return Ok(grant.clone());
         }
@@ -141,7 +141,7 @@ impl Records {
             )?;
         }
         let mut seen = BTreeSet::new();
-        let mut captures = BTreeSet::new();
+        let mut captures = BTreeMap::new();
         let mut disclosed = BTreeSet::new();
         let mut pending = VecDeque::new();
         let mut decisions = Vec::new();
@@ -152,12 +152,13 @@ impl Records {
         let mut calls = BTreeSet::new();
         let mut completed = BTreeMap::new();
         let mut prior = None;
+        let mut assumed = false;
         let mut ledger = usage.runs.iter();
         let mut resources = Vec::new();
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                event.schema == Stamp::current()
+                matches!(event.schema.revision, 3 | 4)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -169,6 +170,11 @@ impl Records {
                 "AGENT-45: session opening",
             )?;
             let labels = event.labels.as_ref().ok_or("AUD-9: missing event labels")?;
+            require(
+                !assumed || labels.label_assumed,
+                "AUD-8: lost assumed label",
+            )?;
+            assumed = labels.label_assumed;
             let current = &labels.conversation;
             require(
                 !enforcing(mode) || within(current, &profile.ceiling),
@@ -263,14 +269,19 @@ impl Records {
                             |l| Label(kernel::join_labels(&l.0, &raw.label.0)),
                         ));
                         require(
-                            (part.role == PromptRole::DirectCommand) == raw.evidence.is_some(),
+                            part.role != PromptRole::DirectCommand || raw.evidence.is_some(),
                             "AUD-22: command without evidence",
                         )?;
                         if let Some(binding) = &raw.evidence {
                             let influence = &binding.influence.0;
+                            let id = binding
+                                .capture()
+                                .filter(|id| !id.is_empty())
+                                .ok_or("AUD-22: prompt binding")?;
+                            let owner = (active, binding);
                             require(
-                                raw.stated_role == PromptRole::DirectCommand
-                                    && influence.role == kernel::PromptSlotRole::DirectCommand
+                                raw.stated_role == part.role
+                                    && influence.role == part.role.into()
                                     && [
                                         &binding.source,
                                         &influence.kernel_name,
@@ -281,9 +292,7 @@ impl Records {
                                     .all(|s| !s.trim().is_empty() && !s.contains(char::is_control))
                                     && within(&binding.label, &profile.ceiling)
                                     && influence.value_digest == part.content.digest().to_bytes()
-                                    && binding
-                                        .capture()
-                                        .is_some_and(|id| !id.is_empty() && captures.insert(id)),
+                                    && *captures.entry(id).or_insert(owner) == owner,
                                 "AUD-22: prompt binding",
                             )?;
                         }
@@ -380,9 +389,24 @@ impl Records {
                             .find(|e| terminal(e).is_some())
                             .and_then(|e| e.labels.as_ref())
                     {
+                        let prompt = &child.snapshot.profile.prompt_confidentiality;
+                        require(
+                            event.schema.revision == 3
+                                || prompt.as_ref().map_or(label.label_assumed, |c| {
+                                    kernel::within_ceiling(
+                                        &kernel::Label {
+                                            confidentiality: c.0.clone(),
+                                            integrity: vec![],
+                                        },
+                                        &label.conversation.0,
+                                    )
+                                }),
+                            "AUD-8: missing child prompt label",
+                        )?;
                         require(
                             out.raw.as_ref().and_then(|r| r.label.as_ref())
-                                == Some(&label.conversation),
+                                == Some(&label.conversation)
+                                && (!label.label_assumed || assumed),
                             "AGENT-42: child return label",
                         )?;
                     }
@@ -485,6 +509,139 @@ impl Records {
         )
     }
 
+    /// Recompute the clearance of the entire response from the catalog
+    /// and the context at dispatch. A reason string alone proves nothing.
+    fn sink_gate(&self, call: &CallId, d: &Decision) -> Result<bool> {
+        use write_reason as reason;
+        let profile = &self.snapshot.profile;
+        let observed = profile.enforcement == EnforcementMode::Observe;
+        let Some(sent) = compared(d, LabelRole::Conversation) else {
+            require(
+                d.warning.is_none() && matches!(d.reason.as_deref(), None | Some(reason::DIRECT)),
+                "AUD-3: unsupported write reason",
+            )?;
+            return Ok(false);
+        };
+        require(
+            profile.enforcement == EnforcementMode::EnforceExplicit || observed,
+            "AUD-3: wrong sink mode",
+        )?;
+        let (message, labels, name) = self
+            .events
+            .iter()
+            .find_map(|e| {
+                let EventBody::ModelMessage(m) = &e.body else {
+                    return None;
+                };
+                let c = m.calls.iter().find(|c| &c.call == call)?;
+                Some((m, e.labels.as_ref()?, &c.tool))
+            })
+            .ok_or("AUD-3: missing response")?;
+        require(
+            self.snapshot
+                .command(name)
+                .is_some_and(|(t, s)| t.effect == ToolEffect::Change && s.is_some())
+                && within(&labels.conversation, sent)
+                && profile.prompt_confidentiality.as_ref().is_none_or(|c| {
+                    kernel::within_ceiling(
+                        &kernel::Label {
+                            confidentiality: c.0.clone(),
+                            integrity: vec![],
+                        },
+                        &sent.0,
+                    )
+                }),
+            "AUD-3: incorrect write label",
+        )?;
+        let mut fits = true;
+        let mut declared = true;
+        for c in &message.calls {
+            if self.snapshot.loop_read(&c.tool) {
+                continue;
+            }
+            match self.snapshot.command(&c.tool) {
+                Some((t, _)) if t.effect == ToolEffect::Read => (),
+                Some((t, Some(s))) if t.effect == ToolEffect::Change && s.integrity.is_empty() => {
+                    fits &= kernel::within_ceiling(
+                        &sent.0,
+                        &kernel::Label {
+                            confidentiality: s.confidentiality.0.clone(),
+                            integrity: vec![],
+                        },
+                    );
+                }
+                _ => declared = false,
+            }
+        }
+        let mut known = !labels.label_assumed && profile.prompt_confidentiality.is_some();
+        if known {
+            // A reference position can carry an input that was never
+            // displayed to the model. Check that source independently.
+            let (ordinal, raw) = self
+                .events
+                .iter()
+                .find_map(|event| {
+                    if let EventBody::ToolCallOutcome(out) = &event.body
+                        && &out.record.call == call
+                    {
+                        Some((out.record.ordinal as usize, out.raw.as_ref()?))
+                    } else {
+                        None
+                    }
+                })
+                .ok_or("AUD-3: missing command inputs")?;
+            let input = message
+                .raw
+                .as_ref()
+                .and_then(|r| r.inputs.get(ordinal))
+                .ok_or("AUD-3: missing model input")?;
+            let mut passed = Vec::new();
+            crate::references::resolved(
+                &self.handles.entries,
+                &self.value(input)?,
+                &self.value(&raw.input)?,
+                &mut passed,
+            )?;
+            known = passed.iter().all(|entry| {
+                entry
+                    .held
+                    .as_ref()
+                    .map_or(entry.referent.label.is_some(), |h| !h.label_assumed)
+            });
+        }
+        if self.snapshot.parent.is_none() || self.grant.is_some() {
+            let mut integrity = Vec::new();
+            if known {
+                integrity = self
+                    .bindings(call)?
+                    .into_iter()
+                    .map(|e| kernel::IntegrityAtom::PromptSlotInfluence(Box::new(e.influence.0)))
+                    .collect();
+            }
+            require(
+                sent.0.integrity == integrity,
+                "AUD-3: incorrect write influence",
+            )?;
+        }
+        let expected = if !declared {
+            reason::DIRECT
+        } else if !known {
+            reason::UNKNOWN
+        } else if !fits {
+            reason::EXCEEDS
+        } else if observed {
+            reason::OBSERVED
+        } else {
+            reason::FITS
+        };
+        require(
+            d.reason.as_deref() == Some(expected)
+                && d.warning.as_deref() == observed.then_some(reason::WARNING),
+            "AUD-3: incorrect write verdict",
+        )?;
+        Ok(known && declared && fits)
+    }
+
     fn decision(&self, d: &Decision) -> Result<()> {
         let mode = self.snapshot.profile.enforcement;
         let basis = d.raw.as_ref().ok_or("AH-CFC-16: missing decision basis")?;
@@ -493,7 +650,7 @@ impl Records {
             "AUD-2: decision under disabled",
         )?;
         let roles: &[LabelRole] = match d.check {
-            Check::Gate => &[],
+            Check::Gate => &[LabelRole::Conversation],
             Check::Destination => &[LabelRole::Conversation, LabelRole::Destination],
             Check::Ceiling => &[LabelRole::Value, LabelRole::Ceiling],
         };
@@ -513,10 +670,23 @@ impl Records {
                 };
                 require(
                     self.snapshot.parent.is_some() && self.grant.is_none()
-                        || basis.evidence == self.authority(call)?,
+                        || basis
+                            .evidence
+                            .iter()
+                            .eq(self.bindings(call)?.iter().filter(|e| {
+                                e.influence.0.role == kernel::PromptSlotRole::DirectCommand
+                            })),
                     "AGENT-30: unbound authority",
                 )?;
-                !basis.evidence.is_empty()
+                if !basis.evidence.is_empty() {
+                    require(
+                        basis.labels.is_empty() && d.reason.is_none() && d.warning.is_none(),
+                        "AUD-3: mixed gate authority",
+                    )?;
+                    true
+                } else {
+                    self.sink_gate(call, d)?
+                }
             }
             Check::Destination => {
                 let sent = compared(d, LabelRole::Conversation)

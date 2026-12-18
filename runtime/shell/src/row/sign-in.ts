@@ -1,10 +1,12 @@
 /** One-use root prompts for device registration and delegation changes. */
 
 import {
+  type Deployment,
   DeviceIdentity,
   generateRecoveryPhrase,
   readKeyFile,
   type RecordStatement,
+  registerHome,
   type RootPrompt,
   signingKeyFromRecoveryPhrase,
   signingKeyFromSeed,
@@ -15,6 +17,7 @@ import {
   type DeviceLinkFragment,
 } from "../lib/device-link.ts";
 import { element } from "./controls.ts";
+import { brandMark } from "./navigation.ts";
 
 const invalidLink =
   "That sign-in link was invalid and has been cleared from the address bar.";
@@ -39,9 +42,16 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
     "style",
     `
     .row-auth { box-sizing:border-box; width:min(28rem,94vw); padding:1.5rem;
-      color-scheme:light; color:#192e33; background:white; border:0; border-radius:1rem;
-      font:1rem/1.45 system-ui; box-shadow:0 1rem 4rem #112c3740 }
-    .row-auth::backdrop { background:#19313b66 }
+      color-scheme:light; color:#192e33; background:white; border-radius:1rem;
+      font:1rem/1.45 system-ui; border:1px solid #dfe7e5; box-shadow:0 12px 36px #133b3210 }
+    .row-auth::backdrop { background:#f1f5f4 }
+    .row-shell ~ .row-auth::backdrop { background:#19313b66 }
+    .row-auth .row-brand { display:flex; align-items:center; gap:.6rem;
+      font-size:.875rem; font-weight:600; margin-bottom:1.5rem }
+    .row-auth svg { display:block }
+    .row-auth input::file-selector-button { background:#edf5f3; color:#12685c;
+      border:none; border-radius:5px; padding:.4rem .6rem; cursor:pointer;
+      font:inherit; font-weight:550; margin-right:.6rem }
     .row-auth h2 { margin:0; font-size:1.35rem }
     .row-auth p { margin:.75rem 0 }
     .row-auth button, .row-auth textarea, .row-auth input[type=file] {
@@ -82,7 +92,10 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
 
   function screen(heading: string, ...content: HTMLElement[]) {
     title.textContent = heading;
-    dialog.replaceChildren(style, title, ...content);
+    const brand = element("div", "Common Fabric");
+    brand.className = "row-brand";
+    brand.prepend(brandMark());
+    dialog.replaceChildren(style, brand, title, ...content);
     dialog.scrollTop = 0;
   }
 
@@ -285,7 +298,7 @@ export function deviceLogin(
 ) {
   let pending = initial;
   let active: ReturnType<typeof identityDialog> | undefined;
-  let remember: RecordStatement | undefined;
+  let remember: { server: Deployment; record: RecordStatement } | undefined;
   let now = () => BigInt(Date.now());
 
   function discardPending() {
@@ -304,7 +317,7 @@ export function deviceLogin(
     discardPending();
     pending = link;
     if (remember) {
-      signIn(remember).then((device) => {
+      signIn(remember.server, remember.record).then((device) => {
         if (device) location.reload();
       }).catch(report);
     }
@@ -320,7 +333,7 @@ export function deviceLogin(
   }
 
   /** Starts the delegation lifetime only once the user supplies a signer. */
-  async function signIn(record: RecordStatement) {
+  async function signIn(server: Deployment, record: RecordStatement) {
     try {
       const current = await DeviceIdentity.restore(localStorage, now);
       const renewing = !!current && pending.kind === "absent";
@@ -333,6 +346,7 @@ export function deviceLogin(
       if (renewing && root.did !== current.principal) {
         throw new Error("Renew access with the original identity.");
       }
+      await registerHome(server, root);
       return await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
@@ -349,10 +363,10 @@ export function deviceLogin(
   return {
     dispose,
     discardPending,
-    async authenticate(record: RecordStatement, clock?: () => bigint) {
-      if (clock) now = clock;
-      remember = record;
-      const device = await signIn(record) ??
+    async authenticate(server: Deployment, record: RecordStatement) {
+      if (server.now) now = server.now;
+      remember = { server, record };
+      const device = await signIn(server, record) ??
         await DeviceIdentity.restore(localStorage, now);
       if (!device) throw new Error("Sign-in canceled");
       return device;

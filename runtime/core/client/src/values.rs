@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::plan::{Bytes, Number, PlanHash, Text};
 use commonfabric_core_protocol::argument::{Argument as Input, encode_arguments};
 use commonfabric_core_protocol::{
@@ -260,7 +261,10 @@ async fn input(
                     coefficient: v["coefficient"].as_i64().ok_or_else(invalid)?,
                 }
             }
-            "principal" => Input::Principal(text(v)?.into()),
+            "principal" => {
+                let principal = text(v)?.parse::<MlDsa65Did>().map_err(|_| invalid())?;
+                Input::Principal(principal.as_str().into())
+            }
             "null" if v.is_null() => Input::Null,
             "unit" if v.is_null() => Input::Unit,
             "undefined" if v.is_null() => Input::Undefined,
@@ -432,8 +436,13 @@ fn binding(v: &Json) -> Result<Value> {
         Json::Object(map) if map.len() == 1 && v["int"].is_i64() => {
             Value::Int(v["int"].as_i64().unwrap())
         }
-        Json::Array(items) if items.is_empty() => Value::Array(Vec::new()),
-        _ => return Err(usage("Expected a scalar binding or an empty collection []").into()),
+        Json::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| binding(item).map(Some))
+                .collect::<Result<_>>()?,
+        ),
+        _ => return Err(usage("Expected a scalar or array binding").into()),
     })
 }
 
@@ -498,6 +507,21 @@ pub fn preview(id: [u8; 16], secret: Option<Vec<u8>>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bindings_preserve_nested_arrays_and_reject_unknown_objects() {
+        assert_eq!(
+            binding(&json!([[true, false], []])).unwrap(),
+            Value::Array(vec![
+                Some(Value::Array(vec![
+                    Some(Value::Bool(true)),
+                    Some(Value::Bool(false))
+                ])),
+                Some(Value::Array(vec![])),
+            ])
+        );
+        assert!(binding(&json!([{"unknown":1}])).is_err());
+    }
 
     #[test]
     fn numeric_field_name_cannot_supply_two_arguments() {

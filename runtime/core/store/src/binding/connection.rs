@@ -43,6 +43,8 @@ pub struct Work {
     pub full_syncs: u64,
     /// Relation rows entering the decoder.
     pub rows_decoded: u64,
+    /// The subset decoded while loading a relation into the sequenced image.
+    pub hydration_rows: u64,
     /// SQLite virtual machine instructions executed by read statements.
     pub read_steps: u64,
     /// Sort operations reported by SQLite for read statements.
@@ -62,6 +64,7 @@ impl std::ops::AddAssign for Work {
         self.combined_builds += other.combined_builds;
         self.transactions += other.transactions;
         self.rows_decoded += other.rows_decoded;
+        self.hydration_rows += other.hydration_rows;
         self.rows_written += other.rows_written;
         self.bytes_written += other.bytes_written;
         self.syncs += other.syncs;
@@ -72,6 +75,8 @@ impl std::ops::AddAssign for Work {
 }
 
 pub(crate) struct Database {
+    pub(super) declarations: std::cell::RefCell<Option<super::DeclarationCache>>,
+    pub(crate) grants: std::cell::RefCell<Option<crate::labels::GrantCache>>,
     pub(super) changed_groups: std::cell::RefCell<super::aggregate::Changes>,
     pub(super) db: Connection,
     pub(super) memory: bool,
@@ -166,6 +171,8 @@ impl Database {
         }));
         Ok(Self {
             changed_groups: Default::default(),
+            declarations: Default::default(),
+            grants: Default::default(),
             db,
             memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
             blob_work: Default::default(),

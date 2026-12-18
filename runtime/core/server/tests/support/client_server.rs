@@ -37,7 +37,7 @@ impl Server {
             Auth::new(key(deployment), Default::default()).unwrap(),
             dir.join("spaces"),
             CreationPolicy {
-                creators: [(key(1).did().to_string(), 2)].into(),
+                creators: [(key(1).did().to_string(), 2), (key(2).did().to_string(), 1)].into(),
                 max_file_bytes: 300_000,
                 max_pending_file_bytes: 500_000,
                 upload_lifetime_ms: 60_000,

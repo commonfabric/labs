@@ -101,6 +101,7 @@ fn describe(name: &str, title: &str, description: &str, properties: Value) -> De
         vec![]
     };
     DescribedTool {
+        sink: None,
         label: Some(Label::default()),
         descriptor: ToolDescriptor {
             name: ToolName::new(name).unwrap(),

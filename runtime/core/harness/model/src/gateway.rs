@@ -1,7 +1,7 @@
 //! One model at one gateway: the implementation of the loop's `Gateway`
 //! for both adapters (AGENT-20, AGENT-21).
 //!
-//! A `send` makes one attempt: one request on one connection. Whether the
+//! A `send` makes one attempt. Whether the
 //! request is sent again is the loop's decision, from the failure this
 //! returns (AGENT-17).
 
@@ -12,8 +12,8 @@ use std::{
 };
 
 use harness_loop::{
-    BoxFuture, Gateway, GatewayFailure, ModelRequest, ModelResponse, ModelSupport, NativeTool,
-    Parts, Purpose,
+    BoxFuture, ContextItem, Gateway, GatewayFailure, ModelRequest, ModelResponse, ModelSupport,
+    NativeTool, Parts, Purpose,
 };
 use harness_records::{Attribution, CredentialBinding, WireFormat};
 use serde_json::Value;
@@ -708,9 +708,8 @@ impl ModelGateway {
                     return Err(failure::credential_repeated().into());
                 }
                 event?;
-                // Nothing after the last event is part of the response, so
-                // the connection is not waited on.
                 if reader.ended() {
+                    reply.finish_stream().await;
                     break 'body;
                 }
             }
@@ -836,26 +835,46 @@ impl ModelGateway {
                 || render::affinity_key(request.session),
                 render::affinity_key_str,
             );
-        let (path, body, reading) = match (format, compaction) {
+        // Leave room for the envelope so a large prompt need not be
+        // copied again as the serializer writes the closing fields.
+        let context_bytes: usize = request
+            .context
+            .iter()
+            .map(|item| match item {
+                ContextItem::Prompt { text, .. } | ContextItem::Summary { text } => text.len(),
+                ContextItem::Model { text, .. } => text.as_ref().map_or(0, String::len),
+                ContextItem::Outcome { outcome, .. } => {
+                    outcome.view.as_ref().map_or(0, |v| v.text.len())
+                }
+            })
+            .sum();
+        let mut encoded = Vec::with_capacity(context_bytes + 4096);
+        let (path, reading) = match (format, compaction) {
             (_, true) => {
                 let (body, sent) = responses::compaction_body(&request)?;
-                (COMPACTION_PATH, body, Reading::Compaction(sent))
+                render::encode(&body, &mut encoded);
+                (COMPACTION_PATH, Reading::Compaction(sent))
             }
-            (WireFormat::Responses, _) => (
-                format.path(),
-                responses::body(&request, Dialect::Gateway, &self.model, stream, &affinity)?,
-                Reading::Responses(Dialect::Gateway),
-            ),
-            (WireFormat::CodexResponses, _) => (
-                format.path(),
-                responses::body(&request, Dialect::Codex, &self.model, stream, &affinity)?,
-                Reading::Responses(Dialect::Codex),
-            ),
-            (WireFormat::ChatCompletions, _) => (
-                format.path(),
-                chat::body(&request, &self.model, stream)?,
-                Reading::Chat,
-            ),
+            (WireFormat::Responses | WireFormat::CodexResponses, _) => {
+                let dialect = if format == WireFormat::Responses {
+                    Dialect::Gateway
+                } else {
+                    Dialect::Codex
+                };
+                responses::body(
+                    &request,
+                    dialect,
+                    &self.model,
+                    stream,
+                    &affinity,
+                    &mut encoded,
+                )?;
+                (format.path(), Reading::Responses(dialect))
+            }
+            (WireFormat::ChatCompletions, _) => {
+                render::encode(&chat::body(&request, &self.model, stream)?, &mut encoded);
+                (format.path(), Reading::Chat)
+            }
         };
         let (headers, secrets, guard) = self.headers(&request, stream, &affinity, wait).await?;
         let sent = secrets.first().cloned();
@@ -869,7 +888,7 @@ impl ModelGateway {
                 Outgoing {
                     path,
                     headers: &headers,
-                    body: serde_json::to_vec(&body).expect("a JSON value serializes"),
+                    body: encoded,
                     reading,
                 },
                 parts,

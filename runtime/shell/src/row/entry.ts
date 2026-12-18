@@ -133,9 +133,9 @@ async function browserRuntime(
     );
     localStorage.removeItem(statementKey);
   }
-  const device = await login.authenticate(async (_verb, bytes) => {
+  const device = await login.authenticate(server, async (_verb, bytes) => {
     await statements.write(statementKey, bytes);
-  }, server.now);
+  });
   const principal = device.principal;
   if (route === "personal") {
     history.replaceState(
@@ -310,7 +310,7 @@ async function browserRuntime(
           device,
           session,
           connect,
-          async (root, sub) => {
+          async (root, sub, heading) => {
             const active = await mountPattern(
               root,
               sub,
@@ -338,6 +338,7 @@ async function browserRuntime(
                 },
               {
                 onTitleChange(value) {
+                  heading.textContent = value || "";
                   title = value;
                   document.title = value || current.address;
                 },

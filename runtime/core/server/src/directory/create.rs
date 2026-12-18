@@ -2,7 +2,7 @@
 //! space owns one database. Only the directory retains restore authority.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -15,7 +15,7 @@ use commonfabric_core_abi::space::{CreateResult, Genesis, PROOF_BYTES};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::binding::{SenderLimits, Store};
+use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
@@ -113,6 +113,7 @@ pub(super) struct Live {
     pub stages: BTreeMap<SpaceId, space_instance::following::Stage>,
     pub consumers: Vec<super::follow::Subscription>,
     pub engine: Option<super::engine::Engine>,
+    pub editors: crate::queue::editors::Relay<super::Peer>,
     pub core: SpaceInstance,
     pub application: super::application::Worker,
 
@@ -168,6 +169,7 @@ impl Live {
             stages: Default::default(),
             consumers: vec![],
             engine: None,
+            editors: Default::default(),
             position: 1,
             subscribers: BTreeMap::new(),
         }
@@ -219,6 +221,10 @@ impl SpaceSlot {
 
     pub(super) fn home(&self, id: SpaceId) -> bool {
         matches!(self.record,Registration::Active{owner,..} if owner==id)
+    }
+
+    pub(super) fn fenced(&self) -> bool {
+        matches!(self.record, Registration::Fenced)
     }
 
     pub(super) fn fence(&mut self) {
@@ -308,10 +314,66 @@ impl SpaceSlot {
 
 type Slot = Arc<SpaceMutex<SpaceSlot>>;
 
+/// A space has at most one pending turn. More work after dequeue goes
+/// behind all spaces that were waiting when that turn started.
+#[derive(Default)]
+struct Maintenance {
+    queue: VecDeque<SpaceId>,
+    checkpoints: VecDeque<(Instant, SpaceId)>,
+    pending: BTreeSet<SpaceId>,
+}
+
+impl Maintenance {
+    const CHECKPOINT_RETRY: Duration = Duration::from_millis(100);
+
+    fn insert(&mut self, id: SpaceId) -> bool {
+        if !self.pending.insert(id) {
+            return false;
+        }
+        self.queue.push_back(id);
+        true
+    }
+
+    // Keep the pending reservation through the delay so dropping this turn
+    // or a later writer cannot wake the same merge early. A writer ahead of
+    // the sweeper may already have requeued the space.
+    fn defer_checkpoint(&mut self, id: SpaceId, now: Instant) {
+        if !self.pending.insert(id) {
+            self.queue.retain(|queued| *queued != id);
+        }
+        self.checkpoints
+            .push_back((now + Self::CHECKPOINT_RETRY, id));
+    }
+
+    fn pop_first(&mut self, now: Instant) -> Option<SpaceId> {
+        while let Some(&(at, id)) = self.checkpoints.front()
+            && at <= now
+        {
+            self.checkpoints.pop_front();
+            self.queue.push_back(id);
+        }
+        let id = self.queue.pop_front()?;
+        self.pending.remove(&id);
+        Some(id)
+    }
+}
+
 #[derive(Default)]
 struct Registry {
+    projection_changed: Arc<tokio::sync::Notify>,
+    maintenance: Maintenance,
+    #[cfg(test)]
+    text_pending_and_deferred: Option<mpsc::Sender<(bool, bool)>>,
     slots: BTreeMap<SpaceId, Resident>,
     signal: Option<mpsc::SyncSender<()>>,
+}
+
+impl Registry {
+    fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
+        std::iter::once(&id)
+            .chain(inputs)
+            .any(|space| self.slots.get(space).is_some_and(|slot| slot.fenced))
+    }
 }
 
 struct Resident {
@@ -327,6 +389,7 @@ struct Resident {
 /// Every queued caller owns a lease, including while waiting for the writer.
 /// The last lease drops after its guard, even on cancellation.
 pub(super) struct Lease {
+    maintenance: bool,
     id: SpaceId,
     slot: Slot,
     registry: Arc<Mutex<Registry>>,
@@ -339,6 +402,11 @@ impl Drop for Lease {
         resident.callers -= 1;
         if resident.callers == 0 && !resident.open && !resident.fenced {
             registry.slots.remove(&self.id);
+        } else if self.maintenance
+            && registry.maintenance.insert(self.id)
+            && let Some(signal) = &registry.signal
+        {
+            let _ = signal.try_send(());
         }
     }
 }
@@ -347,6 +415,7 @@ pub(crate) struct Turn {
     pub(super) id: SpaceId,
     pub(super) slot: OwnedMutexGuard<SpaceSlot>,
     lease: Lease,
+    sweeping: bool,
 }
 
 impl Drop for Turn {
@@ -373,6 +442,11 @@ impl Drop for Turn {
                 .any(|s| s.peer.strong_count() != 0)
                 || live.engine.as_ref().is_some_and(|e| e.active() > 0)
         });
+        // The lease drops after the writer unlocks. Wake maintenance then.
+        self.lease.maintenance = self.slot.live.as_ref().is_some_and(|live| {
+            (!self.sweeping && live.application.needs_maintenance())
+                || (!self.slot.fenced() && live.core.store().text_maintenance_pending())
+        });
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
         let changed = resident.open != self.slot.live.is_some()
@@ -381,7 +455,22 @@ impl Drop for Turn {
         resident.subscribed = subscribed;
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
-        resident.fenced = matches!(self.slot.record, Registration::Fenced);
+        let newly_fenced = !resident.fenced && self.slot.fenced();
+        resident.fenced = self.slot.fenced();
+        if newly_fenced {
+            registry.projection_changed.notify_waiters();
+        }
+        #[cfg(test)]
+        if self.sweeping
+            && let Some(sender) = &registry.text_pending_and_deferred
+        {
+            let deferred = registry
+                .maintenance
+                .checkpoints
+                .iter()
+                .any(|&(_, id)| id == self.id);
+            let _ = sender.send((self.lease.maintenance, deferred));
+        }
         if changed && let Some(signal) = &registry.signal {
             let _ = signal.try_send(());
         }
@@ -394,6 +483,7 @@ impl Lease {
             id: self.id,
             slot,
             lease: self,
+            sweeping: false,
         }
     }
 
@@ -429,6 +519,7 @@ impl Sweeper {
         let interval = Duration::from_millis(settings.sweep_ms.get());
         let (signal, receiver) = mpsc::sync_channel(1);
         shared.registry.lock().unwrap().signal = Some(signal.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let thread = thread::Builder::new()
             .name("directory-parking".into())
             .spawn(move || {
@@ -436,11 +527,65 @@ impl Sweeper {
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 let mut trimmed = swept;
                 let mut signaled = false;
+                let mut deferred = BTreeSet::new();
                 if let Err(error) = shared.collect_files() {
                     eprintln!("File collection failed: {error}");
                 }
                 while !shared.stop.is_cancelled() {
+                    let next = shared
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .maintenance
+                        .pop_first(Instant::now());
+                    if let Some(id) = next
+                        && let Some(mut turn) = runtime.block_on(shared.maintenance_turn(id))
+                        && let Some(live) = turn.slot.live.as_mut()
+                    {
+                        turn.sweeping = true;
+                        #[cfg(feature = "measure")]
+                        super::measurement::record(
+                            super::measurement::Observation::JournalMaintenance(true),
+                        );
+                        let passive = match live.application.maintain(&mut live.core) {
+                            Ok(passive) => {
+                                if live.application.needs_maintenance() {
+                                    deferred.insert(id);
+                                }
+                                passive
+                            }
+                            Err(error) => {
+                                if matches!(
+                                    error.downcast_ref::<StoreError>(),
+                                    Some(StoreError::CheckpointBusy)
+                                ) {
+                                    let mut registry = shared.registry.lock().unwrap();
+                                    registry.maintenance.defer_checkpoint(id, Instant::now());
+                                } else {
+                                    eprintln!("Space maintenance failed: {error}");
+                                    turn.slot.fence();
+                                }
+                                None
+                            }
+                        };
+                        drop(turn);
+                        if let Some(job) = passive
+                            && let Err(error) = job.run()
+                        {
+                            eprintln!("Passive restore checkpoint failed: {error}");
+                        }
+                        #[cfg(feature = "measure")]
+                        super::measurement::record(
+                            super::measurement::Observation::JournalMaintenance(false),
+                        );
+                    }
                     if swept.elapsed() >= interval {
+                        {
+                            let mut registry = shared.registry.lock().unwrap();
+                            for id in std::mem::take(&mut deferred) {
+                                registry.maintenance.insert(id);
+                            }
+                        }
                         if let Err(error) = shared.collect_files() {
                             eprintln!("File collection failed: {error}");
                         }
@@ -463,27 +608,12 @@ impl Sweeper {
                         }
                         swept = Instant::now();
                     }
-                    // A socket's last strong reference wakes the sweeper.
-                    // Until then a subscribed space cannot become idle.
                     let retry = interval.saturating_sub(swept.elapsed());
-                    let mut delay = shared
-                        .registry
-                        .lock()
-                        .unwrap()
-                        .slots
-                        .values()
-                        .filter(|s| s.open && (signaled || !s.subscribed))
-                        .map(|s| idle.saturating_sub(s.activity.elapsed()).max(retry))
-                        .min();
-                    if let Some(at) = shared.file_deadlines.lock().unwrap().values().min() {
-                        let files =
-                            Duration::from_millis(at.saturating_sub(crate::lifecycle::now()))
-                                .max(retry);
-                        delay = Some(delay.map_or(files, |d| d.min(files)));
-                    }
+                    // Check timers between turns even when writes keep the queue full.
+                    let mut delay = None;
                     match shared.catalog.earliest() {
                         Ok(Some(at)) => match at.duration_since(SystemTime::now()) {
-                            Ok(wait) => delay = Some(delay.map_or(wait, |d| d.min(wait))),
+                            Ok(wait) => delay = Some(wait),
                             Err(_) => match shared.wake_due(SystemTime::now()) {
                                 Ok(n) if n > 0 => continue,
                                 result => {
@@ -499,6 +629,39 @@ impl Sweeper {
                             eprintln!("Directory schedule failed: {error}");
                             delay = Some(retry);
                         }
+                    }
+                    {
+                        let registry = shared.registry.lock().unwrap();
+                        if !registry.maintenance.queue.is_empty() {
+                            continue;
+                        }
+                        if let Some(&(at, _)) = registry.maintenance.checkpoints.front() {
+                            let wait = at.saturating_duration_since(Instant::now());
+                            delay = Some(delay.map_or(wait, |d| d.min(wait)));
+                        }
+                    }
+                    // A socket's last strong reference wakes the sweeper.
+                    // Until then a subscribed space cannot become idle.
+                    let parking = shared
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .slots
+                        .values()
+                        .filter(|s| s.open && (signaled || !s.subscribed))
+                        .map(|s| idle.saturating_sub(s.activity.elapsed()).max(retry))
+                        .min();
+                    if let Some(wait) = parking {
+                        delay = Some(delay.map_or(wait, |d| d.min(wait)));
+                    }
+                    if !deferred.is_empty() {
+                        delay = Some(delay.map_or(retry, |d| d.min(retry)));
+                    }
+                    if let Some(at) = shared.file_deadlines.lock().unwrap().values().min() {
+                        let files =
+                            Duration::from_millis(at.saturating_sub(crate::lifecycle::now()))
+                                .max(retry);
+                        delay = Some(delay.map_or(files, |d| d.min(files)));
                     }
                     signaled = if let Some(delay) = delay {
                         receiver.recv_timeout(delay).is_ok()
@@ -574,7 +737,6 @@ pub(crate) struct Shared {
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
-    pub(super) projection_bound: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) awaiting_projection: tokio::sync::Notify,
     #[cfg(test)]
@@ -607,6 +769,8 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> HostResult<()> {
     #[cfg(test)]
     super::restore::AUXILIARY_IO.set(super::restore::AUXILIARY_IO.get() + 1);
     persist(path, bytes)?.sync_all()?;
+    #[cfg(feature = "measure")]
+    super::measurement::record(super::measurement::Observation::Checkpoint(0));
     Ok(())
 }
 
@@ -623,6 +787,8 @@ fn persist(path: &Path, bytes: &[u8]) -> HostResult<File> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
+    #[cfg(feature = "measure")]
+    super::measurement::record(super::measurement::Observation::Checkpoint(bytes.len()));
     file.persist(path).map_err(|e| e.error)?;
     Ok(directory)
 }
@@ -736,8 +902,6 @@ impl Directory {
             }
         }
         let catalog = Catalog::open(&root, import)?;
-        let mut deadlines = Vec::new();
-        let resume = reconcile(&root, &policy, &effects, &catalog, &mut deadlines)?;
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
@@ -750,7 +914,6 @@ impl Directory {
             heads: homes.heads.clone(),
             homes,
             cold,
-            projection_bound: Default::default(),
             #[cfg(test)]
             awaiting_projection: Default::default(),
             #[cfg(test)]
@@ -777,6 +940,26 @@ impl Directory {
             following: Default::default(),
             _lock: lock,
         });
+        let mut deadlines = Vec::new();
+        let mut resume = Vec::new();
+        for active in shared.catalog.recovery()? {
+            let id = active.id;
+            let mut pending = Vec::new();
+            match reconcile(&shared, active, &mut pending) {
+                Ok(wake) => {
+                    deadlines.extend(pending);
+                    if wake {
+                        resume.push(id);
+                    }
+                }
+                Err(error) => {
+                    // Retain the recovery mark and the original files for repair.
+                    let mut turn = shared.available(id).ok_or("Space busy during recovery")?;
+                    turn.slot.fence();
+                    eprintln!("Damaged space {} fenced during recovery: {error}", hex(&id));
+                }
+            }
+        }
         shared.recover_rules()?;
         for (id, ingress, deadline) in deadlines {
             shared.schedule_issue(id, ingress, deadline, Default::default());
@@ -795,7 +978,10 @@ impl Directory {
         &self,
         policy: &mut crate::lifecycle::chain::Policy,
     ) -> HostResult<()> {
-        policy.revocations = self.shared.catalog.provider(policy.revocations.clone())?;
+        policy.revocations = self
+            .shared
+            .catalog
+            .provider(policy.revocations.clone(), Arc::downgrade(&self.shared))?;
         Ok(())
     }
 
@@ -873,59 +1059,56 @@ impl Directory {
 }
 
 fn reconcile(
-    root: &Path,
-    policy: &CreationPolicy,
-    effects: &Registries,
-    catalog: &Catalog,
+    shared: &Shared,
+    active: super::catalog::Active,
     deadlines: &mut Vec<(SpaceId, u64, u64)>,
-) -> HostResult<Vec<SpaceId>> {
-    let mut resume = vec![];
-    for active in catalog.recovery()? {
-        let id = active.id;
-        let recovered = SpaceSlot::new(read_registration(root, id)?);
-        match recovered.record {
-            Registration::Active { owner, .. } if owner == active.owner => {
-                if let Some(live) = recovered.open(root, policy, id, effects)? {
-                    super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
-                    let live = live.drain_issues(None, policy)?.0;
-                    if !live.core.store().list_follows()?.is_empty() {
-                        catalog.replace_follows(id, &super::follow::index(&live)?)?;
-                        checkpoint(root, id, live.core.store())?;
-                    }
-                    if !live.core.store().revocations(PrincipalId(id))?.is_empty() {
-                        checkpoint(root, id, live.core.store())?;
-                    }
-                    let journal = layout::locate(&root.join("restore"), id)?;
-                    catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
-                    deadlines.extend(
-                        live.application
-                            .issue_deadlines
-                            .iter()
-                            .map(|(&ingress, &at)| (id, ingress, at)),
-                    );
-                    let pending = live.application.pending;
-                    let dirty = live.park()?;
-                    if pending {
-                        resume.push(id);
-                    } else if !dirty {
-                        catalog.parked(id)?;
-                    }
-                    continue;
+) -> HostResult<bool> {
+    let root = &shared.root;
+    let policy = &shared.policy;
+    let effects = &shared.effects;
+    let catalog = &shared.catalog;
+    let id = active.id;
+    let recovered = SpaceSlot::new(read_registration(root, id)?);
+    match recovered.record {
+        Registration::Active { owner, .. } if owner == active.owner => {
+            if let Some(live) = recovered.open(root, policy, id, effects)? {
+                super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
+                let live = live.drain_issues(None, policy)?.0;
+                if !live.core.store().list_follows()?.is_empty() {
+                    catalog.replace_follows(id, &super::follow::index(&live)?)?;
+                    checkpoint(root, id, live.core.store())?;
                 }
-                publish(root, id, &Registration::Deleted)?.sync_all()?;
+                if !live.core.store().revocations(PrincipalId(id))?.is_empty() {
+                    checkpoint(root, id, live.core.store())?;
+                }
+                let journal = layout::locate(&root.join("restore"), id)?;
+                catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
+                deadlines.extend(
+                    live.application
+                        .issue_deadlines
+                        .iter()
+                        .map(|(&ingress, &at)| (id, ingress, at)),
+                );
+                let pending = live.application.pending;
+                let dirty = live.park()?;
+                if !pending && !dirty {
+                    catalog.parked(id)?;
+                }
+                return Ok(pending);
             }
-            Registration::Deleted => (),
-            Registration::Unknown if active.creating => {
-                remove_unpublished(root, id)?;
-                catalog.release(id)?;
-                continue;
-            }
-            _ => return Err("Missing or inconsistent active registration".into()),
+            publish(root, id, &Registration::Deleted)?.sync_all()?;
         }
-        remove_data(root, id)?;
-        catalog.release(id)?;
+        Registration::Deleted => (),
+        Registration::Unknown if active.creating => {
+            remove_unpublished(root, id)?;
+            catalog.release(id)?;
+            return Ok(false);
+        }
+        _ => return Err("Missing or inconsistent active registration".into()),
     }
-    Ok(resume)
+    remove_data(root, id)?;
+    catalog.release(id)?;
+    Ok(false)
 }
 
 pub(super) fn read_registration(root: &Path, id: SpaceId) -> HostResult<Registration> {
@@ -1100,6 +1283,10 @@ impl SpaceSlot {
                 Registration::Deleted | Registration::Unknown => return Ok(()),
                 Registration::Fenced => return Err("Space needs recovery".into()),
             }
+            #[cfg(feature = "measure")]
+            crate::directory::measurement::record(
+                crate::directory::measurement::Observation::Wake(id),
+            );
             if let Some(inputs) = inputs {
                 directory.refresh_open(id, self, Some(inputs))?;
             } else {
@@ -1131,6 +1318,48 @@ impl SpaceSlot {
 }
 
 impl Shared {
+    pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
+        if !matches!(read_registration(&self.root, id), Ok(Registration::Active {owner,..}) if owner == id)
+        {
+            return false;
+        }
+        !self.fenced(id)
+    }
+
+    /// A fenced slot stays resident even without a writer or reader.
+    pub(super) fn fenced(&self, id: SpaceId) -> bool {
+        self.projection_fenced(id, &BTreeSet::new())
+    }
+
+    pub(super) fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
+        self.registry
+            .lock()
+            .map_or(true, |registry| registry.projection_fenced(id, inputs))
+    }
+
+    /// Uses one fence snapshot for cause settlement and effect delivery.
+    /// A consumer can sort before an ancestor fenced after its turn.
+    pub(super) fn settlement_blocked(
+        &self,
+        mut blocked: BTreeSet<SpaceId>,
+        ancestors: impl IntoIterator<Item = (SpaceId, Arc<BTreeSet<SpaceId>>)>,
+    ) -> BTreeSet<SpaceId> {
+        let registry = self.registry.lock();
+        for (id, upstream) in ancestors {
+            if registry
+                .as_ref()
+                .map_or(true, |r| r.projection_fenced(id, &upstream))
+            {
+                blocked.insert(id);
+            }
+        }
+        blocked
+    }
+
+    pub(super) fn projection_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.registry.lock().unwrap().projection_changed.clone()
+    }
+
     pub(super) fn parking_signal(&self) -> Option<mpsc::SyncSender<()>> {
         self.registry.lock().unwrap().signal.clone()
     }
@@ -1157,6 +1386,7 @@ impl Shared {
         });
         slot.callers += 1;
         Lease {
+            maintenance: false,
             id,
             slot: slot.slot.clone(),
             registry: self.registry.clone(),
@@ -1182,6 +1412,14 @@ impl Shared {
         let lease = self.lease(id);
         let guard = lease.slot.clone().lock_owned().await;
         lease.turn(guard)
+    }
+
+    // Queue behind earlier writers so a continuous stream cannot starve
+    // ingress replenishment. Shutdown must also release a waiting sweeper.
+    pub(super) async fn maintenance_turn(&self, id: SpaceId) -> Option<Turn> {
+        self.stop
+            .run_until_cancelled(self.projection_turn(id))
+            .await
     }
 
     pub(super) fn available(&self, id: SpaceId) -> Option<Turn> {
@@ -1491,4 +1729,143 @@ impl Shared {
         }
         Some(body)
     }
+}
+
+#[test]
+fn requeued_maintenance_waits_for_every_other_pending_space() {
+    let mut pending = Registry::default().maintenance;
+    for id in [1, 2, 3] {
+        assert!(pending.insert([id; 32]));
+    }
+    for expected in [1, 2, 3, 1] {
+        assert_eq!(pending.pop_first(Instant::now()), Some([expected; 32]));
+        assert!(pending.insert([expected; 32]));
+        assert!(!pending.insert([expected; 32]));
+    }
+}
+
+#[test]
+fn checkpoint_delay_survives_writers_before_and_after_the_busy_turn() {
+    let mut pending = Maintenance::default();
+    let now = Instant::now();
+    let busy = [1; 32];
+    assert!(pending.insert(busy));
+    pending.defer_checkpoint(busy, now);
+    assert!(!pending.insert(busy));
+    assert!(pending.insert([2; 32]));
+    assert_eq!(pending.pop_first(now), Some([2; 32]));
+    assert_eq!(pending.pop_first(now), None);
+    let retry = now + Maintenance::CHECKPOINT_RETRY;
+    assert_eq!(pending.pop_first(retry), Some(busy));
+    assert_eq!(pending.pop_first(retry), None);
+}
+
+#[tokio::test]
+async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult<()> {
+    use commonfabric_core_store::{
+        binding::WAL_PAGE_BOUND,
+        events::reserved_bound,
+        search::{Document, Index, RowKey},
+    };
+
+    let root = tempfile::tempdir()?;
+    let (directory, id) = super::application::test_directory(root.path())?;
+    let shared = &directory.shared;
+    let mut turn = shared.turn(id).await;
+    turn.slot.wake(shared, id)?;
+    let store = turn.slot.live.as_ref().unwrap().core.store();
+    let same_writer = store.same_writer();
+    let mut reader = store.reader()?;
+    reader.set_checkpoint_timeout_for_test(Duration::ZERO);
+    let (sender, sweeps) = mpsc::channel();
+    shared.registry.lock().unwrap().text_pending_and_deferred = Some(sender);
+
+    reader.read(|_| {
+        // Pin the WAL while separate commits build a mergeable FTS5 level.
+        turn.slot
+            .update(|mut live| {
+                let (mut store, resume) = live.core.pause_rows()?;
+                let index = Index { id: 1, fields: 1 };
+                store.write(|w| w.create_text_index(index))?;
+                for position in 0_u64.. {
+                    assert!(position < WAL_PAGE_BOUND, "WAL did not reach high water");
+                    let key = RowKey {
+                        relation: 1,
+                        id: position.to_be_bytes().to_vec(),
+                    };
+                    let row = Document {
+                        key: &key,
+                        position,
+                        existence: 0,
+                        contribution: 0,
+                        equality: &[],
+                        fields: &["message".into()],
+                    };
+                    match store.write(|w| w.change_text_index(index, None, Some(&row))) {
+                        Err(StoreError::CheckpointBusy) => break,
+                        result => result?,
+                    }
+                }
+                assert!(store.text_maintenance_pending());
+                live.core = resume(store)?;
+                Ok(live)
+            })
+            .unwrap();
+        drop(turn);
+        let (pending, deferred) = sweeps.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!shared.fenced(id));
+        assert!(pending && deferred);
+        Ok(())
+    })?;
+
+    // A merge can take several turns. Leave the writer alone until it drains.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sweeps
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+        .0
+    {
+        assert!(Instant::now() < deadline, "Text maintenance did not drain");
+    }
+    assert!(!shared.fenced(id));
+    let mut turn = shared.turn(id).await;
+    let live = turn.slot.live.as_mut().unwrap();
+    assert!(same_writer(live.core.store()));
+    assert!(!live.core.store().text_maintenance_pending());
+    let before = reserved_bound(live.core.store())?;
+    live.core.reserve_application(Default::default())?;
+    assert!(reserved_bound(live.core.store())? > before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let directory = Directory::open(dir.path(), Default::default())?;
+    let shared = &directory.shared;
+    let subscriber = [1; 32];
+    let hub = [2; 32];
+    let sibling = [3; 32];
+    let source = [4; 32];
+    let ancestors = BTreeMap::from([
+        (hub, Arc::new([source].into())),
+        (subscriber, Arc::new([source, hub].into())),
+        (sibling, Arc::new([source].into())),
+    ]);
+    let mut turn = shared.turn(hub).await;
+    turn.slot.fence();
+    let mut pending = Some(turn);
+    // Dropping the turn publishes the fence. Try between the subscriber
+    // and the hub, then finish publication once the scan releases the lock.
+    let scan = ancestors.clone().into_iter().inspect(|(id, _)| {
+        if *id == hub && shared.registry.try_lock().is_ok() {
+            drop(pending.take());
+        }
+    });
+    assert!(shared.settlement_blocked(BTreeSet::new(), scan).is_empty());
+    drop(pending);
+    assert_eq!(
+        shared.settlement_blocked(BTreeSet::new(), ancestors),
+        [subscriber, hub].into()
+    );
+    Ok(())
 }

@@ -465,6 +465,14 @@ pub struct Profile<S = SecretValue> {
     /// The ceiling: a bound on the label of anything the model may be shown
     /// (AGENT-26).
     pub ceiling: Label,
+    /// Confidentiality of the material the host supplies in the prompt.
+    #[serde(
+        default,
+        deserialize_with = "crate::label::prompt",
+        skip_serializing_if = "Option::is_none",
+        alias = "promptConfidentiality"
+    )]
+    pub prompt_confidentiality: Option<crate::Confidentiality>,
     /// The enforcement mode.
     pub enforcement: EnforcementMode,
     /// When the loop replaces the context.
@@ -556,6 +564,7 @@ impl<S> Profile<S> {
             model: self.model,
             limits: self.limits,
             ceiling: self.ceiling,
+            prompt_confidentiality: self.prompt_confidentiality,
             enforcement: self.enforcement,
             context_replacement: self.context_replacement,
             providers,

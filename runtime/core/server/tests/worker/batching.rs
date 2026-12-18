@@ -57,7 +57,6 @@ enum Observation {
     Batch {
         events: Vec<(Vec<u8>, PrincipalId)>,
         work: Work,
-        ingress_work: Work,
     },
 }
 
@@ -187,8 +186,8 @@ impl SpaceCore for StoreBackedTestCore {
             &mut handler,
             options,
         )?;
-        let work = sequencer.store().take_work();
-        let ingress_work = resources.admission_work;
+        let mut work = sequencer.store().take_work();
+        work += resources.admission_work;
         assert_eq!(report.events_processed, events.len());
         let positions = Positions {
             space: report.durable.space_position,
@@ -235,7 +234,6 @@ impl SpaceCore for StoreBackedTestCore {
                 })
                 .collect(),
             work,
-            ingress_work,
         })?;
         Ok(BatchDelivery {
             disconnect: vec![],
@@ -585,36 +583,19 @@ async fn commits_one_hundred_queued_events_in_one_transaction_and_sync() {
     assert!(
         matches!(server.observation().await, Observation::Batch { events, .. } if events.len() == 1)
     );
-    let Observation::Batch {
-        events,
-        work,
-        ingress_work,
-    } = server.observation().await
-    else {
+    let Observation::Batch { events, work } = server.observation().await else {
         panic!("expected batch")
     };
     assert_eq!(events, want);
-    assert_one_commit(work, ingress_work);
+    assert_one_commit(work);
     server.stop().await;
 }
 
-fn assert_one_commit(work: Work, ingress_work: Work) {
-    assert_eq!(
-        work.transactions + ingress_work.transactions,
-        1,
-        "{work:?} {ingress_work:?}"
-    );
-    assert_eq!(
-        work.syncs + ingress_work.syncs,
-        1,
-        "{work:?} {ingress_work:?}"
-    );
+fn assert_one_commit(work: Work) {
+    assert_eq!(work.transactions, 1, "{work:?}");
+    assert_eq!(work.syncs, 1, "{work:?}");
     #[cfg(target_os = "macos")]
-    assert_eq!(
-        work.full_syncs + ingress_work.full_syncs,
-        1,
-        "{work:?} {ingress_work:?}"
-    );
+    assert_eq!(work.full_syncs, 1, "{work:?}");
 }
 
 #[tokio::test]
@@ -658,16 +639,11 @@ async fn commits_the_first_hundred_events_after_parking_in_one_transaction_and_s
         server.observation().await,
         Observation::Subscribed(_, 7)
     ));
-    let Observation::Batch {
-        events,
-        work,
-        ingress_work,
-    } = server.observation().await
-    else {
+    let Observation::Batch { events, work } = server.observation().await else {
         panic!("expected the first batch after reopening");
     };
     assert_eq!(events.len(), 100);
-    assert_one_commit(work, ingress_work);
+    assert_one_commit(work);
 
     let dir = server.stop().await;
     let store = Store::open(dir.path().join("space.sqlite")).unwrap();
@@ -981,6 +957,7 @@ async fn detached_signatures_split_queued_events_at_the_sequencer_bound() {
             InvocationProof {
                 signature: vec![id; SIGNATURE_LEN],
                 seal: false,
+                paired: None,
                 render_deadline: None,
             },
         ));

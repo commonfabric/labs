@@ -217,6 +217,8 @@ impl Machine<'_, '_, '_> {
                     Value::Some(value) => {
                         return self.select(value.clone());
                     }
+                    // Map and array lookups use the selected datum directly.
+                    _ if value.alias.is_some() => return self.select(value),
                     value => value.clone(),
                 }
             }

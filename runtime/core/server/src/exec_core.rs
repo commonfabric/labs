@@ -6,7 +6,7 @@ pub(crate) mod demand;
 mod editor;
 mod engine;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
-pub(crate) use editor::Cursor;
+pub(crate) use editor::{Cursor, EditorProjection, Stream};
 pub use engine::{
     HeadReader, LoadedInstance, PublishedExport, PublishedSpaceHead, SpaceEngine, Target,
 };
@@ -40,6 +40,8 @@ pub(crate) use projection::restore_editor;
 mod provider;
 pub(crate) use provider::Provider;
 mod text;
+#[cfg(test)]
+pub(crate) use text::tests::{assert_matches_scan, search_plan};
 mod world;
 use commonfabric_core_exec::client::views;
 pub use world::Worlds;
@@ -154,6 +156,8 @@ struct Peer {
 /// One installed instance per lineage, with independent session release history.
 pub struct BrowserBindings {
     directory_image: Option<MemoryImage>,
+    directory_instances: Option<BTreeSet<Id>>,
+    directory_lineages: BTreeSet<LineageId>,
     links: Option<Arc<dyn LinkResolver>>,
     directory_links: BTreeMap<SessionId, Box<dyn DirectoryLinks>>,
     publication: engine::Publication,
@@ -393,6 +397,8 @@ impl BrowserBindings {
             assets,
             seed,
             directory_image: None,
+            directory_instances: None,
+            directory_lineages: BTreeSet::new(),
             links: None,
             directory_links: BTreeMap::new(),
             publication: Default::default(),
@@ -864,6 +870,7 @@ impl BrowserBindings {
                         field: *field,
                     }) || key
                         != &client::session_key(policy.instance, key.relation, policy.partition)
+                        || !crate::resolve::valid_principals(value)
                         || !client::valid_input(
                             plan,
                             &plan.relations[&key.relation].fields[field].ty,
@@ -927,7 +934,7 @@ impl BrowserBindings {
             }
         }
         let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
-        let projection = &mut *worlds.project(
+        let mut guard = worlds.project(
             &verified,
             actor.principal,
             &policy,
@@ -935,6 +942,7 @@ impl BrowserBindings {
             self.root.as_ref().ok_or("Missing image")?,
             Some(overlay),
         )?;
+        let projection = &mut *guard;
         self.roots
             .check_local(actor, labels, projection.classes.keys().copied())?;
         let dictionary = &mut projection.dictionary;
@@ -1027,7 +1035,8 @@ impl BrowserBindings {
                 &message.arguments,
                 &supplied,
                 &resolved,
-            ) else {
+            )
+            .filter(crate::resolve::valid_principals) else {
                 return decline(ReasonClass::Invalid);
             };
             Some(event)
@@ -1057,6 +1066,7 @@ impl BrowserBindings {
                     .inputs
                     .values()
                     .any(|pair| pair == &(row.clone(), *field))
+                || !crate::resolve::valid_principals(value)
                 || !client::valid_input(
                     plan,
                     &plan.relations[&row.relation].fields[field].ty,
@@ -1186,6 +1196,7 @@ impl BrowserBindings {
             // An uncommitted provider write must never survive a refusal in the
             // writer's projection cache. Isolate every participant until commit.
             let parent = std::mem::take(projection);
+            drop(guard);
             if let Err(error) = tx.deliver(
                 worlds,
                 verified.hash(),
@@ -1877,7 +1888,12 @@ impl Bindings for BrowserBindings {
             });
             !peer.demand.is_empty()
         });
-        self.sites.clear();
+        self.sites.retain(|lineage, _| {
+            self.assets.roots().any(|(hash, asset)| {
+                asset.installed.verified().header.lineage == *lineage
+                    && assets.root(*hash).is_some()
+            })
+        });
         *self.admission.write().expect("admission assets") = assets.clone();
         self.assets = assets;
     }
@@ -2182,7 +2198,8 @@ impl Bindings for BrowserBindings {
         let Some(event) = commonfabric_core_abi::event_arguments(
             &message.arguments,
             &read.labels.dictionary().public(),
-        ) else {
+        )
+        .filter(crate::resolve::valid_principals) else {
             return Ok(invalid);
         };
         let Some(relations) = client::event_relations(plan, handler.argument_row_type, &event)
@@ -2243,8 +2260,10 @@ impl Bindings for BrowserBindings {
 
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
         self.initialize(store)?;
-        text::install(store, &self.assets, &mut self.sites, None)?;
-        Ok(())
+        self.install_indexes(store)
+    }
+    fn install_indexes(&mut self, store: &mut Store) -> HostResult<()> {
+        text::install(store, &self.assets, &mut self.sites, None)
     }
     fn text_sites(&self) -> text::Sites {
         self.sites.clone()
@@ -2591,6 +2610,9 @@ impl BrowserBindings {
 /// owns admission, executable selection, ordered overlays and durable commit.
 pub trait Bindings {
     fn replace_assets(&mut self, _assets: Arc<PlanAssets>) {}
+    fn install_indexes(&mut self, _store: &mut Store) -> HostResult<()> {
+        Ok(())
+    }
     fn current_event(&self, _event: &AdmittedRequest, _hash: PlanHash) -> bool {
         true
     }
@@ -2926,6 +2948,25 @@ impl ExecSpaceCore {
         Ok(())
     }
 
+    /// Captures live providers for the queue's lifetime. The directory
+    /// retires the queue when top-level instance membership changes.
+    pub(crate) fn bind_directory_instances(
+        &mut self,
+        space: &commonfabric_core_exec::space_instance::SpaceInstance,
+    ) {
+        self.bindings.directory_instances =
+            (!self.bindings.seed.members.is_empty()).then(BTreeSet::new);
+        self.bindings.directory_lineages.clear();
+        for instance in space.rule_instances() {
+            if let Some(ids) = &mut self.bindings.directory_instances {
+                ids.insert(instance.instance_id);
+            }
+            if !instance.is_root {
+                self.bindings.directory_lineages.insert(instance.lineage);
+            }
+        }
+    }
+
     pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {
         self.bindings.roots.standalone_redaction = None;
         self.bindings.roots.roles = roles;
@@ -3000,6 +3041,14 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
     }
     fn pattern_image(&mut self) -> Option<&mut MemoryImage> {
         self.image.as_mut()
+    }
+
+    fn refresh_indexes(&mut self, store: &mut Store) -> HostResult<()> {
+        if self.source_changed {
+            self.refresh_installation(store)?;
+            self.bindings.install_indexes(store)?;
+        }
+        Ok(())
     }
 
     fn pattern_committed(&mut self) {
@@ -3146,9 +3195,12 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             .iter()
             .map(|e| (e.ingress(), e))
             .collect::<BTreeMap<_, _>>();
-        let pending = text::Batch::default();
-        let mut prepare = text::Prepare(self.bindings.text_sites(), &pending);
-        let indexed = !prepare.0.is_empty();
+        let mut prepare = text::root_writes(
+            resources.sequencer.store(),
+            &self.assets,
+            self.bindings.text_sites(),
+        )?;
+        let indexed = prepare.0.iter().any(|sites| !sites.is_empty());
         let generation = resources.sequencer.durable().generation;
         let mut run = |queued: &QueuedEvent, overlay: &mut OverlayView<'_>| {
             let request = requests[&queued.ingress];
@@ -3206,12 +3258,6 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         };
         if indexed {
             options.derive = Some(&mut prepare);
-            options.write_plane = Some(Box::new(|w, records| {
-                if !records.is_empty() {
-                    return Err(binding::Error::Format("Unsupported plane records"));
-                }
-                pending.write(w)
-            }));
         }
         let report = match &mut self.image {
             Some(image) => resources
@@ -3230,9 +3276,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         if let Some(observer) = &self.observer {
             observer(events.len(), resources.sequencer.store().take_work());
         }
-        resources
-            .worlds
-            .committed(report.durable.generation, report.durable.batch);
+        resources.worlds.committed(&report);
         if let Some(image) = &self.image {
             self.bindings.stage_release(image.sequenced());
         }

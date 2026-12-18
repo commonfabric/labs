@@ -47,6 +47,9 @@ struct Server {
 
 impl Server {
     async fn start(dir: &Path, server: u8) -> Self {
+        Self::start_with(dir, server, SessionConfig::default()).await
+    }
+    async fn start_with(dir: &Path, server: u8, config: SessionConfig) -> Self {
         let public = dir.join("public");
         fs::create_dir_all(&public).unwrap();
         let auth = Auth::new(
@@ -58,7 +61,7 @@ impl Server {
                     acts_for_ms: 60000,
                     revocations: Arc::new(Records::default()),
                 }),
-                ..Default::default()
+                ..config
             },
         )
         .unwrap();
@@ -70,17 +73,25 @@ impl Server {
             let _ = done.await;
         };
         let (path, policy) = if dir.join("creation.json").is_file() {
-            (dir.join("spaces"), serde_json::from_slice(&fs::read(dir.join("creation.json")).unwrap()).unwrap())
+            (
+                dir.join("spaces"),
+                serde_json::from_slice(&fs::read(dir.join("creation.json")).unwrap()).unwrap(),
+            )
         } else {
             (dir.join("directory"), policy())
         };
-        let task = tokio::spawn(serve_directory(listener, public, auth, path, policy,
-                commonfabric_core_server::compile::CompileConfig {
-                    mode: commonfabric_core_server::compile::CompileMode::InProcess,
-                    ..Default::default()
-                },
-                shutdown,
-            ));
+        let task = tokio::spawn(serve_directory(
+            listener,
+            public,
+            auth,
+            path,
+            policy,
+            commonfabric_core_server::compile::CompileConfig {
+                mode: commonfabric_core_server::compile::CompileMode::InProcess,
+                ..Default::default()
+            },
+            shutdown,
+        ));
         Self {
             addr,
             stop,
@@ -102,55 +113,91 @@ impl Server {
         chain: Vec<Vec<u8>>,
         scope: Option<Vec<u8>>,
     ) -> (Socket, Control) {
-        open_at(self.addr,n,chain,scope).await
+        open_at(self.addr, n, chain, scope).await
     }
-    async fn connect(&self,n:u8)->Socket {
-        let (socket,control)=self.open(n,vec![]).await;
-        assert!(matches!(control,Control::Welcome{..}));
+    async fn connect(&self, n: u8) -> Socket {
+        let (socket, control) = self.open(n, vec![]).await;
+        assert!(matches!(control, Control::Welcome { .. }));
         socket
     }
 }
-async fn open_at(addr:SocketAddr,n:u8,chain:Vec<Vec<u8>>,scope:Option<Vec<u8>>)->(Socket,Control) {
-    open_requiring(addr,n,chain,scope,vec![]).await
+async fn open_at(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+) -> (Socket, Control) {
+    open_requiring(addr, n, chain, scope, vec![]).await
 }
-async fn open_requiring(addr:SocketAddr,n:u8,chain:Vec<Vec<u8>>,scope:Option<Vec<u8>>,requires:Vec<String>)->(Socket,Control) {
-    open_features(addr,n,chain,scope,requires,vec!["base".into()]).await
+async fn open_requiring(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+    requires: Vec<String>,
+) -> (Socket, Control) {
+    open_features(addr, n, chain, scope, requires, vec!["base".into()]).await
 }
-async fn open_features(addr:SocketAddr,n:u8,chain:Vec<Vec<u8>>,scope:Option<Vec<u8>>,requires:Vec<String>,understands:Vec<String>)->(Socket,Control) {
-        let mut request = format!("ws://{addr}/ws")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
-        let (inner, _) = connect_async(request).await.unwrap();
-        let mut socket = Socket {
-            inner,
-            instance: [0; 32],
-        };
-        let Control::Challenge {
-            nonce, identity, offers, ..
-        } = Control::decode(&receive(&mut socket).await).unwrap()
-        else {
-            panic!()
-        };
-        assert!(requires.iter().all(|name|offers.contains(name)));
-        let open = Control::Open(Open {
-            kind: ClientKind::Row,
-            understands,
-            requires,
-            client_nonce: [8; 16],
-            signing_key: did(&id(n)),
-            signature: key(n)
-                .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-                .unwrap()
-                .to_vec(),
-            chain,
-            scope,
-            client: None,
-        });
-        let reply = exchange(&mut socket, open.encode().unwrap()).await;
-        (socket, Control::decode(&reply).unwrap())
+async fn open_features(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+    requires: Vec<String>,
+    understands: Vec<String>,
+) -> (Socket, Control) {
+    let (socket, reply, _) = open_with_anchor(addr, n, chain, scope, requires, understands).await;
+    (socket, reply)
+}
+async fn open_with_anchor(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+    requires: Vec<String>,
+    understands: Vec<String>,
+) -> (Socket, Control, [u8; 32]) {
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+    let (inner, _) = connect_async(request).await.unwrap();
+    let mut socket = Socket {
+        inner,
+        instance: [0; 32],
+    };
+    let Control::Challenge {
+        nonce,
+        identity,
+        offers,
+        ..
+    } = Control::decode(&receive(&mut socket).await).unwrap()
+    else {
+        panic!()
+    };
+    assert!(requires.iter().all(|name| offers.contains(name)));
+    let open = Control::Open(Open {
+        kind: ClientKind::Row,
+        understands,
+        requires,
+        client_nonce: [8; 16],
+        signing_key: did(&id(n)),
+        signature: key(n)
+            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
+            .unwrap()
+            .to_vec(),
+        chain,
+        scope,
+        client: None,
+    });
+    let reply = exchange(&mut socket, open.encode().unwrap()).await;
+    let anchor = commonfabric_core_identity::session_anchor(
+        &identity,
+        &nonce,
+        &[8; 16],
+        key(n).public_key(),
+    );
+    (socket, Control::decode(&reply).unwrap(), anchor)
 }
 
 async fn receive(s: &mut Socket) -> Vec<u8> {

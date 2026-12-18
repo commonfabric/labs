@@ -10,6 +10,18 @@ impl<'a> Checker<'a, '_> {
             })
             .collect()
     }
+
+    pub(super) fn checked_collection(&mut self, ty: Ty, s: Span) -> Result<Ty> {
+        ty.check_collection_key(|key| {
+            self.key_rows
+                .entry(key.clone())
+                .or_insert_with(|| (self.file.clone(), s));
+            true
+        })
+        .map_err(|msg| self.error(s, msg))?;
+        Ok(ty)
+    }
+
     pub(super) fn construct(
         &mut self,
         n: &'a NewExpression<'a>,
@@ -66,6 +78,7 @@ impl<'a> Checker<'a, '_> {
             }
             _ => return Err(self.bad(s, "write Map<K,V> or Set<T> type arguments")),
         };
+        let result = self.checked_collection(result, s)?;
         if let (Some(a), Some(b)) = (item, result.item()) {
             self.require(&a, &b, s)?
         }
@@ -256,6 +269,7 @@ impl<'a> Checker<'a, '_> {
                             _ => T::String,
                         })
                     }
+                    "String" if t.string_enum() => Ok(T::String),
                     "String" if matches!(t, T::Principal) => {
                         Err(self.error(s, "use cf-principal to display a principal"))
                     }
@@ -372,6 +386,36 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(T::Record(fs.into()))
     }
+
+    /// Checks the exact set of writable columns and locates errors on the row
+    /// argument when a binding separates it from the field initializers.
+    fn check_creation(&mut self, arg: &'a Expression<'a>, expected: &Ty) -> Result<()> {
+        let actual = self.expr(arg, Some(expected))?;
+        // Lowering needs the checked argument even when an assertion wraps
+        // the expression whose span normally indexes the type.
+        let span = arg.span();
+        if span != arg.get_inner_expression().span() {
+            self.facts
+                .expressions
+                .insert((self.file.clone(), span.start, span.end), actual.clone());
+        }
+        let (Some(fields), Some(given)) = (expected.fields(), actual.fields()) else {
+            return self.require(&actual, expected, span);
+        };
+        if let Some(name) = given.keys().find(|k| !fields.contains_key(*k)) {
+            return Err(self.error(span, &format!("unexpected row field `{name}`")));
+        }
+        for (name, field) in fields.iter() {
+            let problem = match given.get(name) {
+                Some(v) if !self.assignable(&v.ty, &field.ty)? => "incompatible type for",
+                None if !matches!(field.ty, T::Optional(_)) => "missing required",
+                _ => continue,
+            };
+            return Err(self.error(span, &format!("{problem} row field `{name}`")));
+        }
+        Ok(())
+    }
+
     fn callback(
         &mut self,
         e: &'a Expression<'a>,
@@ -780,7 +824,21 @@ impl<'a> Checker<'a, '_> {
                         _ => {}
                     }
                 }
+                let reads = self.session_reads;
                 let request = self.expr(x, None)?;
+                if matches!(n, "generateText" | "generateObject")
+                    && (self.session_guard || self.session_reads != reads)
+                {
+                    return Err(Diagnostic::at(
+                        &self.file,
+                        self.source().program.source_text,
+                        s.start as usize,
+                        "CLIENT-56",
+                        format!(
+                            "Reactive rules such as `{n}()` cannot read `PerSession` state. Use `PerUser` or `PerSpace` state, or submit the draft from an event handler."
+                        ),
+                    ));
+                }
                 if n == "llmDialog" {
                     return Ok(T::record([
                         (
@@ -989,14 +1047,20 @@ impl<'a> Checker<'a, '_> {
                     return Err(self.error(s, "wrong collection method arity"));
                 }
                 for (i, x) in args.iter().enumerate() {
-                    if (n == "push" || i == 0 && n.starts_with("insert"))
-                        && matches!(x, Expression::ObjectExpression(_))
+                    if n == "push"
+                        || (i == 0
+                            && n.starts_with("insert")
+                            && matches!(x, Expression::ObjectExpression(_)))
                     {
                         let mut t = self.creation(row, s)?;
                         if let T::Record(fs) = &mut t {
                             Rc::make_mut(fs).retain(|_, f| !(f.default && f.readonly));
                         }
-                        self.checked(x, &t)?;
+                        if n == "push" {
+                            self.check_creation(x, &t)?;
+                        } else {
+                            self.checked(x, &t)?;
+                        }
                     } else {
                         self.checked(x, row)?;
                     }
@@ -1034,6 +1098,8 @@ impl<'a> Checker<'a, '_> {
             T::Map(_, v) => Some((**v).clone()),
             _ => obj.item(),
         };
+        obj.check_collection_key(|_| true)
+            .map_err(|msg| self.error(s, msg))?;
         let key = match obj {
             T::Map(k, _) | T::Set(k) => (**k).clone(),
             _ => T::Number,
@@ -1117,7 +1183,8 @@ impl<'a> Checker<'a, '_> {
                         }
                     }
                     'r' => {
-                        if !matches!(self.expr(x, None)?.wide(), T::String | T::Regex) {
+                        let ty = self.expr(x, None)?;
+                        if !ty.string_enum() && !matches!(ty.wide(), T::String | T::Regex) {
                             return Err(
                                 self.error(x.span(), "expected string or regular expression")
                             );
@@ -1159,8 +1226,16 @@ impl<'a> Checker<'a, '_> {
                         {
                             self.for_each = Some(a.body.span);
                         }
-                        let (t, write) = self.callback(x, &ps, target)?;
+                        let prior_reducer = self.inline_reducer;
+                        if matches!(n, "reduce" | "reduceRight")
+                            && let Expression::ArrowFunctionExpression(a) = x.without_parentheses()
+                        {
+                            self.inline_reducer = Some(&a.body);
+                        }
+                        let callback = self.callback(x, &ps, target);
+                        self.inline_reducer = prior_reducer;
                         self.for_each = prior;
+                        let (t, write) = callback?;
                         if n == "forEach" {
                             self.flow.facts.retain(|(key, _), _| {
                                 self.sources[key.0.as_str()].stable.contains(&key.1)

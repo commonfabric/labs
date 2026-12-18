@@ -115,6 +115,9 @@ pub struct PassedValue {
 /// input.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CallRequest {
+    /// Present only for commands whose host declared a sink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ifc: Option<crate::WriteLabel>,
     /// The call's context.
     pub context: CallContext,
     /// The tool's name.

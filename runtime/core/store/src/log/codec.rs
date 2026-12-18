@@ -16,6 +16,7 @@ use crate::{LabelClassId, binding::ReferenceLabels, schema::Index};
 use super::{BatchRecord, EventOutcome, Header, PriorFieldValue, PriorRowState, Value};
 
 const BATCH_PREFIX: &[u8] = b"CFBL\x01";
+pub(super) const EVIDENCE_PREFIX: &[u8] = b"CFBL\x03";
 const EXTERNAL_PREFIX: &[u8] = b"CFBL\x02";
 const OUTCOME_PREFIX: &[u8] = b"CFEO\x01";
 
@@ -44,7 +45,7 @@ impl From<CodecError> for crate::binding::Error {
 pub(super) fn decode_header(input: &mut (impl Read + Seek)) -> Result<Header, CodecError> {
     let mut prefix = [0; BATCH_PREFIX.len()];
     if input.read_exact(&mut prefix).is_err()
-        || (prefix != BATCH_PREFIX && prefix != EXTERNAL_PREFIX)
+        || (prefix != BATCH_PREFIX && prefix != EXTERNAL_PREFIX && prefix != EVIDENCE_PREFIX)
     {
         return Err(CodecError {
             offset: 0,
@@ -65,15 +66,25 @@ pub(super) fn decode_header(input: &mut (impl Read + Seek)) -> Result<Header, Co
     })
 }
 
-pub(super) fn encode_external(record: &BatchRecord) -> Result<Vec<u8>, CodecError> {
-    let bytes = encode(EXTERNAL_PREFIX, record)?;
+pub(super) fn encode_external(record: &BatchRecord, evidence: bool) -> Result<Vec<u8>, CodecError> {
+    let bytes = encode(
+        if evidence {
+            EVIDENCE_PREFIX
+        } else {
+            EXTERNAL_PREFIX
+        },
+        record,
+    )?;
     record.validate(&bytes)?;
     Ok(bytes)
 }
 
 pub(super) fn decode_stored(bytes: &[u8]) -> Result<(BatchRecord, bool), CodecError> {
-    if bytes.starts_with(EXTERNAL_PREFIX) {
-        let record: BatchRecord = decode(EXTERNAL_PREFIX, bytes)?;
+    if let Some(prefix) = [EXTERNAL_PREFIX, EVIDENCE_PREFIX]
+        .into_iter()
+        .find(|p| bytes.starts_with(p))
+    {
+        let record: BatchRecord = decode(prefix, bytes)?;
         record.validate(bytes)?;
         Ok((record, true))
     } else {

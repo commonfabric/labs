@@ -922,3 +922,161 @@ fn lookup_rebuilds_after_each_metadata_edit() {
     });
     assert_eq!(count(&w, &mut labels), 32);
 }
+
+#[test]
+fn nested_collection_point_read_preserves_outer_scan_fuel() {
+    use commonfabric_core_exec::eval::indexed;
+    use commonfabric_core_store::{
+        image,
+        schema::{Index, RelationKey},
+    };
+
+    let mut plan = fixture();
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let predicate = |plan: &mut ExecutablePlan, ty, keep| {
+        let mut body = PureBody::new(vec![ty]);
+        let value = body.constant(
+            boolean,
+            plan_constant(plan, boolean, Literal::Bool { value: keep }),
+        );
+        body.finish(plan, boolean, value)
+    };
+    let filtered = |ty, function| {
+        [
+            QueryNode {
+                row_type: ty,
+                operator: Operator::Scan { relation: REL },
+            },
+            QueryNode {
+                row_type: ty,
+                operator: Operator::Project {
+                    from: edge(0, ty),
+                    sources: vec![],
+                    arguments: vec![],
+                    function,
+                    filter: true,
+                    first: false,
+                },
+            },
+        ]
+    };
+    // Only the outer reference scan can skip its predicate. The nested
+    // collection materializes records and must fall back to a full scan.
+    let mut inner = point_query();
+    inner.parameters.clear();
+    inner.nodes = filtered(ROW, predicate(&mut plan, ROW, true)).into();
+    inner.output = edge(1, ROW);
+    plan.queries.insert(DETAIL, inner);
+    let mut outer = point_query();
+    outer.nodes = filtered(REF, predicate(&mut plan, REF, false)).into();
+    outer.nodes.push(QueryNode {
+        row_type: ROW,
+        operator: Operator::CollectionPointRead {
+            collection: CollectionSource::Query { query: DETAIL },
+            reference: QueryArgument::Parameter { id: ParameterId(0) },
+        },
+    });
+    let refs = plan_type(&mut plan, TypeDef::Array { element: REF });
+    let project = PureBody::new(vec![refs, ROW]).finish(&mut plan, ROW, ValueId(1));
+    outer.nodes.push(QueryNode {
+        row_type: ROW,
+        operator: Operator::Project {
+            from: edge(2, ROW),
+            sources: vec![edge(1, REF)],
+            arguments: vec![],
+            function: project,
+            filter: false,
+            first: false,
+        },
+    });
+    outer.identity = ElementIdentity::Input { from: NodeId(2) };
+    outer.output = edge(3, ROW);
+    let query = QueryId(43);
+    let view = ViewId(43);
+    plan.views.insert(
+        view,
+        ViewDef {
+            query,
+            row_type: ROW,
+            demand: Demand::Cold,
+            inputs: outer.inputs.clone(),
+            kept: None,
+            template: None,
+            label: LabelExpr::Dynamic,
+        },
+    );
+    plan.queries.insert(query, outer);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let mut world = world(&labels);
+    let relation = RelationKey {
+        lineage: plan.header.lineage,
+        relation: REL,
+    };
+    let rows = (1..=32).map(|n| {
+        let mut row = confirmed(n, 1).row;
+        row.visibility.insert(Index::Owner, 0);
+        let key = insert_ordered(
+            &mut world,
+            REL,
+            &identity,
+            &labels,
+            u64::from(n),
+            [(KEY, Value::Int(7))],
+        );
+        row.id = *key.id.as_bytes();
+        row
+    });
+    let mut columns = storage_columns(&plan, REL).unwrap();
+    columns.indexes.insert(
+        Index::Owner,
+        vec![image::OrderKey {
+            column: image::OrderColumn::Owner,
+            descending: false,
+        }],
+    );
+    let image = image::MemoryImage::new(Default::default())
+        .accounting()
+        .build_relation(relation, &columns, rows)
+        .unwrap();
+    let bindings = Default::default();
+    let authority = Default::default();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    let args = [Datum::new(
+        Value::Reference(Reference::Row(key(&identity, 1))),
+        labels.public(),
+    )];
+    let access = indexed::Access {
+        source: indexed::Source::Loaded(&image),
+        classes: &[(0, labels.public())].into(),
+    };
+    let mut full = EvalCounters::default();
+    evaluator
+        .query(query, &args, &mut labels, 100_000, &mut full)
+        .unwrap();
+    let mut fast = EvalCounters::default();
+    evaluator
+        .read_view(view, &args, Some(access), &mut labels, 100_000, &mut fast)
+        .unwrap();
+    assert!(fast.rows_scanned < full.rows_scanned);
+    for budget in [full.fuel_used - 1, full.fuel_used] {
+        let expected = evaluator.query(
+            query,
+            &args,
+            &mut labels,
+            budget,
+            &mut EvalCounters::default(),
+        );
+        let actual = evaluator.read_view(
+            view,
+            &args,
+            Some(access),
+            &mut labels,
+            budget,
+            &mut EvalCounters::default(),
+        );
+        assert_eq!(actual.err(), expected.err(), "budget {budget}");
+    }
+}

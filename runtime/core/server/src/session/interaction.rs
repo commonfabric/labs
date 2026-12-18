@@ -23,13 +23,45 @@ pub(crate) enum Evidence {
 pub(crate) struct InvocationProof {
     pub signature: Vec<u8>,
     pub seal: bool,
+    pub paired: Option<Box<EventMessage>>,
     pub render_deadline: Option<u64>,
 }
 
 impl super::chain::Verified {
+    /// The socket verified the entire CLIENT-65 envelope before dispatch.
+    /// Argument resolution may rewrite a call, but never its evidence.
+    pub(crate) fn reviewed_signature(&self, event: &EventMessage) -> Option<Vec<u8>> {
+        let guard = self.invocation.lock().ok()?;
+        let Evidence::Event(original, proof) = guard.as_ref()? else {
+            return None;
+        };
+        (original.evidence.is_some()
+            && original.evidence == event.evidence
+            && original.instance == event.instance
+            && original.handler == event.handler
+            && original.plan == event.plan
+            && original.owning_row == event.owning_row
+            && original.space == event.space
+            && original.created_at_ms == event.created_at_ms
+            && original.client_event_id == event.client_event_id)
+            .then(|| proof.signature.clone())
+    }
+
+    pub(crate) fn paired_bytes(&self, event: &EventMessage) -> Option<usize> {
+        self.signed(event, |proof| {
+            proof.paired.as_ref().map(|edit| edit.arguments.len())
+        })
+        .flatten()
+    }
+
+    pub(crate) fn paired(&self, event: &EventMessage) -> Option<EventMessage> {
+        self.signed(event, |proof| proof.paired.as_deref().cloned())
+            .flatten()
+    }
+
     pub(crate) fn sealing(&self, id: &[u8]) -> bool {
         let guard = self.invocation.lock().expect("socket invocation");
-        matches!(guard.as_ref(),Some(Evidence::Event(event,proof)) if event.client_event_id==id && proof.seal)
+        matches!(guard.as_ref(),Some(Evidence::Event(event,proof)) if event.client_event_id==id && proof.seal || proof.paired.as_ref().is_some_and(|m|m.client_event_id==id))
     }
 
     pub(crate) fn render_deadline(&self, event: &EventMessage) -> Option<u64> {
@@ -102,6 +134,7 @@ enum ReplyKey {
     Save(u32),
 }
 pub(crate) struct Ticket {
+    pair_request: Option<u32>,
     space: [u8; 32],
     seq: u64,
     digest: [u8; 32],
@@ -117,6 +150,8 @@ pub(crate) struct VerifiedEvent {
     pub message: Invocation,
     pub options: Options,
     pub ticket: Ticket,
+    pub burst: Option<commonfabric_core_protocol::interaction::SealedBurst>,
+    pub digest: [u8; 32],
 }
 
 fn dependencies(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
@@ -186,7 +221,8 @@ impl Sequences {
             return None;
         }
         let space = did_from_public_key(signed.space.as_slice().try_into().ok()?).digest();
-        let ticket = Ticket {
+        let mut ticket = Ticket {
+            pair_request: None,
             space,
             seq: i.event_seq,
             digest: sha256(&payload),
@@ -199,6 +235,8 @@ impl Sequences {
                 signature: signed.signature,
                 request_id: signed.request_id,
                 review: None,
+                burst: None,
+                digest: verifier.space_digest,
                 message: Invocation::Save(msg),
                 options,
                 ticket,
@@ -207,7 +245,11 @@ impl Sequences {
         let Action::Event(event) = &i.action else {
             return None;
         };
-        if matches!(event.authority, Authority::Guest(_)) || event.sealed_burst.is_some() {
+        let burst = event.sealed_burst.clone();
+        if burst.is_some() {
+            ticket.pair_request = Some(signed.request_id);
+        }
+        if matches!(event.authority, Authority::Guest(_)) {
             return None;
         }
         if matches!(event.authority, Authority::Space(_))
@@ -219,6 +261,8 @@ impl Sequences {
         Some(VerifiedEvent {
             signature: signed.signature,
             request_id: signed.request_id,
+            burst,
+            digest: verifier.space_digest,
             review: match &event.authority {
                 Authority::Reviewed(r) => Some(r.clone()),
                 _ => None,
@@ -322,15 +366,40 @@ impl Sequences {
         w.seen.insert(t.seq, t.digest);
         w.seen.retain(|seq, _| *seq > w.high.saturating_sub(256));
     }
-    pub(crate) fn delivered(&mut self, bytes: &[u8]) {
+    pub(crate) fn delivered(
+        &mut self,
+        bytes: &[u8],
+        session: u32,
+    ) -> Option<commonfabric_core_protocol::interaction::Failure> {
+        use crate::protocol::call::{Detail, Limit};
         use crate::protocol::{FrameMessage, Outcome};
+        use commonfabric_core_protocol::interaction::{Failure, Reason};
         if self.pending.is_empty() {
-            return;
+            return None;
         }
         if bytes[5] == 5
             && let Ok((frame, _)) = FrameMessage::decode_batch(bytes)
         {
             for r in frame.replies {
+                if let Outcome::Rejected { reason } = &r.kind
+                    && let Some(Detail::Limit {
+                        limit: Limit::EventBytes,
+                        value,
+                    }) = reason.detail()
+                    && let Some(request_id) = self
+                        .pending
+                        .get(&ReplyKey::Event(r.client_event_id.clone()))
+                        .and_then(|t| t.pair_request)
+                {
+                    self.finish(ReplyKey::Event(r.client_event_id.clone()), false);
+                    return Some(Failure {
+                        session,
+                        seq: 1,
+                        request_id,
+                        client_event_id: r.client_event_id,
+                        reason: Reason::BudgetBatchPair(*value),
+                    });
+                }
                 self.finish(
                     ReplyKey::Event(r.client_event_id),
                     matches!(
@@ -349,6 +418,7 @@ impl Sequences {
                 matches!(result, SaveResult::Accepted { .. } | SaveResult::Refused),
             );
         }
+        None
     }
 }
 

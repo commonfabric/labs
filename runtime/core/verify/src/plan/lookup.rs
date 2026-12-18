@@ -207,6 +207,22 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
                 read.window = Some(spec.clone());
                 from
             }
+            // A terminal list projection cannot change which rows the
+            // window needs. Captures are evaluated on the selected rows.
+            Operator::Project {
+                from,
+                sources,
+                first: false,
+                ..
+            } if read.window.is_some()
+                && sources.is_empty()
+                && matches!(
+                    rest.last()?.operator,
+                    Operator::Project { filter: false, .. }
+                ) =>
+            {
+                from
+            }
             Operator::Map {
                 from,
                 function,
@@ -233,7 +249,12 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
     }
     (read.grouped.is_some()
         || read.equality.is_some()
-        || (read.sort.is_some() && read.window.is_some()))
+        || (read.window.is_some()
+            && (read.sort.is_some()
+                || matches!(
+                    rest.last()?.operator,
+                    Operator::Project { filter: false, .. }
+                ))))
     .then_some(read)
 }
 

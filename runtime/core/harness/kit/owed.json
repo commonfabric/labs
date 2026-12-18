@@ -1,27 +1,8 @@
 [
   {
-    "id": "AGENT-45",
-    "package": "H.15",
-    "tests": [
-      "T-HTEST-3"
-    ]
-  },
-  {
     "id": "AGENT-46",
     "package": "H.15",
-    "tests": [
-      "T-AGENT-12",
-      "T-RUN-9"
-    ],
-    "rest": "That one sync serves every session that waits for it, which is a figure (T-HTEST-4). The sweep checks the rest in every scenario."
-  },
-  {
-    "id": "AH-CFC-15",
-    "package": "H.15",
-    "tests": [
-      "T-AGENT-5",
-      "T-RUN-13"
-    ],
-    "rest": "The owner and the retirement condition of each deviation, in the conformance statement. That a session keeps its mode is AGENT-33."
+    "tests": ["T-HTEST-3", "T-HTEST-4"],
+    "rest": "Verify the H.0 targets on idle Watershed, including the median and p95 for a step with 100 active sessions (8 ms and 20 ms) and the resident memory limits."
   }
 ]

@@ -56,14 +56,14 @@ async fn challenge(
     number: u8,
     credentials: &Credentials,
     grant: Option<&ReadDelegation>,
-) -> Result<Open> {
+) -> Result<(Open, interaction::Session)> {
     let identity = server.did().to_string();
     let nonce = [number; 16];
     let challenge = Control::Challenge {
         nonce,
         identity: identity.clone(),
         time: 0,
-        offers: vec!["base".into()],
+        offers: vec!["base".into(), D52_COMPACT.into()],
         requires: vec![],
     };
     send(peer, 0, challenge.encode().unwrap()).await?;
@@ -90,19 +90,42 @@ async fn challenge(
         route.reads_for,
         grant.map(|g| g.encode().unwrap()).as_deref()
     );
-    Ok(open)
+    let binding = interaction::Session {
+        session_slot: 0,
+        session_anchor: commonfabric_core_identity::session_anchor(
+            server.did().as_str(),
+            &nonce,
+            &open.client_nonce,
+            credentials.signer.public_key(),
+        ),
+        welcome: Some(interaction::Limits {
+            micro_mac_key: [7; 32],
+            seal_age_ms: 500,
+            max_unsealed_frames: 2,
+            max_unsealed_bytes: 1024,
+            seal_deadline_ms: 1000,
+            render_validity_ms: 60000,
+        }),
+    };
+    Ok((open, binding))
 }
 
 async fn welcome(
     peer: &mut Socket,
     server: &SigningKey,
-    open: Open,
+    (open, mut binding): (Open, interaction::Session),
     principal: &MlDsa65Did,
     session: u32,
     expires: u64,
 ) -> Result<()> {
-    let bytes = welcome_message(server, &open, principal, session, expires)?;
-    send(peer, session, bytes).await
+    let message = welcome_message(server, &open, principal, session, expires)?;
+    binding.session_slot = session.try_into()?;
+    send(
+        peer,
+        session,
+        binding.attach(&message.encode().unwrap()).unwrap(),
+    )
+    .await
 }
 
 fn welcome_message(
@@ -111,9 +134,9 @@ fn welcome_message(
     principal: &MlDsa65Did,
     session: u32,
     expires: u64,
-) -> Result<Vec<u8>> {
-    let message = Control::Welcome {
-        offers: vec![],
+) -> Result<Control> {
+    Ok(Control::Welcome {
+        offers: vec![D52_COMPACT.into()],
         principal: principal.to_string(),
         expires,
         renewal_nonce: [4 + session as u8; 16],
@@ -129,8 +152,7 @@ fn welcome_message(
         server_signature: server
             .try_sign(&welcome_bytes(&open.client_nonce, principal.as_str()))?
             .to_vec(),
-    };
-    Ok(message.encode().unwrap())
+    })
 }
 
 async fn renewal(peer: &mut Socket, session: u32, signer: &MlDsa65Did, nonce: u8) -> Result<()> {
@@ -141,6 +163,48 @@ async fn renewal(peer: &mut Socket, session: u32, signer: &MlDsa65Did, nonce: u8
     };
     verify_principal_signature(signer.as_str(), &renew_bytes(&[nonce; 16]), &signature)?;
     Ok(())
+}
+
+async fn reject_incomplete_welcome(missing_binding: bool) -> Result<()> {
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let client = Client::authenticate(
+        socket,
+        "localhost".into(),
+        destination(&server)?,
+        person.clone(),
+        None,
+        None,
+    );
+    let respond = async {
+        let (open, binding) = challenge(&mut peer, &server, 1, &person, None).await?;
+        let mut message = welcome_message(&server, &open, person.signer.did(), 0, 60000)?;
+        let bytes = if missing_binding {
+            message.encode().unwrap()
+        } else {
+            let Control::Welcome { offers, .. } = &mut message else {
+                unreachable!()
+            };
+            offers.clear();
+            binding.attach(&message.encode().unwrap()).unwrap()
+        };
+        send(&mut peer, 0, bytes).await
+    };
+    let (result, sent) = tokio::join!(client, respond);
+    sent?;
+    assert!(result.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_welcome_requires_compact_offer() -> Result<()> {
+    reject_incomplete_welcome(false).await
+}
+
+#[tokio::test]
+async fn signed_welcome_requires_interaction_binding() -> Result<()> {
+    reject_incomplete_welcome(true).await
 }
 
 #[tokio::test]
@@ -547,25 +611,7 @@ async fn journal_session(journal: Journal) -> Result<(Client, Socket)> {
     dest.journal = journal;
     let respond = async {
         let open = challenge(&mut peer, &server, 1, &person, None).await?;
-        let binding = interaction::Session {
-            session_slot: 0,
-            session_anchor: commonfabric_core_identity::session_anchor(
-                server.did().as_str(),
-                &[1; 16],
-                &open.client_nonce,
-                person.signer.public_key(),
-            ),
-            welcome: Some(interaction::Limits {
-                micro_mac_key: [7; 32],
-                seal_age_ms: 500,
-                max_unsealed_frames: 2,
-                max_unsealed_bytes: 1024,
-                seal_deadline_ms: 1000,
-                render_validity_ms: 60000,
-            }),
-        };
-        let bytes = welcome_message(&server, &open, person.signer.did(), 0, 60000)?;
-        send(&mut peer, 0, binding.attach(&bytes).unwrap()).await
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await
     };
     let client = Client::authenticate(socket, "localhost".into(), dest, person.clone(), None, None);
     let (client, ()) = tokio::try_join!(client, respond)?;
@@ -611,29 +657,10 @@ async fn timed_out_create_stays_pending_and_replays_on_the_original_handle() -> 
     Ok(())
 }
 
-/// Resolves one instance with an empty verb and a query backed by a separate view.
-async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
-    use commonfabric_core_ir::plan::{LineageId, PlanHash, WorkCounts};
-    use commonfabric_core_protocol::{
-        describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
-        resolve::{Kind, Resolve, Resolved, ResolvedMessage},
-    };
-    let target = Resolve::decode(&binary(peer).await?).unwrap();
-    let lineage = LineageId([4; 32]);
-    let plan = PlanHash([5; 32]);
-    let resolved = ResolvedMessage {
-        seq: 1,
-        request_id: target.request_id,
-        result: Resolved::Found {
-            kind: Kind::Instance { lineage, plan },
-            space,
-            entity: [6; 32],
-            canonical: target.address,
-        },
-    };
-    send(peer, 0, resolved.encode().unwrap()).await?;
-    let request = Describe::decode(&binary(peer).await?).unwrap();
-    let query = Export {
+fn items_query() -> commonfabric_core_protocol::describe::Export {
+    use commonfabric_core_ir::plan::WorkCounts;
+    use commonfabric_core_protocol::describe::{Export, ExportKind, Field, Type};
+    Export {
         id: 17,
         name: "items".into(),
         kind: ExportKind::Query,
@@ -660,7 +687,70 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
         },
         needs_person: false,
         callable: None,
+    }
+}
+
+#[tokio::test]
+async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<()> {
+    use commonfabric_core_protocol::describe::{Field, Type};
+    let dir = tempfile::tempdir()?;
+    let (mut client, _peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let address = client.home_address()?;
+    let mut verb = items_query();
+    verb.kind = commonfabric_core_protocol::describe::ExportKind::Verb;
+    verb.event = Some(Type::Record(vec![Field {
+        id: 1,
+        name: "team".into(),
+        optional: false,
+        label: String::new(),
+        ty: Type::Array(Box::new(Type::Scalar("principal".into()))),
+    }]));
+    let did = client.principal().to_string();
+    let mut encode = async |roster| {
+        crate::values::event(
+            &mut client,
+            &address,
+            [1; 32],
+            commonfabric_core_ir::plan::PlanHash([2; 32]),
+            &verb,
+            [3; 32],
+            &serde_json::json!({"team":roster}),
+        )
+        .await
     };
+    encode(serde_json::json!([did])).await?;
+    for roster in [
+        serde_json::json!(["not-a-did"]),
+        serde_json::json!([did, "not-a-did"]),
+    ] {
+        assert!(encode(roster).await.is_err());
+    }
+    Ok(())
+}
+
+/// Resolves one instance with an empty verb and a query backed by a separate view.
+async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::{
+        describe::{Callable, Describe, Described, Export, ExportKind, Type},
+        resolve::{Kind, Resolve, Resolved, ResolvedMessage},
+    };
+    let target = Resolve::decode(&binary(peer).await?).unwrap();
+    let lineage = LineageId([4; 32]);
+    let plan = PlanHash([5; 32]);
+    let resolved = ResolvedMessage {
+        seq: 1,
+        request_id: target.request_id,
+        result: Resolved::Found {
+            kind: Kind::Instance { lineage, plan },
+            space,
+            entity: [6; 32],
+            canonical: target.address,
+        },
+    };
+    send(peer, 0, resolved.encode().unwrap()).await?;
+    let request = Describe::decode(&binary(peer).await?).unwrap();
+    let query = items_query();
     let verb = Export {
         id: 18,
         name: "reset".into(),
@@ -793,5 +883,34 @@ async fn query_field_names_follow_the_bound_export_across_view_ids() -> Result<(
     assert_eq!(query_field_name(0, None).await?.as_deref(), Some("title"));
     assert_eq!(query_field_name(0, Some(18)).await?, None);
     assert_eq!(query_field_name(1, Some(17)).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn discovery_and_websocket_streams_disable_nagle() -> Result<()> {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let discovery = discovery_stream("127.0.0.1", address.port()).await?;
+    assert!(discovery.nodelay()?);
+    let _discovery_peer = listener.accept().await?;
+
+    let peer = async {
+        let (stream, _) = listener.accept().await?;
+        let socket =
+            tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut reply: Response| {
+                reply
+                    .headers_mut()
+                    .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+                Ok(reply)
+            })
+            .await?;
+        Result::Ok(socket)
+    };
+    let url = format!("ws://{address}/ws");
+    let (socket, _peer) =
+        tokio::try_join!(connect_socket(&url, ClientConfig::default().tls()?), peer)?;
+    assert!(socket.get_ref().get_ref().nodelay()?);
     Ok(())
 }

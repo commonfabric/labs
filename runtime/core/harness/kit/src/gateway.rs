@@ -635,18 +635,31 @@ impl Handler for Shared {
 
         if expected.hold {
             state.waiting.insert(index);
+            let mut check = Instant::now() + CLOSED_INTERVAL;
             while !state.released.contains(&step) && !state.abandoned.contains(&index) {
                 // The wait ends when a scenario releases or abandons the
                 // request. Between two looks at that, the handler looks at
                 // whether the harness is still there.
-                state = self
-                    .changed
-                    .wait_timeout(state, CLOSED_INTERVAL)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .0;
-                if state.recorded[index].closed.is_none() && peer.closed() {
+                // Other requests wake all waiters. Keep the same deadline
+                // across those wakes so a busy gateway still reclaims sockets.
+                let now = Instant::now();
+                if now < check {
+                    state = self
+                        .changed
+                        .wait_timeout(state, check - now)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .0;
+                    continue;
+                }
+                check = now + CLOSED_INTERVAL;
+                if peer.closed() {
+                    // A killed harness cannot receive the reply. Leave
+                    // the script position for the restart decision and
+                    // return the socket worker to the pool immediately.
                     state.recorded[index].closed = Some(clock::now());
+                    state.waiting.remove(&index);
                     self.changed.notify_all();
+                    return Reply::Drop;
                 }
             }
             state.waiting.remove(&index);
@@ -656,16 +669,26 @@ impl Handler for Shared {
                 return Reply::Drop;
             }
         }
-        let response = match self.respond(step, wanted, &view, &state.captures) {
+        // Snapshot substitutions at the script's decision point. Encoding
+        // one response can proceed alongside arrivals on other sockets.
+        let captures = state.captures.clone();
+        state.writing += 1;
+        drop(state);
+        let response = match self.respond(step, wanted, &view, &captures) {
             Ok(Some(response)) => response,
             Ok(None) => {
+                let mut state = self.lock();
+                state.writing -= 1;
                 state.recorded[index].dropped = Some(clock::now());
                 self.changed.notify_all();
                 return Reply::Drop;
             }
-            Err(problem) => return refuse(state, format!("step {}: {problem}", step + 1)),
+            Err(problem) => {
+                let mut state = self.lock();
+                state.writing -= 1;
+                return refuse(state, format!("step {}: {problem}", step + 1));
+            }
         };
-        state.writing += 1;
         self.changed.notify_all();
         Reply::Tracked {
             response,
@@ -1530,8 +1553,8 @@ mod tests {
         gateway.release(0);
         let recorded = gateway.recorded();
         assert!(recorded[0].closed.is_some());
-        // The wait ends at the close, whatever became of the response the
-        // release wrote after it.
+        assert!(gateway.shared.lock().waiting.is_empty());
+        // A later release cannot extend the closed peer's wait.
         assert_eq!(recorded[0].wait().to, recorded[0].closed);
     }
 

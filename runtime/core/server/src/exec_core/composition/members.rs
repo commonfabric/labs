@@ -17,6 +17,7 @@ pub struct ReferenceSite {
     pub handle: Id,
     pub interface: InterfaceId,
     pub role: commonfabric_core_exec::roles::Role,
+    pub audience: TimedLabel,
     pub label: TimedLabel,
 }
 
@@ -84,6 +85,7 @@ impl Frame {
             handle,
             interface,
             role,
+            audience,
             label,
         } = site;
         if !reader.accepts_slot(interface, &provider.plan) {
@@ -162,7 +164,7 @@ impl Frame {
         // fields have been checked.
         world
             .instance_roles
-            .insert(handle, (principal.into(), role));
+            .insert(handle, (principal.into(), role, audience));
         let view = (handle, interface, None);
         let flag = |b| Datum::new(Value::Bool(b), label.clone());
         world.member_unavailable.insert(view, flag(false));

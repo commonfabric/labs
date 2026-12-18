@@ -713,3 +713,97 @@ fn t_client_28_compiled_drag_publishes_only_confirmed_presence() {
         );
     }
 }
+
+#[test]
+fn regression_guest_receives_present_points() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_exec::{client::BrowserCore, render::Change};
+    use commonfabric_core_ir::plan::{
+        FieldId, FieldUse, InputId, RelationId, ViewId, decode_hashed_executable,
+    };
+    use commonfabric_core_store::schema::Value;
+    let src = r#"
+import {pattern, type PatternState, type Presence, present, guest, UI} from "@commonfabric/pattern-language";
+type Point = { name:string; x:number; y:number; focus:string };
+interface BoardContract { inputs: { pointers: Point[] }; verbs: {} }
+const Board = guest<BoardContract>({document:"./index.html",script:"./guest.js"});
+export default pattern((s: PatternState<{pointer: Presence<Point>}>) => ({
+  [UI]: <Board pointers={present(s.pointer).map(entry => entry.value)} />
+}));"#;
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [
+            ("main.tsx".into(), src.into()),
+            ("index.html".into(), "<main></main>".into()),
+            ("guest.js".into(), "// guest".into()),
+        ]
+        .into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let lock = &compiled.updated_lock;
+    let root = &compiled.root;
+    let mut first = fixture::baseline(&plan);
+    first.subscription.view = ViewId(lock.views.active[&format!("{root}.[UI]")]);
+    first.subscription.space = vec![1; 32];
+    first.subscription.instance = vec![2; 32];
+    first.policy.instance = [2; 32];
+    first.rows.clear();
+    let relation = RelationId(lock.relations.active[&format!("{root}/Presence")]);
+    let field = FieldId(lock.fields[&relation.0].active["pointer"]);
+    let column = FieldUse { relation, field };
+    for kind in ["input", "state"] {
+        if let Some(&id) = lock.exports.active.get(&format!("{kind}:{root}.pointer"))
+            && plan.inputs.contains_key(&InputId(id))
+        {
+            first.policy.inputs.insert(InputId(id), column.clone());
+        }
+    }
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    core.tick(0.).unwrap();
+    let point = Value::Record(
+        [
+            (0, Value::Text(b"board".to_vec())),
+            (1, Value::Text(b"Ada".to_vec())),
+            (2, Value::Number(1f64.to_bits())),
+            (3, Value::Number(2f64.to_bits())),
+        ]
+        .into(),
+    );
+    core.replace_presence(1, field.0, vec![(17, [7; 32], point)])
+        .unwrap();
+    let updates = core.tick(1.).unwrap();
+    use commonfabric_core_exec::Value as Runtime;
+    assert!(
+        updates.changes.iter().any(|c| {
+            let Change::SetHole { value, .. } = c else {
+                return false;
+            };
+            let Runtime::Array(points) = value.value.as_ref() else {
+                return false;
+            };
+            let [point] = points.as_slice() else {
+                return false;
+            };
+            let Runtime::Record(fields) = point.value.as_ref() else {
+                return false;
+            };
+            *fields[&1].value == Runtime::Text("Ada".into())
+        }),
+        "{:?}",
+        updates.changes
+    );
+}

@@ -15,7 +15,9 @@ use {
 use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
-    ast::{BindingPattern, Expression, PropertyKey, StringLiteral, TemplateElement},
+    ast::{
+        BindingPattern, Expression, MemberExpression, PropertyKey, StringLiteral, TemplateElement,
+    },
 };
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
@@ -948,4 +950,20 @@ pub(crate) fn analyze_with(
         analysis,
         executable,
     })
+}
+
+/// The first optional access starts the short-circuit region. A nested
+/// chain expression is a separate receiver.
+pub(crate) fn chain_links<'a>(
+    mut member: &'a MemberExpression<'a>,
+) -> Vec<&'a MemberExpression<'a>> {
+    let mut links = vec![member];
+    while let Some(inner) = member.object().as_member_expression() {
+        links.push(inner);
+        member = inner;
+    }
+    links.reverse();
+    let start = links.iter().position(|m| m.optional()).unwrap_or(0);
+    links.drain(..start);
+    links
 }

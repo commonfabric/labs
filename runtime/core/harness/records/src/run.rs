@@ -214,6 +214,12 @@ pub struct DecisionBasis {
 /// A decision of the gate or of a check of a label (AGENT-34).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Decision {
+    /// The policy reason for a command gate decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// An enforcing mode that would refuse this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Which check decided.
     pub check: Check,
     /// What it decided about.
@@ -522,6 +528,9 @@ pub enum HandleSource {
 /// a withheld result, or a child's return (AGENT-38).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HeldValue {
+    /// Whether the harness had to assume the confidentiality of the value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label_assumed: bool,
     /// The value's label.
     pub label: Label,
     /// The value.
@@ -651,4 +660,14 @@ pub struct TerminalReport {
     /// Every resource the run's outcomes named (TOOL-6).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<CallResource>,
+}
+
+/// Policy codes shared by the command gate and independent replay.
+pub mod write_reason {
+    pub const FITS: &str = "cfc_enforce_explicit_write_fits_sink";
+    pub const EXCEEDS: &str = "cfc_enforce_explicit_write_exceeds_sink";
+    pub const UNKNOWN: &str = "cfc_enforce_explicit_write_label_unknown";
+    pub const DIRECT: &str = "cfc_enforce_explicit_requires_direct_command";
+    pub const OBSERVED: &str = "cfc_observe_write_fits_sink";
+    pub const WARNING: &str = "enforce-strict would refuse this write without a direct command.";
 }

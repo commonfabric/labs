@@ -249,7 +249,9 @@ cf read "$app/count"
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
   with optional input bindings keyed by decimal input ID or by input name.
   Resolving names requires access to the saved source lock. Use numeric IDs
-  when the lock is unavailable. For an empty collection, pass `[]`. For
+  when the lock is unavailable. Array inputs take JSON arrays of the declared
+  element type. For example, a `Principal[]` role takes an array of principal
+  DID strings. For an empty collection, pass `[]`. For
   example, FabriChat accepts `--bindings '{"attachments":[]}'` or, when its
   lock assigns that input ID 1807219663, `--bindings '{"1807219663":[]}'`.
   `--root` makes the new instance the root.
@@ -260,7 +262,7 @@ cf read "$app/count"
   explicit instance addresses. Open the `instance` returned by
   `instantiate`, or select one from `instances SPACE`.
 - `bind SPACE INSTANCE INPUT VALUE` sets one input to a JSON
-  scalar. Use `{"int":7}` for an integer binding. `remove SPACE INSTANCE`
+  scalar or array. Use `{"int":7}` for an integer binding. `remove SPACE INSTANCE`
   removes an instance. `forget SPACE LINEAGE` forgets an unused lineage.
 - `delete SPACE` requests reviewed deletion of the space.
 
@@ -390,12 +392,14 @@ which principal reads it.
   `relation` and `address`. An instance field takes an address string. Use a full instance
   address on this deployment, a space address for its designated root, or
   a local `cfrow1:` ID or 64 hex digits. For example,
-  `addPanel` takes a `piece` address for an instance that exports a title.
-  The caller must be able to read the piece. Other viewers need their own
-  access to open it. Across spaces, an export carries the source space's
-  reader restrictions. A handler that branches on a private export cannot
-  write the result to a public row. A sender can call an admitted verb
-  using its full instance ID even when the target cannot be resolved by name.
+  Loom's `addPanel` takes a `piece` address and a separate `label`. The
+  instance can have any exports. The caller must be able to read the piece.
+  Each entry in `panels` includes the piece reference. Other viewers need
+  their own access to open it, which the `open` field reports. Across spaces,
+  an export carries the source space's reader restrictions. A handler that
+  branches on a private export cannot write the result to a public row.
+  A sender can call an admitted verb using its full instance ID even when
+  the target cannot be resolved by name.
   Each call starts with the session defaults. Draft resets stay
   local to that call. The response includes `client_event_id` and `outcome_target`.
 

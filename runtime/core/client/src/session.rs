@@ -11,7 +11,7 @@ use commonfabric_core_protocol::session::{
     self, ClientKind, Control, Further, Limits, Open, Routing,
 };
 use commonfabric_core_protocol::{
-    lifecycle::{LOCK_EDITS, PROTOCOL, WRITE_BOUND},
+    lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND},
     lifecycle::{description_bytes, open_bytes, renew_bytes, welcome_bytes},
     protocol::{Refusal, ServerMessage},
 };
@@ -137,6 +137,31 @@ pub struct Client {
     pub limits: Limits,
 }
 
+async fn discovery_stream(name: &str, port: u16) -> Result<TcpStream> {
+    let tcp = TcpStream::connect((name, port))
+        .await
+        .map_err(|e| ClientError::Unreachable(e.to_string()))?;
+    tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
+
+async fn connect_socket(url: &str, tls: Arc<TlsConfig>) -> Result<Socket> {
+    let mut request = url.into_client_request()?;
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", PROTOCOL.parse()?);
+    let (socket, response) =
+        connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(tls))).await?;
+    if response
+        .headers()
+        .get("sec-websocket-protocol")
+        .is_none_or(|h| h != PROTOCOL)
+    {
+        return Err("Row protocol missing".into());
+    }
+    Ok(socket)
+}
+
 pub(crate) async fn http<B>(
     authority: &str,
     tls: bool,
@@ -149,9 +174,7 @@ where
 {
     let host = authority.parse::<hyper::http::uri::Authority>()?;
     let name = host.host().trim_matches(['[', ']']);
-    let tcp = TcpStream::connect((name, host.port_u16().unwrap_or(if tls { 443 } else { 80 })))
-        .await
-        .map_err(|e| ClientError::Unreachable(e.to_string()))?;
+    let tcp = discovery_stream(name, host.port_u16().unwrap_or(if tls { 443 } else { 80 })).await?;
     let stream = if tls {
         MaybeTlsStream::Rustls(
             TlsConnector::from(config.tls()?)
@@ -459,20 +482,7 @@ impl Client {
                 .as_str()
                 .filter(|p| p.starts_with('/') && !p.starts_with("//"))
                 .ok_or("Expected same-origin socket path")?;
-            let mut request = format!("{scheme}://{host}{path}").into_client_request()?;
-            request
-                .headers_mut()
-                .insert("sec-websocket-protocol", PROTOCOL.parse()?);
-            let (socket, response) =
-                connect_async_tls_with_config(request, None, false, Some(Connector::Rustls(tls)))
-                    .await?;
-            if response
-                .headers()
-                .get("sec-websocket-protocol")
-                .is_none_or(|h| h != PROTOCOL)
-            {
-                return Err("Row protocol missing".into());
-            }
+            let socket = connect_socket(&format!("{scheme}://{host}{path}"), tls).await?;
             let destination = Destination {
                 config,
                 endpoint: endpoint.into(),
@@ -552,7 +562,7 @@ impl Client {
             branch,
             reads_for,
             session: ready.session,
-            interaction: ready.interaction,
+            interaction: Some(ready.interaction),
             space_keys: Default::default(),
             generations: Default::default(),
             busy: Default::default(),
@@ -651,7 +661,7 @@ fn disconnected() -> std::io::Error {
 mod tests;
 
 struct Ready {
-    interaction: Option<commonfabric_core_protocol::interaction::Session>,
+    interaction: commonfabric_core_protocol::interaction::Session,
     lock_edits: bool,
     session: u32,
     principal: MlDsa65Did,
@@ -729,13 +739,14 @@ impl Opening {
             understands: vec![
                 "base".into(),
                 "d52".into(),
+                D52_COMPACT.into(),
                 WRITE_BOUND.into(),
                 LOCK_EDITS.into(),
             ],
             requires: if requires_write_bound {
-                vec!["base".into(), WRITE_BOUND.into()]
+                vec!["base".into(), D52_COMPACT.into(), WRITE_BOUND.into()]
             } else {
-                vec!["base".into()]
+                vec!["base".into(), D52_COMPACT.into()]
             },
             client_nonce,
             signing_key: key.did().to_string(),
@@ -1029,21 +1040,18 @@ impl Connection {
                 if proof.requires_write_bound && !offers.iter().any(|name| name == WRITE_BOUND) {
                     return Err("Session did not negotiate acts-for-write-bound".into());
                 }
-                self.limit = route.max_sessions.or(self.limit);
-                let routes = Arc::new(Routes::default());
-                let (_, fields) = commonfabric_core_protocol::wire::Reader::message(&bytes)
-                    .map_err(|_| "Invalid welcome")?;
-                let interaction = fields
-                    .optional_fields::<14>()
-                    .map_err(|_| "Invalid welcome")?[13]
-                    .map(|_| commonfabric_core_protocol::interaction::Session::decode(&bytes))
-                    .transpose()
+                if !offers.iter().any(|name| name == D52_COMPACT) {
+                    return Err("Session did not negotiate d52-compact".into());
+                }
+                let interaction = commonfabric_core_protocol::interaction::Session::decode(&bytes)
                     .map_err(|_| "Invalid session binding")?;
-                if interaction.as_ref().is_some_and(|binding| {
-                    u32::from(binding.session_slot) != id || binding.session_anchor != proof.anchor
-                }) {
+                if u32::from(interaction.session_slot) != id
+                    || interaction.session_anchor != proof.anchor
+                {
                     return Err("Unexpected session binding".into());
                 }
+                self.limit = route.max_sessions.or(self.limit);
+                let routes = Arc::new(Routes::default());
                 let ready = Ready {
                     interaction,
                     lock_edits: offers.iter().any(|name| name == LOCK_EDITS),

@@ -158,14 +158,14 @@ fn budget_interval_ms(budget: &RuleBudget) -> u64 {
     budget.interval_seconds.saturating_mul(1000).max(1)
 }
 
-// Each live activation opens a fresh dispatcher. Recover the public site's
+// Each live activation opens a fresh dispatcher. Recover the label class's
 // interval count from its durable request headers, including pending rows.
 // A joined hit still takes precedence over a refusal for a new request.
 fn at_limit(
     world: &commonfabric_core_exec::World,
     site: &Site,
     budget: &RuleBudget,
-    public: u32,
+    class: u32,
     time: i64,
 ) -> bool {
     let limit = budget.effects as usize;
@@ -179,7 +179,7 @@ fn at_limit(
             && *start as u64 / interval == time as u64 / interval
             && matches!(field(0), Some(Value::Bytes(id)) if id.0 == site.instance)
             && matches!(field(1), Some(Value::Bytes(id)) if id.0 == site.call_site.0)
-            && matches!(field(3), Some(Value::Int(c)) if *c == i64::from(public))
+            && matches!(field(3), Some(Value::Int(c)) if *c == i64::from(class))
     };
     world
         .rows
@@ -190,9 +190,43 @@ fn at_limit(
         == limit
 }
 
+// Scalar bindings acquire their field addresses from the installed interface.
+fn session_binding(plan: &ExecutablePlan, policy: &BrowserPolicy, query: QueryId) -> bool {
+    plan.queries[&query].inputs.iter().any(|input| {
+        matches!(input, ViewInput::Binding { input }
+            if policy.inputs.get(input).is_some_and(|field|
+                plan.relations[&field.relation].scope == Scope::PerSession ||
+                plan.interface.field_scopes.get(field) == Some(&Scope::PerSession)))
+    })
+}
+
+/// The viewer and the dispatch principal each need read authority. The
+/// configured payer contributes no evidence to either clearance.
+fn request_class(
+    classes: &commonfabric_core_store::labels::LabelStore,
+    labels: &LabelDictionary,
+    label: &commonfabric_core_kernel::TimedLabel,
+    viewer: &commonfabric_core_exec::cfc::Session,
+    installer: PrincipalId,
+    sink: &commonfabric_core_exec::outbox::SinkSpec,
+    time: u64,
+) -> Option<u32> {
+    let shape = labels.resolve(label).ok()?;
+    if !viewer.clearance().allows(shape)
+        || !crate::describe::clearance_at(installer, classes, time).allows(shape)
+        || !sink.fits(&super::ui::portable(shape)?)
+    {
+        return None;
+    }
+    // A new join has no cached response. Dispatch reserves its number
+    // under the directory lock before writing the first request.
+    classes
+        .find_class(shape)
+        .or_else(|| classes.next_class(0).ok())
+}
+
 impl Activation {
-    /// Runs the query as the viewer, then transfers only its public record
-    /// into the installer's dictionary for the private dispatch handler.
+    /// Checks the entire request before transferring it to the dispatch handler.
     pub(super) fn argument(
         &self,
         execution: &Execution,
@@ -223,16 +257,8 @@ impl Activation {
             &authority,
         );
         let rule = &self.installed.plan.rules[&self.id];
-        if native::input(&self.installed.plan, self.id).is_some()
-            && at_limit(
-                &viewer.world,
-                &self.site,
-                &rule.budget,
-                execution.application.public,
-                self.time,
-            )
-        {
-            return Err(ReasonClass::Budget);
+        if session_binding(&self.installed.plan, &viewer.policy, rule.query) {
+            return Err(ReasonClass::Policy);
         }
         let params = self
             .parameters
@@ -245,14 +271,47 @@ impl Activation {
         let [row] = result.rows.as_slice() else {
             return Err(ReasonClass::Invalid);
         };
-        if result.existence != viewer.labels.public() || row.record.label != viewer.labels.public()
-        {
+        let mut record = row.record.clone();
+        let disclosure =
+            native::disclosure(&record, &mut viewer.labels).ok_or(ReasonClass::Policy)?;
+        record.label = viewer
+            .labels
+            .join_ids(&result.existence, &disclosure)
+            .map_err(|_| ReasonClass::Policy)?;
+        if native::input(&self.installed.plan, self.id).is_some() {
+            if record.label != viewer.labels.public()
+                && !native::Request::is_generation(
+                    row.field(FieldId(0)).map_err(|_| ReasonClass::Invalid)?,
+                )
+            {
+                return Err(ReasonClass::Policy);
+            }
+            let sink = execution
+                .application
+                .effects
+                .specs()
+                .get(&self.binding.sink_id)
+                .ok_or(ReasonClass::Policy)?;
+            let class = request_class(
+                &viewer.classes,
+                &viewer.labels,
+                &record.label,
+                &session,
+                self.installer,
+                sink,
+                viewer.policy.time,
+            )
+            .ok_or(ReasonClass::Policy)?;
+            if at_limit(&viewer.world, &self.site, &rule.budget, class, self.time) {
+                return Err(ReasonClass::Budget);
+            }
+        } else if record.label != viewer.labels.public() {
             return Err(ReasonClass::Policy);
         }
-        Ok(transfer(&row.record, &viewer.labels, labels)?)
+        Ok(transfer(&record, &viewer.labels, labels)?)
     }
 
-    /// Checks the public request tuple against the bound sink and freshness.
+    /// Checks the request tuple against the bound sink and freshness.
     pub(super) fn payload(
         &self,
         payload: &Datum,
@@ -269,18 +328,14 @@ impl Activation {
         };
         if fields.len() == 2 && native::input(&self.installed.plan, self.id).is_some() {
             let interval = self.site.freshness_interval_ms.map_or(0, NonZeroU64::get);
-            if payload.label != labels.public()
-                || fields.get(&1).ok_or(ReasonClass::Invalid)?.label != labels.public()
-                || !matches!(field(1)?,Value::Int(v) if *v>=0 && *v as u64==interval)
-            {
+            if !matches!(field(1)?,Value::Int(v) if *v>=0 && *v as u64==interval) {
                 return Err(ReasonClass::Policy);
             }
-            return native::Request::public(
-                fields.get(&0).ok_or(ReasonClass::Invalid)?,
-                labels,
-                true,
-            )
-            .ok_or(ReasonClass::Policy);
+            let data = fields.get(&0).ok_or(ReasonClass::Invalid)?;
+            if payload.label != labels.public() {
+                return native::Request::generation(data).ok_or(ReasonClass::Policy);
+            }
+            return native::Request::public(data, labels, true).ok_or(ReasonClass::Policy);
         }
         let bytes = match field(0)? {
             Value::Text(v) => v.index_key().to_vec(),
@@ -334,7 +389,7 @@ impl Live {
     ) -> HostResult<Self> {
         let target = call.site.target();
         let time = call.time;
-        self = self.with_ingress(settings)?;
+        self = self.with_ingress()?;
         let Some(Admission::New(entry)) =
             self.application
                 .reserved()?
@@ -355,7 +410,7 @@ impl Live {
         );
         let mut store = self.core.into_store()?;
         let mut changed = false;
-        if let Ok((overlay, requests, _)) = prepared
+        if let Ok((overlay, requests, effects)) = prepared
             && overlay.commit_decision.applied()
             && overlay.upserts.is_empty()
             && overlay.deletes.is_empty()
@@ -379,6 +434,7 @@ impl Live {
                 .read(|s| s.get(call.site.relation, &row))?
                 .is_none()
             {
+                super::event::record_classes(&mut store, &effects.staged_labels)?;
                 let mut requests = DerivedRequests::new(call.site, call.binding);
                 requests.demand(
                     Demand {
@@ -433,6 +489,7 @@ impl Execution<'_> {
         &self,
         installed: &InstancePlan,
         policy: &BrowserPolicy,
+        classes: &commonfabric_core_store::labels::LabelStore,
         caller: &commonfabric_core_exec::cfc::Session,
         world: &mut commonfabric_core_exec::World,
         labels: &mut LabelDictionary,
@@ -448,6 +505,9 @@ impl Execution<'_> {
             let Some(input) = native::input(plan, id) else {
                 continue;
             };
+            if session_binding(plan, policy, rule.query) {
+                return None;
+            }
             let slot = native::Slot {
                 plan,
                 instance,
@@ -475,9 +535,8 @@ impl Execution<'_> {
                 return None;
             };
             let payload = row.field(FieldId(0)).ok()?;
-            let mut label = labels.join_ids(&result.existence, &row.record.label).ok()?;
-            let disclosure = native::disclosure(payload, labels)?;
-            label = labels.join_ids(&label, &disclosure).ok()?;
+            let disclosure = native::disclosure(&row.record, labels)?;
+            let label = labels.join_ids(&result.existence, &disclosure).ok()?;
             if native::Request::idle(payload) {
                 slot.idle(world, label);
                 continue;
@@ -488,22 +547,39 @@ impl Execution<'_> {
                 slot.status(world, Some(Err("MissingPayer".into())), label);
                 continue;
             };
-            if label != labels.public()
-                || !self.core?.role(installer).is_some_and(|r| r.can_write())
-            {
+            if label != labels.public() && !native::Request::is_generation(payload) {
                 slot.status(world, Some(Err("Denied".into())), label);
                 continue;
             }
-            let Some(request) = native::Request::encode(payload, labels) else {
+            let sink = self.application.effects.specs().get(&binding.sink_id)?;
+            let Some(class) = request_class(
+                classes,
+                labels,
+                &label,
+                caller,
+                installer,
+                sink,
+                policy.time,
+            )
+            .filter(|_| {
+                self.core
+                    .and_then(|core| core.role(installer))
+                    .is_some_and(|r| r.can_write())
+            }) else {
+                slot.status(world, Some(Err("Denied".into())), label);
+                continue;
+            };
+            let Some(mut request) = native::Request::encode(payload, labels) else {
                 slot.status(world, Some(Err("Destination".into())), label);
                 continue;
             };
-            let key = request.key(&site, binding.sink_id, self.application.public, time as u64);
+            request.label = label;
+            let key = request.key(&site, binding.sink_id, class, time as u64);
             if let Some(interval) = site.freshness_interval_ms {
                 expiry.include(bucket_expiry(time as u64, interval.get()));
             }
-            let error = at_limit(world, &site, &rule.budget, self.application.public, time)
-                .then(|| "Budget".to_owned());
+            let error =
+                at_limit(world, &site, &rule.budget, class, time).then(|| "Budget".to_owned());
             // A budget window affects only a missing response.
             if error.is_some()
                 && !world.rows.contains_key(&commonfabric_core_exec::RowKey {

@@ -329,6 +329,23 @@ impl Store {
 }
 
 impl Writer<'_> {
+    /// Mark the retry record of a consumed application gesture for
+    /// SERVER-48 repair if the process exits before the journal append.
+    pub fn record_reviewed_origin(&self, ingress: u64) -> Result<()> {
+        self.write_op(|db| {
+            // Install the repair index atomically with its first receipt. Spaces
+            // without reviewed actions need no extra schema page on cold reads.
+            db.batch(
+                "CREATE TABLE IF NOT EXISTS reviewed_origins(ingress INTEGER PRIMARY KEY);
+            CREATE TRIGGER IF NOT EXISTS retire_reviewed_origin AFTER DELETE ON events BEGIN
+                DELETE FROM reviewed_origins WHERE ingress=OLD.ingress;
+            END;",
+            )?;
+            db.execute("INSERT INTO reviewed_origins VALUES(?)", [ingress as i64])?;
+            Ok(())
+        })
+    }
+
     /// Attaches IDENT-16 provenance in a batch plane writer, including
     /// ordinary pattern events. The event's principal identifies the issuer.
     pub fn record_provenance(&self, ingress: u64, proof: &Provenance) -> Result<()> {

@@ -2268,3 +2268,183 @@ fn short_leases_rotate_cleanup_and_retention_finishes_all_sites() {
         16
     );
 }
+
+#[test]
+fn mail_merge_keeps_rare_reads_small_during_bulk_ingest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    let db = Connection::open(&path).unwrap();
+    let mut peak = 0;
+    // A Zipf vocabulary mixes long shared position lists with new terms
+    // in every batch. Each message has a searchable unique reference.
+    for batch in 0..96 {
+        let notes = (0..16)
+            .map(|i| {
+                let id = batch * 16 + i;
+                let mut body = String::new();
+                for rank in 1..=256 {
+                    let word = format!(
+                        "word{}{} ",
+                        if rank > 128 { id * 256 + rank } else { rank },
+                        "x".repeat(64)
+                    );
+                    body.push_str(&word);
+                    body.push_str(&format!("t{rank} ").repeat(256 / rank as usize));
+                }
+                Note::new(id, &format!("reference{id}"), &body)
+            })
+            .collect::<Vec<_>>();
+        seed(&mut store, FIRST, &notes);
+        peak = peak.max(segments(&db));
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    }
+    let mut reader = store.reader().unwrap();
+    reader.take_work();
+    let result = search(
+        &mut reader,
+        &source(FIRST),
+        &mut Viewer::new(&[0]),
+        "reference1",
+        &Default::default(),
+        window(1),
+        RowMode::Strict,
+    )
+    .unwrap();
+    let work = reader.take_work();
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(work.rows_decoded, 1);
+    assert!(peak < 48, "{peak} segments");
+    assert!(work.pages_read < 120, "{work:?}");
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+}
+
+#[test]
+fn mail_merge_leaves_unrelated_writes_to_their_own_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    let db = Connection::open(&path).unwrap();
+    for id in 0..16 {
+        seed(
+            &mut store,
+            FIRST,
+            &[Note::new(id, "message", &"common ".repeat(4096))],
+        );
+    }
+    assert_eq!(segments(&db), 16);
+    let mut scalar = Note::new(99, "setting", "on");
+    scalar.key.relation = OTHER.relation.0;
+    store.take_work();
+    store.write(|w| scalar.write(w)).unwrap();
+    let work = store.take_work();
+    assert_eq!(work.transactions, 1);
+    assert_eq!(work.rows_written, 1);
+    assert_eq!(segments(&db), 16);
+    drop(store);
+    Store::open(&path).unwrap().park().unwrap();
+    assert_eq!(segments(&db), 1);
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(ranked(&reopened, "common", false, 0, 16).hits.len(), 16);
+}
+
+#[test]
+fn mail_merge_applies_backpressure_before_another_descending_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    create(&mut store, SECOND);
+    let body = (0..350).map(|i| format!("word{i} ")).collect::<String>();
+    let notes = (0..140)
+        .map(|id| Note::new(id, "message", &body))
+        .collect::<Vec<_>>();
+    seed(&mut store, SECOND, &notes);
+    store
+        .write(|w| {
+            notes
+                .iter()
+                .rev()
+                .try_for_each(|note| w.change_text_index(FIRST, None, note.project().as_ref()))
+        })
+        .unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(segments(&db), 140);
+    store.take_work();
+    seed(&mut store, FIRST, &[Note::new(140, "last", "body")]);
+    let work = store.take_work();
+    assert!(segments(&db) < 128);
+    assert!(work.transactions <= 5);
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    drop(store);
+    assert_eq!(
+        ranked(&Store::open(&path).unwrap(), "last", false, 0, 1)
+            .hits
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn scheduled_text_merges_yield_to_writes_and_resume_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = five_sites(&path, "body");
+    store.schedule_text_maintenance();
+    let db = Connection::open(&path).unwrap();
+    let first = Note::new(16, "message", "first");
+    let edited = Note::new(16, "message", "edited");
+    store.take_work();
+    seed(&mut store, FIRST, std::slice::from_ref(&first));
+    store
+        .write(|w| change(w, FIRST, Some(&first), Some(&edited)))
+        .unwrap();
+    assert_eq!(store.take_work().transactions, 2);
+    assert!(store.text_maintenance_pending());
+    store.maintain_text_indexes().unwrap();
+    assert_eq!(store.take_work().transactions, 1);
+    assert!(store.text_maintenance_pending());
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    store.schedule_text_maintenance();
+    assert!(store.text_maintenance_pending());
+    for _ in 0..8 {
+        store.take_work();
+        store.maintain_text_indexes().unwrap();
+        assert!(store.take_work().transactions <= 1);
+    }
+    assert!(!store.text_maintenance_pending());
+    assert_eq!(segments(&db), 1);
+    assert_eq!(ranked(&store, "edited", false, 0, 1).hits.len(), 1);
+    assert!(ranked(&store, "first", false, 0, 1).hits.is_empty());
+}
+
+#[test]
+fn consecutive_oversized_postings_each_need_only_one_failed_probe_after_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    let body = "a b ".repeat(90_000);
+    for id in 0..16 {
+        seed(&mut store, FIRST, &[Note::new(id, "", &body)]);
+    }
+    drop(store);
+
+    // Both terms require the commit ceiling. The second gets a fresh
+    // ordinary one-page probe before it can use the larger allowance.
+    let mut store = Store::open(&path).unwrap();
+    store.schedule_text_maintenance();
+    for _ in 0..4 {
+        store.maintain_text_indexes().unwrap();
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    }
+    assert_eq!(store.wal_budget_rollbacks(), 2);
+    assert_eq!(segments(&Connection::open(&path).unwrap()), 1);
+}

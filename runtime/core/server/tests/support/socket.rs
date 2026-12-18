@@ -155,6 +155,14 @@ pub(super) async fn open_engine(url: String, signer: u8) -> (Socket, [u8; 32]) {
 }
 
 pub(super) async fn open_kind(url: String, signer: u8, kind: ClientKind) -> (Socket, [u8; 32]) {
+    open_with_reader(url, signer, kind, None).await
+}
+pub(super) async fn open_with_reader(
+    url: String,
+    signer: u8,
+    kind: ClientKind,
+    reads_for: Option<&[u8]>,
+) -> (Socket, [u8; 32]) {
     let mut request = url.into_client_request().unwrap();
     let authority = request.uri().authority().unwrap().to_string();
     request
@@ -183,10 +191,16 @@ pub(super) async fn open_kind(url: String, signer: u8, kind: ClientKind) -> (Soc
         scope: None,
         client: None,
     });
-    socket
-        .send(Message::Binary(open.encode().unwrap().into()))
-        .await
+    let mut bytes = open.encode().unwrap();
+    if reads_for.is_some() {
+        bytes = commonfabric_core_abi::session::Routing {
+            reads_for,
+            ..Default::default()
+        }
+        .attach(bytes)
         .unwrap();
+    }
+    socket.send(Message::Binary(bytes.into())).await.unwrap();
     let Some(Control::Welcome { token, .. }) =
         Control::decode(&socket.next().await.unwrap().unwrap().into_data())
     else {

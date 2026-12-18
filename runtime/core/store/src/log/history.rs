@@ -209,7 +209,11 @@ fn read_batch_from(db: &Database, batch: u64, materialize: bool) -> Result<Optio
         .map(|bytes| {
             let (mut record, external) = decode_at(batch, &bytes)?;
             let references = if external {
-                super::arguments::restore(materialize.then_some(db), &mut record.events)?
+                super::arguments::restore_batch(
+                    materialize.then_some(db),
+                    &mut record,
+                    bytes.starts_with(super::codec::EVIDENCE_PREFIX),
+                )?
             } else {
                 vec![]
             };
@@ -246,6 +250,110 @@ pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
     Ok(header)
 }
 
+/// Reconstructs the latest state within both clocks of a delivered render.
+/// The first retained batch still holds the rows from just before it.
+pub fn rebuild_at_positions(
+    snapshot: &Snapshot<'_>,
+    generation: u64,
+    space: u64,
+    user: Option<(u32, u64)>,
+    relations: &[RelationKey],
+) -> Result<RebuiltState> {
+    Ok(rebuild_render(snapshot, generation, space, user, relations)?.rows)
+}
+
+/// Keeps the batch used to select interface versions together with its source rows.
+pub struct RenderState {
+    pub batch: u64,
+    pub rows: RebuiltState,
+    /// Display only. Absent when membership has not changed since the render.
+    pub prior_members: Option<crate::members::Members>,
+    generation: u64,
+}
+
+impl RenderState {
+    /// A configured member can refer to a relation outside the host plan.
+    /// Rewind each such relation once, including when the target precedes the floor.
+    pub fn source(
+        &mut self,
+        snapshot: &Snapshot<'_>,
+        key: RelationKey,
+        id: &[u8; 32],
+    ) -> Result<Option<Row>> {
+        if !self.rows.contains_key(&key) {
+            let db = snapshot.db();
+            check_generation(db, self.generation)?;
+            self.rows.extend(rewind(
+                snapshot,
+                head_batch(db)?,
+                self.batch,
+                &[key],
+                None,
+                |_| Ok(()),
+            )?);
+        }
+        Ok(self.rows[&key].get(id).cloned())
+    }
+}
+
+/// Reconstructs the rows and interface version boundary for one signed render.
+pub fn rebuild_render(
+    snapshot: &Snapshot<'_>,
+    generation: u64,
+    space: u64,
+    user: Option<(u32, u64)>,
+    relations: &[RelationKey],
+) -> Result<RenderState> {
+    let db = snapshot.db();
+    check_generation(db, generation)?;
+    let head = head_batch(db)?;
+    let mut batch = head;
+    let floor = history_floor(snapshot)?;
+    while batch > 0 && batch >= floor {
+        let header = read_batch_header(db, batch)?;
+        if header.space_position <= space
+            && user.is_none_or(|(part, position)| {
+                header.partition_positions.get(&part).copied().unwrap_or(0) <= position
+            })
+        {
+            break;
+        }
+        batch -= 1;
+    }
+    if batch < floor {
+        use crate::sequencer::change_floor;
+        if batch + 1 != floor
+            || space < change_floor(snapshot, 0)?
+            || matches!(user, Some((part, position)) if position < change_floor(snapshot, part)?)
+        {
+            return Err(Error::Format(
+                "Render positions are outside retained history",
+            ));
+        }
+    }
+    // Membership positions run independently of batch numbers. The reverse
+    // walk ends with the first transition after the signed render.
+    let mut boundary = None;
+    let rows = rewind(snapshot, head, batch, relations, None, |record| {
+        for plane in &record.plane_records {
+            if let super::PlaneRecord::Space { record, .. } = plane
+                && let Some(position) = crate::space::replay::Changes::first_member_change(record)?
+            {
+                boundary = Some(position);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(RenderState {
+        batch,
+        generation,
+        rows,
+        prior_members: boundary
+            .map(|p| crate::members::Members::before(db, p))
+            .transpose()?,
+    })
+}
+
 /// Rewinds the named relations from the snapshot's head to a retained batch.
 pub fn rebuild_at_batch(
     snapshot: &Snapshot<'_>,
@@ -261,7 +369,7 @@ pub(crate) fn rebuild_with_senders(
     generation: u64,
     target_batch: u64,
     relations: &[RelationKey],
-    mut origins: Option<&mut crate::binding::sender::Origins>,
+    origins: Option<&mut crate::binding::sender::Origins>,
 ) -> Result<RebuiltState> {
     let db = snapshot.db();
     check_generation(db, generation)?;
@@ -271,6 +379,18 @@ pub(crate) fn rebuild_with_senders(
         return Err(Error::Format("Target batch is outside retained history"));
     }
 
+    rewind(snapshot, head, target_batch, relations, origins, |_| Ok(()))
+}
+
+fn rewind(
+    snapshot: &Snapshot<'_>,
+    head: u64,
+    target_batch: u64,
+    relations: &[RelationKey],
+    mut origins: Option<&mut crate::binding::sender::Origins>,
+    mut visit: impl FnMut(&BatchRecord) -> Result<()>,
+) -> Result<RebuiltState> {
+    let db = snapshot.db();
     let mut state = RebuiltState::new();
     for &relation in relations {
         state.insert(
@@ -293,7 +413,9 @@ pub(crate) fn rebuild_with_senders(
                 return Err(Error::Format("Batch log has a gap in retained history"));
             }
             let bytes = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
-            for change in decode_at(batch, bytes)?.0.prior_rows {
+            let record = decode_at(batch, bytes)?.0;
+            visit(&record)?;
+            for change in record.prior_rows {
                 if let Some(rows) = state.get_mut(&change.relation) {
                     if let (Some(origins), Some(sender)) = (origins.as_deref_mut(), change.sender) {
                         origins.insert((change.relation, change.id), sender.before);

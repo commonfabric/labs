@@ -72,6 +72,8 @@ async function withOwner(
       dir,
       "--listen",
       "127.0.0.1:" + port,
+      "--any-creator-limit",
+      "1",
       "--creator-key",
       key,
     ]);
@@ -222,7 +224,12 @@ describe("row-auth-browser", () => {
         expect(await page.locator("dialog code").innerText()).toBe(generated);
         await page.getByLabel("I've saved my recovery phrase").check();
         await create.click();
-        await page.getByRole("link", { name: "Personal space" }).waitFor();
+        await page.getByRole("button", { name: "My Spaces" }).click();
+        await page.getByRole("complementary", { name: "My Spaces" }).getByRole(
+          "link",
+          { name: "Personal space" },
+        ).waitFor();
+        await page.keyboard.press("Escape");
         await checkDevice(page, generated, seed);
         const paste = async () => {
           await page.evaluate((key) => {

@@ -1041,11 +1041,15 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   that space's instance
   ([SPACE-16](21-spaces-and-membership.md#the-space-instance)), so it
   changes when the role does, and it is evaluated for each viewer as a
-  field of the user scope is. Through a reference into a space where the
-  viewer has no role it is unavailable as `refused` (XSPACE-56). The
-  value is confidential to the viewer, as the row of `me` it reads is
-  given to that principal alone. A call in a handler or in a rule is a
-  compile error. What a principal may send is the role its verb declares
+  field of the user scope is. For a viewer whose role is `reader` or
+  higher, the result carries that space's confidentiality label, as
+  `members()` does (LANG-129). A `sender` result and the `refused` result
+  for a viewer with no role (XSPACE-56) are confidential to the viewer.
+  With a reference, the role and the space label come from the space
+  the reference names. If its label is unavailable, the result stays
+  confidential to the viewer. The reference's own label joins the result
+  in every case. A call in a handler or in a rule is a compile error.
+  What a principal may send is the role its verb declares
   ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)),
   and what a handler decides about a person it decides from `issuer` and
   the pattern's own rows (LANG-30). The list of members is read with
@@ -1556,10 +1560,14 @@ not in this table is a compile error that names the method.
 | Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved |
 | Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk |
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
-| `Map` and `Set` | Local values created and used inside one function: `get`, `set`, `has`, `delete`, `size`, iteration in insertion order | A `Map` or `Set` as a field type, or one that leaves the function that created it |
+| `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a fault on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
+
+A `for ... of` loop over a local array reads its length before each step and
+visits elements appended during the loop. An `Array.from` mapper over a
+`Map` or `Set` cannot mutate that collection, including through an alias.
 
 Whether a string is segmented by grapheme, and by which pinned Unicode
 version, is an open question below.
@@ -1794,8 +1802,12 @@ implementation plan sets out.
   the control on the connection that is open. A list of ten rooms in ten
   spaces shows `myRole(room)` for each, and a room in a space where the
   viewer has no role reads as `refused`, in equal bytes with a room whose
-  space was deleted. A call in a handler and one in a rule fail to
-  compile. In plain evaluation the harness states the viewer's role.
+  space was deleted. A writer uses a role-dependent button to update
+  shared and session state, and a guest receives the same condition.
+  A sender's role, a refusal, and a role read from a space with a narrower
+  audience cannot flow into an ordinary shared field of the room.
+  A call in a handler and one in a rule fail to compile. In plain
+  evaluation the harness states the viewer's role.
 - **T-LANG-28. Presence in the language.** A board declares a pointer typed
   `Presence`. With two tabs of one person and a second person, a view over
   `present` shows three entries, two with one principal, and each tab's own

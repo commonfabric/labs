@@ -259,6 +259,19 @@ impl Evaluator<'_> {
         mapped: Text,
         labels: &mut LabelDictionary,
     ) -> Result<crate::runtime::Staged, crate::Refusal> {
+        self.text_run(input, mapped, labels)?
+            .changes
+            .pop()
+            .ok_or(crate::Refusal::Refused)
+    }
+
+    /// Returns the checked write with its observations for a directory commit.
+    pub fn text_run(
+        &self,
+        input: InputId,
+        mapped: Text,
+        labels: &mut LabelDictionary,
+    ) -> Result<crate::runtime::Run, crate::Refusal> {
         let value = Datum::new(Value::Text(mapped), labels.public());
         self.admit_direct(input, value, ExecutionOrigin::Editor(input), labels)
     }
@@ -274,7 +287,10 @@ impl Evaluator<'_> {
         if !matches!(*value.value, Value::Bool(_)) {
             return Err(crate::Refusal::InvalidInput);
         }
-        self.admit_direct(input, value, ExecutionOrigin::Setter(input), labels)
+        self.admit_direct(input, value, ExecutionOrigin::Setter(input), labels)?
+            .changes
+            .pop()
+            .ok_or(crate::Refusal::Refused)
     }
 
     fn admit_direct(
@@ -283,9 +299,9 @@ impl Evaluator<'_> {
         value: Datum,
         origin: ExecutionOrigin,
         labels: &mut LabelDictionary,
-    ) -> Result<crate::runtime::Staged, crate::Refusal> {
+    ) -> Result<crate::runtime::Run, crate::Refusal> {
         let link = self.input(input, labels)?;
-        let (mut run, _) = execute(
+        let (run, _) = execute(
             self,
             self.world,
             FunctionId(u32::MAX),
@@ -296,7 +312,9 @@ impl Evaluator<'_> {
         )?;
         let clearance = self.session.clearance();
         crate::cfc::event_admitted(&run, clearance, labels)?;
-        let entry = run.changes.pop().ok_or(crate::Refusal::Refused)?;
+        let [entry] = run.changes.as_slice() else {
+            return Err(crate::Refusal::Refused);
+        };
         let crate::runtime::Destination::Field(relation, _) = entry.destination else {
             return Err(crate::Refusal::Refused);
         };
@@ -308,7 +326,7 @@ impl Evaluator<'_> {
             clearance,
             labels,
         )?;
-        Ok(entry)
+        Ok(run)
     }
 }
 

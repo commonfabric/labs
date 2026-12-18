@@ -1,0 +1,18 @@
+{
+  "id": "evt_0015",
+  "session": "ses_7f3a",
+  "position": 15,
+  "time": 1797238815000,
+  "turn": "turn_1",
+  "run": "run_1",
+  "kind": "decision",
+  "body": {
+    "check": "gate",
+    "subject": {
+      "call": "run_1:resp_2:0"
+    },
+    "verdict": "allowed",
+    "reason": "cfc_observe_write_fits_sink",
+    "warning": "enforce-strict would refuse this write without a direct command."
+  }
+}

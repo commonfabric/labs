@@ -5,6 +5,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { binaryRecords } from "@commonfabric/row-client/host";
 import type { Bytes } from "@commonfabric/row-client/protocol";
 
+import { RowDriver } from "../../../row-client/src/driver/mod.ts";
 import {
   decodeDelegation,
   encodeDelegation,
@@ -13,7 +14,8 @@ import {
   type Scope,
   SigningKey,
 } from "../../../row-client/src/identity/mod.ts";
-import { savedDevice } from "../../test/device.fixture.ts";
+import { boundWelcome, savedDevice } from "../../test/device.fixture.ts";
+import { reviewedAction } from "./confirmation.ts";
 import { DeviceIdentity } from "./device-identity.ts";
 
 const hour = 3_600_000n;
@@ -85,7 +87,19 @@ describe("DeviceIdentity", () => {
     expect(() => handshake.accept({ ...welcome, principal: server.did }))
       .toThrow();
     expect(device.needsRenewal).toBe(false);
-    handshake.accept(welcome);
+    const bound = boundWelcome(
+      welcome,
+      server.did,
+      new Uint8Array(16),
+      handshake.message,
+    );
+    expect(() => handshake.accept({ ...welcome, offers: bound.offers }))
+      .toThrow("Missing session binding");
+    expect(() => handshake.accept({ ...bound, offers: ["base"] })).toThrow(
+      "d52-compact",
+    );
+    expect(device.needsRenewal).toBe(false);
+    handshake.accept(bound);
     expect(device.needsRenewal).toBe(true);
     await expect(device.reviewBatch([], "Review", "")).rejects.toThrow(
       "Missing review details",
@@ -296,5 +310,53 @@ describe("DeviceIdentity", () => {
       expect(decodeDelegation((await savedDevice(port)).chain[0]).expires)
         .toBe(start + 3n * hour);
     });
+  });
+});
+
+describe("reviewed space actions", () => {
+  it("wipes the owned buffer and refuses reuse after disposal", () => {
+    const bytes = Uint8Array.of(12, 34);
+    const action = reviewedAction("00".repeat(32), 5, bytes, 1);
+    action.arguments.fill(0);
+    expect(action.arguments).toEqual(Uint8Array.of(12, 34));
+    action.dispose();
+    expect(bytes).toEqual(Uint8Array.of(0, 0));
+    expect(() => action.arguments).toThrow("disposed");
+  });
+
+  it("disposes a rejected action even before signing", async () => {
+    const driver = RowDriver.directory(
+      {} as WebSocket,
+      "00".repeat(32),
+      new SigningKey(),
+    );
+    const bytes = Uint8Array.of(12, 34);
+    const action = reviewedAction("11".repeat(32), 5, bytes, 1);
+    await expect(driver.invokeReviewed(action)).rejects.toThrow(
+      "Wrong reviewed space",
+    );
+    expect(bytes).toEqual(Uint8Array.of(0, 0));
+  });
+
+  it("clears the frozen arguments when confirmation fails", async () => {
+    const root = new SigningKey();
+    const device = await DeviceIdentity.link(
+      storage(),
+      () => Promise.resolve(root),
+      hour,
+      () => Promise.resolve(),
+      () => 1n,
+    );
+    const snapshot = Uint8Array.of(12, 34);
+    const args = Uint8Array.of(12, 34);
+    args.slice = () => snapshot;
+    await expect(
+      device.reviewBatch(
+        [{ space: "00".repeat(32), verbId: 5, arguments: args }],
+        "Invite",
+        "Review",
+      ),
+    ).rejects.toThrow();
+    expect(snapshot).toEqual(Uint8Array.of(0, 0));
   });
 });

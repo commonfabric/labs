@@ -230,10 +230,11 @@ fn refusal(status: u16, class_name: &str, message: &str) -> Response {
 }
 
 fn body<T: Serialize>(value: &T) -> Response {
-    Response::json(
-        200,
-        &serde_json::to_value(value).expect("a record of the external tools protocol encodes"),
-    )
+    Response {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: crate::http::Body::Whole(serde_json::to_vec(value).expect("a record encodes")),
+    }
 }
 
 fn is_zero(number: &u64) -> bool {
@@ -248,6 +249,8 @@ fn is_pending(outcome: &ToolOutcome) -> bool {
 enum Started {
     /// It answers at once.
     Answered(Response),
+    /// Encode the body after releasing the shared script state.
+    Ready(Box<ToolOutcome>),
     /// It holds the request, with no outcome decided.
     Held,
     /// The response the call gets once the endpoint has worked on it.
@@ -271,7 +274,7 @@ impl Shared {
         if let Some(held) = state.calls.get(&id) {
             // The same identifier again is the same call: its effect has
             // happened once, and its outcome is the one held (TOOL-2).
-            return Started::Answered(body(&held.outcome));
+            return Started::Ready(Box::new(held.outcome.clone()));
         }
         let entries: Vec<&ScriptedOutcome> = self
             .script
@@ -327,7 +330,7 @@ impl Shared {
             },
         );
         match entry.takes_ms {
-            0 => Started::Answered(body(&outcome)),
+            0 => Started::Ready(Box::new(outcome)),
             takes => Started::Takes(Duration::from_millis(takes), body(&outcome)),
         }
     }
@@ -389,6 +392,15 @@ impl Handler for Shared {
                 })),
                 ("POST", "/calls", _) => match self.start_call(&mut state, &request) {
                     Started::Answered(response) => response,
+                    Started::Ready(outcome) => {
+                        state.writing += 1;
+                        drop(state);
+                        self.changed.notify_all();
+                        return Reply::Tracked {
+                            response: body(&outcome),
+                            request: index,
+                        };
+                    }
                     Started::Takes(time, response) => {
                         // The work ends early where the harness is gone, as
                         // one whose process was killed is.

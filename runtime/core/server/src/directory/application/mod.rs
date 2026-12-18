@@ -5,6 +5,7 @@ mod compose;
 pub use compose::Child;
 mod context;
 mod demand;
+mod editor;
 pub(super) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
@@ -62,8 +63,10 @@ pub(super) type SessionColumns = BTreeMap<
 
 pub(super) struct Worker {
     // The queue takes ownership of this core when its first session joins.
+    pub(super) journal: Option<super::restore::Journal>,
     pub space: RefCell<Option<ExecSpaceCore>>,
     page: RefCell<Option<reads::SharedPage>>,
+    last_view: RefCell<std::sync::Weak<commonfabric_core_exec::client::views::Image>>,
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
@@ -72,6 +75,7 @@ pub(super) struct Worker {
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
+    asset_position: std::cell::Cell<Option<(u64, u64, i64)>>,
     executable: RefCell<BTreeMap<PlanHash, Executable>>,
     mounts: RefCell<ui::Mounts>,
     pub home: bool,
@@ -125,6 +129,7 @@ struct Executable {
 
 impl Worker {
     pub(super) fn clear_page(&mut self) {
+        self.asset_position.set(None);
         self.page.get_mut().take();
         self.changed = None;
     }
@@ -188,7 +193,40 @@ impl Worker {
         store: &Store,
         hash: PlanHash,
     ) -> HostResult<Arc<crate::http::PlanAssets>> {
-        crate::http::PlanAssets::load_retained(store, hash, &mut self.assets.borrow_mut())
+        let position = store.plan_cache_position()?;
+        if self.asset_position.get() == Some(position)
+            && let Some(assets) = self
+                .assets
+                .borrow()
+                .as_ref()
+                .and_then(|entry| entry.for_root(hash))
+        {
+            return Ok(assets);
+        }
+        let assets =
+            crate::http::PlanAssets::load_retained(store, hash, &mut self.assets.borrow_mut())?;
+        self.asset_position.set(Some(position));
+        Ok(assets)
+    }
+
+    pub(super) fn writer_turn(
+        &mut self,
+        store: &Store,
+    ) -> commonfabric_core_store::binding::Result<
+        Option<(
+            &mut ReadAdmission,
+            &mut commonfabric_core_store::sequencer::SequencerState,
+        )>,
+    > {
+        if let (Some(a), Some(state)) = (&mut self.admission, &mut self.sequencing.state)
+            && !a.needs_ingress()
+            && a.ingress_bound() == commonfabric_core_store::events::reserved_bound(store)?
+            && state.holds(store)?
+        {
+            a.forget_retries();
+            return Ok(Some((a, state)));
+        }
+        Ok(None)
     }
 
     fn reserved(&mut self) -> HostResult<&mut ReadAdmission> {
@@ -216,12 +254,42 @@ impl Worker {
     /// The block is kept from one event to the next, so an event reserves
     /// only when [`Self::needs_ingress`] says it must.
     fn replenish(&mut self, store: &mut Store) -> HostResult<()> {
-        if self.needs_ingress(store)? {
-            self.admission = Some(admission(store)?);
-        } else if let Some(held) = &mut self.admission {
+        if let Some(held) = &mut self.admission {
             held.forget_retries();
         }
+        if self.needs_ingress(store)? {
+            self.admission = Some(admission(store)?);
+        }
         Ok(())
+    }
+
+    pub(super) fn needs_maintenance(&self) -> bool {
+        self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
+    }
+
+    fn low_ingress(&self) -> bool {
+        let threshold = (admission_config().block_size.get() / 2).min(8);
+        self.admission
+            .as_ref()
+            .is_some_and(|a| a.remaining_ingress() <= threshold)
+    }
+
+    pub(super) fn maintain(
+        &mut self,
+        core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
+    ) -> HostResult<Option<super::restore::Passive>> {
+        core.maintain_text_indexes()?;
+        if self.low_ingress() {
+            self.admission = Some(core.reserve_application(admission_config())?);
+            #[cfg(feature = "measure")]
+            super::measurement::record(super::measurement::Observation::IngressReplenished);
+        }
+        if let Some(journal) = &mut self.journal
+            && journal.needs_maintenance()
+        {
+            return journal.maintain(4096);
+        }
+        Ok(None)
     }
 
     pub(super) fn engine(policy: &CreationPolicy) -> HostResult<ExecSpaceCore> {
@@ -237,6 +305,7 @@ impl Worker {
 
     pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
         let core = Self::engine(policy)?;
+        store.schedule_text_maintenance();
         let mut receipts = Receipts::detached(store, &core)?;
         receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);
         let mut labels = LabelStore::open(store)?;
@@ -248,6 +317,7 @@ impl Worker {
         // needs no new ingress, and other writers may advance the bound.
         reservations(store)?;
         Ok(Self {
+            journal: None,
             space: RefCell::new(Some(core)),
             response_writer: None,
             writer: Default::default(),
@@ -256,7 +326,9 @@ impl Worker {
             issue_time: None,
             changed: None,
             page: Default::default(),
+            last_view: Default::default(),
             assets: Default::default(),
+            asset_position: Default::default(),
             executable: Default::default(),
             mounts: Default::default(),
             home: false,
@@ -310,8 +382,14 @@ enum Capture {
     Preview,
 }
 
+struct HistoricalRender {
+    positions: Positions,
+    state: commonfabric_core_store::log::RenderState,
+}
+
 struct Projection {
     preview_rows: Option<read::PreviewRows>,
+    historical: Option<Box<HistoricalRender>>,
     provider_rows: Option<Vec<ConfirmedRow>>,
     provider_expiry: ProviderExpiry,
     narrowed: bool,
@@ -324,6 +402,7 @@ struct Projection {
     origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     borrowed: std::collections::BTreeSet<RelationId>,
     external_fields: std::collections::BTreeSet<FieldUse>,
+    member_branch: Option<commonfabric_core_store::history::Branch>,
     contextual: context::Rows,
     local: Vec<ConfirmedRow>,
     policy: BrowserPolicy,
@@ -350,6 +429,10 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
+    // Gesture evidence belongs to the admission even when the handler refuses.
+    render_slice: std::cell::Cell<Option<Vec<u8>>>,
+    render_positions: Option<Positions>,
+    member_asset: Option<&'a crate::http::PlanAsset>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
     capture: Option<Capture>,
     request: Option<crate::connectors::RequestWrite>,
@@ -452,7 +535,7 @@ impl Live {
 
     /// Reserves application ingress under the exclusive space turn when the
     /// next admission needs it.
-    fn with_ingress(mut self, _settings: &CreationPolicy) -> HostResult<Self> {
+    fn with_ingress(mut self) -> HostResult<Self> {
         if self.application.needs_ingress(self.core.store())? {
             let (mut store, resume) = self.core.pause_rows()?;
             self.application.admission = Some(admission(&mut store)?);
@@ -463,6 +546,9 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            render_slice: Default::default(),
+            render_positions: None,
+            member_asset: None,
             windows: None,
             capture: None,
             request: None,
@@ -481,7 +567,8 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
     ) -> Option<Projection> {
-        self.composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
+        self.execution()
+            .composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
@@ -584,6 +671,40 @@ impl Execution<'_> {
                 scope != Scope::PerSession && id == owner(instance, principal, scope)
             }
         };
+        let stored_relations = |s: &commonfabric_core_store::binding::Snapshot<'_>| {
+            s.relations()
+                .into_iter()
+                .filter(|key| {
+                    key.lineage == plan.header.lineage
+                        && plan
+                            .relations
+                            .get(&key.relation)
+                            .is_some_and(|d| d.scope != Scope::PerSession)
+                })
+                .collect::<Vec<_>>()
+        };
+        let historical = self
+            .render_positions
+            .filter(|p| {
+                p.space != head.space_position
+                    || p.user
+                        .is_some_and(|u| u != *head.partitions.get(&partition).unwrap_or(&0))
+            })
+            .map(|positions| {
+                reader.read(|s| {
+                    let relations = stored_relations(s);
+                    let state = commonfabric_core_store::log::rebuild_render(
+                        s,
+                        head.generation,
+                        positions.space,
+                        positions.user.map(|u| (partition, u)),
+                        &relations,
+                    )?;
+                    Ok(Box::new(HistoricalRender { positions, state }))
+                })
+            })
+            .transpose()
+            .ok()?;
         // Only the independent load oracle and historical replay read a full
         // relation from the snapshot. Live reads share the sequenced root.
         let relation_rows = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
@@ -591,6 +712,16 @@ impl Execution<'_> {
          -> commonfabric_core_store::binding::Result<
             Vec<commonfabric_core_store::image::Row>,
         > {
+            if let Some(render) = &historical {
+                return Ok(render
+                    .state
+                    .rows
+                    .get(&key)
+                    .into_iter()
+                    .flat_map(|r| r.values().cloned())
+                    .map(Into::into)
+                    .collect());
+            }
             let Some(live) = self.live.filter(|_| !read::check_loads()) else {
                 return Ok(snapshot
                     .scan_relation(key)?
@@ -627,6 +758,26 @@ impl Execution<'_> {
                 .rules
                 .get(&RuleId(key.relation.0))
                 .is_some_and(|r| matches!(r.principal, RulePrincipal::Writer { .. }));
+            // A private demand row has the instance owner and the full
+            // issuer identity in addition to its short partition number.
+            if row.partition != 0
+                && commonfabric_core_verify::upgrade::fixed_response(plan, key.relation)
+                && plan
+                    .rules
+                    .get(&RuleId(key.relation.0))
+                    .is_some_and(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
+            {
+                if row.owner == instance
+                    && row.partition == partition
+                    && row.issuer == Some(principal)
+                {
+                    rows.push(ConfirmedRow {
+                        relation: key.relation,
+                        row,
+                    });
+                }
+                return;
+            }
             let belongs = if marker {
                 use commonfabric_core_store::schema::Value;
                 row.fields.get(&0) == Some(&Value::Bytes(instance.to_vec()))
@@ -651,6 +802,7 @@ impl Execution<'_> {
         };
         let mut dependencies = std::collections::BTreeSet::new();
         let mut borrowed = std::collections::BTreeSet::new();
+        let mut member_branch = None;
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
@@ -664,17 +816,7 @@ impl Execution<'_> {
             // candidates from the retained base and the staged overlay keys.
             let mut base = reader
                 .read(|s| {
-                    let relations = s
-                        .relations()
-                        .into_iter()
-                        .filter(|key| {
-                            key.lineage == plan.header.lineage
-                                && plan
-                                    .relations
-                                    .get(&key.relation)
-                                    .is_some_and(|d| d.scope != Scope::PerSession)
-                        })
-                        .collect::<Vec<_>>();
+                    let relations = stored_relations(s);
                     commonfabric_core_store::log::rebuild_at_batch(
                         s,
                         head.generation,
@@ -727,6 +869,9 @@ impl Execution<'_> {
             let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;
+            if configured && inputs::member_input(plan).is_some() {
+                member_branch = Some(branch);
+            }
             let position = view.event_count as u64;
             (
                 bindings,
@@ -985,17 +1130,25 @@ impl Execution<'_> {
             position: store.position(),
             ..Default::default()
         };
-        if plan.reads_space_members()
-            && policy.viewer_role.is_some_and(|role| role.can_read())
+        // Current authority gates the read. Only the signed display uses
+        // the role and ordered entries from the render batch.
+        if policy.viewer_role.is_some_and(|role| role.can_read())
             && peer.is_none_or(|p| p.verified.cap().can_read())
         {
-            let core = self.core?;
-            policy.space_members = core
-                .members(actor)
-                .ok()?
-                .into_iter()
-                .map(|member| core.store().members().entry(member.subject).map(Into::into))
-                .collect::<Option<_>>()?;
+            let prior = historical
+                .as_ref()
+                .and_then(|r| r.state.prior_members.as_ref());
+            if let Some(members) = prior {
+                let role = members.me(actor)?.role;
+                if !role.can_read() {
+                    return None;
+                }
+                policy.viewer_role = Some(role);
+            }
+            if plan.reads_space_members() {
+                let members = prior.unwrap_or(self.core?.store().members());
+                policy.space_members = members.snapshot()?.into_iter().map(Into::into).collect();
+            }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time);
         // Skip queries operate on the visible set before windowing. Keep
@@ -1404,11 +1557,13 @@ impl Execution<'_> {
         };
         // A projection that reads fields after ranking still needs its
         // source rows. It can use the same postings as a mounted template
-        // when the stored collection is complete and unmodified.
+        // when the stored collection is complete and unmodified. Live postings
+        // can omit rows that matched at the signed render batch (CLIENT-72).
         let mut mounted = MountedSearch::default();
         let template = skip && installed.ui.is_some();
         if (template || posting_query.is_some() && pending_search.is_none())
             && installed.branch.is_none()
+            && historical.is_none()
         {
             for (&query, def) in &plan.queries {
                 if !template && Some(query) != posting_query {
@@ -1484,6 +1639,8 @@ impl Execution<'_> {
                 }
             }
         }
+        #[cfg(feature = "measure")]
+        super::measurement::record(super::measurement::Observation::Rows(rows.len()));
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         world.issue_instance = Some(Id::from_bytes(instance));
         for (relation, id) in grouped_labels {
@@ -1541,6 +1698,7 @@ impl Execution<'_> {
             provider_expiry.include(self.join_responses(
                 installed,
                 &policy,
+                &store,
                 &caller,
                 &mut world,
                 &mut labels,
@@ -1566,8 +1724,9 @@ impl Execution<'_> {
             // Home parameters as it does for the view itself.
             let assets;
             let checked;
-            let verified: VerifiedPlan = if installed.branch.is_none() && !plan.sub_plans.is_empty()
-            {
+            let verified: VerifiedPlan = if let Some(asset) = self.member_asset {
+                asset.installed.verified()
+            } else if installed.branch.is_none() && !plan.sub_plans.is_empty() {
                 assets = self
                     .application
                     .assets(self.core?.store(), installed.hash)
@@ -1648,18 +1807,20 @@ impl Execution<'_> {
         }
         if let Some(person) = delegated.or(fallback.person) {
             let permitted = crate::describe::clearance_at(person, &store, time);
+            let auth = &peer?.verified;
+            let direct = self.core.is_some_and(|core| {
+                core.role(actor).is_some_and(|r| r.can_read())
+                    && auth.covers(&core.space_id())
+                    && auth.cap().can_read()
+            });
             for value in classes.values() {
                 let shape = labels.resolve(value).ok()?;
-                if !clearance.allows(shape)
-                    && (delegated != Some(person)
-                        || !permitted.allows(shape)
-                        || !peer?
-                            .verified
-                            .admits_read_label(&commonfabric_core_kernel::Label {
-                                confidentiality: shape.confidentiality().to_vec(),
-                                integrity: shape.integrity().to_vec(),
-                            }))
-                {
+                let label = ui::portable(shape)?;
+                let own = direct && clearance.allows(shape) && auth.admits_label(&label);
+                let via_person = delegated == Some(person)
+                    && permitted.allows(shape)
+                    && auth.admits_read_label(&label);
+                if !own && !via_person {
                     return None;
                 }
             }
@@ -1676,6 +1837,8 @@ impl Execution<'_> {
         }
         Some(Projection {
             preview_rows,
+            historical,
+            member_branch,
             provider_rows,
             provider_expiry,
             narrowed: loaded.is_some(),
@@ -1842,11 +2005,91 @@ pub(crate) fn bind_locked_inputs(
     (resolved == bindings.len()).then_some(())
 }
 
+#[cfg(test)]
+pub(super) fn test_directory(root: &std::path::Path) -> HostResult<(super::Directory, [u8; 32])> {
+    use commonfabric_core_abi::space::Genesis;
+    use commonfabric_core_exec::space_instance::PrincipalId;
+    use commonfabric_core_identity::SigningKey;
+
+    let directory = super::Directory::open(
+        root,
+        CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        },
+    )?;
+    let key = SigningKey::from_seed(&[3; 32]);
+    let id = key.did().digest();
+    let mut genesis = Genesis {
+        space_id: id,
+        first_owner: id,
+        root: None,
+        created_at_ms: 0,
+        signature: vec![],
+    };
+    genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+    directory.create(PrincipalId(id), &genesis)?;
+    Ok((directory, id))
+}
+
+#[tokio::test]
+async fn queued_writers_cannot_starve_ingress_replenishment() -> HostResult<()> {
+    let root = tempfile::tempdir()?;
+    let (directory, id) = test_directory(root.path())?;
+    let shared = &directory.shared;
+    let mut first = shared.turn(id).await;
+    first.slot.wake(shared, id)?;
+    let live = first.slot.live.as_mut().unwrap();
+    let short = live.core.reserve_application(AdmissionConfig {
+        block_size: 4.try_into()?,
+        ..Default::default()
+    })?;
+    let bound = short.ingress_bound();
+    live.application.admission = Some(short);
+    assert!(live.application.needs_maintenance());
+
+    let earlier = shared.turn(id);
+    let maintenance = shared.maintenance_turn(id);
+    let later = shared.turn(id);
+    tokio::pin!(earlier, maintenance, later);
+    assert!(futures_util::poll!(&mut earlier).is_pending());
+    assert!(futures_util::poll!(&mut maintenance).is_pending());
+    assert!(futures_util::poll!(&mut later).is_pending());
+    drop(first);
+    drop(earlier.await);
+    let mut turn = maintenance.await.unwrap();
+    assert!(futures_util::poll!(&mut later).is_pending());
+    let live = turn.slot.live.as_mut().unwrap();
+    live.application.maintain(&mut live.core)?;
+    drop(turn);
+    let next = later.await;
+    let live = next.slot.live.as_ref().unwrap();
+    let block = live.application.admission.as_ref().unwrap();
+    assert!(block.ingress_bound() > bound);
+    assert_eq!(
+        block.ingress_bound(),
+        commonfabric_core_store::events::reserved_bound(live.core.store())?
+    );
+    assert!(!live.application.needs_maintenance());
+    Ok(())
+}
+
+fn admission_config() -> AdmissionConfig {
+    #[cfg(feature = "measure")]
+    if let Some(&block_size) = super::measurement::INGRESS_BLOCK.get() {
+        return AdmissionConfig {
+            block_size,
+            ..Default::default()
+        };
+    }
+    AdmissionConfig::default()
+}
+
 fn reservations(store: &mut Store) -> HostResult<(AdmissionConfig, IngressReservations<'static>)> {
     // Administration and application turns share the durable ingress bound.
     // Each reserves above it, and the worker gives up what is left of its
     // block once another turn has reserved (`Worker::needs_ingress`).
-    let config = AdmissionConfig::default();
+    let config = admission_config();
     let (bound, append) = journal(store)?;
     let reservations = IngressReservations::open(store, config.block_size, bound, append)?;
     Ok((config, reservations))

@@ -16,6 +16,16 @@ use super::{
 };
 
 impl Snapshot<'_> {
+    /// Returns the durable owner of a user partition visible in this snapshot.
+    pub fn partition_principal(&self, part: u32) -> binding::Result<Option<[u8; 32]>> {
+        let principals = self.db().query(
+            "SELECT principal FROM partitions WHERE part = ?",
+            [part],
+            |row| row.get(0),
+        )?;
+        Ok(principals.into_iter().next())
+    }
+
     /// Reads the full durable position visible to this read transaction.
     pub fn image_positions(&self) -> binding::Result<Positions> {
         let db = self.db();

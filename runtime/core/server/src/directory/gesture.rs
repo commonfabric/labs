@@ -275,25 +275,15 @@ fn rendered(
     Some((review, render))
 }
 
-fn confirmation(
-    peer: &Peer,
-    message: &EventMessage,
+/// Returns only a slice matching both signed digests, including the labels
+/// and provenance that distinguish otherwise identical displayed values.
+fn signed_slice(
+    review: &trusted::interaction::Review,
+    plan: [u8; 32],
     current: &super::application::TemplateAction,
-) -> Option<(SignedGesture, NonceRecord)> {
+) -> Option<Vec<u8>> {
     use commonfabric_core_identity::sha256;
-    use trusted::interaction::{Binding, discloses_digest, snapshot_digest};
-    let (review, render) = rendered(peer, message)?;
-    let proof = SignedGesture::decode_evidence(review.path.get(8..)?)?;
-    let evidence: trusted::Evidence = serde_json::from_str(&proof.payload).ok()?;
-    if evidence.gesture_time as f64 != message.created_at_ms || evidence.nonce.len() != 64 {
-        return None;
-    }
-    let mut positions =
-        std::collections::BTreeMap::from([("space".into(), render.positions.space)]);
-    if let Some(user) = render.positions.user {
-        positions.insert("user".into(), user);
-    }
-    let plan = message.plan?;
+    use trusted::interaction::{Binding, discloses_digest, snapshot_bytes};
     let disclosed = current
         .disclosed
         .iter()
@@ -309,6 +299,43 @@ fn confirmation(
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    let slice = snapshot_bytes(&disclosed)?;
+    (sha256(&slice) == review.snapshot_digest
+        && discloses_digest(&disclosed, sha256)? == review.discloses_digest)
+        .then_some(slice)
+}
+
+pub(super) fn original_slice(
+    peer: &Peer,
+    message: &EventMessage,
+    action: &super::application::TemplateAction,
+) -> Option<Vec<u8>> {
+    let (review, _) = rendered(peer, message)?;
+    signed_slice(&review, message.plan?, action)
+}
+
+fn confirmation(
+    peer: &Peer,
+    message: &EventMessage,
+    current: &super::application::TemplateAction,
+) -> Option<(SignedGesture, NonceRecord, Option<Vec<u8>>)> {
+    use commonfabric_core_identity::sha256;
+    use trusted::interaction::{Binding, discloses_digest};
+    let (review, render) = rendered(peer, message)?;
+    let proof = SignedGesture {
+        payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
+        signature: peer.verified.reviewed_signature(message)?,
+    };
+    let evidence: trusted::Evidence = serde_json::from_str(&proof.payload).ok()?;
+    if evidence.gesture_time as f64 != message.created_at_ms || evidence.nonce.len() != 64 {
+        return None;
+    }
+    let mut positions =
+        std::collections::BTreeMap::from([("space".into(), render.positions.space)]);
+    if let Some(user) = render.positions.user {
+        positions.insert("user".into(), user);
+    }
+    let plan = message.plan?;
     let inputs = evidence
         .user_inputs
         .iter()
@@ -320,11 +347,13 @@ fn confirmation(
             threshold: &[],
         })
         .collect::<Vec<_>>();
-    if snapshot_digest(&disclosed, sha256)? != review.snapshot_digest
-        || discloses_digest(&disclosed, sha256)? != review.discloses_digest
-        || discloses_digest(&inputs, sha256)? != review.inputs_digest
-    {
+    if discloses_digest(&inputs, sha256)? != review.inputs_digest {
         return None;
+    }
+    let slice = signed_slice(&review, plan, current);
+    #[cfg(feature = "measure")]
+    if slice.is_none() {
+        super::measurement::record(super::measurement::Observation::DisclosureChanged);
     }
     let record = NonceRecord {
         session: hex(&peer.id),
@@ -341,7 +370,7 @@ fn confirmation(
         positions,
         disclosed_bindings: current.disclosed.clone(),
     };
-    Some((proof, record))
+    Some((proof, record, slice))
 }
 
 /// Resolves signed delivery handles or a legacy challenge.
@@ -375,6 +404,37 @@ pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateR
     })
 }
 
+/// Authenticates only the gesture carried inside the verified invocation.
+/// Independent challenges and succession certificates retain their own signatures.
+struct GestureCrypto<'a> {
+    verified: Option<&'a SignedGesture>,
+    principal: [u8; 32],
+}
+
+impl trusted::SessionCrypto for GestureCrypto<'_> {
+    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
+        if let Some(proof) = self.verified
+            && let Some(payload) = bytes.strip_prefix(b"cf-gesture\n")
+        {
+            return *key == self.principal
+                && signature == proof.signature
+                && payload == proof.payload.as_bytes();
+        }
+        ReviewCrypto.verify_principal(key, bytes, signature)
+    }
+    fn decode(&self, payload: &str) -> Option<trusted::Evidence> {
+        ReviewCrypto.decode(payload)
+    }
+    fn disclosure_digest(&self, values: &Values) -> String {
+        ReviewCrypto.disclosure_digest(values)
+    }
+}
+
+pub(super) struct ApprovalEvidence {
+    pub id: [u8; 32],
+    pub slice: Option<Vec<u8>>,
+}
+
 pub(super) fn verify_gesture(
     reader: &mut commonfabric_core_store::binding::Reader,
     peer: &Peer,
@@ -388,7 +448,7 @@ pub(super) fn verify_gesture(
         HandlerId,
         u64,
     )>,
-) -> Result<Option<[u8; 32]>, Refusal> {
+) -> Result<Option<ApprovalEvidence>, Refusal> {
     if m.evidence.is_none() && surface.is_none() && target.is_none() {
         return Ok(None);
     }
@@ -399,16 +459,16 @@ pub(super) fn verify_gesture(
     if peer.session.acts_for || (template.is_none() && m.owning_row.is_some()) {
         return Err(Refusal::Session);
     }
-    let (signed, direct) = if let Some(signed) = m
+    let (signed, direct, slice) = if let Some(signed) = m
         .evidence
         .as_deref()
         .and_then(SignedGesture::decode_evidence)
     {
-        (signed, None)
+        (signed, None, None)
     } else {
-        let (signed, record) =
+        let (signed, record, slice) =
             confirmation(peer, m, template.ok_or(Refusal::Missing)?.0).ok_or(Refusal::Binding)?;
-        (signed, Some(record))
+        (signed, Some(record), Some(slice.ok_or(Refusal::Digest)?))
     };
     let lookup: Lookup<'_> = serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
     let owning_row = match &direct {
@@ -447,15 +507,20 @@ pub(super) fn verify_gesture(
         presence: None,
     };
     if let Some((_, plan, handler, ingress)) = template {
-        session.verify_template(&ReviewCrypto, &mut tx, request, (plan, handler, ingress))?;
+        let crypto = GestureCrypto {
+            verified: tx.direct.as_ref().map(|_| &signed),
+            principal: peer.session.session_signing_key,
+        };
+        session.verify_template(&crypto, &mut tx, request, (plan, handler, ingress))?;
     } else if let Some(target) = target {
         session.verify_review(&ReviewCrypto, &mut tx, request, target)?;
     } else {
         trusted::commit(&ReviewCrypto, &mut tx, request)?;
     }
-    Ok(Some(
-        crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?,
-    ))
+    Ok(Some(ApprovalEvidence {
+        id: crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?,
+        slice,
+    }))
 }
 
 struct Approval<'a> {

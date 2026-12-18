@@ -66,11 +66,17 @@ pub(crate) fn affinity_override(model: &ModelChoice) -> Result<Option<&str>, Str
 }
 
 fn text_part(text: impl Into<String>) -> Value {
-    json!({ "type": "input_text", "text": text.into() })
+    Value::Object(Map::from_iter([
+        ("type".into(), "input_text".into()),
+        ("text".into(), Value::String(text.into())),
+    ]))
 }
 
 fn user(text: impl Into<String>) -> Value {
-    json!({ "role": "user", "content": [text_part(text)] })
+    Value::Object(Map::from_iter([
+        ("role".into(), "user".into()),
+        ("content".into(), Value::Array(vec![text_part(text)])),
+    ]))
 }
 
 /// What a continuation holds for this format: the items of a response that
@@ -90,15 +96,46 @@ fn continuation_of<'a>(
     same.then(|| continuation.get("output")?.as_array())?
 }
 
+/// Plain prompt text can stay in the context until it reaches the wire.
+/// Compaction needs owned messages to compare with the retained window.
+enum Item<'a> {
+    Prompt(&'a str),
+    Owned(Value),
+}
+
+impl Item<'_> {
+    /// Compares a retained message using the same representation for
+    /// borrowed and owned prompts.
+    fn said(&self) -> Option<Said> {
+        match self {
+            Self::Prompt(text) => Said::of(&user(*text)),
+            Self::Owned(item) => Said::of(item),
+        }
+    }
+
+    /// Writes the same object as `user` without allocating a prompt copy.
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Prompt(text) => {
+                out.extend_from_slice(br#"{"content":[{"text":"#);
+                render::encode_text(text, out);
+                out.extend_from_slice(br#","type":"input_text"}],"role":"user"}"#);
+            }
+            Self::Owned(item) => render::encode(item, out),
+        }
+    }
+}
+
 /// Writes the items of the context.
 struct Input<'a> {
     request: &'a ModelRequest<'a>,
     dialect: Dialect,
-    items: Vec<Value>,
+    items: Vec<Item<'a>>,
     /// The identifier the service knows each call by.
     call_ids: HashMap<&'a CallId, String>,
     /// The messages among the items, which a compaction may retain.
     messages: Vec<Sent>,
+    compacting: bool,
 }
 
 /// A message of a request, as a compaction of the request is checked
@@ -144,11 +181,13 @@ impl Said {
 
 impl<'a> Input<'a> {
     /// Adds a message. `kept` is what a continuation keeps of it.
-    fn add(&mut self, item: Value, kept: Value) {
-        if let Some(said) = Said::of(&item) {
-            self.messages.push(Sent { said, kept });
+    fn add(&mut self, item: Value, kept: impl FnOnce() -> Value) {
+        if self.compacting
+            && let Some(said) = Said::of(&item)
+        {
+            self.messages.push(Sent { said, kept: kept() });
         }
-        self.items.push(item);
+        self.items.push(Item::Owned(item));
     }
 
     fn message(&mut self, text: &str) {
@@ -160,7 +199,7 @@ impl<'a> Input<'a> {
             "status": "completed",
             "content": [{ "type": "output_text", "text": text, "annotations": [] }],
         });
-        self.add(item, json!({ "kept": "message", "text": text }));
+        self.add(item, || json!({ "kept": "message", "text": text }));
     }
 
     /// Writes the items a compaction left in the place of the context. They
@@ -192,15 +231,15 @@ impl<'a> Input<'a> {
                     let message = item.get("item").cloned().unwrap_or_default();
                     self.cited(&message);
                 }
-                _ => self.items.push(item.clone()),
+                _ => self.items.push(Item::Owned(item.clone())),
             }
         }
         let window = std::mem::replace(&mut self.items, before);
         for item in &window {
-            let Some(said) = Said::of(item) else {
+            let Some(said) = item.said() else {
                 continue;
             };
-            let same = |earlier: &Value| Said::of(earlier).as_ref() == Some(&said);
+            let same = |earlier: &Item| earlier.said().as_ref() == Some(&said);
             if let Some(place) = self.items.iter().position(same) {
                 self.items.remove(place);
                 if let Some(place) = messages.iter().position(|sent| sent.said == said) {
@@ -217,7 +256,7 @@ impl<'a> Input<'a> {
     fn summary(&mut self, text: &str) {
         self.add(
             user(render::summary(text)),
-            json!({ "kept": "summary", "text": text }),
+            || json!({ "kept": "summary", "text": text }),
         );
     }
 
@@ -226,7 +265,7 @@ impl<'a> Input<'a> {
     fn cited(&mut self, message: &Value) {
         let mut item = message.clone();
         item["role"] = "assistant".into();
-        self.add(item.clone(), json!({ "kept": "cited", "item": item }));
+        self.add(item.clone(), || json!({ "kept": "cited", "item": item }));
     }
 
     fn call(&mut self, call: &'a harness_loop::ContextCall, marker: Option<&Value>) {
@@ -243,7 +282,7 @@ impl<'a> Input<'a> {
             "arguments".into(),
             render::arguments(&call.input, stated("arguments")).into(),
         );
-        self.items.push(Value::Object(item));
+        self.items.push(Item::Owned(Value::Object(item)));
         self.call_ids.insert(&call.call, call_id);
     }
 
@@ -287,7 +326,7 @@ impl<'a> Input<'a> {
                         self.call(call, Some(item));
                     }
                 }
-                Some(_) => self.items.push(item.clone()),
+                Some(_) => self.items.push(Item::Owned(item.clone())),
                 None => {}
             }
         }
@@ -333,12 +372,14 @@ impl<'a> Input<'a> {
         } else {
             user(text)
         };
-        let kept = json!({
-            "kept": "prompt",
-            "role": role,
-            "text": text,
-            "attachments": attachments,
-        });
+        let kept = || {
+            json!({
+                "kept": "prompt",
+                "role": role,
+                "text": text,
+                "attachments": attachments,
+            })
+        };
         self.add(item, kept);
         Ok(())
     }
@@ -365,26 +406,38 @@ impl<'a> Input<'a> {
             }
             Value::Array(parts)
         };
-        self.items.push(json!({
+        self.items.push(Item::Owned(json!({
             "type": "function_call_output",
             "call_id": call_id,
             "output": output,
-        }));
+        })));
         Ok(())
     }
 }
 
 /// The `input` of a request: the context, item by item.
-fn input<'a>(request: &'a ModelRequest<'a>, dialect: Dialect) -> Result<Input<'a>, GatewayFailure> {
+fn input<'a>(
+    request: &'a ModelRequest<'a>,
+    dialect: Dialect,
+    compacting: bool,
+) -> Result<Input<'a>, GatewayFailure> {
     let mut input = Input {
         request,
         dialect,
         items: Vec::new(),
         call_ids: HashMap::new(),
         messages: Vec::new(),
+        compacting,
     };
     for item in request.context {
         match item {
+            ContextItem::Prompt {
+                role,
+                text,
+                attachments,
+            } if !compacting && *role != PromptRole::Quote && attachments.is_empty() => {
+                input.items.push(Item::Prompt(text));
+            }
             ContextItem::Prompt {
                 role,
                 text,
@@ -418,13 +471,14 @@ pub(crate) fn body(
     entry: &ModelEntry,
     stream: bool,
     affinity: &str,
-) -> Result<Value, GatewayFailure> {
-    let mut input = input(request, dialect)?.items;
+    out: &mut Vec<u8>,
+) -> Result<(), GatewayFailure> {
+    let mut input = input(request, dialect, false)?.items;
     if request.purpose == Purpose::Summary {
-        input.push(json!({
+        input.push(Item::Owned(json!({
             "role": "developer",
             "content": [text_part(render::SUMMARY_REQUEST)],
-        }));
+        })));
     }
     let mut tools: Vec<Value> = request
         .tools
@@ -466,7 +520,9 @@ pub(crate) fn body(
         }
         (None, Dialect::Gateway) => {}
     }
-    body.insert("input".into(), input.into());
+    // Reserve the field's place in map order. The encoder writes its
+    // borrowed items directly into the request buffer.
+    body.insert("input".into(), Value::Null);
     if !tools.is_empty() {
         body.insert("tools".into(), tools.into());
     }
@@ -489,7 +545,14 @@ pub(crate) fn body(
     }
     body.insert("tool_choice".into(), "auto".into());
     body.insert("parallel_tool_calls".into(), true.into());
-    Ok(Value::Object(body))
+    render::encode_object(&body, out, |key, item, out| {
+        if key == "input" {
+            render::encode_array(&input, out, Item::encode);
+        } else {
+            render::encode(item, out);
+        }
+    });
+    Ok(())
 }
 
 /// The body of a request that asks the service to compact the context
@@ -497,13 +560,17 @@ pub(crate) fn body(
 pub(crate) fn compaction_body(
     request: &ModelRequest<'_>,
 ) -> Result<(Value, Vec<Sent>), GatewayFailure> {
-    let input = input(request, Dialect::Gateway)?;
+    let input = input(request, Dialect::Gateway, true)?;
     let mut body = Map::new();
     body.insert("model".into(), request.model.model.clone().into());
     if let Some(instructions) = request.instructions {
         body.insert("instructions".into(), instructions.into());
     }
-    body.insert("input".into(), input.items.into());
+    let items = input.items.into_iter().map(|item| match item {
+        Item::Owned(value) => value,
+        Item::Prompt(text) => user(text),
+    });
+    body.insert("input".into(), Value::Array(items.collect()));
     Ok((Value::Object(body), input.messages))
 }
 
@@ -1056,6 +1123,20 @@ pub(crate) fn read_compaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_prompts_match_the_owned_wire_message_byte_for_byte() {
+        for text in [
+            "",
+            "a\\b\\n\"c\u{0}é",
+            &"x".repeat(256 * 1024),
+            &"文\t".repeat(1024),
+        ] {
+            let mut encoded = Vec::new();
+            Item::Prompt(text).encode(&mut encoded);
+            assert_eq!(encoded, serde_json::to_vec(&user(text)).unwrap());
+        }
+    }
 
     #[test]
     fn cache_keys_require_printable_ascii_and_allow_only_interior_spaces() {

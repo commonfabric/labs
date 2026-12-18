@@ -37,6 +37,7 @@ import {
   localSpace,
   membershipTarget,
 } from "./membership.ts";
+import { shellStyles, spaceNavigation } from "./navigation.ts";
 import { proposalsPanel } from "./proposals.ts";
 import { resumeSpaceAct } from "./space-act.ts";
 import { projectedRows } from "./projected-rows.ts";
@@ -131,7 +132,11 @@ export async function displayPanels(
   device: DeviceIdentity,
   session: RowSession,
   connect: Connect,
-  mount?: (root: HTMLElement, sub: ViewSubscription) => Promise<void>,
+  mount?: (
+    root: HTMLElement,
+    sub: ViewSubscription,
+    title: HTMLElement,
+  ) => Promise<void>,
 ) {
   const principal = device.principal;
   const did = localSpace(state.address);
@@ -139,27 +144,17 @@ export async function displayPanels(
   const url = (address: string, panel?: RowLocation["panel"]) =>
     rowLocation(new URL(location.href), { address, panel, embed: state.embed })
       .href;
-  const nav = element("nav"), app = element("main"), sidebar = element("aside");
+  const app = element("main");
+  if (state.panel) app.className = "row-panel";
+  const notices = element("section");
   const page = element("div");
-  page.style.cssText =
-    "max-width:64rem;margin:auto;padding:2rem;overflow-wrap:anywhere;font:16px/1.6 system-ui";
-  nav.style.cssText = "display:flex;gap:1rem;flex-wrap:wrap";
+  page.className = "row-shell";
+  const directoryFirst = did === principal || !!state.panel;
   const link = (label: string, href: string) => {
     const anchor = element("a", label);
     anchor.href = href;
     return anchor;
   };
-  nav.append(link("Space", url(root(did))));
-  for (const panel of ["members", "history", "inspector"] as const) {
-    nav.append(
-      link(panel[0].toUpperCase() + panel.slice(1), url(root(did), panel)),
-    );
-  }
-  // A late list of spaces must not move a pattern under the pointer.
-  const directoryFirst = did === principal || !!state.panel;
-  if (directoryFirst) page.append(nav, sidebar, app);
-  else page.append(nav, app, sidebar);
-  document.body.replaceChildren(page);
   const directory = (owner = principal) =>
     directoryFor(connect, principal, owner);
   const target = async (space: string, instance: string) =>
@@ -170,13 +165,29 @@ export async function displayPanels(
       space,
       instance,
     );
-  const connection = await connect(did);
+  const connecting = connect(did);
+  const { nav, menu, list, title } = spaceNavigation(
+    state.panel,
+    did === principal,
+    url(root(principal)),
+    create,
+    (panel) => url(root(did), panel),
+  );
+  page.append(element("style", shellStyles), nav, menu);
+  // Late invitations and pending actions must leave the pattern in place.
+  if (directoryFirst) page.append(notices, app);
+  else page.append(app, notices);
+  document.body.replaceChildren(page);
+
+  const connection = await connecting;
   const { driver } = connection;
-  const create = async () => {
+
+  async function create() {
+    const creator = await connecting;
     const genesis = newSpace(principal);
-    const reply = await connection.exchange({
+    const reply = await creator.exchange({
       kind: "create",
-      requestId: connection.nextRequest(),
+      requestId: creator.nextRequest(),
       genesis,
     });
     if (reply.kind !== "created" || reply.result.kind !== "created") {
@@ -184,21 +195,15 @@ export async function displayPanels(
     }
     const space = didFromDigest(Uint8Array.fromHex(genesis.space));
     const href = url(root(space));
-    sidebar.append(link("Open new space", href));
+    menu.append(link("Open new space", href));
     await joinRowSpace(
       await target(space, reply.result.spaceInstance),
       await directory(),
     );
     location.assign(href);
-  };
-  sidebar.append(
-    element("h2", "My Spaces"),
-    link("Personal space", url(root(principal))),
-    " ",
-  );
-  action(sidebar, "Create a space", create);
+  }
   if (!state.embed && did === principal) {
-    await proposalsPanel(sidebar, device, connection);
+    await proposalsPanel(notices, device, connection);
   }
 
   /** Returns whether recovery could have changed access to this address. */
@@ -208,7 +213,7 @@ export async function displayPanels(
       const personal = await directory();
       if (!state.embed && self === top) {
         for (const pending of await personal.pendingSpaceActs()) {
-          action(sidebar, "Resume space action", async () => {
+          action(notices, "Resume space action", async () => {
             await resumeSpaceAct(device, connect, personal, pending);
             location.reload();
           });
@@ -217,7 +222,7 @@ export async function displayPanels(
       const pending = await personal.pending();
       pendingHere = pending.some((run) => run.did === did);
       for (const run of pending) {
-        if (!sidebar.isConnected) return pendingHere;
+        if (!notices.isConnected) return pendingHere;
         try {
           const status = await resumeRun(
             personal,
@@ -225,7 +230,7 @@ export async function displayPanels(
             run.id,
           );
           if (status === "needs-secret") {
-            sidebar.append(
+            notices.append(
               element(
                 "p",
                 "Join pending. Reopen the original invitation link for " +
@@ -234,7 +239,7 @@ export async function displayPanels(
             );
           }
         } catch (error) {
-          sidebar.append(
+          notices.append(
             element("p", run.kind + " pending · " + String(error)),
           );
         }
@@ -242,21 +247,26 @@ export async function displayPanels(
       const spaces = await personal.spaces();
       const showSpace = (space: typeof spaces[number]) => {
         const line = element("p");
-        line.append(
-          link(space.name || space.did, url(root(space.did))),
-          " · " + space.role + " ",
-        );
+        const destination = link(space.name || space.did, url(root(space.did)));
+        destination.title = space.did;
+        if (!space.name) destination.dataset.address = "";
+        if (space.did === did) {
+          destination.setAttribute("aria-current", "location");
+        }
+        const summary = element("span");
+        summary.append(destination, element("small", space.role));
+        line.append(summary);
         action(line, "Leave", async () => {
           const instance = await (await connect(space.did)).driver
             .spaceInstance();
           await leaveRowSpace(await target(space.did, instance), personal);
           location.assign(url(root(principal)));
         });
-        sidebar.append(line);
+        list.append(line);
       };
       spaces.forEach(showSpace);
       if (
-        recordVisit && !state.embed && self === top && sidebar.isConnected &&
+        recordVisit && !state.embed && self === top && notices.isConnected &&
         !pendingHere && !spaces.some((space) => space.did === did)
       ) {
         // Access through everyone alone has no membership identifier for
@@ -264,13 +274,13 @@ export async function displayPanels(
         try {
           const visited = await target(did, await driver.spaceInstance());
           const entry = await visited.me();
-          if (sidebar.isConnected && entry && entry.role !== "sender") {
+          if (notices.isConnected && entry && entry.role !== "sender") {
             await joinRowSpace(visited, personal);
             const saved = (await personal.spaces()).find((s) => s.did === did);
             if (saved) showSpace(saved);
           }
         } catch (error) {
-          sidebar.append(
+          notices.append(
             element("p", "Could not list this space · " + String(error)),
           );
         }
@@ -295,10 +305,10 @@ export async function displayPanels(
           await personal.dismiss(offer.delivery);
           line.remove();
         });
-        sidebar.append(line);
+        notices.append(line);
       }
     } catch (error) {
-      sidebar.append(element("p", String(error)));
+      notices.append(element("p", String(error)));
     }
     return pendingHere;
   }
@@ -338,24 +348,56 @@ export async function displayPanels(
     const designation = result.target;
     const ui = interfaceView(result, description);
     if (!state.panel && ui && mount) {
-      await mount(app, ui);
+      await mount(app, ui, title);
       return;
     }
-    const view = description.exports.find((e) =>
-      designation.kind === "export"
-        ? e.id === designation.export && e.kind === designation.what
-        : e.kind === "view"
-    );
+    const history = state.panel === "history";
+    const requested = designation.kind === "export"
+      ? description.exports.find((e) =>
+        e.id === designation.export && e.kind === designation.what
+      )
+      : undefined;
+    let view = requested;
+    if (history) {
+      // Keep explicitly addressed projections editable on a rehearsal branch.
+      if (
+        !view || view.parameters.length ||
+        (view.kind !== "view" && view.kind !== "output")
+      ) {
+        view = description.exports.find((e) =>
+          e.kind === "view" && !e.parameters.length
+        ) ??
+          description.exports.find((e) =>
+            e.kind === "output" && !e.parameters.length
+          );
+      }
+    } else if (designation.kind !== "export") {
+      view = description.exports.find((e) => e.kind === "view");
+    }
     if (!view || view.kind === "verb") {
-      inspect(app, driver, description);
+      if (history) {
+        app.append(
+          element("h2", "Space history"),
+          element(
+            "p",
+            "This pattern has no view or output to preview without arguments.",
+          ),
+        );
+      } else inspect(app, driver, description);
       return;
+    }
+    const output = history && view.kind === "output" && view !== requested;
+    const rows = output ? element("div") : app;
+    if (output) {
+      rows.className = "history-output";
+      app.append(element("h2", view.name), rows);
     }
     const projection = projectedHistoryView(driver, {
       instance,
       view: view.id,
       subId: 1,
-    }, projectedRows(app));
-    if (state.panel === "history") {
+    }, projectedRows(rows, output));
+    if (history) {
       const toolbar = element("header");
       app.before(toolbar);
       const controller = new HistoryScrubberController(driver, projection);
@@ -372,6 +414,6 @@ export async function displayPanels(
     globalThis.addEventListener("pagehide", projection.close, { once: true });
   } finally {
     // Let the session resume journaled actions without waiting for Home.
-    if (deferSidebar && sidebar.isConnected) void populateSidebar(true);
+    if (deferSidebar && notices.isConnected) void populateSidebar(true);
   }
 }

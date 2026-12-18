@@ -471,6 +471,10 @@ describe("Row shell browser", () => {
     expect(result.handler).toBe(action.verbId);
     expect(result.createdAtMs).toBe(1234);
     await lease.driver.invokeReviewed(result);
+    expect(() => result.arguments).toThrow("disposed");
+    await expect(lease.driver.invokeReviewed(result)).rejects.toThrow(
+      "disposed",
+    );
     const signed = await lease.signed();
     expect(signed.createdAtMs).toBe(1234n);
     expect(signed.arguments.toHex()).toBe("030405");
@@ -542,22 +546,13 @@ describe("Row shell browser", () => {
     const { actionNode, path } = signed.authority;
     expect(actionNode).toBe(signed.target.handler);
     expect(actionNode).toBe(verb.id);
-    const proof = path.slice(8);
-    const size = new DataView(proof.buffer).getUint32(1);
-    const payload = new TextDecoder().decode(proof.slice(5, 5 + size));
+    const payload = new TextDecoder().decode(path.slice(8));
     expect(JSON.parse(payload)).toMatchObject({
       plan_hash: signed.planHash.toHex(),
       action_node: String(actionNode),
       gesture_time: Number(signed.createdAtMs),
       user_inputs: { proposalId: proposal.proposalId, settlement },
     });
-    expect(
-      verifyPrincipalSignature(
-        decodeDelegation(identity.records[0]).delegate,
-        new TextEncoder().encode("cf-gesture\n" + payload),
-        proof.slice(5 + size),
-      ),
-    ).toBe(true);
   });
 
   it("signs template evidence only after the shell confirmation (CLIENT-65)", async () => {

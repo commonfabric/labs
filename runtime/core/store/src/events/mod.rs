@@ -24,6 +24,22 @@ pub(crate) use self::rows::find_retry;
 use self::rows::record_committed;
 pub use self::rows::{complete_internal, enqueue_internal, pending_internal};
 
+impl Reader {
+    /// Checks a CLIENT-116 predecessor without materializing its outcome.
+    pub fn predecessor_settled(
+        &self,
+        actor: PrincipalId,
+        target: EventTarget,
+        prior: &[u8],
+    ) -> Result<bool> {
+        self.query_metadata(|db| Ok(!db.query(
+            "SELECT 1 FROM events WHERE principal=? AND target=? AND retry_key=? AND outcome IS NOT NULL",
+            rusqlite::params![actor.0, target.encode(), prior],
+            |_| Ok(()),
+        )?.is_empty()))
+    }
+}
+
 /// A space-local event identifier, in admission order.
 pub type IngressId = u64;
 
@@ -94,7 +110,7 @@ impl AdmittedEvent {
 
     /// Adds the handler inputs to this event's admitted identity.
     pub fn queue(
-        self,
+        &self,
         plan_hash: [u8; 32],
         arguments: Vec<LoggedArgument>,
         evidence: Option<Vec<u8>>,
@@ -105,7 +121,7 @@ impl AdmittedEvent {
             ingress: self.ingress,
             principal: self.principal.0,
             target: self.target.encode(),
-            retry_key: self.retry_key,
+            retry_key: self.retry_key.clone(),
             plan_hash,
             arguments,
             evidence,
@@ -392,6 +408,11 @@ impl ReadAdmission {
         )
     }
 
+    /// Counts the consecutive IDs available without another reservation.
+    pub fn remaining_ingress(&self) -> IngressId {
+        self.ingress.remaining()
+    }
+
     /// Reports when fresh events need another durable reservation.
     pub fn needs_ingress(&self) -> bool {
         self.ingress.is_empty()
@@ -424,6 +445,17 @@ impl ReadAdmission {
     /// keeps the reserved block. For a host that settles each event before
     /// it admits the next, so no admitted event is still queued.
     pub fn forget_retries(&mut self) {
+        self.retries
+            .limits
+            .release(
+                self.retries
+                    .entries
+                    .values()
+                    .filter_map(|state| match state {
+                        RetryState::InFlight(id) => Some(*id),
+                        _ => None,
+                    }),
+            );
         self.retries.entries.clear();
     }
 

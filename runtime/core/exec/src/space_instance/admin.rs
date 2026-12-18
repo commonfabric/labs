@@ -4,8 +4,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{
     bundle::{SourceBundle, content_hash},
     identity::Id,
@@ -197,7 +198,7 @@ pub(super) struct Administration {
     creations: HashMap<(PrincipalId, Hash), (InstanceView, u64)>,
     pub(super) instances: BTreeMap<Id, InstanceView>,
     binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
-    removed: HashSet<Id>,
+    removed: HashMap<Id, std::ops::Range<u64>>,
     root_made: bool,
     branches: BTreeMap<u64, PrincipalId>,
 }
@@ -319,9 +320,14 @@ impl Administration {
                     .push((p.batch, actor));
             }
             Change::Remove(id) => {
-                self.instances.remove(&id);
-                self.removed.insert(id);
-                self.binders.retain(|(key, _), _| *key != id);
+                // On reopen, removals replay before configured genesis instances
+                // are adopted. Those instances have no creation record.
+                let created = self
+                    .instances
+                    .remove(&id)
+                    .map_or(0, |i| i.created_at_position);
+                self.removed.insert(id, created..p.batch);
+                // Branches based before removal still need the binding history.
             }
             Change::Forget(lineage) => {
                 self.receipts
@@ -490,7 +496,7 @@ impl SpaceInstance {
         }
         for instance in instances {
             if self.admin.instances.contains_key(&instance.id)
-                || self.admin.removed.contains(&instance.id)
+                || self.admin.removed.contains_key(&instance.id)
             {
                 continue;
             }
@@ -516,6 +522,23 @@ impl SpaceInstance {
     /// top-level instance through a retained physical record.
     pub fn live_instance(&self, id: Id) -> bool {
         !self.fenced && !self.deleted() && self.admin.instances.contains_key(&id)
+    }
+
+    /// Checks top-level membership at a main-line batch. Callers still check
+    /// current authority and any branch-local removals.
+    pub fn instance_at(&self, id: Id, batch: u64) -> bool {
+        !self.fenced
+            && !self.deleted()
+            && (self
+                .admin
+                .instances
+                .get(&id)
+                .is_some_and(|i| i.created_at_position <= batch)
+                || self
+                    .admin
+                    .removed
+                    .get(&id)
+                    .is_some_and(|life| life.contains(&batch)))
     }
 
     /// The host binds this principal when it evaluates owner-only writes.
@@ -1235,34 +1258,52 @@ fn private_column(plan: &ExecutablePlan, slot: &InputDef) -> bool {
     }
 }
 
+/// Principal bindings use the canonical ASCII DID in both storage forms.
+pub fn binding_principal(value: &Value) -> Option<MlDsa65Did> {
+    let (Value::Text(bytes) | Value::Opaque(bytes)) = value else {
+        return None;
+    };
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+fn compatible_value(
+    types: &[TypeDef],
+    ty: commonfabric_core_ir::plan::TypeId,
+    value: &Value,
+) -> bool {
+    let mut ty = &types[ty.0 as usize];
+    if let TypeDef::Optional { value } = ty {
+        ty = &types[value.0 as usize];
+    }
+    match (ty, value) {
+        (TypeDef::Principal, value) => binding_principal(value).is_some(),
+        (TypeDef::Unit, Value::Unit)
+        | (TypeDef::Bool, Value::Bool(_))
+        | (TypeDef::Number, Value::Number(_))
+        | (TypeDef::Int | TypeDef::Time | TypeDef::Date, Value::Int(_))
+        | (TypeDef::String, Value::Text(_))
+        | (TypeDef::Opaque, Value::Opaque(_))
+        | (TypeDef::Blob, Value::Blob(_))
+        | (TypeDef::Bytes, Value::Bytes(_))
+        | (TypeDef::Record { .. }, Value::Record(_))
+        | (TypeDef::Union { .. }, Value::Union(..))
+        | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
+        (TypeDef::Array { element }, Value::Array(items)) => items.iter().all(|item| match item {
+            Some(item) => compatible_value(types, *element, item),
+            None => matches!(types[element.0 as usize], TypeDef::Optional { .. }),
+        }),
+        (TypeDef::Enum { cases }, Value::Enum(case)) => cases.contains_key(case),
+        (TypeDef::Decimal { scale }, Value::Decimal { scale: actual, .. }) => scale == actual,
+        _ => false,
+    }
+}
+
 /// Bindings supplied by the executor have passed the source's type, label
 /// and capability checks. This entry point verifies the destination slot.
 fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
     match (&slot.kind, &binding.source) {
         (InputKind::Value, Source::Value(value)) => {
-            let mut ty = &plan.types[slot.ty.0 as usize];
-            if let TypeDef::Optional { value } = ty {
-                ty = &plan.types[value.0 as usize];
-            }
-            match (ty, &value.value) {
-                (TypeDef::Unit, Value::Unit)
-                | (TypeDef::Bool, Value::Bool(_))
-                | (TypeDef::Number, Value::Number(_))
-                | (TypeDef::Int | TypeDef::Time | TypeDef::Date, Value::Int(_))
-                | (TypeDef::String | TypeDef::Principal, Value::Text(_))
-                | (TypeDef::Opaque | TypeDef::Principal, Value::Opaque(_))
-                | (TypeDef::Blob, Value::Blob(_))
-                | (TypeDef::Bytes, Value::Bytes(_))
-                | (TypeDef::Record { .. }, Value::Record(_))
-                | (TypeDef::Array { .. }, Value::Array(_))
-                | (TypeDef::Union { .. }, Value::Union(..))
-                | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
-                (TypeDef::Enum { cases }, Value::Enum(case)) => cases.contains_key(case),
-                (TypeDef::Decimal { scale }, Value::Decimal { scale: actual, .. }) => {
-                    scale == actual
-                }
-                _ => false,
-            }
+            compatible_value(&plan.types, slot.ty, &value.value)
         }
         (InputKind::Reference { reads, writes }, Source::Reference(link)) => {
             (writes.is_empty() || link.writable)
@@ -1646,12 +1687,7 @@ impl SpaceInstance {
         base: u64,
     ) -> Result<BTreeMap<InputId, Binding>> {
         self.owner(actor)?;
-        if self
-            .admin
-            .instances
-            .get(&id)
-            .is_none_or(|i| i.created_at_position > base)
-        {
+        if !self.instance_at(id, base) {
             return Err(ReasonClass::NotFound.into());
         }
         Ok(self.store.read(|snapshot| {
@@ -2364,5 +2400,31 @@ impl ReplaySave<'_> {
             SaveResult::Saved(saved) => Ok(EventOutcome::Accepted(saved.plan_hash.0.to_vec())),
             _ => Err(AdminError::Save(SaveRefusal::Compile)),
         }
+    }
+}
+
+#[test]
+fn principal_rosters_validate_each_text_and_opaque_binding() {
+    use commonfabric_core_ir::plan::TypeId;
+    let types = [TypeDef::Principal, TypeDef::Array { element: TypeId(0) }];
+    let accepts = |items: Vec<Value>| {
+        compatible_value(
+            &types,
+            TypeId(1),
+            &Value::Array(items.into_iter().map(Some).collect()),
+        )
+    };
+    let did = MlDsa65Did::from_digest([1; 32]).to_string();
+    let principal = Value::Text(did.as_bytes().to_vec());
+    assert!(accepts(vec![
+        principal.clone(),
+        Value::Opaque(did.into_bytes())
+    ]));
+    for bad in [
+        Value::Text(b"not-a-did".to_vec()),
+        Value::Opaque(b"not-a-did".to_vec()),
+    ] {
+        assert!(!accepts(vec![bad.clone()]));
+        assert!(!accepts(vec![principal.clone(), bad]));
     }
 }

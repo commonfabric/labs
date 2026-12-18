@@ -4,6 +4,7 @@ mod fts5;
 mod index;
 mod query;
 pub use index::FORMAT;
+pub(crate) use index::SEGMENT_PRESSURE;
 pub use query::{Ranked, RankedCursor};
 
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};

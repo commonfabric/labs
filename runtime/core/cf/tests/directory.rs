@@ -179,6 +179,11 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
+        while line.starts_with("Damaged space ") {
+            eprint!("{line}");
+            line.clear();
+            stderr.read_line(&mut line).unwrap();
+        }
         let Some(addr) = line
             .trim()
             .strip_prefix("Compiled-row server listening on ")
@@ -3840,24 +3845,35 @@ fn loom_instance_arguments_use_local_addresses_and_another_spaces_root() {
         ]);
     }
     let panels = s.ok(&["read", &format!("{app}/panels")]);
-    for label in ["Local", "Short", "Hex", "Other", "Root"] {
-        assert!(panels["edits"].to_string().contains(label), "{panels}");
-    }
-    // The second viewer owns none of the panels, so only the open flag
-    // can be true in each projected panel.
-    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
-    let open = || {
-        let view = s.run(2, &["read", &format!("{app}/panels")], 0);
-        scalar(&view)
-            .as_array()
-            .unwrap()
+    // The record fields in a scalar export are numbered in name order:
+    // addedBy, label, mine, open, piece. A foreign instance has a stable
+    // handle in the Loom's space even before the viewer may open it.
+    let foreign = &scalar(&panels)[3]["4"];
+    assert!(foreign.as_str().unwrap().starts_with("cf://"));
+    assert_ne!(foreign, note);
+    let check = |view: &Value, mine: bool, foreign_open: bool| {
+        let rows = scalar(view);
+        assert_eq!(rows.as_array().unwrap().len(), 5);
+        for (i, label) in ["Local", "Short", "Hex", "Other", "Root"]
             .iter()
-            .filter(|panel| panel.as_object().unwrap().values().any(|v| v == true))
-            .count()
+            .enumerate()
+        {
+            assert_eq!(rows[i]["1"], *label);
+            assert_eq!(rows[i]["2"], mine);
+            assert_eq!(rows[i]["3"], i < 3 || foreign_open);
+            if i < 3 {
+                assert_eq!(rows[i]["4"], note);
+            } else {
+                assert_eq!(&rows[i]["4"], foreign);
+            }
+        }
     };
-    assert_eq!(open(), 3);
+    check(&panels, true, true);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let read = || s.run(2, &["read", &format!("{app}/panels")], 0);
+    check(&read(), false, false);
     s.ok(&["grant", other, &did(2), "reader", "--confirm-stdin"]);
-    assert_eq!(open(), 5);
+    check(&read(), false, true);
     for piece in ["cfrow1:abc", &format!("{note}/title"), "bad address"] {
         assert_eq!(
             s.run(
@@ -3872,4 +3888,136 @@ fn loom_instance_arguments_use_local_addresses_and_another_spaces_root() {
             "usage"
         );
     }
+}
+
+#[test]
+fn loom_accepts_a_panel_without_a_title() {
+    let s = Server::start();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/loom");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let instantiate = |file: &str, args: &str| {
+        let saved = s.ok(&["save", space, path.join(file).to_str().unwrap(), "--first"]);
+        s.ok(&[
+            "instantiate",
+            space,
+            saved["lineage"].as_str().unwrap(),
+            "--bindings",
+            args,
+        ])
+    };
+    let loom = instantiate("main.tsx", "{}");
+    let app = loom["instance"].as_str().unwrap();
+    let named = instantiate("named.fixture.tsx", r#"{"name":"List"}"#);
+    let piece = named["instance"].as_str().unwrap();
+    s.ok(&[
+        "call",
+        &format!("{app}/addPanel"),
+        &json!({"label":"Tasks","piece":piece}).to_string(),
+    ]);
+    let panels = s.ok(&["read", &format!("{app}/panels")]);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let joined = s.run(2, &["read", &format!("{app}/panels")], 0);
+    for view in [&panels, &joined] {
+        assert_eq!(scalar(view)[0]["1"], "Tasks");
+        assert_eq!(scalar(view)[0]["4"], piece);
+    }
+}
+
+#[test]
+fn instantiate_binds_a_user_role_roster() {
+    let s = Server::start();
+    fs::write(s.dir.path().join("team.tsx"), r#"import {pattern, type PatternState, type Confidential, type Principal, type UserRole} from "@commonfabric/pattern-language";
+type State = { team: Principal[]; note: Confidential<string, readonly [UserRole<"team">]> };
+export default pattern((s: PatternState<State>) => ({announcement:s.note}));"#).unwrap();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let saved = s.ok(&["save", space, "team.tsx", "--first"]);
+    let rejected = s.run(
+        1,
+        &[
+            "instantiate",
+            space,
+            saved["lineage"].as_str().unwrap(),
+            "--bindings",
+            r#"{"team":[true],"note":"news"}"#,
+        ],
+        4,
+    );
+    assert_eq!(rejected["class"], "invalid");
+    let bindings = json!({"team":[did(1),did(2)],"note":"news"}).to_string();
+    let installed = s.ok(&[
+        "instantiate",
+        space,
+        saved["lineage"].as_str().unwrap(),
+        "--bindings",
+        &bindings,
+    ]);
+    let path = format!("{}/announcement", installed["instance"].as_str().unwrap());
+    assert_eq!(scalar(&s.ok(&["read", &path])), "news");
+}
+
+#[test]
+fn regression_home_per_user_call() {
+    let s = Server::start();
+    fs::write(s.dir.path().join("preference.tsx"), r#"import { type Default, handler, pattern, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+type State = { preference: PerUser<Default<string, "">> };
+const change = handler<{text:string}, State>(({text}, s) => { s.preference = text; });
+export default pattern((s: PatternState<State>) => ({ change: change(s), preference: s.preference }));"#).unwrap();
+    let mut apps = vec![];
+    for created in [s.ok(&["create"]), s.ok(&["home", "create"])] {
+        let space = created["address"].as_str().unwrap();
+        let saved = s.ok(&[
+            "save",
+            space,
+            "preference.tsx",
+            "--first",
+            "--lock",
+            "pref.lock",
+        ]);
+        for _ in 0..2 {
+            let instance = s.ok(&["instantiate", space, saved["lineage"].as_str().unwrap()]);
+            let app = instance["instance"].as_str().unwrap();
+            change(&s, app, "plum");
+            apps.push(app.to_owned());
+        }
+    }
+    // Wake the Home root with independent instances that already own rows.
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    for app in apps {
+        let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+        change(&s, &app, "fig");
+    }
+
+    fn change(s: &Server, app: &str, text: &str) {
+        let reply = s.ok(&[
+            "call",
+            &format!("{app}/change"),
+            &json!({"text":text}).to_string(),
+        ]);
+        assert_eq!(reply["status"], "committed");
+        assert_eq!(scalar(&s.ok(&["read", &format!("{app}/preference")])), text);
+    }
+}
+
+#[test]
+fn regression_corrupt_space_is_isolated_at_restart() {
+    let s = Server::start();
+    let broken = s.ok(&["create"]);
+    let healthy = s.ok(&["create"]);
+    let space = broken["address"].as_str().unwrap();
+    let file = s.database(space);
+    let host = s.origin.replace("ws://", "cf://");
+    s.ok(&["members", space]);
+    drop(s._process);
+    drop(commonfabric_core_store::binding::Store::open(&file).unwrap());
+    fs::write(file, b"corrupt space").unwrap();
+    let s = Server::launch(s.dir, 9);
+    let local = |address: &str| address.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let good = local(healthy["address"].as_str().unwrap());
+    s.ok(&["members", &good]);
+    s.run(1, &["members", &local(space)], 11);
+    s.ok(&["members", &good]);
 }

@@ -119,6 +119,23 @@ impl SessionIds {
     }
 }
 
+/// Checks every principal tag in a decoded input, including map keys and roster members.
+pub(crate) fn valid_principals(value: &Datum) -> bool {
+    match &*value.value {
+        Value::Principal(text) => std::str::from_utf8(text.index_key())
+            .ok()
+            .and_then(crate::auth::parse_did)
+            .is_some(),
+        _ => value.children().all(valid_principals),
+    }
+}
+
+pub(crate) fn checked_event_arguments(bytes: &[u8]) -> Result<Datum, ReasonClass> {
+    Core::pending_arguments(bytes, &LabelDictionary::new().public())
+        .filter(valid_principals)
+        .ok_or(ReasonClass::Invalid)
+}
+
 impl Resolver<'_> {
     /// Decodes a handler record using the installed declaration. A literal
     /// reference needs prior delivery. Text never updates session history.
@@ -170,8 +187,7 @@ impl Resolver<'_> {
             .get(&HandlerId(event.handler))
             .ok_or(NotFound)?
             .argument_row_type;
-        let value = Core::pending_arguments(&event.arguments, &LabelDictionary::new().public())
-            .ok_or(Invalid)?;
+        let value = checked_event_arguments(&event.arguments)?;
         self.argument(store, plan, ty, &value)
     }
 
@@ -213,7 +229,10 @@ impl Resolver<'_> {
                     .map(|v| child(*element, v))
                     .collect::<Result<_, _>>()?,
             ),
-            (TypeDef::Optional { value: inner }, Value::Some(v)) => Value::Some(child(*inner, v)?),
+            (
+                TypeDef::Optional { value: inner } | TypeDef::Available { value: inner },
+                Value::Some(v),
+            ) => Value::Some(child(*inner, v)?),
             (TypeDef::Union { cases }, Value::Union { tag, payload }) => Value::Union {
                 tag: *tag,
                 payload: child(*cases.get(tag).ok_or(Invalid)?, payload)?,

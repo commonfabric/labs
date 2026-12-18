@@ -695,7 +695,10 @@ pub(super) fn declarations<'a>(
                     }
                     sites.insert((key.0.clone(), key.1), path);
                 }
-                if matches!(ty,Ty::Method(_,n) if n=="push") && graph.writes(module, site) {
+                if matches!(ty, Ty::Method(receiver, n) if n == "push"
+                    && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Collection)))
+                    && graph.writes(module, site)
+                {
                     let target = site
                         .callee
                         .as_member_expression()

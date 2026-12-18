@@ -128,24 +128,29 @@ impl SpaceInstance {
     /// Returns all live entries ordered by their most recent change.
     pub fn members(&self, actor: PrincipalId) -> Result<Vec<Member>, ReasonClass> {
         self.space(actor)?;
-        let mut entries = self
-            .subjects
-            .iter()
-            .map(|&subject| {
-                self.store
-                    .members()
-                    .get(subject)
-                    .ok_or(ReasonClass::Unavailable)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        entries.sort_unstable_by_key(|m| m.changed_at);
-        Ok(entries)
+        Ok(self
+            .store
+            .members()
+            .snapshot()
+            .ok_or(ReasonClass::Unavailable)?
+            .into_iter()
+            .map(|e| e.member)
+            .collect())
     }
 
     /// Returns the complete membership history in commit order.
     pub fn changes(&self, actor: PrincipalId) -> Result<&[MembershipChange], ReasonClass> {
         self.owner(actor)?;
-        Ok(&self.changes)
+        if self.changes.get().is_none() {
+            let history = self
+                .store
+                .member_changes()
+                .map_err(|_| ReasonClass::Unavailable)?;
+            let _ = self
+                .changes
+                .set(history.into_iter().map(Into::into).collect());
+        }
+        Ok(self.changes.get().expect("membership history initialized"))
     }
 }
 
@@ -157,7 +162,7 @@ impl SpaceInstance {
 
     /// Returns the new entry only when the space turn inserted a subject.
     pub fn inserted_member(&self, previous: u64) -> Option<crate::runtime::SpaceMember> {
-        let change = self.changes.last()?;
+        let change = self.last_change?;
         if change.at <= previous || change.before.is_some() {
             return None;
         }
@@ -166,8 +171,11 @@ impl SpaceInstance {
 
     /// Supplies a membership snapshot solely for pre-admission queue selection.
     pub fn queue_roles(&self) -> impl Iterator<Item = (Subject, Role)> + '_ {
-        self.subjects
-            .iter()
-            .filter_map(|s| Some((*s, self.store.members().get(*s)?.role)))
+        self.store
+            .members()
+            .snapshot()
+            .into_iter()
+            .flatten()
+            .map(|e| (e.member.subject, e.member.role))
     }
 }

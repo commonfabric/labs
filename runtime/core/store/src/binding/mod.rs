@@ -45,7 +45,8 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, LineageId, PlanHash, RelationId, encode_executable, executable_hash,
+    ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
+    encode_executable, executable_hash,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -361,10 +362,13 @@ enum OpenMode {
 
 // Includes rolled-back attempts and is shared across all sites in a write.
 const TEXT_MERGE_STEPS: usize = 4;
+// A mail-sized flush can add more than 32 leaves. Merging also rewrites
+// the inputs, so leave most of the frame allowance for those writes.
+const TEXT_MERGE_PAGES: i32 = 64;
 
 pub(crate) enum TextMaintenance {
     Idle,
-    Merge,
+    Merge(u64),
     Retire,
     Cleanup,
 }
@@ -377,9 +381,33 @@ enum MergeStep {
     Cleanup(usize),
 }
 
+/// Standalone importers share the writer with maintenance. A directory
+/// supplies separate turns and needs only emergency work on a write.
+#[derive(Clone, Copy, Default)]
+enum TextWork {
+    #[default]
+    Pressure,
+    Rotate,
+    Bulk,
+    Drain,
+}
+
+impl TextWork {
+    fn should_merge(self, segments: u64, progressed: bool) -> bool {
+        match self {
+            Self::Pressure => segments >= crate::search::SEGMENT_PRESSURE,
+            Self::Rotate => !progressed || segments >= crate::search::SEGMENT_PRESSURE,
+            // Start extra work halfway to a second full level of inputs.
+            Self::Bulk => !progressed || segments >= 24,
+            Self::Drain => true,
+        }
+    }
+}
+
 struct TextPass {
     remaining: usize,
     save_rotation: bool,
+    work: TextWork,
 }
 
 impl TextPass {
@@ -387,12 +415,15 @@ impl TextPass {
         Self {
             remaining: TEXT_MERGE_STEPS,
             save_rotation,
+            work: TextWork::Rotate,
         }
     }
 }
 
 #[derive(Default)]
 struct TextMerges {
+    scheduled: bool,
+    foreground: TextWork,
     pending: BTreeMap<u32, (crate::search::Index, MergeStep)>,
     next: u32,
 }
@@ -406,7 +437,7 @@ impl TextMerges {
             return Ok(merges);
         }
         let indexes = db.query(
-            "SELECT idx, fields FROM search_formats WHERE ready=-1 OR (ready=1 AND format=? AND sqlite=?)",
+            "SELECT idx, fields FROM search_formats WHERE ready IN (-2,-1) OR (ready=1 AND format=? AND sqlite=?)",
             params![crate::search::FORMAT, crate::search::sqlite_version()],
             |r| {
                 Ok(crate::search::Index {
@@ -419,15 +450,32 @@ impl TextMerges {
         for index in indexes {
             // Start recovered work at the smallest ordinary step. Even a
             // one-turn lease can then finish an indivisible posting list.
-            let step = match db.run(|c| index.maintenance(c, false))? {
+            let step = match db.run(|c| index.maintenance(c))? {
                 TextMaintenance::Idle => continue,
                 TextMaintenance::Cleanup => MergeStep::Cleanup(16),
                 _ => MergeStep::Pages(1),
             };
             merges.pending.insert(index.id, (index, step));
         }
+        if merges.next != 0 {
+            merges.foreground = TextWork::Rotate;
+        }
         Ok(merges)
     }
+}
+
+/// The declarations history reads need from one retained executable.
+pub struct PlanDeclarations {
+    pub lineage: LineageId,
+    pub relations: BTreeMap<RelationId, RelationDef>,
+    pub(crate) hash: PlanHash,
+    pub(crate) policies: BTreeMap<PolicyId, PolicyDef>,
+}
+
+struct DeclarationCache {
+    version: i64,
+    changes: u64,
+    plans: Arc<[PlanDeclarations]>,
 }
 
 /// A locked space with one primary connection and a separate checkpointer for writes.
@@ -860,6 +908,56 @@ impl Store {
             .pop())
     }
 
+    /// Identifies the durable head and changes from other connections
+    /// within this writer's lifetime.
+    pub fn plan_cache_position(&self) -> Result<(u64, u64, i64)> {
+        let version = self.db.query("PRAGMA data_version", [], |r| r.get(0))?[0];
+        Ok((
+            crate::log::meta(&self.db, "generation")?,
+            crate::log::meta(&self.db, "batch")?,
+            version,
+        ))
+    }
+
+    /// Shares immutable declarations across branch reads. Active versions,
+    /// labels and overrides are resolved independently for each read.
+    pub fn retained_declarations(&self) -> Result<Arc<[PlanDeclarations]>> {
+        // Both counters belong to this connection. Only cache committed
+        // snapshots so a rollback cannot leave provisional declarations.
+        let changes = self.db.db.total_changes();
+        let version = self
+            .db
+            .query("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?[0];
+        let committed = self.db.db.is_autocommit();
+        if committed
+            && let Some(cache) = self.db.declarations.borrow().as_ref()
+            && cache.version == version
+            && cache.changes == changes
+        {
+            return Ok(cache.plans.clone());
+        }
+        let plans = self
+            .retained_plans()?
+            .into_iter()
+            .map(|plan| {
+                Ok(PlanDeclarations {
+                    hash: executable_hash(&plan)?,
+                    lineage: plan.header.lineage,
+                    relations: plan.relations,
+                    policies: plan.policies,
+                })
+            })
+            .collect::<Result<Arc<[_]>>>()?;
+        if committed {
+            self.db.declarations.replace(Some(DeclarationCache {
+                version,
+                changes,
+                plans: plans.clone(),
+            }));
+        }
+        Ok(plans)
+    }
+
     /// Returns retained executables for adopting an installation without a descriptor.
     pub fn retained_plans(&self) -> Result<Vec<ExecutablePlan>> {
         self.retained_plan_bytes()?
@@ -1020,13 +1118,18 @@ impl Store {
             .map_or(MergeStep::Pages(32), |&(_, step)| step);
         let mut progressed = false;
         while pass.remaining > 0 {
-            let work = self.db.run(|db| index.maintenance(db, progressed))?;
+            let work = self.db.run(|db| index.maintenance(db))?;
             match work {
                 TextMaintenance::Idle => {
                     self.text_merges.pending.remove(&index.id);
                     return Ok(());
                 }
                 TextMaintenance::Cleanup => {
+                    // Standalone writers must keep erasing retired sites
+                    // even when every later write skips the text index.
+                    if self.text_merges.scheduled && matches!(pass.work, TextWork::Pressure) {
+                        break;
+                    }
                     let limit = match step {
                         MergeStep::Cleanup(limit) => limit,
                         _ => 64,
@@ -1050,12 +1153,18 @@ impl Store {
                     }
                 }
                 TextMaintenance::Retire => step = MergeStep::Retire,
-                TextMaintenance::Merge => {}
+                TextMaintenance::Merge(count) => {
+                    if !matches!(step, MergeStep::Retire)
+                        && !pass.work.should_merge(count, progressed)
+                    {
+                        break;
+                    }
+                }
             }
             let (pages, frames) = match step {
                 MergeStep::Retire => {
                     self.text_transaction(pass, WAL_BATCH_FRAMES, |db, _| {
-                        unpublish_text_site(db, index.id)
+                        unpublish_text_site(db, index.id, Unpublish::Retire)
                     })?;
                     step = MergeStep::Cleanup(64);
                     break;
@@ -1067,7 +1176,14 @@ impl Store {
             match self.text_transaction(pass, frames, |db, _| db.run(|c| index.merge(c, pages))) {
                 Ok(true) => {
                     progressed = true;
-                    step = MergeStep::Pages(pages);
+                    // Only ordinary success shows that a bigger step may
+                    // fit. Consecutive large postings each need a fresh
+                    // one-page probe before using the commit ceiling.
+                    step = if frames == COMMIT_PAGES {
+                        MergeStep::Pages(1)
+                    } else {
+                        MergeStep::Pages((pages * 8).min(TEXT_MERGE_PAGES))
+                    };
                 }
                 Ok(false) => {
                     self.text_merges.pending.remove(&index.id);
@@ -1080,6 +1196,10 @@ impl Store {
                         MergeStep::Retire
                     } else if pages == 1 {
                         MergeStep::SingleTerm
+                    } else if pages == TEXT_MERGE_PAGES {
+                        // An established merge can encounter a long posting
+                        // on a higher level. Probe the minimum directly.
+                        MergeStep::Pages(1)
                     } else {
                         MergeStep::Pages((pages / 4).max(1))
                     };
@@ -1093,7 +1213,41 @@ impl Store {
 
     fn merge_pending_text_indexes(&mut self, parking: bool) -> Result<()> {
         let mut pass = TextPass::new(parking && self.text_merges.pending.len() > 1);
-        while pass.remaining > 0 {
+        pass.work = TextWork::Drain;
+        // Each cleanup chunk yields to other sites. Use the rest of
+        // the park or retention budget once they have all had a turn.
+        while pass.remaining > 0 && self.text_maintenance_pending() {
+            self.run_text_pass(&mut pass)?;
+        }
+        Ok(())
+    }
+
+    /// The host schedules maintenance after releasing each writer turn.
+    pub fn schedule_text_maintenance(&mut self) {
+        self.text_merges.scheduled = true;
+        self.text_merges.foreground = TextWork::Pressure;
+    }
+
+    /// Whether a writer turn can advance index maintenance.
+    pub fn text_maintenance_pending(&self) -> bool {
+        !self.text_merges.pending.is_empty()
+    }
+
+    /// Yields the writer to queued requests after each maintenance attempt.
+    pub fn maintain_text_indexes(&mut self) -> Result<()> {
+        self.run_text_pass(&mut TextPass {
+            remaining: 1,
+            ..TextPass::new(false)
+        })
+    }
+
+    fn run_text_pass(&mut self, pass: &mut TextPass) -> Result<()> {
+        // Visit each site at most once. A deferred site stays queued
+        // even when it falls below the foreground threshold.
+        for _ in 0..self.text_merges.pending.len() {
+            if pass.remaining == 0 {
+                break;
+            }
             let pending = &self.text_merges.pending;
             let Some((&id, &(index, _))) = pending
                 .range(self.text_merges.next..)
@@ -1103,7 +1257,7 @@ impl Store {
                 break;
             };
             self.text_merges.next = id.wrapping_add(1);
-            self.advance_text_merge(index, &mut pass)?;
+            self.advance_text_merge(index, pass)?;
         }
         Ok(())
     }
@@ -1126,7 +1280,18 @@ impl Store {
         frames: i32,
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
-        self.merge_pending_text_indexes(false)?;
+        // A host with a maintenance queue yields ordinary merges to it.
+        // Standalone importers supply their own progress between batches.
+        if self.text_maintenance_pending() {
+            let mut pass = TextPass {
+                work: std::mem::take(&mut self.text_merges.foreground),
+                ..TextPass::new(false)
+            };
+            self.run_text_pass(&mut pass)?;
+            if pass.remaining == 0 && !self.text_merges.scheduled {
+                self.text_merges.foreground = TextWork::Rotate;
+            }
+        }
         let reference_publisher = self.reference_publisher.clone();
         let members = self.members.clone();
         let mut publication = None;
@@ -1137,7 +1302,9 @@ impl Store {
                 installed: OnceCell::new(),
                 text_appends: RefCell::default(),
                 text_merges: RefCell::default(),
+                text_work: Cell::default(),
                 text_resets: RefCell::default(),
+                committing_batch: Cell::new(None),
                 space_changes: RefCell::default(),
                 membership: RefCell::default(),
                 failed: Cell::new(false),
@@ -1159,6 +1326,7 @@ impl Store {
                 writer.installed.into_inner(),
                 writer.text_merges.into_inner(),
                 writer.text_resets.into_inner(),
+                writer.text_work.get(),
             ))
         });
         if let Some(publication) = publication {
@@ -1167,7 +1335,10 @@ impl Store {
         if let Err(Error::MissingContribution(key)) = &result {
             self.rebuild_aggregate(*key)?;
         }
-        let (value, installed, merges, resets) = result?;
+        let (value, installed, merges, resets, work) = result?;
+        if !self.text_merges.scheduled && !matches!(work, TextWork::Pressure) {
+            self.text_merges.foreground = work;
+        }
         // A rebuild invalidates even a same-shape retry. A retirement
         // replaces it with cleanup only once the marker has committed.
         for (id, retired) in resets {
@@ -1383,7 +1554,8 @@ impl Store {
         })
     }
 
-    pub(crate) fn backfill_wal_for_wake(&mut self) -> Result<()> {
+    /// Copies committed frames before an idle writer starts a new WAL cycle.
+    pub fn backfill_wal(&mut self) -> Result<()> {
         self.ensure_writable_connection()?;
         // Restore the backfill mark after SQLite rebuilds its WAL index.
         // A parked snapshot can keep reading older frames across the epoch.
@@ -1484,7 +1656,20 @@ fn has_search_formats(db: &Database) -> Result<bool> {
         .is_empty())
 }
 
-fn unpublish_text_site(db: &Database, id: u32) -> Result<()> {
+pub(crate) fn register_root_text_site(db: &Database, id: u32) -> Result<()> {
+    db.batch("CREATE TABLE IF NOT EXISTS root_text_sites (idx INTEGER PRIMARY KEY)")?;
+    db.execute("INSERT OR IGNORE INTO root_text_sites VALUES (?)", [id])?;
+    Ok(())
+}
+
+// Both states drain postings. Only an explicit reset permits the next
+// installation to reuse the ordinal without a separate retirement reset.
+enum Unpublish {
+    Reset = -2,
+    Retire = -1,
+}
+
+fn unpublish_text_site(db: &Database, id: u32, reason: Unpublish) -> Result<()> {
     if !db
         .query(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
@@ -1496,7 +1681,10 @@ fn unpublish_text_site(db: &Database, id: u32) -> Result<()> {
         db.execute("DELETE FROM text_sites WHERE idx=?", [id])?;
     }
     if has_search_formats(db)? {
-        db.execute("UPDATE search_formats SET ready=-1 WHERE idx=?", [id])?;
+        db.execute(
+            "UPDATE search_formats SET ready=? WHERE idx=?",
+            params![reason as i32, id],
+        )?;
     }
     Ok(())
 }
@@ -1573,8 +1761,10 @@ pub struct Writer<'a> {
     // A schema change becomes visible only after its transaction commits.
     installed: OnceCell<Catalog>,
     text_resets: RefCell<BTreeMap<u32, Option<crate::search::Index>>>,
-    pub(crate) text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
+    text_work: Cell<TextWork>,
+    text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
+    pub(crate) committing_batch: Cell<Option<u64>>,
     pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,
@@ -2200,12 +2390,33 @@ impl Writer<'_> {
         })
     }
 
-    /// Makes a site unavailable before its bounded teardown starts.
+    /// Retires a site to scan-only service until an explicit reset.
     pub fn unpublish_text_site(&self, index: crate::search::Index) -> Result<()> {
+        self.unpublish(index, Unpublish::Retire)
+    }
+
+    pub(crate) fn start_text_reset(&self, index: crate::search::Index) -> Result<()> {
+        self.unpublish(index, Unpublish::Reset)
+    }
+
+    fn unpublish(&self, index: crate::search::Index, reason: Unpublish) -> Result<()> {
         self.finish_text_appends()?;
-        self.write_op(|db| unpublish_text_site(db, index.id))?;
+        self.write_op(|db| unpublish_text_site(db, index.id, reason))?;
         self.reset_text_merge(index.id, Some(index));
         Ok(())
+    }
+
+    /// A backfill or a write spanning several sites gives each site a
+    /// turn. Repeated postings to one site can fill several leaves per row.
+    pub(crate) fn queue_text_merge(&self, index: crate::search::Index, building: bool) {
+        let mut pending = self.text_merges.borrow_mut();
+        if pending.insert(index.id, index).is_some() {
+            self.text_work.set(TextWork::Bulk);
+        } else if (building || pending.len() > 1)
+            && matches!(self.text_work.get(), TextWork::Pressure)
+        {
+            self.text_work.set(TextWork::Rotate);
+        }
     }
 
     pub(crate) fn reset_text_merge(&self, id: u32, retired: Option<crate::search::Index>) {
@@ -2238,6 +2449,9 @@ impl Writer<'_> {
         let ready = self.write_op(|db| {
             db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
                       CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
+            if index.id < 1 << 31 {
+                register_root_text_site(db, index.id)?;
+            }
             let existing = db.query(
                 "SELECT definition FROM text_sites WHERE idx=?",
                 [index.id],
@@ -2292,12 +2506,21 @@ impl Writer<'_> {
 impl Snapshot<'_> {
     /// A retired ordinal stays scan-only until an explicit reset.
     pub fn text_site_retired(&self, id: u32) -> Result<bool> {
+        self.unpublished_for(id, Unpublish::Retire)
+    }
+
+    /// Reports a reset whose last cleanup transaction has yet to commit.
+    pub fn text_site_reset_pending(&self, id: u32) -> Result<bool> {
+        self.unpublished_for(id, Unpublish::Reset)
+    }
+
+    fn unpublished_for(&self, id: u32, reason: Unpublish) -> Result<bool> {
         Ok(has_search_formats(self.db)?
             && !self
                 .db
                 .query(
-                    "SELECT 1 FROM search_formats WHERE idx=? AND ready=-1",
-                    [id],
+                    "SELECT 1 FROM search_formats WHERE idx=? AND ready=?",
+                    params![id, reason as i32],
                     |_| Ok(()),
                 )?
                 .is_empty())
@@ -2340,25 +2563,6 @@ impl Snapshot<'_> {
             [lineage],
             |r| r.get(0),
         )
-    }
-
-    /// Allows bounded teardown for partial builds, incompatible indexes
-    /// and the same plan's pre-lineage publication.
-    pub fn can_reset_text_site(&self, id: u32, definition: &[u8]) -> Result<bool> {
-        Ok(!self
-            .db
-            .query(
-                "SELECT 1 FROM search_formats LEFT JOIN text_sites USING(idx)
-                 WHERE idx=? AND (ready!=1 OR format!=? OR sqlite!=? OR definition=?)",
-                params![
-                    id,
-                    crate::search::FORMAT,
-                    crate::search::sqlite_version(),
-                    definition.get(32..)
-                ],
-                |_| Ok(()),
-            )?
-            .is_empty())
     }
 
     /// Includes installed roots so a directory write retires any root

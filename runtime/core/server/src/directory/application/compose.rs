@@ -377,6 +377,9 @@ impl Live {
                     .role(peer.session.principal)?
                     .min(peer.verified.cap());
                 if !role.can_read() {
+                    host.world
+                        .project_sender(handle, &did(&peer.session.principal.0), labels)
+                        .ok()?;
                     return None;
                 }
                 let audience = labels.intern(source.audience.clone()).ok()?;
@@ -386,6 +389,7 @@ impl Live {
                     handle,
                     interface,
                     label: label.clone(),
+                    audience: audience.clone(),
                     role,
                 };
                 if let Some(exports) = &source.exports {
@@ -473,7 +477,15 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.access(live).filter(|role| role.can_read())?;
+        let role = peer.access(live)?;
+        if !role.can_read() {
+            if external.is_some() && peer.verified.live(now()).is_ok() {
+                host.world
+                    .project_sender(handle, &did(&peer.session.principal.0), labels)
+                    .ok()?;
+            }
+            return None;
+        }
         // SPACE-10 is implicit only inside the source. Guard availability
         // before checking the instance, including absent optional exports.
         let audience = if external.is_some() {
@@ -571,6 +583,7 @@ impl Live {
             handle,
             interface,
             label: label.clone(),
+            audience: audience.clone(),
             role,
         };
         let mut cacheable = true;
@@ -668,7 +681,9 @@ impl Live {
         }
         Some(nested.provider_expiry)
     }
+}
 
+impl Execution<'_> {
     pub(super) fn composed(
         &self,
         peer: &Peer,
@@ -681,7 +696,7 @@ impl Live {
         if depth >= 12 {
             return None;
         }
-        let current = self.execution().project_with(
+        let current = self.project_with(
             peer.session.principal,
             Some(peer),
             instance,
@@ -690,9 +705,12 @@ impl Live {
             labels,
             None,
         )?;
-        self.compose_projection(peer, installed, skip, current, depth)
+        self.live?
+            .compose_projection(peer, installed, skip, current, depth)
     }
+}
 
+impl Live {
     pub(super) fn compose_projection(
         &self,
         peer: &Peer,
@@ -792,11 +810,14 @@ impl Live {
                 continue;
             };
             if installed.plan.reads_membership() {
+                // instance_plan checks live access. Same-space handles display
+                // the session's role and use its member snapshot at render time.
                 host.world.instance_roles.insert(
                     id,
                     (
                         current.session.principal.as_str().into(),
-                        self.core.role(peer.session.principal)?,
+                        current.policy.viewer_role?,
+                        current.labels.public(),
                     ),
                 );
             }
@@ -815,7 +836,9 @@ impl Live {
             }
             let provider = Program::load(self, &target)?;
             let pd = provider.declaration();
-            let mut nested = self.composed(
+            let mut execution = self.execution();
+            execution.render_positions = current.historical.as_ref().map(|render| render.positions);
+            let mut nested = execution.composed(
                 peer,
                 *id.as_bytes(),
                 &target,
@@ -837,6 +860,7 @@ impl Live {
                         handle: id,
                         interface,
                         label: mark,
+                        audience: current.labels.public(),
                         role: peer.access(self)?,
                     };
                     frame
@@ -851,6 +875,11 @@ impl Live {
                             &host.session,
                         )
                         .ok()?;
+                    // project_reference installs the role it checked for access.
+                    // Only the audit projection needs the earlier display role.
+                    if current.historical.is_some() && installed.plan.reads_membership() {
+                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                    }
                     continue;
                 }
                 let contract = d.plan.interface.requires.get(&interface)?;
@@ -1023,7 +1052,7 @@ pub(super) struct Effects {
     pub basis: Vec<commonfabric_core_store::log::RemoteBasisEntry>,
     pub membership: Vec<super::super::federation::Fence>,
     pub removed_owners: Vec<Id>,
-    pub file_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
+    pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
@@ -1055,7 +1084,7 @@ impl Effects {
                 .map(|(id, plan)| (*id, plan.hash))
         };
         self.removed_owners == other.removed_owners
-            && self.file_labels == other.file_labels
+            && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
             && self.child == other.child
             && self.edits == other.edits
@@ -1506,6 +1535,15 @@ mod fixture;
 mod socket;
 
 #[tokio::test]
+async fn foreign_sender_reads_only_their_own_role() -> HostResult<()> {
+    foreign_windows(
+        include_str!("../../../../../../patterns/system/loom/note.tsx"),
+        Check::Sender,
+    )
+    .await
+}
+
+#[tokio::test]
 async fn foreign_windows_pin_warm_heads_and_release_the_last_watcher() -> HostResult<()> {
     foreign_windows(
         include_str!("../../../../../../patterns/system/loom/note.tsx"),
@@ -1565,8 +1603,59 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 }
 
 #[cfg(test)]
-fn configure_demand(live: &mut Live, hash: PlanHash, instance: Space) -> HostResult<()> {
-    use crate::connectors::{Registry, SinkBinding, http::HttpConfig, model::ModelConnector};
+async fn private_generation(scope: &str, viewer: u8, admitted: bool) -> HostResult<()> {
+    let source = r#"
+import {pattern,generateText,type PatternState,type Default,type PerSpace,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type State={name:SCOPE<Private<Default<string,"Note">>>};
+export const Note=pattern((s:PatternState<State>)=>{
+    const answer=generateText({prompt:s.name});
+    return {title:answer.result??answer.error??"accepted"};
+});
+"#.replace("SCOPE",scope);
+    foreign_windows(&source, Check::Private { viewer, admitted }).await
+}
+
+#[tokio::test]
+async fn private_generation_uses_the_request_class() -> HostResult<()> {
+    for scope in ["PerSpace", "PerUser"] {
+        private_generation(scope, 1, true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_generation_requires_both_sink_and_installer_clearance() -> HostResult<()> {
+    private_generation("PerSpace", 1, false).await?;
+    private_generation("PerUser", 2, true).await
+}
+
+#[tokio::test]
+async fn intersecting_roles_isolate_identical_generation_requests() -> HostResult<()> {
+    foreign_windows(r#"
+import {pattern,generateText,type PatternState,type Default,type PerUser,type Confidential,type CurrentPrincipal,type UserRole,type AnyOf,type Principal} from "@commonfabric/pattern-language";
+type Viewer={type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal};
+type State={
+    authors:Principal[];
+    editors:Principal[];
+    prompt:Confidential<Default<string,"Note">,readonly [UserRole<"authors">]>;
+    instruction:PerUser<Confidential<Default<string,"">,readonly [AnyOf<readonly [UserRole<"editors">,Viewer]>]>>;
+};
+export const Note=pattern((s:PatternState<State>)=>{
+    const answer=generateText({prompt:s.prompt,system:s.instruction});
+    return {title:answer.result??answer.error??"accepted"};
+});
+"#,Check::Intersecting).await
+}
+
+#[cfg(test)]
+fn configure_demand(
+    live: &mut Live,
+    hash: PlanHash,
+    instance: Space,
+    ceiling: commonfabric_core_kernel::Confidentiality,
+) -> HostResult<()> {
+    use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
     use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
     use commonfabric_core_store::events::PrincipalId;
     use std::time::Duration;
@@ -1577,23 +1666,29 @@ fn configure_demand(live: &mut Live, hash: PlanHash, instance: Space) -> HostRes
     let site = Site::from_plan(&plan, instance, rule, "model")?;
     let mut registry = Registry::default();
     let sink_id = [7; 32];
-    let connector = ModelConnector::new(
-        HttpConfig {
-            sink_id,
-            url: "http://127.0.0.1/".parse()?,
-            headers: Default::default(),
-            idempotency_header: "idempotency-key".parse()?,
-            timeout: Duration::from_secs(1),
-            max_response_bytes: 4096,
-        },
-        "test".into(),
-        ["test".into()].into(),
-    )
-    .unwrap();
+    struct Model(usize);
+    impl Connector for Model {
+        fn sink_id(&self) -> [u8; 32] {
+            [7; 32]
+        }
+        fn accepts(&self, bytes: &[u8]) -> bool {
+            bytes == br#"{"prompt":"Note"}"#
+        }
+        fn send(&mut self, _: Delivery<'_>) -> Reply {
+            self.0 += 1;
+            let text = if self.0 == 1 { "done" } else { "second" };
+            Reply::Immediate(Ok(
+                serde_json::to_vec(&serde_json::json!({"text":text})).unwrap()
+            ))
+        }
+        fn decodes(&self, bytes: &[u8]) -> bool {
+            matches!(bytes, br#"{"text":"done"}"# | br#"{"text":"second"}"#)
+        }
+    }
     registry.register(
         SinkSpec {
             sink_id,
-            ceiling: vec![],
+            ceiling,
             integrity: vec![],
             response_confidentiality: vec![],
             repeatable: true,
@@ -1601,7 +1696,7 @@ fn configure_demand(live: &mut Live, hash: PlanHash, instance: Space) -> HostRes
             max_retries: 0,
             max_response_bytes: 4096,
         },
-        connector,
+        Model(0),
         vec![SinkBinding {
             plan: hash,
             effect: EffectId(rule.0),
@@ -1667,6 +1762,9 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
 
 #[cfg(test)]
 enum Check {
+    Intersecting,
+    Private { viewer: u8, admitted: bool },
+    Sender,
     Wave,
     Windows,
     Clock,
@@ -1704,6 +1802,15 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     use tokio_tungstenite::tungstenite::Message;
 
     async fn install(client: &mut Client, n: u8, text: &str) -> HostResult<Address> {
+        install_with_bindings(client, n, text, false).await
+    }
+
+    async fn install_with_bindings(
+        client: &mut Client,
+        n: u8,
+        text: &str,
+        intersecting: bool,
+    ) -> HostResult<Address> {
         let created = client.create(false, None, [n; 32]).await?;
         let base = parse_lenient(created["space_instance"].as_str().unwrap(), None)?;
         let save = Save {
@@ -1721,7 +1828,29 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         let saved = client.send_save(&base, save).await?;
         assert_eq!(saved["status"], "committed", "{saved}");
         let verb = at(&base, Entity::SpaceInstance, vec!["instantiate".into()])?;
-        let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":false});
+        let bindings = if intersecting {
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let input =
+                |name: &str| lock.exports.active[&format!("input:entry#Note.{name}")].to_string();
+            let did = |n| key(n).did().to_string();
+            let bindings =
+                |authors| json!({(input("authors")):authors, (input("editors")):[did(1),did(3)]});
+            for (event, roster) in [
+                (71, json!(["not-a-did"])),
+                (72, json!([did(1), "not-a-did"])),
+            ] {
+                let args =
+                    json!({"lineage":saved["lineage"],"bindings":bindings(roster),"root":false});
+                let refused = client
+                    .call(&verb, args, [event; 32], &mut |_| Ok(false))
+                    .await?;
+                assert_eq!(refused["class"], "invalid", "{refused}");
+            }
+            bindings(json!([did(1), did(2)]))
+        } else {
+            json!({})
+        };
+        let args = json!({"lineage":saved["lineage"], "bindings":bindings, "root":false});
         let app = client
             .call(&verb, args, [n + 2; 32], &mut |_| Ok(false))
             .await?;
@@ -1734,6 +1863,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         root.path(),
         CreationPolicy {
             default: Some(5),
+            sender_role: matches!(check, Check::Sender),
             ..Default::default()
         },
     )?;
@@ -1753,26 +1883,287 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         },
         stop.clone().cancelled_owned(),
     ));
-    let mut client = Client::connect(
-        &endpoint,
-        Arc::new(Credentials {
-            signer: key(1),
-            chain: vec![],
-            scope: None,
-            deployment: Some(key(99).did().clone()),
-        }),
-        Journal(root.path().join("journal")),
-        None,
-    )
-    .await?;
-    let mut note = install(&mut client, 10, provider).await?;
+    let connect = |signer, journal: &str| {
+        Client::connect(
+            &endpoint,
+            Arc::new(Credentials {
+                signer: key(signer),
+                chain: vec![],
+                scope: None,
+                deployment: Some(key(99).did().clone()),
+            }),
+            Journal(root.path().join(journal)),
+            None,
+        )
+    };
+    let mut client = connect(1, "journal").await?;
+    let intersecting = matches!(check, Check::Intersecting);
+    let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
+    let private = match check {
+        Check::Private { viewer, admitted } => Some((viewer, admitted)),
+        Check::Intersecting => Some((1, true)),
+        _ => None,
+    };
+    if let Some((viewer, admitted)) = private {
+        use commonfabric_core_kernel::Atom;
+        use commonfabric_core_store::{
+            events::PrincipalId, labels::Grant, members::Subject, schema::Role,
+        };
+        let desc = client.describe_labeled(&note).await?;
+        let Some(Entity::Row(id)) = note.entity() else {
+            panic!()
+        };
+        let space = space(&note)?;
+        let who = Atom::User(key(viewer).did().to_string());
+        let ceiling = if admitted {
+            vec![vec![who.clone()]]
+        } else {
+            vec![]
+        };
+        let pair = |n| vec![who.clone(), Atom::User(key(n).did().to_string())];
+        let joined = commonfabric_core_kernel::FactoredLabel::try_from(Label {
+            confidentiality: vec![pair(2), pair(3)],
+            ..Default::default()
+        })?;
+        let mut turn = shared.turn(space).await;
+        turn.slot.update(|mut live| {
+            configure_demand(&mut live, desc.plan_hash, *id, ceiling)?;
+            let mut store = live.core.into_store()?;
+            if viewer != 1 || intersecting {
+                store.set_member(
+                    Subject::Principal(PrincipalId(key(2).did().digest())),
+                    Some(Role::Reader),
+                )?;
+            }
+            let mut labels = LabelStore::open(&store)?;
+            if intersecting {
+                assert!(labels.find_class(&joined).is_none());
+            }
+            labels.write(&mut store, |tx| {
+                tx.intern_class(Label {
+                    confidentiality: vec![vec![who]],
+                    ..Default::default()
+                })?;
+                tx.record_grant(Grant {
+                    id: [8; 32],
+                    kind: "send".into(),
+                    resource: [7; 32],
+                    grantee: Atom::User(key(1).did().to_string()),
+                    deadline: None,
+                })
+            })?;
+            live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+            Ok(live)
+        })?;
+        let before = turn
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .core
+            .store()
+            .read(|s| s.image_positions())?;
+        drop(turn);
+        let mut socket = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
+            .await
+            .0;
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 41,
+            space: space.to_vec(),
+            instance: id.to_vec(),
+            view: desc.exports.iter().find(|e| e.name == "title").unwrap().id,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        }
+        .encode_read(&ReadOptions::default())
+        .unwrap();
+        let issued = viewer == 1 && admitted;
+        assert_eq!(
+            titles(exchange(&mut socket, request.clone()).await),
+            [if issued { "accepted" } else { "Denied" }]
+        );
+        let mut turn = shared.turn(space).await;
+        if issued {
+            turn.slot.update(|live| {
+                live.drive_connectors(
+                    &shared.policy,
+                    &mut None,
+                    std::task::Waker::noop(),
+                    &mut None,
+                    &mut None,
+                )
+            })?;
+        }
+        let live = turn.slot.live.as_mut().unwrap();
+        let assets = live.application.assets(live.core.store(), desc.plan_hash)?;
+        let plan = assets.entries[&desc.plan_hash].installed.verified();
+        let rule = plan.rules.keys().next().unwrap();
+        let relation = RelationKey {
+            lineage: plan.header.lineage,
+            relation: RelationId(rule.0),
+        };
+        let rows = live.core.store().read(|s| s.scan_relation(relation))?;
+        assert_eq!(rows.len(), usize::from(issued));
+        if let [row] = rows.as_slice() {
+            assert_ne!(row.labels.existence, 0);
+            assert_eq!(
+                row.fields[&3],
+                commonfabric_core_store::schema::Value::Int(row.labels.existence.into())
+            );
+            if intersecting {
+                assert_eq!(
+                    LabelStore::open(live.core.store())?.find_class(&joined),
+                    Some(row.labels.existence)
+                );
+            }
+            assert_ne!(row.partition, 0);
+            assert_eq!(row.issuer, Some(key(viewer).did().digest()));
+            let after = live.core.store().read(|s| s.image_positions())?;
+            assert_eq!(after.space_position, before.space_position);
+            assert!(after.partitions.get(&row.partition) > before.partitions.get(&row.partition));
+        }
+        drop(turn);
+        if issued {
+            let mut reader = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
+                .await
+                .0;
+            assert_eq!(
+                titles(exchange(&mut reader, request.clone()).await),
+                ["done"]
+            );
+        }
+        if intersecting {
+            // The second viewer can read both inputs through a different
+            // audience. The connector sees exactly the same payload.
+            let mut second = socket::open_kind(format!("{endpoint}/ws"), 2, ClientKind::Row)
+                .await
+                .0;
+            assert_eq!(
+                titles(exchange(&mut second, request.clone()).await),
+                ["accepted"]
+            );
+            let mut turn = shared.turn(space).await;
+            turn.slot.update(|live| {
+                live.drive_connectors(
+                    &shared.policy,
+                    &mut None,
+                    std::task::Waker::noop(),
+                    &mut None,
+                    &mut None,
+                )
+            })?;
+            let live = turn.slot.live.as_ref().unwrap();
+            let rows = live.core.store().read(|s| s.scan_relation(relation))?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].fields[&2], rows[1].fields[&2]);
+            assert_ne!(rows[0].fields[&3], rows[1].fields[&3]);
+            assert!(rows.iter().any(|r| r.partition == 0 && r.issuer.is_none()));
+            drop(turn);
+            for (viewer, expected) in [(2, "second"), (1, "done")] {
+                let mut reader =
+                    socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
+                        .await
+                        .0;
+                assert_eq!(
+                    titles(exchange(&mut reader, request.clone()).await),
+                    [expected]
+                );
+            }
+        }
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
+    if matches!(check, Check::Sender) {
+        use commonfabric_core_client::Edit;
+        use commonfabric_core_exec::space_instance::{ReviewSurface, Role};
+        use commonfabric_core_kernel::Atom;
+        use commonfabric_core_store::schema::Value as Stored;
+
+        let rooms = r#"
+import {handler, isUnavailable, members, myRole, pattern, type Default,
+    type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Entry = {room:InstanceRef<{title:string}>};
+type State = {rooms:Default<Entry[],[]>};
+const add = handler<Entry,State>(({room},s)=>{s.rooms.push({room});});
+export const Rooms = pattern((s:PatternState<State>)=>{
+    const entry = s.rooms.at(0);
+    return {
+        add:add(s),
+        role:entry===undefined ? "empty" : myRole(entry.room)==="sender" ? "sender" : "other",
+        hidden:entry!==undefined && isUnavailable(entry.room.title) && isUnavailable(members(entry.room))
+    };
+});
+"#;
+        let book = install(&mut client, 20, rooms).await?;
+        let add = parse_lenient(&format!("{book}/add"), None)?;
+        let reply = client
+            .call(
+                &add,
+                json!({"room":note.to_string()}),
+                [30; 32],
+                &mut |_| Ok(false),
+            )
+            .await?;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        for (base, role) in [(&book, Role::Writer), (&note, Role::Sender)] {
+            let grant = at(base, Entity::SpaceInstance, vec!["grant".into()])?;
+            let reply = client
+                .call_reviewed(
+                    &grant,
+                    json!({"subject":hex::encode(key(2).did().digest()), "role":role as u8}),
+                    [31 + role as u8; 32],
+                    ReviewSurface::Native,
+                    &mut |_| Ok(true),
+                )
+                .await?;
+            assert_eq!(reply.json["status"], "committed", "{}", reply.json);
+        }
+        let mut viewer = connect(2, "viewer").await?;
+        for (name, expected) in [
+            ("role", Stored::Text(b"sender".to_vec())),
+            ("hidden", Stored::Bool(true)),
+        ] {
+            let address = parse_lenient(&format!("{book}/{name}"), None)?;
+            let read = viewer.read_labeled(&address, Default::default()).await?;
+            let field = read
+                .changes
+                .values()
+                .flatten()
+                .find_map(|edit| match edit {
+                    Edit::Update { fields, .. } => fields.values().flatten().next(),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(field.value, Some(expected), "{field:?}");
+            if name == "role" {
+                assert_eq!(
+                    field.labels,
+                    [Label {
+                        confidentiality: vec![vec![Atom::User(key(2).did().to_string())]],
+                        integrity: vec![],
+                    }]
+                );
+            }
+        }
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     if matches!(check, Check::Freshness) {
         let hash = client.describe_labeled(&note).await?.plan_hash;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
         };
         let mut turn = shared.turn(space(&note)?).await;
-        configure_demand(turn.slot.live.as_mut().unwrap(), hash, *id)?;
+        configure_demand(turn.slot.live.as_mut().unwrap(), hash, *id, vec![])?;
     }
     let diamond = matches!(check, Check::Diamond | Check::Wave);
     let triangle = matches!(check, Check::Triangle);

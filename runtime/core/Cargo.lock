@@ -353,6 +353,7 @@ dependencies = [
 name = "commonfabric-core-exec"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-compiler",
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
@@ -466,6 +467,7 @@ dependencies = [
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
  "commonfabric-core-protocol",
+ "commonfabric-core-server",
  "commonfabric-core-store",
  "commonfabric-core-verify",
  "futures-util",
@@ -509,6 +511,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_bytes",
+ "serde_json",
  "serde_path_to_error",
  "sha2",
  "tempfile",
