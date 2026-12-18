@@ -1,6 +1,8 @@
 /** Signal Propagation Atlas stores shared edits separately from viewer settings. */
 
 import {
+  type Confidential,
+  type CurrentPrincipal,
   type Default,
   guest,
   handler,
@@ -15,17 +17,27 @@ import {
 import type {
   Bookmark,
   Contract,
+  FieldbookContract,
   Hypothesis,
   Observation,
   Route,
 } from "./contract.ts";
 
+/** Limits each notebook collection to the principal who owns it. */
+type Private<T> = Confidential<
+  T,
+  readonly [{
+    type: "https://commonfabric.org/cfc/atom/User";
+    subject: CurrentPrincipal;
+  }]
+>;
+
 /** Shared rows and scoped preferences projected into the frame. */
 interface State {
   observations: PerSpace<Default<Observation[], []>>;
   routes: PerSpace<Default<Route[], []>>;
-  bookmarks: PerUser<Default<Bookmark[], []>>;
-  hypotheses: PerUser<Default<Hypothesis[], []>>;
+  bookmarks: PerUser<Private<Default<Bookmark[], []>>>;
+  hypotheses: PerUser<Private<Default<Hypothesis[], []>>>;
   cursor: PerSession<Default<number, 72>>;
   band: PerSession<Default<string, "all">>;
   selected: PerSession<Default<string, "">>;
@@ -40,6 +52,11 @@ interface State {
 
 const Frame = guest<Contract>({
   document: "./guest.html",
+  script: "./guest.js",
+});
+
+const Fieldbook = guest<FieldbookContract>({
+  document: "./fieldbook.html",
   script: "./guest.js",
 });
 
@@ -158,6 +175,7 @@ const observe = handler<
 >((e, s) => {
   checkBand(e.band);
   if (
+    e.x < 0 || e.x > 120 || e.y < 0 || e.y > 75 ||
     e.observedAt < 0 || e.observedAt > 100 || e.strength < 0.1 || e.strength > 1
   ) throw new Error("Invalid measurement.");
   if (s.observations.some((o) => o.id === e.newId) || e.label.trim() === "") {
@@ -224,6 +242,7 @@ const layer = handler<{ layer: string; enabled: boolean }, State>((e, s) => {
 });
 
 const pan = handler<{ x: number; y: number; scale: number }, State>((e, s) => {
+  if (e.scale < 0.75 || e.scale > 5) throw new Error("Invalid viewport scale.");
   s.x = e.x;
   s.y = e.y;
   s.scale = e.scale;
@@ -233,6 +252,9 @@ const bookmark = handler<
   { id: string; observationId: string; note: string; time: number },
   State
 >((e, s) => {
+  if (!s.observations.some((o) => o.id === e.observationId)) {
+    throw new Error("Choose an existing observation.");
+  }
   s.bookmarks.push({
     id: e.id,
     observation_id: e.observationId,
@@ -282,31 +304,37 @@ export default pattern((s: PatternState<State>) => ({
   hypothesize: hypothesize(s),
   [TITLE]: "Signal Propagation Atlas",
   [UI]: (
-    <Frame
-      observations={s.observations}
-      routes={s.routes}
-      bookmarks={s.bookmarks}
-      hypotheses={s.hypotheses}
-      cursor={s.cursor}
-      band={s.band}
-      selected={s.selected}
-      terrain={s.terrain}
-      propagation={s.propagation}
-      showRoutes={s.showRoutes}
-      x={s.x}
-      y={s.y}
-      scale={s.scale}
-      started={s.started}
-      onStart={start(s)}
-      onObserve={observe(s)}
-      onLink={link(s)}
-      onSelect={select(s)}
-      onSetTime={setTime(s)}
-      onSetBand={setBand(s)}
-      onLayer={layer(s)}
-      onPan={pan(s)}
-      onBookmark={bookmark(s)}
-      onHypothesize={hypothesize(s)}
-    />
+    <cf-vstack>
+      <Frame
+        observations={s.observations}
+        routes={s.routes}
+        cursor={s.cursor}
+        band={s.band}
+        selected={s.selected}
+        terrain={s.terrain}
+        propagation={s.propagation}
+        showRoutes={s.showRoutes}
+        x={s.x}
+        y={s.y}
+        scale={s.scale}
+        started={s.started}
+        onStart={start(s)}
+        onObserve={observe(s)}
+        onLink={link(s)}
+        onSelect={select(s)}
+        onSetTime={setTime(s)}
+        onSetBand={setBand(s)}
+        onLayer={layer(s)}
+        onPan={pan(s)}
+      />
+      <Fieldbook
+        observations={s.observations}
+        selected={s.selected}
+        bookmarks={s.bookmarks}
+        hypotheses={s.hypotheses}
+        onBookmark={bookmark(s)}
+        onHypothesize={hypothesize(s)}
+      />
+    </cf-vstack>
   ),
 }));

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Personal fieldbook</title>
+    <style>
+    body {
+      background: #071821;
+      color: #d6f4ed;
+      font: 14px system-ui;
+      margin: 0;
+      padding: 20px;
+    }
+    main {
+      display: grid;
+      gap: 20px;
+      grid-template-columns: repeat(auto-fit, minmax(min(280px,100%),1fr));
+    }
+    section {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .stack {
+      display: grid;
+      gap: 10px;
+    }
+    .section-label {
+      color: #72e0ca;
+      text-transform: uppercase;
+      letter-spacing: .1em;
+      font-size: 12px;
+    }
+    h2 {
+      font-size: 18px;
+    }
+    input,
+    textarea,
+    button {
+      background: #123a49;
+      color: inherit;
+      border: 1px solid #2c847d;
+      padding: 10px;
+      font: inherit;
+      border-radius: 6px;
+      min-width: 0;
+    }
+    button {
+      cursor: pointer;
+      background: #72e0ca;
+      color: #071821;
+      font-weight: 600;
+    }
+    button:disabled {
+      opacity: .5;
+      cursor: default;
+    }
+    li {
+      margin-bottom: 8px;
+    }
+    #failure {
+      color: #ffbd69;
+    }
+    </style>
+  </head>
+  <body>
+    <main id="fieldbook">
+      <section>
+        <p class="section-label">Personal fieldbook</p>
+        <h2>Bookmark <span id="selection">selected signal</span></h2>
+        <div class="stack">
+          <input id="bookmark-note" aria-label="Bookmark note"
+            placeholder="Why this matters" disabled>
+          <button id="add-bookmark" type="button"
+            disabled>Add bookmark</button>
+          <ul id="bookmarks" class="record-list"></ul>
+        </div>
+      </section>
+      <section>
+        <p class="section-label">Personal interpretation</p>
+        <h2>Record a hypothesis</h2>
+        <div class="stack">
+          <input id="hypothesis-title" aria-label="Hypothesis title"
+            placeholder="Hypothesis title" disabled>
+          <textarea id="hypothesis-narrative"
+            aria-label="Hypothesis narrative"
+            placeholder="Describe the pattern you suspect"
+            disabled></textarea>
+          <button id="add-hypothesis" type="button"
+            disabled>Add hypothesis</button>
+          <ul id="hypotheses" class="record-list"></ul>
+        </div>
+      </section>
+    </main>
+    <p id="failure" role="alert"></p>
+  </body>
+</html>

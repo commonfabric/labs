@@ -639,8 +639,8 @@ impl Runner<'_> {
             ));
         }
         if let Some(contract) = review {
-            // The signed protocol covers singleton actions. A repeated
-            // button would also need a nonce bound to its list row.
+            // A named surface uses the singleton row. Reviewed templates
+            // bind their own row below.
             let root = &projection[&(plan.views[&view].query, 0)].rows[0];
             let action = attributes.get(&Text::from("data-ui-action"));
             if !std::ptr::eq(*row, root)
@@ -650,14 +650,19 @@ impl Runner<'_> {
             {
                 return Ok(Some(execution::refused(ReasonClass::Evidence)));
             }
-            if let Some(attr) = attributes.get(&Text::from("disabled")) {
-                let disabled = match attr {
-                    Attribute::Constant { value } => tree.constant(*value)?,
-                    Attribute::Hole { hole } => tree.hole(row, *template, *hole)?.clone(),
-                };
-                if !matches!(*disabled.value, Value::Bool(false) | Value::Undefined) {
-                    return Ok(Some(execution::refused(ReasonClass::Evidence)));
-                }
+        }
+        let reviewed_click = events
+            .get(&Text::from("click"))
+            .is_some_and(|binding| matches!(binding.target, EventBindingTarget::Reviewed { .. }));
+        if (review.is_some() || reviewed_click)
+            && let Some(attr) = attributes.get(&Text::from("disabled"))
+        {
+            let disabled = match attr {
+                Attribute::Constant { value } => tree.constant(*value)?,
+                Attribute::Hole { hole } => tree.hole(row, *template, *hole)?.clone(),
+            };
+            if !matches!(*disabled.value, Value::Bool(false) | Value::Undefined) {
+                return Ok(Some(execution::refused(ReasonClass::Evidence)));
             }
         }
         if let (Activation::Press, Some(presses), None) = (action, presses, review) {
@@ -761,8 +766,36 @@ impl Runner<'_> {
                 Some("value"),
             )
         };
-        let EventBindingTarget::Handler { handler } = binding.target else {
-            return Err("unresolved control binding".into());
+        let (handler, review) = match &binding.target {
+            EventBindingTarget::Handler { handler } => {
+                (*handler, review.map(gesture::Surface::Named))
+            }
+            EventBindingTarget::Reviewed {
+                handler,
+                node,
+                discloses,
+            } if review.is_none()
+                && reviewed_click
+                && matches!(tag.as_str(), "button" | "cf-button")
+                && matches!(action, Activation::Press)
+                && discloses.is_empty() =>
+            {
+                let definition = &plan.templates[template];
+                let owner = if definition.view == view {
+                    self.instances[index].id
+                } else {
+                    *row.id.as_bytes()
+                };
+                (
+                    *handler,
+                    Some(gesture::Surface::Template {
+                        hash: template_hash(definition).map_err(debug)?,
+                        node: *node,
+                        owner,
+                    }),
+                )
+            }
+            _ => return Err("unresolved control binding".into()),
         };
         let TypeDef::Row { fields } = &plan.types[binding.argument_row_type.0 as usize] else {
             return Err("expected an event row".into());

@@ -11,8 +11,9 @@ roster and policy assertions in `patterns-legacy/product/lobby/lobby.test.tsx`.
   outside this principal-based roster.
 - `policy` covers locking down the lobby, denied changes, promotion, removing an
   admin and their role, preserving the last role across leave and rejoin,
-  reopening and owner recovery. The native runner exercises the controls and the
-  underlying verbs separately.
+  reopening and owner recovery. The native runner signs reviewed button presses
+  and checks that direct calls without gesture evidence cannot change the policy
+  or add or remove roles.
 - `bootstrap` checks a writer taking responsibility, demotion, a departed
   administrator, a nonparticipant, and an outsider with no access to the lobby.
   An owner can reopen an unattended lobby even without joining.

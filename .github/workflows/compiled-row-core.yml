@@ -139,6 +139,11 @@ jobs:
         working-directory: .
         run: deno test -A --frozen base/pattern-language/test/table-parity.test.ts --shuffle=$(deno task -q test-seed)
 
+      - name: 🧪 Run showcase model tests
+        if: *build
+        working-directory: .
+        run: deno test -A --frozen --shuffle=$(deno task -q test-seed) patterns/showcase/iframe-*/*.test.mts
+
       - name: 🔎 Compare both ABI builds and reject the UTF-16 mutant
         if: *build
         run: bash tests/two_builds/run.sh
@@ -280,6 +285,10 @@ jobs:
           deno task check-row-patterns
           runtime/core/target/debug/cf test patterns/ --seed "$(deno task -q test-seed)"
           runtime/core/target/debug/cf test runtime/core/workloads/mail/main.test.ts --seed "$(deno task -q test-seed)"
+
+      - name: 🧪 Exercise showcase guests in Chrome
+        if: *browser
+        run: deno test -A --frozen --shuffle=$(deno task -q test-seed) patterns/showcase/iframe-guests.test.mts
 
       - name: 🧪 Run native client browser and unit tests
         if: *browser

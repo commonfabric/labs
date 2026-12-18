@@ -119,6 +119,11 @@ const add = handler<
     e.kind !== "hub" && e.kind !== "cargo" && e.kind !== "solar" &&
     e.kind !== "relay" && e.kind !== "habitat"
   ) throw new Error("Unknown module kind.");
+  if (
+    e.claim !== "" || e.connector !== "" || e.target !== "" || e.lock !== ""
+  ) {
+    throw new Error("Add the module before attaching it.");
+  }
   if (s.modules.some((m) => m.id === e.newId)) {
     throw new Error("Duplicate module.");
   }
@@ -163,6 +168,18 @@ const transform = handler<
   }
 });
 
+/** Tests a connector against the sockets on that kind of module. */
+function hasConnector(kind: string, id: string): boolean {
+  if (kind === "hub") {
+    return id === "north-lock" || id === "south-lock" || id === "east-lock" ||
+      id === "west-lock";
+  }
+  if (kind === "cargo") return id === "port-lock" || id === "starboard-lock";
+  if (kind === "habitat") return id === "aft-lock" || id === "fore-lock";
+  if (kind === "solar") return id === "truss-lock";
+  return kind === "relay" && id === "base-lock";
+}
+
 const snap = handler<
   {
     part: ModuleRow;
@@ -175,16 +192,17 @@ const snap = handler<
   State
 >((e, s) => {
   const m = s.modules.find((m) => m === e.part);
+  const target = s.modules.find((t) => t.id === e.target);
   if (
-    m !== undefined && m.id !== e.target &&
-    s.modules.some((t) => t.id === e.target)
-  ) {
-    m.claim = e.claim;
-    m.connector = e.connector;
-    m.target = e.target;
-    m.lock = e.lock;
-    m.turns = e.turns;
-  }
+    m === undefined || target === undefined || m.id === e.target ||
+    e.claim.trim() === "" ||
+    !hasConnector(m.kind, e.connector) || !hasConnector(target.kind, e.lock)
+  ) throw new Error("Choose connectors on two different modules.");
+  m.claim = e.claim;
+  m.connector = e.connector;
+  m.target = e.target;
+  m.lock = e.lock;
+  m.turns = e.turns;
 });
 
 const bookmark = handler<{ moduleId: string; enabled: boolean }, State>(

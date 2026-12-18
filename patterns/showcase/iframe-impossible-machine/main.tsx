@@ -12,7 +12,12 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import type { Contract, Part, Wire } from "./contract.ts";
+import {
+  type Contract,
+  machineEdgeId,
+  type Part,
+  type Wire,
+} from "./contract.ts";
 
 /** Shared rows and scoped preferences projected into the frame. */
 interface State {
@@ -142,6 +147,23 @@ const start = handler<void, State>((_, s) => {
   s.started = true;
 });
 
+/** Checks both initial settings and edits against the machine controls. */
+function checkParameter(key: string, amount: number, operator: string): void {
+  if (
+    key === "operator" &&
+    (operator === "and" || operator === "or" || operator === "xor")
+  ) return;
+  if (
+    (key === "strength" || key === "threshold") && amount >= 0 && amount <= 1
+  ) return;
+  if (key === "delaySteps" && amount % 1 === 0 && amount >= 1 && amount <= 8) {
+    return;
+  }
+  if (key === "gain" && amount >= -2 && amount <= 3) return;
+  if (key === "offset" && amount >= -1 && amount <= 1) return;
+  if (key !== "active") throw new Error("Invalid module parameter.");
+}
+
 const append = handler<
   {
     newId: string;
@@ -163,6 +185,13 @@ const append = handler<
     e.kind !== "sensor" && e.kind !== "gate" && e.kind !== "delay" &&
     e.kind !== "transformer" && e.kind !== "actuator"
   ) throw new Error("Unknown component.");
+  checkParameter("operator", 0, e.operator);
+  checkParameter("strength", e.strength, e.operator);
+  checkParameter("delaySteps", e.delaySteps, e.operator);
+  checkParameter("gain", e.gain, e.operator);
+  checkParameter("offset", e.offset, e.operator);
+  checkParameter("threshold", e.threshold, e.operator);
+  if (e.newId.trim() === "") throw new Error("Choose a module ID.");
   if (s.nodes.some((n) => n.id === e.newId)) {
     throw new Error("Duplicate module.");
   }
@@ -202,6 +231,7 @@ const parameter = handler<
 >((e, s) => {
   const n = s.nodes.find((n) => n === e.part);
   if (n === undefined) throw new Error("Unknown module.");
+  checkParameter(e.key, e.amount, e.operator);
   if (e.key === "active") n.active = e.active;
   else if (e.key === "operator") n.operator = e.operator;
   else if (e.key === "strength") n.strength = e.amount;
@@ -215,6 +245,7 @@ const parameter = handler<
 const wire = handler<{ newId: string; source: string; target: string }, State>(
   (e, s) => {
     if (
+      e.newId !== machineEdgeId(e.source, e.target) ||
       e.source === e.target || !s.nodes.some((n) => n.id === e.source) ||
       !s.nodes.some((n) => n.id === e.target) ||
       s.edges.some((w) =>

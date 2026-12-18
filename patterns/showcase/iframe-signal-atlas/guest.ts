@@ -1,6 +1,6 @@
 import { connect } from "@commonfabric/pattern-language/guest";
 import { commit, showFailure, startScene } from "../guest-actions.mts";
-import type { Contract } from "./contract.ts";
+import type { Contract, FieldbookContract } from "./contract.ts";
 // `deno bundle` inlines this pinned module into the guest's bundle.
 // deno-lint-ignore no-external-import
 import {
@@ -44,21 +44,6 @@ import {
   visibleRoutes,
 } from "./model.mts";
 
-type BookmarkRow = {
-  id: string;
-  observation_id: string;
-  note: string;
-  created_at: number;
-};
-
-type HypothesisRow = {
-  id: string;
-  title: string;
-  narrative: string;
-  status: string;
-  created_at: number;
-};
-
 const WIDTH = 960;
 const HEIGHT = 600;
 const BAND_COLORS: Record<SignalBand, string> = {
@@ -67,15 +52,221 @@ const BAND_COLORS: Record<SignalBand, string> = {
   echo: "#bd94ff",
 };
 
-connect<Contract>().then(async (conn) => {
+const element = <T extends Element>(selector: string): T => {
+  const match = document.querySelector<T>(selector);
+  if (!match) throw new Error(`Signal atlas is missing ${selector}.`);
+  return match;
+};
+
+type DraftControl =
+  | HTMLInputElement
+  | HTMLTextAreaElement
+  | HTMLSelectElement;
+type DraftForm = { generation: number };
+
+function trackDraftForm(controls: readonly DraftControl[]): DraftForm {
+  const form = { generation: 0 };
+  for (const control of controls) {
+    control.addEventListener(
+      control instanceof HTMLSelectElement ? "change" : "input",
+      () => form.generation++,
+    );
+  }
+  return form;
+}
+
+function clearSubmittedDraft(
+  controls: readonly (HTMLInputElement | HTMLTextAreaElement)[],
+  form: DraftForm,
+  submittedGeneration: number,
+): void {
+  if (canClearSubmittedDraft(submittedGeneration, form.generation)) {
+    for (const control of controls) control.value = "";
+  }
+}
+
+if (document.querySelector("#fieldbook")) {
+  connect<FieldbookContract>().then((conn) => {
+    const { inputs, verbs } = conn;
+    const selection = element<HTMLElement>("#selection");
+    const failure = element<HTMLElement>("#failure");
+    function showError(error: unknown) {
+      failure.textContent = String(error);
+    }
+    let queue = Promise.resolve();
+    function enqueueAction(action: () => Promise<void>) {
+      failure.textContent = "";
+      const result = queue.then(action);
+      queue = result.catch(showError);
+    }
+    const bookmarkNote = element<HTMLInputElement>("#bookmark-note");
+    const addBookmarkButton = element<HTMLButtonElement>("#add-bookmark");
+    const bookmarksList = element<HTMLUListElement>("#bookmarks");
+    const hypothesisTitle = element<HTMLInputElement>("#hypothesis-title");
+    const hypothesisNarrative = element<HTMLTextAreaElement>(
+      "#hypothesis-narrative",
+    );
+    const addHypothesisButton = element<HTMLButtonElement>("#add-hypothesis");
+    const hypothesesList = element<HTMLUListElement>("#hypotheses");
+    const bookmarkDraftForm = trackDraftForm([bookmarkNote]);
+    const hypothesisDraftForm = trackDraftForm([
+      hypothesisTitle,
+      hypothesisNarrative,
+    ]);
+
+    function renderList(
+      list: HTMLUListElement,
+      rows: Array<{ primary: string; secondary: string }>,
+      emptyText: string,
+    ): void {
+      list.replaceChildren();
+      if (rows.length === 0) {
+        const empty = document.createElement("li");
+        empty.className = "empty";
+        empty.textContent = emptyText;
+        list.append(empty);
+        return;
+      }
+      for (const row of rows) {
+        const item = document.createElement("li");
+        const primary = document.createElement("strong");
+        const secondary = document.createElement("div");
+        primary.textContent = row.primary;
+        secondary.textContent = row.secondary;
+        item.append(primary, secondary);
+        list.append(item);
+      }
+    }
+
+    function render() {
+      const current = inputs.observations?.find((o) =>
+        o.id === inputs.selected
+      );
+      selection.textContent = current?.label ?? "selected signal";
+      addBookmarkButton.disabled = !current;
+      renderList(
+        bookmarksList,
+        (inputs.bookmarks ?? []).map((bookmark) => ({
+          primary: inputs.observations?.find((observation) =>
+            observation.id === bookmark.observation_id
+          )?.label ?? bookmark.observation_id,
+          secondary: bookmark.note,
+        })),
+        "No bookmarks for this identity.",
+      );
+      renderList(
+        hypothesesList,
+        (inputs.hypotheses ?? []).map((hypothesis) => ({
+          primary: hypothesis.title,
+          secondary: hypothesis.narrative,
+        })),
+        "No hypotheses for this identity.",
+      );
+    }
+    async function addBookmark(
+      observationId: string,
+      note: string,
+    ): Promise<string> {
+      const observation = inputs.observations?.find((candidate) =>
+        candidate.id === observationId
+      );
+      if (!observation) {
+        throw new Error("Choose a visible observation first.");
+      }
+      const id = `bookmark-${crypto.randomUUID()}`;
+      await commit(
+        verbs.bookmark({
+          id,
+          observationId,
+          note: note.trim() || "Revisit this signal",
+          time: Date.now(),
+        }),
+      );
+      return id;
+    }
+
+    async function addHypothesis(
+      titleValue: string,
+      narrativeValue: string,
+    ): Promise<string> {
+      const trimmedTitle = titleValue.trim();
+      const trimmedNarrative = narrativeValue.trim();
+      if (!trimmedTitle || !trimmedNarrative) {
+        throw new Error(
+          "A hypothesis needs both a title and an interpretation.",
+        );
+      }
+      const id = `hypothesis-${crypto.randomUUID()}`;
+      await commit(
+        verbs.hypothesize({
+          id,
+          title: trimmedTitle,
+          narrative: trimmedNarrative,
+          time: Date.now(),
+        }),
+      );
+      return id;
+    }
+
+    addBookmarkButton.addEventListener("click", () => {
+      const selectedId = inputs.selected;
+      if (!selectedId) {
+        showError(new Error("Choose a visible observation first."));
+        return;
+      }
+      const draft = {
+        observationId: selectedId,
+        note: bookmarkNote.value,
+        generation: bookmarkDraftForm.generation,
+      };
+      enqueueAction(capturedAction(draft, async (captured) => {
+        await addBookmark(captured.observationId, captured.note);
+        clearSubmittedDraft(
+          [bookmarkNote],
+          bookmarkDraftForm,
+          captured.generation,
+        );
+      }));
+    });
+    addHypothesisButton.addEventListener("click", () => {
+      const draft = {
+        title: hypothesisTitle.value,
+        narrative: hypothesisNarrative.value,
+        generation: hypothesisDraftForm.generation,
+      };
+      enqueueAction(capturedAction(draft, async (captured) => {
+        await addHypothesis(captured.title, captured.narrative);
+        clearSubmittedDraft(
+          [hypothesisTitle, hypothesisNarrative],
+          hypothesisDraftForm,
+          captured.generation,
+        );
+      }));
+    });
+
+    for (
+      const control of [
+        bookmarkNote,
+        hypothesisTitle,
+        hypothesisNarrative,
+        addHypothesisButton,
+      ]
+    ) {
+      control.disabled = false;
+    }
+    conn.onChange(render);
+    globalThis.addEventListener("pagehide", () =>
+      conn.close(), { once: true });
+    render();
+  }).catch(showFailure);
+} else {
+  openAtlas().catch(showFailure);
+}
+
+async function openAtlas() {
+  const conn = await connect<Contract>();
   const { inputs, verbs } = conn;
   if (inputs.started === false) await startScene(verbs.start);
-
-  const element = <T extends Element>(selector: string): T => {
-    const match = document.querySelector<T>(selector);
-    if (!match) throw new Error(`Signal atlas is missing ${selector}.`);
-    return match;
-  };
 
   const app = element<HTMLElement>(".app");
   const title = element<HTMLElement>("#title");
@@ -100,15 +291,6 @@ connect<Contract>().then(async (conn) => {
   const connectRecentButton = element<HTMLButtonElement>("#connect-recent");
   const saveViewButton = element<HTMLButtonElement>("#save-view");
   const restoreViewButton = element<HTMLButtonElement>("#restore-view");
-  const bookmarkNote = element<HTMLInputElement>("#bookmark-note");
-  const addBookmarkButton = element<HTMLButtonElement>("#add-bookmark");
-  const bookmarksList = element<HTMLUListElement>("#bookmarks");
-  const hypothesisTitle = element<HTMLInputElement>("#hypothesis-title");
-  const hypothesisNarrative = element<HTMLTextAreaElement>(
-    "#hypothesis-narrative",
-  );
-  const addHypothesisButton = element<HTMLButtonElement>("#add-hypothesis");
-  const hypothesesList = element<HTMLUListElement>("#hypotheses");
   const controls = Array.from(
     document.querySelectorAll<
       | HTMLButtonElement
@@ -167,52 +349,17 @@ connect<Contract>().then(async (conn) => {
   const inputValue: IframeInputData = DEFAULT_INPUT;
   let stateValue: IframeStateData = DEFAULT_STATE;
   let outputValue: IframeOutputData = DEFAULT_OUTPUT;
-  let bookmarks: BookmarkRow[] = [];
-  let hypotheses: HypothesisRow[] = [];
   let localTransform: ZoomTransform = zoomIdentity;
   let actionQueue: Promise<void> = Promise.resolve();
 
   let timeDraft: number | undefined;
   let timeDraftGeneration = 0;
 
-  type DraftControl =
-    | HTMLInputElement
-    | HTMLTextAreaElement
-    | HTMLSelectElement;
-  type DraftForm = { generation: number };
-
-  function trackDraftForm(controls: readonly DraftControl[]): DraftForm {
-    const form = { generation: 0 };
-    for (const control of controls) {
-      control.addEventListener(
-        control instanceof HTMLSelectElement ? "change" : "input",
-        () => form.generation++,
-      );
-    }
-    return form;
-  }
-
-  function clearSubmittedDraft(
-    controls: readonly (HTMLInputElement | HTMLTextAreaElement)[],
-    form: DraftForm,
-    submittedGeneration: number,
-  ): void {
-    if (canClearSubmittedDraft(submittedGeneration, form.generation)) {
-      for (const control of controls) control.value = "";
-    }
-  }
-
   const observationDraftForm = trackDraftForm([
     observationLabel,
     observationBand,
     observationStrength,
   ]);
-  const bookmarkDraftForm = trackDraftForm([bookmarkNote]);
-  const hypothesisDraftForm = trackDraftForm([
-    hypothesisTitle,
-    hypothesisNarrative,
-  ]);
-
   const zoomBehavior = zoom<SVGSVGElement, unknown>()
     .scaleExtent([0.75, 5])
     .on("zoom", (event: D3ZoomEvent<SVGSVGElement, unknown>) => {
@@ -276,30 +423,6 @@ connect<Contract>().then(async (conn) => {
     return routePoints(from, to);
   }
 
-  function renderList(
-    list: HTMLUListElement,
-    rows: Array<{ primary: string; secondary: string }>,
-    emptyText: string,
-  ): void {
-    list.replaceChildren();
-    if (rows.length === 0) {
-      const empty = document.createElement("li");
-      empty.className = "empty";
-      empty.textContent = emptyText;
-      list.append(empty);
-      return;
-    }
-    for (const row of rows) {
-      const item = document.createElement("li");
-      const primary = document.createElement("strong");
-      const secondary = document.createElement("div");
-      primary.textContent = row.primary;
-      secondary.textContent = row.secondary;
-      item.append(primary, secondary);
-      list.append(item);
-    }
-  }
-
   function render(): void {
     title.textContent = inputValue.title;
     subtitle.textContent = inputValue.subtitle;
@@ -313,8 +436,6 @@ connect<Contract>().then(async (conn) => {
       : "Field synchronized";
 
     controls.forEach((control) => control.disabled = !hydrated);
-    addBookmarkButton.disabled = !hydrated ||
-      outputValue.selectedObservationId === null;
     timeInput.min = String(Math.min(inputValue.timeStart, inputValue.timeEnd));
     timeInput.max = String(Math.max(inputValue.timeStart, inputValue.timeEnd));
     const effectiveTime = clampTimeCursor(
@@ -512,25 +633,6 @@ connect<Contract>().then(async (conn) => {
       );
     observations.select("text")
       .text((observation: SignalObservation) => observation.label);
-
-    renderList(
-      bookmarksList,
-      bookmarks.map((bookmark) => ({
-        primary: stateValue.observations.find((observation) =>
-          observation.id === bookmark.observation_id
-        )?.label ?? bookmark.observation_id,
-        secondary: bookmark.note,
-      })),
-      "No bookmarks for this identity.",
-    );
-    renderList(
-      hypothesesList,
-      hypotheses.map((hypothesis) => ({
-        primary: hypothesis.title,
-        secondary: hypothesis.narrative,
-      })),
-      "No hypotheses for this identity.",
-    );
   }
 
   function enqueueAction<T>(action: () => Promise<T>): Promise<T> {
@@ -538,8 +640,7 @@ connect<Contract>().then(async (conn) => {
     clearError();
     render();
     const run = actionQueue.then(action);
-    actionQueue = run.then(() =>
-      undefined, () => undefined);
+    actionQueue = run.then(() => undefined, () => undefined);
     return run.finally(() => {
       pendingActions--;
       render();
@@ -686,47 +787,6 @@ connect<Contract>().then(async (conn) => {
     );
   }
 
-  async function addBookmark(
-    observationId: string,
-    note: string,
-  ): Promise<string> {
-    const observation = stateValue.observations.find((candidate) =>
-      candidate.id === observationId
-    );
-    if (!observation) throw new Error("Choose a visible observation first.");
-    const id = `bookmark-${crypto.randomUUID()}`;
-    await commit(
-      verbs.bookmark({
-        id,
-        observationId,
-        note: note.trim() || "Revisit this signal",
-        time: Date.now(),
-      }),
-    );
-    return id;
-  }
-
-  async function addHypothesis(
-    titleValue: string,
-    narrativeValue: string,
-  ): Promise<string> {
-    const trimmedTitle = titleValue.trim();
-    const trimmedNarrative = narrativeValue.trim();
-    if (!trimmedTitle || !trimmedNarrative) {
-      throw new Error("A hypothesis needs both a title and an interpretation.");
-    }
-    const id = `hypothesis-${crypto.randomUUID()}`;
-    await commit(
-      verbs.hypothesize({
-        id,
-        title: trimmedTitle,
-        narrative: trimmedNarrative,
-        time: Date.now(),
-      }),
-    );
-    return id;
-  }
-
   timeInput.addEventListener("input", () => {
     timeDraftGeneration++;
     timeDraft = Number(timeInput.value);
@@ -821,42 +881,6 @@ connect<Contract>().then(async (conn) => {
     void enqueueAction(capturedAction(viewport, saveViewport)).catch(showError);
   });
   restoreViewButton.addEventListener("click", restoreViewport);
-  addBookmarkButton.addEventListener("click", () => {
-    const selectedId = outputValue.selectedObservationId;
-    if (!selectedId) {
-      showError(new Error("Choose a visible observation first."));
-      return;
-    }
-    const draft = {
-      observationId: selectedId,
-      note: bookmarkNote.value,
-      generation: bookmarkDraftForm.generation,
-    };
-    void enqueueAction(capturedAction(draft, async (captured) => {
-      await addBookmark(captured.observationId, captured.note);
-      clearSubmittedDraft(
-        [bookmarkNote],
-        bookmarkDraftForm,
-        captured.generation,
-      );
-    })).catch(showError);
-  });
-  addHypothesisButton.addEventListener("click", () => {
-    const draft = {
-      title: hypothesisTitle.value,
-      narrative: hypothesisNarrative.value,
-      generation: hypothesisDraftForm.generation,
-    };
-    void enqueueAction(capturedAction(draft, async (captured) => {
-      await addHypothesis(captured.title, captured.narrative);
-      clearSubmittedDraft(
-        [hypothesisTitle, hypothesisNarrative],
-        hypothesisDraftForm,
-        captured.generation,
-      );
-    })).catch(showError);
-  });
-
   function sync() {
     stateValue = inputs.started
       ? {
@@ -885,8 +909,6 @@ connect<Contract>().then(async (conn) => {
         scale: inputs.scale ?? 1,
       },
     };
-    bookmarks = [...inputs.bookmarks ?? []];
-    hypotheses = [...inputs.hypotheses ?? []];
   }
   function dispose() {
     conn.close();
@@ -907,4 +929,4 @@ connect<Contract>().then(async (conn) => {
     statusText.textContent = "Atlas synchronization failed";
     dispose();
   }
-}).catch(showFailure);
+}

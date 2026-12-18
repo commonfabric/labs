@@ -38,12 +38,12 @@ export const scene =
       ),
       a.sees(p.nodes, (rows) => rows[0].strength === 0.5),
       b.sends(p.wire, {
-        newId: "link",
+        newId: "edge:16:sensor-moonlight:12:gate-paradox",
         source: "sensor-moonlight",
         target: "gate-paradox",
       }),
       a.sends(p.wire, {
-        newId: "duplicate",
+        newId: "edge:16:sensor-moonlight:12:gate-paradox",
         source: "sensor-moonlight",
         target: "gate-paradox",
       }).refused("handler"),
@@ -68,3 +68,129 @@ export const scene =
       a.sees(p.signals, true),
     ];
   });
+
+/** A reverse edge closes a cycle and must remain addressable for removal. */
+export const conflict =
+  test("removes a conflicting wire by its canonical identity", (t) => {
+    const a = t.owner("Ada");
+    const b = t.writer("Ben");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      b.sends(p.wire, {
+        newId: "alias",
+        source: "gate-paradox",
+        target: "sensor-moonlight",
+      }).refused("handler"),
+      b.sends(p.wire, {
+        newId: "edge:12:gate-paradox:16:sensor-moonlight",
+        source: "gate-paradox",
+        target: "sensor-moonlight",
+      }),
+      a.sees(
+        p.edges,
+        (rows) =>
+          rows.length === 7 &&
+          rows[6].id === "edge:12:gate-paradox:16:sensor-moonlight",
+      ),
+      a.sends(p.disconnect, ({ read }) => ({ wire: read(p.edges)[6] })),
+      b.sees(
+        p.edges,
+        (rows) => rows.length === 6 && rows[0].source === "sensor-moonlight",
+      ),
+    ];
+  });
+
+/** Invalid settings must never reach the shared evaluator. */
+export const settings = test("checks parameters on creation and edit", (t) => {
+  const a = t.owner("Ada");
+  const p = App({});
+  return [
+    a.sends(p.start, undefined),
+    a.sends(p.append, {
+      newId: "bad",
+      label: "Delay",
+      kind: "delay",
+      x: 0,
+      y: 0,
+      active: false,
+      strength: 1,
+      operator: "and",
+      delaySteps: 0,
+      gain: 1,
+      offset: 0,
+      threshold: 0.5,
+    }).refused("handler"),
+    a.sends(
+      p.parameter,
+      ({ read }) => ({
+        part: read(p.nodes)[0],
+        key: "strength",
+        amount: 1.1,
+        active: false,
+        operator: "and",
+      }),
+    ).refused("handler"),
+    a.sends(
+      p.parameter,
+      ({ read }) => ({
+        part: read(p.nodes)[2],
+        key: "operator",
+        amount: 0,
+        active: false,
+        operator: "bad",
+      }),
+    ).refused("handler"),
+    a.sends(
+      p.parameter,
+      ({ read }) => ({
+        part: read(p.nodes)[3],
+        key: "delaySteps",
+        amount: 1.5,
+        active: false,
+        operator: "and",
+      }),
+    ).refused("handler"),
+    a.sends(
+      p.parameter,
+      ({ read }) => ({
+        part: read(p.nodes)[3],
+        key: "delaySteps",
+        amount: 9,
+        active: false,
+        operator: "and",
+      }),
+    ).refused("handler"),
+    a.sends(
+      p.parameter,
+      ({ read }) => ({
+        part: read(p.nodes)[4],
+        key: "gain",
+        amount: -3,
+        active: false,
+        operator: "and",
+      }),
+    ).refused("handler"),
+    a.sends(
+      p.parameter,
+      ({ read }) => ({
+        part: read(p.nodes)[4],
+        key: "offset",
+        amount: 1.1,
+        active: false,
+        operator: "and",
+      }),
+    ).refused("handler"),
+    a.sends(
+      p.parameter,
+      ({ read }) => ({
+        part: read(p.nodes)[5],
+        key: "threshold",
+        amount: -0.1,
+        active: false,
+        operator: "and",
+      }),
+    ).refused("handler"),
+    a.sees(p.nodes, (rows) => rows.length === 6 && rows[3].delaySteps === 2),
+  ];
+});

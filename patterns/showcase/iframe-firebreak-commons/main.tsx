@@ -35,6 +35,16 @@ const act = handler<
     e.type !== "water" && e.type !== "firebreak" && e.type !== "evacuate" &&
     e.type !== "advance-turn"
   ) throw new Error("Unknown tool.");
+  if (e.id.trim() === "" || e.turn % 1 !== 0 || e.turn < 1 || e.turn > 12) {
+    throw new Error("Choose an action ID and a turn from 1 to 12.");
+  }
+  if (
+    e.type === "advance-turn"
+      ? e.tileId !== ""
+      : !/^tile-[0-8]-[0-6]$/.test(e.tileId)
+  ) {
+    throw new Error("Choose a tile on the board only for crew actions.");
+  }
   if (s.actions.some((a) => a.id === e.id)) return;
   s.actions.push({
     id: e.id,

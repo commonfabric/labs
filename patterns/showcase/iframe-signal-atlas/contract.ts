@@ -46,8 +46,6 @@ export interface Contract {
   inputs: {
     observations: Observation[];
     routes: Route[];
-    bookmarks: Bookmark[];
-    hypotheses: Hypothesis[];
     cursor: number;
     band: string;
     selected: string;
@@ -83,6 +81,18 @@ export interface Contract {
     setBand: { value: string };
     layer: { layer: string; enabled: boolean };
     pan: { x: number; y: number; scale: number };
+  };
+}
+
+/** A separate frame can read the fieldbook and write only private rows. */
+export interface FieldbookContract {
+  inputs: {
+    observations: Observation[];
+    selected: string;
+    bookmarks: Bookmark[];
+    hypotheses: Hypothesis[];
+  };
+  verbs: {
     bookmark: { id: string; observationId: string; note: string; time: number };
     hypothesize: { id: string; title: string; narrative: string; time: number };
   };

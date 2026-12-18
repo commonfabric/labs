@@ -1,3 +1,7 @@
+import { machineEdgeId } from "./contract.ts";
+
+export { machineEdgeId };
+
 export type MachineNodeKind =
   | "sensor"
   | "gate"
@@ -34,11 +38,6 @@ export interface MachineEdge {
   id: string;
   source: string;
   target: string;
-}
-
-/** Returns the stable logical identity for one directed machine wire. */
-export function machineEdgeId(source: string, target: string): string {
-  return `edge:${source.length}:${source}:${target.length}:${target}`;
 }
 
 export interface IframeInputData {

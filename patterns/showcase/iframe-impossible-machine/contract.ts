@@ -1,5 +1,10 @@
 /** Shared projection and the events accepted from the frame. */
 
+/** Returns the stable logical identity for one directed machine wire. */
+export function machineEdgeId(source: string, target: string): string {
+  return `edge:${source.length}:${source}:${target.length}:${target}`;
+}
+
 /** One draggable component and its signal parameters. */
 
 export interface Part {

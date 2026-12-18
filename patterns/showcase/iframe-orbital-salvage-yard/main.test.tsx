@@ -36,6 +36,28 @@ export const scene =
         p.snap,
         ({ read }) => ({
           part: read(p.modules)[1],
+          claim: "bad",
+          connector: "east-lock",
+          target: "module-junction-nine",
+          lock: "east-lock",
+          turns: 0,
+        }),
+      ).refused("handler"),
+      b.sends(
+        p.snap,
+        ({ read }) => ({
+          part: read(p.modules)[1],
+          claim: "bad",
+          connector: "port-lock",
+          target: "module-junction-nine",
+          lock: "base-lock",
+          turns: 0,
+        }),
+      ).refused("handler"),
+      b.sends(
+        p.snap,
+        ({ read }) => ({
+          part: read(p.modules)[1],
           claim: "join",
           connector: "port-lock",
           target: "module-junction-nine",

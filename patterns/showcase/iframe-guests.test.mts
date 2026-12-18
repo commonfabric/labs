@@ -20,9 +20,10 @@ async function exercise(
   rows: Record<string, object[]>,
   verb: string,
   interact: (frame: FrameLocator) => Promise<void>,
+  documentName = "guest.html",
 ) {
   const dir = new URL("./iframe-" + name + "/", import.meta.url);
-  const html = await Deno.readTextFile(new URL("guest.html", dir));
+  const html = await Deno.readTextFile(new URL(documentName, dir));
   const script = await Deno.readTextFile(new URL("guest.js", dir));
   const srcdoc = html + "<script>" +
     script.replace(/<\/script/gi, "<\\/script") + "</script>";
@@ -108,6 +109,10 @@ async function exercise(
 }
 
 describe("compiled showcase guests", () => {
+  const nodes = machine.nodes.map((
+    { id, kind, label, position, parameters },
+  ) => ({ id, kind, label, ...position, ...parameters }));
+
   it("advances the current fire turn", async () => {
     const args = await exercise(
       "firebreak-commons",
@@ -120,9 +125,6 @@ describe("compiled showcase guests", () => {
     expect(args.turn).toBe(1);
   });
   it("advances the React simulation by one tick", async () => {
-    const nodes = machine.nodes.map((
-      { id, kind, label, position, parameters },
-    ) => ({ id, kind, label, ...position, ...parameters }));
     const args = await exercise(
       "impossible-machine",
       { tick: 3, signals: true, selected: "" },
@@ -131,6 +133,23 @@ describe("compiled showcase guests", () => {
       (f) => f.getByRole("button", { name: "Next simulation tick" }).click(),
     );
     expect(args).toEqual({ tick: 4 });
+  });
+  it("removes a conflicting wire by its original row handle", async () => {
+    const args = await exercise(
+      "impossible-machine",
+      { tick: 3, signals: true, selected: "" },
+      {
+        nodes,
+        edges: [machine.edges[0]!, {
+          id: "alias",
+          source: "gate-paradox",
+          target: "sensor-moonlight",
+        }],
+      },
+      "disconnect",
+      (f) => f.locator("[data-remove-wire]").click(),
+    );
+    expect(args.wire).toBe("row-1");
   });
   it("rotates the selected module by handle", async () => {
     const modules = yard.modules.map(
@@ -196,12 +215,33 @@ describe("compiled showcase guests", () => {
     const args = await exercise(
       "signal-atlas",
       { cursor: 72, band: "all" },
-      { observations: [], routes: [], hypotheses: [], bookmarks: [] },
+      { observations: [], routes: [] },
       "setBand",
       async (f) => {
         await f.locator("#band").selectOption("pulse");
       },
     );
     expect(args).toEqual({ value: "pulse" });
+  });
+  it("shows private entries and bookmarks the selected observation", async () => {
+    const args = await exercise(
+      "signal-atlas",
+      { selected: "north" },
+      {
+        observations: [{ id: "north", label: "North" }],
+        bookmarks: [{ observation_id: "north", note: "First reading" }],
+        hypotheses: [{ title: "Echo", narrative: "Second pulse" }],
+      },
+      "bookmark",
+      async (f) => {
+        await f.locator("#bookmarks").getByText("First reading").waitFor();
+        await f.locator("#hypotheses").getByText("Second pulse").waitFor();
+        await f.locator("#bookmark-note").fill("Later reading");
+        await f.locator("#add-bookmark").click();
+      },
+      "fieldbook.html",
+    );
+    expect(args.observationId).toBe("north");
+    expect(args.note).toBe("Later reading");
   });
 });

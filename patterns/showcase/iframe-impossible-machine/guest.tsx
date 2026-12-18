@@ -503,7 +503,9 @@ connect<Contract>().then(async (conn) => {
     const disableEdge = React.useCallback(
       (edgeId: string) =>
         runAction(async () => {
-          const wire = inputs.edges?.find((w) => w.id === edgeId);
+          const wire = inputs.edges?.find((w) =>
+            machineEdgeId(w.source, w.target) === edgeId
+          );
           if (wire) await commit(verbs.disconnect({ wire: conn.rowId(wire) }));
         }),
       [runAction],

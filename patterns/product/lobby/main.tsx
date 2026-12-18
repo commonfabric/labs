@@ -13,8 +13,11 @@ import {
   type RepresentsCurrentUser,
   type RequiresOwner,
   TITLE,
+  type TrustedActionWrite,
   UI,
+  type Verb,
   type Wish,
+  type WritePolicyAnyOf,
 } from "@commonfabric/pattern-language";
 
 /** Identity and fallback label captured on joining. */
@@ -28,8 +31,20 @@ interface Person {
 /** Explicit roles survive a temporary switch to open administration. */
 interface Roster {
   people: PerSpace<Default<Person[], []>>;
-  admins: PerSpace<Default<{ subject: Principal }[], []>>;
-  open: PerSpace<Default<boolean, true>>;
+  admins: PerSpace<
+    WritePolicyAnyOf<Default<{ subject: Principal }[], []>, [
+      TrustedActionWrite<unknown, typeof policy>,
+      TrustedActionWrite<unknown, typeof toggle>,
+      TrustedActionWrite<unknown, typeof remove>,
+      TrustedActionWrite<unknown, typeof leave>,
+    ]>
+  >;
+  open: PerSpace<
+    WritePolicyAnyOf<Default<boolean, true>, [
+      TrustedActionWrite<unknown, typeof policy>,
+      TrustedActionWrite<unknown, typeof reopen>,
+    ]>
+  >;
 }
 
 /** The viewer may supply a name when Home has no matching profile. */
@@ -57,16 +72,21 @@ function requireAdmin(joined: boolean, allowed: boolean): void {
   }
 }
 
-const leave = handler<void, Roster>((_, s, { issuer }) => {
-  const me = s.people.find((p) => p.principal === issuer);
-  if (me !== undefined) {
-    const role = s.admins.find((a) => a.subject === me.principal);
-    if (role !== undefined && s.admins.length > 1) s.admins.remove(role);
-    s.people.remove(me);
-  }
-});
+const leave: (s: Roster) => Verb<void> = handler<void, Roster>(
+  (_, s, { issuer }) => {
+    const me = s.people.find((p) => p.principal === issuer);
+    if (me !== undefined) {
+      const role = s.admins.find((a) => a.subject === me.principal);
+      if (role !== undefined && s.admins.length > 1) s.admins.remove(role);
+      s.people.remove(me);
+    }
+  },
+);
 
-const remove = handler<{ person: Person }, Roster>(
+const remove: (s: Roster) => Verb<{ person: Person }> = handler<
+  { person: Person },
+  Roster
+>(
   ({ person }, s, { issuer }) => {
     requireAdmin(
       s.people.some((p) => p.principal === issuer),
@@ -81,7 +101,10 @@ const remove = handler<{ person: Person }, Roster>(
   },
 );
 
-const toggle = handler<{ person: Person }, Roster>(
+const toggle: (s: Roster) => Verb<{ person: Person }> = handler<
+  { person: Person },
+  Roster
+>(
   ({ person }, s, { issuer }) => {
     requireAdmin(
       s.people.some((p) => p.principal === issuer),
@@ -102,7 +125,10 @@ const toggle = handler<{ person: Person }, Roster>(
   },
 );
 
-const policy = handler<{ everyoneIsAdmin: boolean }, Roster>(
+const policy: (s: Roster) => Verb<{ everyoneIsAdmin: boolean }> = handler<
+  { everyoneIsAdmin: boolean },
+  Roster
+>(
   ({ everyoneIsAdmin }, s, { issuer }) => {
     requireAdmin(
       s.people.some((p) => p.principal === issuer),
@@ -117,9 +143,11 @@ const policy = handler<{ everyoneIsAdmin: boolean }, Roster>(
   },
 );
 
-const reopen = handler<RequiresOwner<void>, Roster>((_, s) => {
-  s.open = true;
-});
+const reopen: (s: Roster) => Verb<void> = handler<RequiresOwner<void>, Roster>(
+  (_, s) => {
+    s.open = true;
+  },
+);
 
 /** Exposes names and roles separately from the actionable roster. */
 export default pattern((s: PatternState<State>, { viewer }) => {
@@ -217,14 +245,23 @@ export default pattern((s: PatternState<State>, { viewer }) => {
               ? "Everyone who joins is an admin."
               : "Only named admins can manage the lobby."}
           </p>
-          {editable && admin && (
-            <button
-              type="button"
-              onClick={() => set({ everyoneIsAdmin: !open })}
-            >
-              {open ? "Use explicit admins" : "Make everyone admin"}
-            </button>
-          )}
+          {editable && admin && (open
+            ? (
+              <button
+                type="button"
+                onClick={() => set({ everyoneIsAdmin: false })}
+              >
+                Use explicit admins
+              </button>
+            )
+            : (
+              <button
+                type="button"
+                onClick={() => set({ everyoneIsAdmin: true })}
+              >
+                Make everyone admin
+              </button>
+            ))}
           {!open && !admin && myRole() === "owner" && (
             <button
               type="button"
