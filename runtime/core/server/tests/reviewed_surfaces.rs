@@ -151,6 +151,7 @@ struct MountedAction {
     hash: [u8; 32],
     verb: u32,
     saved: u32,
+    lock: PlanLock,
 }
 
 async fn mount(
@@ -158,8 +159,17 @@ async fn mount(
     root: bool,
     policy: impl FnOnce(serde_json::Value) -> serde_json::Value,
 ) -> (Server, Socket, Socket, MountedAction) {
+    mount_source(dir, root, policy, SOURCE).await
+}
+
+async fn mount_source(
+    dir: &Path,
+    root: bool,
+    policy: impl FnOnce(serde_json::Value) -> serde_json::Value,
+    source: &str,
+) -> (Server, Socket, Socket, MountedAction) {
     let entry = "main.tsx".to_owned();
-    let modules = std::collections::BTreeMap::from([(entry.clone(), SOURCE.to_owned())]);
+    let modules = std::collections::BTreeMap::from([(entry.clone(), source.to_owned())]);
     let CompileResponse::Analyzed {
         executable: Some(compiled),
         ..
@@ -252,6 +262,7 @@ async fn mount(
             hash,
             verb: verb.0,
             saved: saved.0,
+            lock: compiled.updated_lock,
         },
     )
 }
@@ -261,6 +272,27 @@ fn endorse_plan(surface: serde_json::Value) -> serde_json::Value {
 }
 
 impl MountedAction {
+    async fn resume(&self, addr: SocketAddr) -> (Socket, ServerMessage) {
+        let mut reconnect = socket::authenticate(addr, 10, 1).await;
+        let request = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 42,
+            space: self.review.space_id.to_vec(),
+            instance: self.binding.owning_row.to_vec(),
+            view: self.view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: Some(self.binding.positions),
+            include_changes: true,
+        });
+        let bytes = exchange(&mut reconnect, request.encode().unwrap()).await;
+        (reconnect, ServerMessage::decode(&bytes).unwrap())
+    }
+
     async fn request(&self, browser: &mut Socket, binding: TemplateReview) -> Vec<u8> {
         exchange(
             browser,
@@ -323,6 +355,10 @@ impl MountedAction {
             "{committed:?}"
         );
         refused(&invoke(browser, self.message(11, Some(proof))).await);
+        self.assert_saved(server, "committed").await;
+    }
+
+    async fn assert_saved(&self, server: &Server, expected: &str) {
         let mut reader = server.connect(2).await;
         let current = subscribe(
             &mut reader,
@@ -330,7 +366,7 @@ impl MountedAction {
             self.saved,
         )
         .await;
-        let encoded = arguments(&[(1, Value::text(&"committed".into()))].into()).unwrap();
+        let encoded = arguments(&[(1, Value::text(&expected.into()))].into()).unwrap();
         assert!(
             current
                 .rows
@@ -380,31 +416,76 @@ async fn explicit_binding_endorses_only_its_configured_inputs_even_on_an_endorse
 }
 
 #[tokio::test]
+async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_position() {
+    use commonfabric_core_exec::{Datum, Value as Input, client::session_key};
+    use commonfabric_core_ir::plan::{FieldId, PlanHash, RelationId};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = SOURCE
+        .replace("type Default,", "type Default, type PerSession,")
+        .replace(
+            "type State = {",
+            r#"type State = { draft: PerSession<Default<string, "">>;"#,
+        )
+        .replace(
+            "s.saved = detail.value;",
+            "s.saved = detail.value + s.draft;",
+        );
+    let (server, _owner, browser, action) =
+        mount_source(dir.path(), true, endorse_plan, &source).await;
+    let mut event = socket::browser_event(&browser, 10, PlanHash(action.hash), &[10; 32]);
+    drop(browser);
+    let (mut reconnect, reply) = action.resume(server.addr).await;
+    let ServerMessage::Frame(frame) = reply else {
+        panic!("Expected a catch-up frame, got {reply:?}");
+    };
+    assert_eq!(frame.deltas.len(), 1);
+    assert_eq!(frame.deltas[0].positions, action.binding.positions);
+    assert!(frame.deltas[0].delta.is_empty());
+
+    let (&relation, fields) = action
+        .lock
+        .fields
+        .iter()
+        .find(|(_, fields)| fields.active.contains_key("draft"))
+        .unwrap();
+    let partition = u32::from_le_bytes(id(1)[..4].try_into().unwrap()).max(1);
+    event.session_values.insert(
+        (
+            session_key(action.binding.owning_row, RelationId(relation), partition),
+            FieldId(fields.active["draft"]),
+        ),
+        Datum::new(
+            Input::Text(" draft".into()),
+            commonfabric_core_kernel::LabelDictionary::new().public(),
+        ),
+    );
+    let bytes = commonfabric_core_abi::Core::encode_event(&event).unwrap();
+    let ClientMessage::Event(draft) = ClientMessage::decode(&bytes).unwrap() else {
+        panic!()
+    };
+    let proof = sign(&action.payload(&mut reconnect).await, 1);
+    let mut message = action.message(10, Some(proof));
+    message.session_values = draft.session_values;
+    let frame = invoke(&mut reconnect, message).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    action.assert_saved(&server, "committed draft").await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn reconnect_after_review_receives_the_committed_value() {
     let dir = tempfile::tempdir().unwrap();
     let (server, _owner, mut browser, action) = mount(dir.path(), false, endorse_plan).await;
     let proof = sign(&action.payload(&mut browser).await, 1);
     let frame = invoke(&mut browser, action.message(10, Some(proof))).await;
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
-    let mut reconnect = socket::authenticate(server.addr, 10, 1).await;
     let prior = action.binding.positions;
-    let request = ClientMessage::Subscribe(SubscribeMessage {
-        sub_id: 1,
-        request_id: 42,
-        space: action.review.space_id.to_vec(),
-        instance: action.binding.owning_row.to_vec(),
-        view: action.view,
-        parameters: vec![],
-        window: ViewWindow {
-            cursor: vec![],
-            count: 10,
-        },
-        held_plan_hashes: vec![],
-        positions: Some(prior),
-        include_changes: true,
-    });
-    let bytes = exchange(&mut reconnect, request.encode().unwrap()).await;
-    let (positions, rows) = match ServerMessage::decode(&bytes).unwrap() {
+    let (_, reply) = action.resume(server.addr).await;
+    let (positions, rows) = match reply {
         ServerMessage::First(first) => (first.positions, first.rows),
         ServerMessage::Frame(mut frame) => {
             let change = frame.deltas.remove(0);

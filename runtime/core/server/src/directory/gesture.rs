@@ -39,6 +39,18 @@ impl Surface {
     }
 }
 
+/// Handler and verb numbers belong to independent namespaces.
+pub(super) struct ReviewNonce {
+    kind: SurfaceKind,
+    record: NonceRecord,
+}
+
+impl ReviewNonce {
+    fn claim(&self, kind: SurfaceKind, id: u32) -> Option<&NonceRecord> {
+        (self.kind == kind && self.record.claim_class == id).then_some(&self.record)
+    }
+}
+
 /// The deployment hash that authorizes this particular binding (CLIENT-70).
 pub(super) struct EndorsedSurface<'a> {
     surface: Surface,
@@ -75,6 +87,99 @@ fn exported_review_ignores_a_colliding_handler_number() {
     };
     assert!(!policy.requires_review(&installed, HandlerId(7)));
     assert!(policy.requires_review(&installed, HandlerId(8)));
+}
+
+#[test]
+fn commit_requires_the_nonce_to_match_the_endorsement_kind() -> crate::HostResult<()> {
+    use SurfaceKind::{Template, Verb};
+    use commonfabric_core_identity::SigningKey;
+    use trusted::SessionCrypto;
+
+    let host =
+        crate::lifecycle::Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+    let (_lease, peer, _output) = super::routing::tests::connect(&host);
+    let mut surface = Surface {
+        plan: hex(&[1; 32]),
+        kind: Verb,
+        verb: 7,
+        template: hex(&[2; 32]),
+        action: "0".into(),
+        purpose: "save".into(),
+        inputs: Default::default(),
+    };
+    let record = NonceRecord {
+        session: hex(&peer.id),
+        principal_key: peer.session.session_signing_key,
+        claim_class: surface.verb,
+        nonce: hex(&[3; 32]),
+        issued_at: 1,
+        expires_at: 2,
+        instance: hex(&[4; 32]),
+        owning_row: hex(&[4; 32]),
+        plan_hash: surface.plan.clone(),
+        template_hash: surface.template.clone(),
+        action_node: surface.action.clone(),
+        positions: [("space".into(), 1)].into(),
+        disclosed_bindings: Default::default(),
+    };
+    let payload = serde_json::json!({
+        "plan_hash": record.plan_hash, "template_hash": record.template_hash,
+        "action_node": record.action_node, "instance": record.instance,
+        "owning_row": record.owning_row, "positions": record.positions,
+        "disclosed_digest": ReviewCrypto.disclosure_digest(&record.disclosed_bindings),
+        "user_inputs": {}, "nonce": record.nonce, "gesture_time": record.issued_at,
+    })
+    .to_string();
+    let signature = SigningKey::from_seed(&[2; 32])
+        .try_sign(format!("cf-gesture\n{payload}").as_bytes())?
+        .to_vec();
+    let signed = SignedGesture { payload, signature };
+    let template = super::application::TemplateAction {
+        disclosed: Default::default(),
+        bindings: Default::default(),
+        inputs: Default::default(),
+        input_wrappers: Default::default(),
+        captures: Default::default(),
+        positions: Default::default(),
+    };
+    for kind in [Verb, Template] {
+        peer.reviews.lock().unwrap().insert(
+            record.nonce.clone(),
+            ReviewNonce {
+                kind,
+                record: record.clone(),
+            },
+        );
+        for commit_kind in [Verb, Template] {
+            surface.kind = commit_kind;
+            let mut tx = Approval {
+                direct: None,
+                peer: &peer,
+                surface: &surface,
+                endorsement: &surface.plan,
+                position: 1,
+                arguments: &[0; 4],
+                template: (commit_kind == Template).then_some(&template),
+            };
+            let request = trusted::Request {
+                session: &record.session,
+                key: &record.principal_key,
+                instance: &record.instance,
+                owning_row: &record.owning_row,
+                action_node: &surface.action,
+                now: record.issued_at,
+                gesture: Some(&signed),
+                presence: None,
+            };
+            let expected = if kind == commit_kind {
+                Ok(())
+            } else {
+                Err(Refusal::Session)
+            };
+            assert_eq!(trusted::commit(&ReviewCrypto, &mut tx, request), expected);
+        }
+    }
+    Ok(())
 }
 
 impl super::CreationPolicy {
@@ -270,7 +375,7 @@ impl Live {
             disclosed_bindings,
         };
         let mut reviews = peer.reviews.lock().ok()?;
-        reviews.retain(|_, r| r.expires_at >= issued_at);
+        reviews.retain(|_, r| r.record.expires_at >= issued_at);
         if reviews.len() >= settings.max_unspent_reviews.unwrap_or(64) {
             use crate::protocol::{RefusalMessage, ServerMessage};
             return ServerMessage::Refusal(RefusalMessage {
@@ -284,7 +389,13 @@ impl Live {
             .encode()
             .ok();
         }
-        reviews.insert(record.nonce.clone(), record);
+        reviews.insert(
+            record.nonce.clone(),
+            ReviewNonce {
+                kind: surface.kind,
+                record,
+            },
+        );
         Nonce {
             seq: 1,
             request_id: m.request_id,
@@ -452,11 +563,10 @@ pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateR
     let payload = SignedGesture::evidence_payload(message.evidence.as_deref()?)?;
     let lookup: Lookup<'_> = serde_json::from_slice(&payload).ok()?;
     let records = peer.reviews.lock().ok()?;
-    let r = records.get(lookup.nonce.as_ref())?;
-    if r.claim_class != message.handler
-        || r.instance != hex(&message.instance)
-        || r.expires_at < now()
-    {
+    let r = records
+        .get(lookup.nonce.as_ref())?
+        .claim(SurfaceKind::Template, message.handler)?;
+    if r.instance != hex(&message.instance) || r.expires_at < now() {
         return None;
     }
     Some(TemplateReview {
@@ -534,16 +644,24 @@ pub(super) fn verify_gesture(
     } else {
         let (signed, record, slice) =
             confirmation(peer, m, template.ok_or(Refusal::Missing)?.0).ok_or(Refusal::Binding)?;
-        (signed, Some(record), Some(slice.ok_or(Refusal::Digest)?))
+        (
+            signed,
+            Some(ReviewNonce {
+                kind: SurfaceKind::Template,
+                record,
+            }),
+            Some(slice.ok_or(Refusal::Digest)?),
+        )
     };
     let lookup: Lookup<'_> = serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
     let owning_row = match &direct {
-        Some(r) => r.owning_row.clone(),
+        Some(r) => r.record.owning_row.clone(),
         None => peer
             .reviews
             .lock()
             .map_err(|_| Refusal::Commit)?
             .get(lookup.nonce.as_ref())
+            .and_then(|r| r.claim(surface.kind, surface.verb))
             .ok_or(Refusal::Session)?
             .owning_row
             .clone(),
@@ -590,7 +708,7 @@ pub(super) fn verify_gesture(
 }
 
 struct Approval<'a> {
-    direct: Option<NonceRecord>,
+    direct: Option<ReviewNonce>,
     peer: &'a Peer,
     surface: &'a Surface,
     endorsement: &'a str,
@@ -601,17 +719,11 @@ struct Approval<'a> {
 
 impl Transaction for Approval<'_> {
     fn review(&self, nonce: &str) -> Option<NonceRecord> {
-        if let Some(record) = &self.direct {
-            return (record.nonce == nonce && record.claim_class == self.surface.verb)
-                .then(|| record.clone());
+        let claim = |r: &ReviewNonce| r.claim(self.surface.kind, self.surface.verb).cloned();
+        if let Some(direct) = &self.direct {
+            return claim(direct).filter(|record| record.nonce == nonce);
         }
-        self.peer
-            .reviews
-            .lock()
-            .ok()?
-            .get(nonce)
-            .filter(|r| r.claim_class == self.surface.verb)
-            .cloned()
+        self.peer.reviews.lock().ok()?.get(nonce).and_then(claim)
     }
     fn current(&self, record: &NonceRecord) -> Option<ReviewState> {
         let mut positions = std::collections::BTreeMap::from([("space".into(), self.position)]);

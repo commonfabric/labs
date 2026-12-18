@@ -1303,6 +1303,7 @@ impl Engine {
                             ..Default::default()
                         }),
                         &ended,
+                        None,
                     );
                 }
                 for (session, stream) in &delivery.streams {
@@ -1406,14 +1407,20 @@ impl Engine {
                     relay.replace(peer.id, self.id, reads);
                 }
                 while let Ok(wake) = client.output.try_recv() {
-                    if let Some(bytes) = client.session.next_write(Some(wake)) {
+                    if let Some(packet) = client.session.next_write(Some(wake)) {
+                        let bytes = packet.bytes;
                         let message = ServerMessage::decode(&bytes);
                         if let Ok(message) = &message {
+                            // A catch-up delta ends at the checked head. Its starting
+                            // image belongs to the previous connection.
+                            let baseline =
+                                packet.baseline.map(|first| ServerMessage::First(*first));
+                            let delivery = baseline.as_ref().unwrap_or(message);
                             let mut ids = peer.ids.lock().unwrap();
-                            ids.delivery(self.id, message);
+                            ids.delivery(self.id, delivery);
                             // Session inputs have synthesized keys and no stored rows.
                             // Register them only for the lifetime of this delivered mount.
-                            if let ServerMessage::First(first) = message {
+                            if let ServerMessage::First(first) = delivery {
                                 let inputs = self
                                     .core
                                     .get_mut()

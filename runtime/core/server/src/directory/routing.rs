@@ -90,7 +90,7 @@ pub(crate) struct Peer {
     pub limits: Limits,
     pub session: Session,
     pub(super) columns: Arc<Mutex<super::application::SessionColumns>>,
-    pub(super) reviews: Mutex<BTreeMap<String, commonfabric_core_kernel::trusted::NonceRecord>>,
+    pub(super) reviews: Mutex<BTreeMap<String, super::gesture::ReviewNonce>>,
     resolved: Mutex<crate::resolve::SessionIds>,
     retries: Mutex<std::collections::BTreeSet<Retry>>,
     pub(super) ids: Mutex<crate::resolve::SessionIds>,
@@ -4120,7 +4120,7 @@ impl Peer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         lifecycle::{Deployment, open_bytes},
@@ -4131,7 +4131,9 @@ mod tests {
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_store::binding::Store;
 
-    fn connect(host: &Deployment) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
+    pub(in crate::directory) fn connect(
+        host: &Deployment,
+    ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
         connect_writer(host, AuthorityCase::Direct)
     }
 

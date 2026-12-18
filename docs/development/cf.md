@@ -448,6 +448,11 @@ control's inputs, the directory refuses the action. Without either form
 of endorsement, the directory refuses review and commit. Calling the
 exported verb with `cf call` cannot supply a mounted control's gesture.
 
+Each plan can have one entry per exported verb ID and one per distinct
+combination of handler ID, template hash, and action node. The directory
+rejects duplicate entries at startup. A handler and an exported verb can
+share a number. A review nonce is valid only for the kind that issued it.
+
 ## Membership and sharing
 
 For reviewed actions the client requests a nonce, displays the principal,

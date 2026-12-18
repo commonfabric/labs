@@ -725,6 +725,48 @@ fn persist(path: &Path, bytes: &[u8]) -> HostResult<File> {
     Ok(directory)
 }
 
+#[test]
+fn reviewed_actions_are_unique_by_export_or_complete_template_binding() -> HostResult<()> {
+    use super::SurfaceKind::{Template, Verb};
+
+    let surface = |kind, template, action: &str| super::Surface {
+        plan: hex(&[1; 32]),
+        kind,
+        verb: 7,
+        template: hex(&[template; 32]),
+        action: action.into(),
+        purpose: "save".into(),
+        inputs: Default::default(),
+    };
+    let dir = tempfile::tempdir()?;
+    let open = |reviewed_actions| {
+        Directory::open(
+            dir.path(),
+            CreationPolicy {
+                reviewed_actions,
+                ..Default::default()
+            },
+        )
+    };
+    for entries in [
+        vec![surface(Verb, 2, "0"), surface(Verb, 3, "0")],
+        vec![surface(Verb, 2, "0"), surface(Verb, 2, "1")],
+        vec![surface(Template, 2, "0"), surface(Template, 2, "0")],
+    ] {
+        assert_eq!(
+            open(entries).err().unwrap().to_string(),
+            "Invalid reviewed action"
+        );
+    }
+    open(vec![
+        surface(Verb, 2, "0"),
+        surface(Template, 2, "0"),
+        surface(Template, 2, "1"),
+        surface(Template, 3, "0"),
+    ])?;
+    Ok(())
+}
+
 impl Directory {
     /// Finishes interrupted deletions before admitting any session. A missing
     /// published database is a storage error and must never be initialized.
@@ -779,17 +821,15 @@ impl Directory {
         }
         let mut actions = BTreeSet::new();
         for surface in &policy.reviewed_actions {
+            let binding = match surface.kind {
+                super::SurfaceKind::Verb => None,
+                super::SurfaceKind::Template => Some((&surface.template, &surface.action)),
+            };
             if !canonical_hash(&surface.plan)
                 || !canonical_hash(&surface.template)
                 || surface.action.is_empty()
                 || surface.purpose.is_empty()
-                || !actions.insert((
-                    &surface.plan,
-                    surface.kind,
-                    surface.verb,
-                    &surface.template,
-                    &surface.action,
-                ))
+                || !actions.insert((&surface.plan, surface.verb, binding))
                 || surface.inputs.values().any(String::is_empty)
                 || surface
                     .inputs

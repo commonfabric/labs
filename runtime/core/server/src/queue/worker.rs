@@ -926,10 +926,20 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                                 ServerMessage::First(first)
                             } else {
                                 session.subscribed(message);
-                                frame.map_or_else(
-                                    || ServerMessage::First(first),
-                                    ServerMessage::Frame,
-                                )
+                                if let Some(frame) = frame {
+                                    // Only the identifier table and row payloads
+                                    // contribute to the resumed mount's identities.
+                                    first.dictionaries.plans = Vec::new();
+                                    first.dictionaries.labels = Vec::new();
+                                    first.changes = None;
+                                    session.enqueue(
+                                        ServerMessage::Frame(frame),
+                                        &[],
+                                        Some(Box::new(first)),
+                                    );
+                                    return Ok(());
+                                }
+                                ServerMessage::First(first)
                             }
                         }
                         ViewReply::Refusal(reason) => {
@@ -1211,6 +1221,7 @@ impl Subscriptions {
                 session.enqueue(
                     ServerMessage::Frame(frame),
                     ended.get(&id).map_or(&[], Vec::as_slice),
+                    None,
                 );
             }
         }
@@ -1322,10 +1333,10 @@ impl SpaceConfig {
             active.insert(request.sub_id);
             session.subscribed(request);
             session.send(ServerMessage::First(first));
-            let bytes = session
+            let packet = session
                 .next_write(Some(output.try_recv()?))
                 .ok_or("Missing first")?;
-            messages.push(ServerMessage::decode(&bytes)?);
+            messages.push(ServerMessage::decode(&packet.bytes)?);
         }
         subscribed.sessions.insert(actor.id, (actor, active));
         for batch in batches {
@@ -1340,8 +1351,8 @@ impl SpaceConfig {
         };
         loop {
             while let Ok(wake) = output.try_recv() {
-                if let Some(bytes) = session.next_write(Some(wake)) {
-                    messages.push(ServerMessage::decode(&bytes)?);
+                if let Some(packet) = session.next_write(Some(wake)) {
+                    messages.push(ServerMessage::decode(&packet.bytes)?);
                 }
             }
             if session.closed.is_cancelled() {
@@ -1407,7 +1418,7 @@ fn supplier_refusal_ends_only_its_subscription_on_the_connection() -> HostResult
             &[],
         )?;
         let packet = session.next_write(Some(output.try_recv()?)).unwrap();
-        let (frame, _) = FrameMessage::decode_batch(&packet)?;
+        let (frame, _) = FrameMessage::decode_batch(&packet.bytes)?;
         assert_eq!(frame.seq, u64::from(sub_id));
         assert_eq!(frame.deltas, [delta]);
         assert!(session.next_write(None).is_none());

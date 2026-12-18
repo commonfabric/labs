@@ -112,27 +112,18 @@ impl Output {
         self.notify();
     }
 
-    fn push(&mut self, bytes: Vec<u8>, kind: PacketKind, positions: Vec<(u32, Positions)>) {
-        let packet = Packet {
-            bytes,
-            kind,
-            positions,
-        };
+    fn push(&mut self, packet: Packet) {
         self.bytes += packet.queued_bytes();
-        if kind == PacketKind::Terminal {
+        if packet.kind == PacketKind::Terminal {
             self.clearing += 1;
         }
         self.pending.push_back(packet);
         self.notify();
     }
 
-    fn hand_off(&mut self, bytes: Vec<u8>, positions: Vec<(u32, Positions)>) {
+    fn hand_off(&mut self, packet: Packet) {
         let writer = self.handoff.take().expect("Waiting socket writer");
-        writer.send(Outbound(Some(Packet {
-            bytes,
-            positions,
-            kind: PacketKind::Reply,
-        })));
+        writer.send(Outbound(Some(packet)));
     }
 
     fn notify(&self) {
@@ -148,8 +139,12 @@ enum PacketKind {
     Terminal,
 }
 
-struct Packet {
-    bytes: Vec<u8>,
+pub(crate) struct Packet {
+    pub bytes: Vec<u8>,
+
+    /// Checked head for a subscribe reply encoded as a catch-up frame.
+    pub baseline: Option<Box<FirstMessage>>,
+
     kind: PacketKind,
     positions: Vec<(u32, Positions)>,
 }
@@ -162,6 +157,11 @@ impl Packet {
             0
         } else {
             self.bytes.len()
+                + self.baseline.as_ref().map_or(0, |first| {
+                    first.dictionaries.identifiers.len()
+                        + first.rows.len()
+                        + first.support_rows.len()
+                })
         }
     }
 }
@@ -337,13 +337,24 @@ impl Session {
         let mut output = self.output.lock().expect("session output lock");
         output.replies_due -= 1;
         output.subscriptions.get_mut(&sub).unwrap().needs_resync = true;
-        output.hand_off(bytes, positions(&message));
+        output.hand_off(Packet {
+            bytes,
+            kind: PacketKind::Reply,
+            positions: positions(&message),
+            baseline: None,
+        });
         true
     }
 
     pub(crate) fn editor(&self, message: commonfabric_core_abi::collaborative::Delivery) {
         let mut output = self.output.lock().expect("session output lock");
-        self.deliver(&mut output, message.encode(), PacketKind::Reply, vec![]);
+        self.deliver(
+            &mut output,
+            message.encode(),
+            PacketKind::Reply,
+            vec![],
+            None,
+        );
     }
 
     // A waiter or retry can have different clearance from the session
@@ -384,11 +395,16 @@ impl Session {
     }
 
     pub fn send(&self, message: ServerMessage) {
-        self.enqueue(message, &[]);
+        self.enqueue(message, &[], None);
     }
 
     /// Keeps the checked removals for subscriptions the core has retired.
-    pub fn enqueue(&self, mut message: ServerMessage, replacements: &[&FirstMessage]) {
+    pub fn enqueue(
+        &self,
+        mut message: ServerMessage,
+        replacements: &[&FirstMessage],
+        baseline: Option<Box<FirstMessage>>,
+    ) {
         let mut output = self.output.lock().expect("session output lock");
         let replies = match &message {
             ServerMessage::Frame(frame) => {
@@ -436,7 +452,12 @@ impl Session {
                 if let Ok(bytes) = message.encode()
                     && output.fits(bytes.len())
                 {
-                    output.push(bytes, kind, positions(&message));
+                    output.push(Packet {
+                        bytes,
+                        kind,
+                        positions: positions(&message),
+                        baseline: None,
+                    });
                     return;
                 }
                 let ended = replacements
@@ -467,6 +488,7 @@ impl Session {
                         message.encode().ok(),
                         PacketKind::Terminal,
                         positions(&message),
+                        None,
                     );
                 }
             }
@@ -488,6 +510,7 @@ impl Session {
             message.encode().ok(),
             kind,
             positions(&message),
+            baseline,
         );
     }
 
@@ -497,6 +520,7 @@ impl Session {
         bytes: Option<Vec<u8>>,
         kind: PacketKind,
         positions: Vec<(u32, Positions)>,
+        baseline: Option<Box<FirstMessage>>,
     ) {
         if self.closed.is_cancelled() {
             return;
@@ -509,21 +533,27 @@ impl Session {
             self.closed.cancel();
             return;
         };
+        let packet = Packet {
+            bytes,
+            kind,
+            positions,
+            baseline,
+        };
         if output.handoff.is_some() && kind == PacketKind::Reply {
-            output.hand_off(bytes, positions);
+            output.hand_off(packet);
             return;
         }
-        if kind != PacketKind::Terminal && !output.fits(bytes.len()) {
+        if kind != PacketKind::Terminal && !output.fits(packet.queued_bytes()) {
             output.invalidate(&[]);
             if kind == PacketKind::Delta {
                 return;
             }
-            if !output.fits(bytes.len()) {
+            if !output.fits(packet.queued_bytes()) {
                 self.closed.cancel();
                 return;
             }
         }
-        output.push(bytes, kind, positions);
+        output.push(packet);
     }
 
     /// A directory publication advances the same resync cursors as a
@@ -537,7 +567,7 @@ impl Session {
 
     /// Assigns the ordinal only when the socket owns the packet. A dropped
     /// delta therefore consumes no ordinal, even before a queued source reply.
-    pub fn next_write(&self, wake: Option<Outbound>) -> Option<Vec<u8>> {
+    pub fn next_write(&self, wake: Option<Outbound>) -> Option<Packet> {
         let mut output = self.output.lock().expect("session output lock");
         let mut packet = if let Some(Outbound(Some(packet))) = wake {
             packet
@@ -549,7 +579,7 @@ impl Session {
             }
             packet
         };
-        output.sent(packet.positions);
+        output.sent(std::mem::take(&mut packet.positions));
         if !output.pending.is_empty() {
             output.notify();
         }
@@ -557,7 +587,7 @@ impl Session {
         // All outbound CRAB envelopes start their body with the sequence.
         const START: usize = b"CRAB\x01".len() + 1 + 4;
         packet.bytes[START..START + 8].copy_from_slice(&output.seq.to_le_bytes());
-        Some(packet.bytes)
+        Some(packet)
     }
 }
 
