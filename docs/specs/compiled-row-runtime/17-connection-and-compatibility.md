@@ -106,7 +106,8 @@ named features.
   The client checks the offers in `welcome` before sending those decisions,
   including on replay. The optional `replica` feature covers the fields
   and the message that [Client replica](30-client-replica.md) adds: a
-  hold's kind, an extent, the flag `held`, and `released`. A deployment
+  hold's kind, an extent, the flag `held`, the resume token, and
+  `released`. A deployment
   that does not offer it serves every subscription as
   [CLIENT-34](09-client-and-rendering.md#lists-and-windows) states, and a
   client still keeps and catches up what CONN-22 lists.

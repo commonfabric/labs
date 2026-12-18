@@ -81,7 +81,7 @@ or replaces.
 
   | Table | Holds |
   | --- | --- |
-  | `holds` | One row per hold (REPLICA-8): its space, instance, view, parameters, extent, plan hash, kind, generation, positions, whether it is complete, when the server last confirmed it, and when the client last used it |
+  | `holds` | One row per hold (REPLICA-8): its space, instance, view, parameters, extent, plan hash, kind, generation, positions, resume token (REPLICA-21), whether it is complete, when the server last confirmed it, and when the client last used it |
   | `held_output` | For an output hold: the view's rows in window order, each with its labels |
   | `held_by` | For each hold, the rows of relation tables it accounts for, so a row is removed when its last hold is |
   | `labels` | Label entries as the server sent them, redacted for this reader (CLIENT-20), under numbers local to the replica |
@@ -197,14 +197,15 @@ that is kept, caught up, and evicted.
 - **REPLICA-16.** After `welcome`, the client sends one `subscribe` for
   each hold it wants live, mounted holds first. Each states the hold's
   kind, its extent, the plan hash the rows were delivered under, the
-  generation, and the positions (CONN-15, SERVER-18). The subscribes are
+  generation, the positions, and the resume token (CONN-15, SERVER-18,
+  REPLICA-21). The subscribes are
   pipelined after `open` (CONN-8), so catching up is one round trip. The
   server answers each in one of four ways.
 
   | Response | When | What the client does |
   | --- | --- | --- |
-  | A `frame` with the hold's changes, which may be none | The positions are within the history the store keeps, and REPLICA-21 allows it | Applies it in one transaction. The hold is `current` |
-  | A `first` | The positions are below the history floor or the change floor (STORE-64, STORE-67), the generation differs (CONN-16), the plan changed in a way REPLICA-47 names, or REPLICA-21 requires it | Replaces the hold's rows with the `first` in one transaction, and runs its pending events again (CLIENT-45) |
+  | A `frame` with the hold's changes, which may be none | The positions are within the history the store keeps, and REPLICA-52 allows it | Applies it in one transaction. The hold is `current` |
+  | A `first` | The positions are below the history floor or the change floor (STORE-64, STORE-67), the generation differs (CONN-16), the plan changed in a way REPLICA-47 names, or REPLICA-52 requires it | Replaces the hold's rows with the `first` in one transaction, and runs its pending events again (CLIENT-45) |
   | `refusal` | The reader may not read the view (LABEL-33), or a bound was reached (READ-20) | For a bound, takes a smaller extent. Otherwise removes the hold and its rows (REPLICA-40) |
   | `busy` | The space is over its memory budget (CLIENT-25) | Keeps the hold dormant and in the state `stored`, and asks again after the stated time |
 
@@ -229,14 +230,31 @@ that is kept, caught up, and evicted.
   server offers within one generation reports it and keeps the replica
   unchanged, as CONN-16 states. A generation that differs removes every
   hold of the space, and the pending events of the space follow CONN-16.
-- **REPLICA-21.** The server answers positions with changes only where the
-  policy position and the grant position of the space are the ones the
-  stated positions had (LABEL-5). Otherwise it sends a `first`, computed
-  for the reader as it is now. A `first` names no row the reader may not
-  read, so a reader whose access fell is not told which of its rows
-  changed, and a reader whose access began after the stated positions
-  learns nothing of rows that were removed before it began. This
-  requirement is proposed. A narrower condition is an open question.
+- **REPLICA-21.** Each `first` and each `frame` carries, for every hold it
+  fills or changes, a _resume token_: a keyed hash by a key of the
+  deployment (derived as CLIENT-89 derives one) over the reader, the
+  space, the generation, a digest of the hold's view, parameters, extent,
+  kind, and plan hash, and the positions. The client keeps the token with
+  the hold's positions and sends it in the `subscribe` that catches the
+  hold up. The server keeps no token. A token says that this deployment
+  sent this reader this hold at these positions, and nothing else: it
+  grants no read, and every row in the response is checked for delivery to
+  the reader as it is now.
+- **REPLICA-52.** The server answers positions with changes only where the
+  token verifies and the reader's own access is what it was at the stated
+  positions: the same role in the space, the same grants and delegations
+  that name the reader, and the same policy position (LABEL-5). Otherwise
+  it sends a `first`, computed for the reader as it is now. A grant to
+  another principal, another member joining or leaving, and a change of
+  another reader's role do not prevent catching up by changes. Under these
+  conditions the rows the client holds are the rows the reader may still
+  read, so a removal in the response names only a row this reader was sent
+  and could read throughout. A `first` names no row the reader may not
+  read. So a client that states positions it never held, or a hold it
+  never had, learns nothing of rows removed before its access began, and a
+  reader whose access fell is not told which rows it lost. A client that
+  loses a token loses a catch-up by changes and nothing else. This
+  requirement is proposed, and T-REPLICA-6 holds it to equal bytes.
 - **REPLICA-22.** While a hold is live, a delta that removes a row because
   the reader may no longer read it (CLIENT-21) removes it from the replica
   in the transaction that applies the frame.
@@ -519,7 +537,7 @@ question.
 | A crash between writing rows and writing positions leaves rows that the stated positions do not describe, and a catch-up skips or repeats a change | REPLICA-6 | T-REPLICA-2 | |
 | A label number of an earlier session is read under a later session's numbering | REPLICA-5 | T-REPLICA-3 | |
 | A prediction or a provisional overlay is written as a confirmed row and survives a refusal | REPLICA-7 | T-REPLICA-2 | |
-| A client claims positions it never held and is told the identifiers of rows removed before its access began | REPLICA-21 | T-REPLICA-6 | |
+| A client claims positions or a hold it never had and is told the identifiers of rows removed before its access began | REPLICA-21, REPLICA-52 | T-REPLICA-6 | |
 | A client that evaluates a view itself shows a result where the server would refuse, or skips a row without the audit record | REPLICA-10 | T-REPLICA-4 | |
 | A view held ahead keeps a space awake, holds a lease on another space, or puts its person in a presence room | REPLICA-24, REPLICA-28 | T-REPLICA-7 | |
 | Holding ahead by many clients exhausts a space's memory and mounted views are answered `busy` | REPLICA-26, REPLICA-28 | T-REPLICA-7 | |
@@ -570,10 +588,14 @@ process.
   the pending events treated as CONN-16 states.
 - **T-REPLICA-6. Access changes while away.** While a client is away, its
   reader loses access to some rows, to a whole space, and gains access to
-  others. On return the client holds exactly what a new client of that
-  reader is sent. In two worlds that differ in a row the reader could not
+  others. On return the client is sent a `first` for each hold and holds
+  exactly what a new client of that reader is sent. While another client
+  is away, a different principal joins the space and a third leaves: that
+  client is caught up by changes. In two worlds that differ in a row the reader could not
   read at either time, every byte sent to the reader is equal. A reader
-  that states positions from before its access began is sent a `first`.
+  that states positions from before its access began, a token of another
+  reader, a token of another hold, an altered token, and no token is each
+  sent a `first`.
 - **T-REPLICA-7. Holding ahead.** A client holds an extent of 500 rows
   around a window of 50 and scrolls through it with no message sent. It
   holds ten linked instances and opens one with no wait. A request over
@@ -662,10 +684,12 @@ Each is built as proposed, behind a setting that is off by default
 
 ## Open questions
 
-- **A narrower condition for catching up by changes.** REPLICA-21 sends a
-  whole `first` after any change of the policy or grant position, so one
-  new member costs every returning client its holds once. A condition per
-  viewer class would cost less and has to be shown to reveal nothing.
+- **The resume token's cost and key.** REPLICA-21 adds a keyed hash per
+  changed hold to each frame. Its length, whether one token can cover all
+  holds of a frame, and how the key is rotated without costing every
+  client its holds are not decided. How the server finds cheaply that a
+  reader's own access is unchanged since a position (REPLICA-52) is not
+  decided either.
 - **A key from the person's unlock in a browser.** Without one, a
   browser's replica is not encrypted. Whether the shell can derive a key
   when the person unlocks their identity, and what a tab does before the
