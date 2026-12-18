@@ -23,7 +23,7 @@ const utf8 = new TextEncoder();
 
 /** The bytes the fixture's signer signs to answer its challenge (CONN-8). */
 const challenge = Uint8Array.of(
-  ...utf8.encode("cf-row/open\0"),
+  ...utf8.encode("cf-row/open-v2\0"),
   ...Uint8Array.fromHex(vectors.nonce),
   ...utf8.encode(vectors.identity + vectors.authority),
 );

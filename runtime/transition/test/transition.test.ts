@@ -408,7 +408,7 @@ async function refuseEarlierKey(url: string, server: string) {
       const utf8 = new TextEncoder();
       const proof = await person.sign(
         Uint8Array.of(
-          ...utf8.encode("cf-row/open\0"),
+          ...utf8.encode("cf-row/open-v2\0"),
           ...hello.nonce,
           ...utf8.encode(server + new URL(url).host),
         ),

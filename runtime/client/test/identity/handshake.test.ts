@@ -21,7 +21,7 @@ describe("handshake", () => {
     it("returns the purpose, the nonce, the identity and the authority in that order", () => {
       expect(statement).toEqual(
         Uint8Array.of(
-          ...utf8.encode("cf-row/open\0"),
+          ...utf8.encode("cf-row/open-v2\0"),
           ...nonce,
           ...utf8.encode("did:example:serverexample.org"),
         ),

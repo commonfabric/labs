@@ -49,10 +49,11 @@ editor continues to send carets over the collaborative text transport.
 ### Several sessions on one connection (CONN-24)
 
 `welcome` tag 7 holds the deployment's 3,309-byte signature over
-`cf-row/welcome`, a zero byte, the client's nonce and the session's principal.
-Tag 15 holds the deployment's 1,952-byte public key in the first `welcome` of a
-connection and is absent from a later one. The server description holds the same
-key and a signature as the hexadecimal members `key` and `signature`.
+`cf-row/welcome-v2`, a zero byte, the client's nonce and the session's
+principal. Tag 15 holds the deployment's 1,952-byte public key in the first
+`welcome` of a connection and is absent from a later one. The server description
+holds the same key and a signature as the hexadecimal members `key` and
+`signature`.
 
 A `welcome` may state the positive u32 session limit in tag 8. Without it the
 client uses one session. To open another session, send `further` (kind 30, empty
@@ -71,7 +72,7 @@ Open tag 6 holds a `COSE_Sign1`: the twelve bytes
 0c ed` and the 3,309-byte signature. The
 signature covers `84 6a`, the ASCII text `Signature1`, `44 a1 01 38 30`, `40`,
 and the statement as a byte string whose head takes its shortest form, under the
-empty ML-DSA context. The statement is `cf-row/open`, a zero byte, the
+empty ML-DSA context. The statement is `cf-row/open-v2`, a zero byte, the
 challenge's nonce, the deployment's identity and the authority.
 
 Tag 13 carries the connection-local session number as a four-byte little-endian
