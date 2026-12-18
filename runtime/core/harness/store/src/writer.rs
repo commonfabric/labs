@@ -11,7 +11,7 @@ use harness_records::{Event, SessionId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::{Created, Shared, StoreError, StoreOptions, Tail, files, key, kind_name, lock};
+use crate::{Created, Shared, StoreError, StoreOptions, Tail, files, key, kind_name};
 
 /// Maximum commands that can join a transaction already in progress.
 const LATE_COMMAND_LIMIT: usize = 256;
@@ -189,7 +189,7 @@ impl Writer {
                 }
                 other => other,
             };
-            if self.shared.halted.load(Ordering::Acquire) || lock(&self.shared.failure).is_some() {
+            if self.shared.halted.load(Ordering::Acquire) || self.shared.failure.get().is_some() {
                 // Dropping a command drops its reply, which tells the caller
                 // that waits for it that the writer has stopped.
                 continue;
@@ -242,7 +242,7 @@ impl Writer {
                         StoreError::Failed(detail) => detail,
                         other => other.to_string(),
                     };
-                    *lock(&self.shared.failure) = Some(detail);
+                    let _ = self.shared.failure.set(detail);
                     // Replies are in command order. A duplicate survives
                     // rollback only if the ID predates this transaction.
                     let mut inserted = HashSet::new();

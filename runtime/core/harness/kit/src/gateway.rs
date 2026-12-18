@@ -656,16 +656,26 @@ impl Handler for Shared {
                 return Reply::Drop;
             }
         }
-        let response = match self.respond(step, wanted, &view, &state.captures) {
+        // Snapshot substitutions at the script's decision point. Encoding
+        // one response can proceed alongside arrivals on other sockets.
+        let captures = state.captures.clone();
+        state.writing += 1;
+        drop(state);
+        let response = match self.respond(step, wanted, &view, &captures) {
             Ok(Some(response)) => response,
             Ok(None) => {
+                let mut state = self.lock();
+                state.writing -= 1;
                 state.recorded[index].dropped = Some(clock::now());
                 self.changed.notify_all();
                 return Reply::Drop;
             }
-            Err(problem) => return refuse(state, format!("step {}: {problem}", step + 1)),
+            Err(problem) => {
+                let mut state = self.lock();
+                state.writing -= 1;
+                return refuse(state, format!("step {}: {problem}", step + 1));
+            }
         };
-        state.writing += 1;
         self.changed.notify_all();
         Reply::Tracked {
             response,

@@ -38,7 +38,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, RwLock,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
@@ -319,7 +319,7 @@ struct Shared {
     /// Whether the writer stopped at the configured event count.
     halted: AtomicBool,
     /// The failure that stopped the writer.
-    failure: Mutex<Option<String>>,
+    failure: OnceLock<String>,
     /// The captures of commands that turns were started with since the
     /// store was opened, and those read from the store since: for each, the
     /// session's number and the turn (AGENT-50).
@@ -351,17 +351,17 @@ struct Inner {
     /// Held so that a second process cannot open the store.
     _lock: File,
     shared: Arc<Shared>,
-    commands: Mutex<Option<mpsc::UnboundedSender<Command>>>,
+    commands: Option<mpsc::UnboundedSender<Command>>,
     reader: Mutex<Connection>,
-    writer: Mutex<Option<JoinHandle<()>>>,
+    writer: Option<JoinHandle<()>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         // Closing the channel lets the writer commit what is queued and
         // return.
-        drop(lock(&self.commands).take());
-        if let Some(writer) = lock(&self.writer).take() {
+        drop(self.commands.take());
+        if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
     }
@@ -597,7 +597,7 @@ impl Store {
             tails: RwLock::new(HashMap::new()),
             commits: AtomicU64::new(0),
             halted: AtomicBool::new(false),
-            failure: Mutex::new(None),
+            failure: OnceLock::new(),
             captures: Mutex::new(HashMap::new()),
         });
         let (commands, queue) = mpsc::unbounded_channel();
@@ -613,9 +613,9 @@ impl Store {
                 root: root.into(),
                 _lock: lock_file,
                 shared,
-                commands: Mutex::new(Some(commands)),
+                commands: Some(commands),
                 reader: Mutex::new(reader),
-                writer: Mutex::new(Some(writer)),
+                writer: Some(writer),
             }),
         })
     }
@@ -633,7 +633,7 @@ impl Store {
 
     /// The failure that stops every write, where there is one.
     fn stopped(&self) -> Result<(), StoreError> {
-        if let Some(detail) = lock(&self.inner.shared.failure).clone() {
+        if let Some(detail) = self.inner.shared.failure.get().cloned() {
             return Err(StoreError::Failed(detail));
         }
         if self.inner.shared.halted.load(Ordering::Acquire) {
@@ -644,7 +644,7 @@ impl Store {
 
     fn send(&self, command: Command) -> Result<(), StoreError> {
         self.stopped()?;
-        match lock(&self.inner.commands).as_ref() {
+        match self.inner.commands.as_ref() {
             Some(commands) if commands.send(command).is_ok() => Ok(()),
             _ => Err(StoreError::Halted),
         }

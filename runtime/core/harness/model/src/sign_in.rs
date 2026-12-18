@@ -677,6 +677,7 @@ mod tests {
     fn sign_in() -> SignIn {
         SignIn {
             client: Client {
+                pool: Default::default(),
                 tls: crate::http::tls().unwrap(),
                 connect: std::time::Duration::from_secs(5),
                 idle: std::time::Duration::from_secs(5),

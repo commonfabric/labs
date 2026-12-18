@@ -32,7 +32,7 @@ mod evidence;
 mod failure;
 mod gateway;
 mod gateways;
-mod http;
+pub mod http;
 pub mod recording;
 mod render;
 mod repeat;
