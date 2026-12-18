@@ -60,7 +60,7 @@ const CONTROLLER_BYTES = [
  * What the controller's own encoder writes for `FULL` as a VM deleted since
  * the pass: of kind 4, naming only that VM as deleted, and none as trimmed.
  */
-const CONTROLLER_AMENDMENT_BYTES = [
+const CONTROLLER_RESTATED_BYTES = [
   4, 0, 2, 0, 76, 0, 0, 1, 162, 125, 1, 202, 24, 0, 0, 1, 14, 0, 0, 0, 3, 0, 0, 0, 27, 0, 0, 0, 54, 0, 0, 0, 50,
   0, 0, 0, 4, 0, 0, 1, 34, 0, 0, 1, 44, 0, 0, 0, 10, 0, 0, 2, 88, 0, 0, 51, 230, 0, 0, 3, 72, 0, 0, 0, 2, 0, 0,
   1, 74, 0, 0, 1, 44, 0, 0, 0, 1, 0, 0, 0, 5, 7, 0, 1, 0, 14, 119, 101, 98, 104, 111, 111, 107, 58, 113, 117, 101,
@@ -166,9 +166,9 @@ describe("runner-controller", () => {
       expect(report?.failure).toBe("failed, with no reason given");
     });
 
-    it("reads what the controller's own encoder writes for a VM deleted since the pass, as amending that pass", async () => {
+    it("reads what the controller's own encoder writes for a VM deleted since the pass, as that pass restated", async () => {
       // `encodeStatus()` in the infra repository wrote these bytes.
-      const written = new Uint8Array(CONTROLLER_AMENDMENT_BYTES);
+      const written = new Uint8Array(CONTROLLER_RESTATED_BYTES);
 
       expect(encodeReport({ ...FULL, kind: 4, deleted: ["vm-8"], trimmed: [] })).toEqual(written);
       expect(await records(written)).toEqual([{ kind: "restated", report: FULL_REPORT }]);
@@ -320,7 +320,7 @@ describe("runner-controller", () => {
           expect(fake.controller.state).toEqual({ connected: false, latest: FULL_REPORT, pass: null });
         });
 
-        it("ignores an amendment of a pass older than the one held", async () => {
+        it("ignores a restatement of a pass older than the one held", async () => {
           const fake = new FakeController();
           await fake.controller.connect();
           await fake.report(FULL);
