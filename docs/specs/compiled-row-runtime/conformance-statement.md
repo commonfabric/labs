@@ -1,6 +1,6 @@
-# Compiled row runtime CFC conformance
+# Runtime CFC conformance
 
-The compiled row runtime implements a subset of the CFC decisions in
+The runtime implements a subset of the CFC decisions in
 `commonfabric/specs`. It makes **no deployment claim** for the trusted render,
 runtime propagation or precise reference profiles. This statement covers the
 Rust engine, its row client and the Rust harness. The cell runtime has separate enforcement

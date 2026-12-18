@@ -1,4 +1,4 @@
-//! The compiled-row runtime's SQLite schema, row format, and durable binding.
+//! The runtime's SQLite schema, row format, and durable binding.
 
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]

@@ -1,4 +1,4 @@
-/** Canonical addresses for the compiled row runtime (ADDR-1 through ADDR-13). */
+/** Canonical addresses for the runtime (ADDR-1 through ADDR-13). */
 
 import { parseDid } from "../identity/mod.ts";
 

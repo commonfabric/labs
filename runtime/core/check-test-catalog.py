@@ -1,4 +1,4 @@
-"""Check the compiled row runtime test catalog and work-package assignments."""
+"""Check the runtime test catalog and work-package assignments."""
 
 import re
 import sys

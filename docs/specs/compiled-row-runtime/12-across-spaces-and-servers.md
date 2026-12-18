@@ -1,6 +1,6 @@
 # Across spaces and servers
 
-Module 12 of [the compiled row runtime](README.md). It specifies how a plan
+Module 12 of [the runtime](README.md). It specifies how a plan
 in one space reads and writes another space, on the same server and on
 another one: snapshot reads, the two commits a cross-space rule needs,
 mirrors and their leases, remote stages, the freshness fence, the contract

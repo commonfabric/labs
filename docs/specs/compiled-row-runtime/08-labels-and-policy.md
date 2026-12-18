@@ -1,6 +1,6 @@
 # Labels and policy
 
-Module 08 of [the compiled row runtime](README.md). It says how the engine
+Module 08 of [the runtime](README.md). It says how the engine
 represents labels and policy, where it checks them, what a caller may
 observe, how a write through a reference is admitted, and how timing is
 handled. Review it with knowledge of Contextual Flow Control (CFC) and of its

@@ -1,6 +1,6 @@
 # Core execution
 
-Module 04 of [the compiled row runtime](README.md). It defines the Rust core:
+Module 04 of [the runtime](README.md). It defines the Rust core:
 how its source is laid out, what makes its two builds agree, how a host
 enters it, what the plan verifier checks, what a function means, how a
 function is run for requests, how work is charged, and what the operation
@@ -140,15 +140,16 @@ browser (D1). Both builds are held to one result for one input.
   `exec`, the memory image of `store`, and `abi`. It does not contain the
   SQLite binding or the server host. A second WebAssembly build that adds
   `reference` exists for tests only.
-- **CORE-17.** The browser build's size in bytes, compressed and not, is
-  reported by continuous integration for every change, with the difference
-  from the base. Until the client milestone, the report fails nothing. The
-  ceiling is set then, with the owner's agreement, from the bytes the
-  cold-open target leaves for the build
-  ([Client and rendering](09-client-and-rendering.md)), and not from the
-  size the build happens to have. From then on continuous integration
-  fails a change that exceeds it, and the ceiling is not raised to make a
-  change pass.
+- **CORE-17.** Continuous integration reports the browser build's compressed
+  and decoded sizes and the difference from the base for each change. The
+  first-screen target is **470,000 gzip bytes in total** for WebAssembly and
+  client JavaScript, including the worker. Each also has its own limit of
+  250,000 gzip bytes for WebAssembly and 220,000 for JavaScript. Report their
+  combined decoded size as well. Moving work between the two counts as a
+  size reduction only if the total falls. From the client milestone on,
+  continuous integration enforces the ceilings in
+  [Client and rendering](09-client-and-rendering.md). The ceilings follow
+  the cold-open budget and are not raised to make a change pass.
 - **CORE-18.** Continuous integration builds the WebAssembly build twice,
   from a pinned toolchain, and fails when the two differ in any byte.
   A deployment fixes the build it serves in one of three ways. It uses

@@ -1,7 +1,7 @@
 # Post-quantum identities: ML-DSA-65 keys, identifiers, and signatures
 
 The [identity package](../../base/identity/README.md) implements this format.
-The [compiled row runtime](compiled-row-runtime/22-identity-and-delegation.md)
+The [runtime](compiled-row-runtime/22-identity-and-delegation.md)
 accepts ML-DSA-65 proofs only. The transition tool verifies frozen bindings
 before mapping an Ed25519 principal to its ML-DSA-65 identifier.
 

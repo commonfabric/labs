@@ -1,6 +1,6 @@
 # Compiler and plan
 
-Module 03 of [the compiled row runtime](README.md). It says how pattern
+Module 03 of [the runtime](README.md). It says how pattern
 source becomes a plan: the compiler's stages, every section of a plan, the
 representation of function bodies, how a plan is identified, what the
 compiler reports, and how the compiler is run over the existing patterns.

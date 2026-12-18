@@ -1,6 +1,6 @@
 # Decision register
 
-A register for [the compiled row runtime](README.md), covering the modules
+A register for [the runtime](README.md), covering the modules
 that specify the engine as something other programs connect to: modules 17
 to 25 and the administration section of module 13. It separates four
 things that are easy to run together: what the owner has ruled and these

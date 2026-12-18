@@ -1,6 +1,6 @@
 # Chat extensions: a conformance workload
 
-Module 16 of [the compiled row runtime](README.md). It specifies one
+Module 16 of [the runtime](README.md). It specifies one
 workload in full: a chat that displays messages and runs reactions of kinds
 its source does not name, the patterns that extend it, the steps of each
 scenario, and what a run must observe or count for the scenario to pass.

@@ -1,6 +1,6 @@
 //! The agent harness's binary: its commands, the control protocol, and the
 //! wiring of the loop, the store, the model gateway, and the tool providers
-//! (module 28 of the compiled row runtime's specification).
+//! (module 28 of the runtime's specification).
 //!
 //! [`service`] holds the sessions of one store, and every command that opens
 //! a session goes through it. [`connection`] speaks the control protocol

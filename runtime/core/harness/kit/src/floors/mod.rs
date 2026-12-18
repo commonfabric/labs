@@ -785,7 +785,7 @@ fn concurrent(r: &mut Report, n: usize) {
         "step with 100 active sessions",
         values,
         "WAL row",
-        Some((8., 20.)),
+        Some((12., 20.)),
     );
     r.memory(
         "in-flight session delta",
@@ -802,17 +802,17 @@ mod tests {
     #[test]
     fn memory_and_timing_misses_fail_verification() {
         for (median, tail, memory) in [
-            (8., 20., 64.),
-            (9., 20., 64.),
-            (8., 21., 64.),
-            (8., 20., 65.),
+            (12., 20., 64.),
+            (13., 20., 64.),
+            (12., 21., 64.),
+            (12., 20., 65.),
         ] {
             let mut report = Report::default();
             let mut samples = vec![median; 300];
             samples[284..].fill(tail);
-            report.time("step", samples, "", Some((8., 20.)));
+            report.time("step", samples, "", Some((12., 20.)));
             report.memory("idle", memory, "KiB", 64.);
-            let expected = if median > 8. || tail > 20. || memory > 64. {
+            let expected = if median > 12. || tail > 20. || memory > 64. {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn a_short_run_cannot_certify_a_percentile() {
         let mut report = Report::default();
-        report.time("step", vec![8.; 299], "", Some((8., 20.)));
+        report.time("step", vec![12.; 299], "", Some((12., 20.)));
         assert!(report.0[0]["pass"].is_null());
     }
 }

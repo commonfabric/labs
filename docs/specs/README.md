@@ -16,7 +16,7 @@ remains the best description of the shipped subsystem, and a decision record
 whose decision still governs current behavior (archive it only when the
 decision is reversed or superseded).
 
-## Compiled row runtime
+## Runtime
 
 [The runtime specification](compiled-row-runtime/README.md) defines how the
 compiler turns patterns into plans, how the engine executes them, and how

@@ -92,8 +92,9 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - **Tests.** T-CLIENT-15, measured on a cold browser profile. The size of
   the WebAssembly build and its start time are within the module's budget.
   The JavaScript the browser loads before the first screen of each
-  workload is under CLIENT-12's ceiling, compressed and not. That is the
-  whole client as shipped: the shell, the browser host, and every kept
+  workload meets both JavaScript limits of CLIENT-12. Report the combined
+  decoded size and check the combined gzip limit with WebAssembly. Include
+  the shell, the worker, the browser host, and every kept
   component the screen's templates bind. The check reads the bytes from
   the browser's network record and not from a bundle built for the test,
   and it runs in continuous integration.
@@ -299,8 +300,8 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
   integration and embedding it with the browser files in the server binary
   (CORE-18). The served files match the listed manifest (CONN-25).
 - The WebAssembly build is within its size and start budget, and the
-  JavaScript loaded before the first screen is under its ceiling
-  (T-CLIENT-15).
+  JavaScript loaded before the first screen meets its own limits and the
+  combined gzip limit with WebAssembly (T-CLIENT-15).
 - M8.6 is merged with T-CLIENT-24, T-CLIENT-27, T-CLIENT-32, T-SPACE-7's
   shell surface, T-CONN-6's reviewed-action gesture-claim restore case, and
   the live reviewed-gesture and speculative-burst cases of T-CALL-8 and

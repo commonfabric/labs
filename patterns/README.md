@@ -1,9 +1,9 @@
 # Compiled-row patterns
 
-Edit these sources for the compiled-row runtime. The original patterns in
-`patterns-legacy/` are read-only porting references. The language package keeps
-independent compiler fixtures so its tests can exercise specific inputs,
-including sources the native compiler rejects.
+Edit these sources for the runtime. The original patterns in `patterns-legacy/`
+are read-only porting references. The language package keeps independent
+compiler fixtures so its tests can exercise specific inputs, including sources
+the native compiler rejects.
 
 The categories in order are `system`, `product`, `apps`, `examples`, `showcase`
 and `dev`. A pattern may import other patterns only from its own category or an

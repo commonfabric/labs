@@ -1,12 +1,11 @@
 /** Cold-profile network budgets. Sizes are decimal bytes. */
 
-/** Use the proposed CLIENT-61 tail budget for startup pending a narrower limit. */
+/** First-screen byte limits and time to first WASM entry in milliseconds. */
 export const ceilings = {
-  // Real Lit cf-* components replaced the placeholder stubs in components.ts.
   js: 220_000,
   decodedJs: 750_000,
   wasm: 250_000,
-  // Provisional headroom while CORE-17 uses the temporary 512 KiB WASM ceiling.
+  total: 470_000,
   startMs: 250,
 };
 
@@ -18,6 +17,13 @@ export interface NetworkSample {
   decodedWorker: number;
   wasm: number;
   decodedWasm: number;
+
+  /** Sum of the gzipped client, worker and WASM sizes. */
+  total: number;
+
+  /** Combined executable bytes after decoding, including the worker once. */
+  decodedTotal: number;
+
   workerTransfer: number;
   navigation: number;
   decodedNavigation: number;
@@ -31,8 +37,8 @@ export interface NetworkSample {
 
 /**
  * Runs in Chrome after takeover. Inline assets share one compression stream,
- * so only the navigation has a wire size. Gzip each executable separately to
- * check the independent budgets without double-counting them in the total.
+ * so the sum of separately gzipped executables measures the bundle budget.
+ * The navigation and transfer fields measure actual network traffic.
  */
 export async function networkSample(): Promise<NetworkSample> {
   const gzip = async (bytes: Uint8Array<ArrayBuffer>) => {
@@ -71,13 +77,18 @@ export async function networkSample(): Promise<NetworkSample> {
     transfer += entry.transferSize;
   }
   const workerSize = await gzip(worker);
+  const jsSize = await gzip(js) + workerSize;
+  const wasmSize = await gzip(wasm);
+  const decodedJs = js.length + worker.length;
   return {
-    js: await gzip(js) + workerSize,
-    decodedJs: js.length + worker.length,
+    js: jsSize,
+    decodedJs,
     worker: workerSize,
     decodedWorker: worker.length,
-    wasm: await gzip(wasm),
+    wasm: wasmSize,
     decodedWasm: wasm.length,
+    total: jsSize + wasmSize,
+    decodedTotal: decodedJs + wasm.length,
     workerTransfer: ready.detail,
     navigation: nav.encodedBodySize,
     decodedNavigation: nav.decodedBodySize,
@@ -93,9 +104,12 @@ export async function networkSample(): Promise<NetworkSample> {
   };
 }
 
-/** Enforces startup and both JS measures, with strict CORE-17 on request. */
+/** Enforces startup, JS and bundle limits. Only the WASM limit can warn. */
 export function checkBudget(
-  sample: Pick<NetworkSample, keyof typeof ceilings | "decodedWasm">,
+  sample: Pick<
+    NetworkSample,
+    keyof typeof ceilings | "decodedWasm" | "decodedTotal"
+  >,
   strictWasm: boolean,
 ) {
   if (
@@ -112,6 +126,17 @@ export function checkBudget(
     ) || sample.js > ceilings.js ||
     sample.decodedJs > ceilings.decodedJs
   ) throw new Error("Invalid or over-budget client script");
+  const total = sample.js + sample.wasm;
+  if (total > ceilings.total) {
+    throw new Error(
+      `Combined WASM and client JS exceed ${ceilings.total} gzip bytes (${total})`,
+    );
+  }
+  if (
+    sample.total !== total ||
+    sample.decodedTotal !== sample.decodedJs + sample.decodedWasm ||
+    !Number.isSafeInteger(sample.decodedTotal)
+  ) throw new Error("Inconsistent client bundle sizes");
   if (sample.wasm > ceilings.wasm) {
     if (strictWasm) throw new Error("CORE-17 exceeds 250000 compressed bytes");
     console.warn("CORE-17 exceeds 250000 compressed bytes");

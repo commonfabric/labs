@@ -1,5 +1,14 @@
 # Row client
 
+## First-screen budget
+
+[The browser check](src/boot/budget.ts) adds the gzip sizes of the client
+script, worker and WebAssembly module. Their total must fit in 470,000 bytes.
+The two scripts together must fit in 220,000 gzip bytes and 750,000 decoded
+bytes. The WebAssembly target is 250,000 gzip bytes. Passing `--strict-wasm` to
+`integration/screen.ts` makes a miss on that individual target fatal. The sample
+reports decoded totals and network transfer separately.
+
 ## Standalone development build
 
 Run from the repository root with the Rust WebAssembly target and Chrome

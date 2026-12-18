@@ -1,6 +1,6 @@
 # Invocation and outcomes
 
-Module 20 of [the compiled row runtime](README.md). It specifies what any
+Module 20 of [the runtime](README.md). It specifies what any
 authenticated client can rely on when it sends an event to a verb: what the
 event carries, the states it passes through, what its outcome holds, which
 parts of the outcome the sender is shown, how an outcome is found again

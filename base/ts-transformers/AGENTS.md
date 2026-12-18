@@ -11,7 +11,7 @@ module-scope hardening.
 
 | Question                                                   | Read                                                                                                                   |
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Pattern language and lowering for the compiled row runtime | `docs/specs/compiled-row-runtime/02-pattern-language.md` and `docs/specs/compiled-row-runtime/03-compiler-and-plan.md` |
+| Pattern language and lowering in the runtime specification | `docs/specs/compiled-row-runtime/02-pattern-language.md` and `docs/specs/compiled-row-runtime/03-compiler-and-plan.md` |
 | CTS pipeline stages and their order                        | `base/ts-transformers/src/cf-pipeline.ts`                                                                              |
 | CTS contracts and implementation at cutover                | `docs/history/specs/ts-transformer/README.md`                                                                          |
 | Human-narrative intro to the whole compile story           | `docs/tutorial/07-compilation.md`                                                                                      |

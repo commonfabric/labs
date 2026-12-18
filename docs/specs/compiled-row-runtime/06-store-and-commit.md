@@ -1,6 +1,6 @@
 # Store and commit
 
-Module 06 of [the compiled row runtime](README.md). It says how a space
+Module 06 of [the runtime](README.md). It says how a space
 keeps its rows: the SQLite layout, how an event is admitted and committed,
 what is held in memory and how a read sees it, what is durable when an
 acknowledgment is sent, and what happens at a park, a wake, and a crash.

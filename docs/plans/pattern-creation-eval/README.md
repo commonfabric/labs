@@ -17,7 +17,7 @@ independently while sharing one calibrated judge:
 2. **Pattern language and builder pipeline (starts at the spec seam).** Holds
    specs fixed and evolves the builder's prompt, documentation, example
    patterns, compiler error messages, harness, and pattern language for the
-   [compiled row runtime](https://github.com/commonfabric/labs/pull/10529).
+   [runtime](https://github.com/commonfabric/labs/pull/10529).
    Builds up as a curriculum from basic native patterns to core framework
    primitives to elaborate occasions.
 
@@ -37,12 +37,11 @@ The spec is the output of phase 1 and the input to phase 2. It holds:
 
 A spec describes what people see, hear, do together, and ask an `agent()` for —
 never iframe, DOM, SVG, or framework mechanics. Keeping implementation choices
-out of the spec lets phase 1 improvements transfer intact to the compiled row
-runtime.
+out of the spec lets phase 1 improvements transfer intact to the runtime.
 
 ## Native views first
 
-In the compiled row runtime, a pattern's views are written in the pattern
+In the runtime, a pattern's views are written in the pattern
 language unless the interaction needs more. A guest frame is for games, audio,
 custom graphics, and other rich interaction, and for anything the language does
 not support yet. The two are combined freely: a native pattern may hold one
@@ -283,7 +282,7 @@ loop changes nothing on its own until all seven pass.
    dark-occasion Warp styling and `[ACTIVITY]` contradictions in
    `pattern-build.md`, and clarifying in-pattern `agent()` web capability), then
    iterate spec generation over the 30 situations and a hidden holdout set.
-4. **Pattern-language and builder loop (Pipeline 2, compiled row runtime).**
+4. **Pattern-language and builder loop (Pipeline 2, runtime).**
    When the new compiler and its test runner are steady, start at the spec seam
    with Tier 1 → Tier 2 → Tier 3 curriculum specs in a plain file workspace over
    the prompt, documentation, examples, error messages, and language.

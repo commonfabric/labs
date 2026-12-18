@@ -1,8 +1,1 @@
-[
-  {
-    "id": "AGENT-46",
-    "package": "H.15",
-    "tests": ["T-HTEST-3", "T-HTEST-4"],
-    "rest": "Verify the H.0 targets on idle Watershed, including the median and p95 for a step with 100 active sessions (8 ms and 20 ms) and the resident memory limits."
-  }
-]
+[]

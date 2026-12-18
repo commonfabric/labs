@@ -1,6 +1,6 @@
 //! The agent harness's loop: a session, a turn, a run, the gate and
 //! mediation, handles, child runs, and replacing context, over the store's
-//! event log (module 26 of the compiled row runtime's specification).
+//! event log (module 26 of the runtime's specification).
 //!
 //! The crate names no tool, no provider, and no product (AGENT-2). A tool
 //! reaches it through [`Provider`], and a model through [`Gateway`]. Every

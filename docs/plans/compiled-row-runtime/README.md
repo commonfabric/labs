@@ -1,9 +1,9 @@
-# Implementation plan: the compiled row runtime
+# Implementation plan: the runtime
 
 Status: not started.
 
 This plan builds what
-[the compiled row runtime specification](../../specs/compiled-row-runtime/README.md)
+[the runtime specification](../../specs/compiled-row-runtime/README.md)
 describes. It is written to be executed by one coordinating agent that
 delegates work packages to subagents, with a person deciding at each gate.
 [How to execute this plan](execution.md) says how that works: who does what,

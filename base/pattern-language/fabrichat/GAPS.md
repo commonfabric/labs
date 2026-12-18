@@ -1,4 +1,4 @@
-# FabriChat on Compiled Row Runtime v2
+# FabriChat on the runtime
 
 ## Polymorphism scorecard
 

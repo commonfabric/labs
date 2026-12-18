@@ -1,6 +1,6 @@
 # Effects and agents
 
-Module 10 of [the compiled row runtime](README.md). It says how a pattern
+Module 10 of [the runtime](README.md). It says how a pattern
 reaches anything outside the engine: a fetch, a language model, a mail
 server, a blob store, an agent. It covers sinks and connectors, the outbox, a
 request that a derived value issues, streams to displays, and dialogs and

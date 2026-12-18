@@ -969,7 +969,7 @@ def main(argv=None):
         print(f"{prefix}{error}", file=sys.stderr)
         return 1
 
-    print(f"# {'Floor smoke check' if args.smoke else 'Compiled row runtime results'}\n")
+    print(f"# {'Floor smoke check' if args.smoke else 'Runtime results'}\n")
     if args.smoke:
         builds = sorted({
             (str(record.get("revision") or "unknown"), record.get("dirty") is not False)
