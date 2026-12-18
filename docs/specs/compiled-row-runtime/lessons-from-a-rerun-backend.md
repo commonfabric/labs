@@ -442,6 +442,12 @@ for that question. It changes what a held search returns: the order of the
 rows it holds can differ from a fresh search's until a write that holds a
 term arrives. That needs a ruling and a statement in LANG-2.
 
+The test applies to a written row as it was and as it is, so a write that
+removes a matched word wakes the search. A long text that holds a term and
+is edited one character at a time wakes the search at every commit of the
+edit. The open question in module 15 states a narrower rule for that case
+and what it gives up.
+
 **Where.** The open question on the cost of a maintained text search in
 module 15 now states this candidate.
 
