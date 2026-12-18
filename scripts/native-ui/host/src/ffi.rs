@@ -7,6 +7,7 @@ use std::{
 };
 
 struct UiHost {
+    _session: Session,
     frames: Mutex<Frames>,
     events: channel::Sender<J>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
@@ -14,21 +15,42 @@ struct UiHost {
 
 // All input strings are borrowed for this call only.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ui_open(
-    directory: *const c_char,
+unsafe extern "C" fn ui_session_open(directory: *const c_char) -> *mut Session {
+    if directory.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: The caller supplies a terminated path for this call.
+    unsafe { CStr::from_ptr(directory) }
+        .to_str()
+        .ok()
+        .and_then(|path| Session::open(Path::new(path)).ok())
+        .map_or(ptr::null_mut(), |s| Box::into_raw(Box::new(s)))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ui_session_close(session: *mut Session) {
+    if !session.is_null() {
+        // SAFETY: The owner has finished opening surfaces and transfers this handle once.
+        drop(unsafe { Box::from_raw(session) });
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ui_surface_open(
+    session: Option<&Session>,
     app: *const c_char,
     target: *const c_char,
     focus: u64,
 ) -> *mut UiHost {
     let open = || -> Option<UiHost> {
-        if directory.is_null() || app.is_null() || target.is_null() {
+        if app.is_null() || target.is_null() {
             return None;
         }
         // SAFETY: Both language bindings supply terminated UTF-8 buffers.
-        let [dir, app, target] =
-            [directory, app, target].map(|s| unsafe { CStr::from_ptr(s) }.to_str());
-        let stream = Stream::open_at(Path::new(dir.ok()?), app.ok()?, target.ok()?, focus).ok()?;
+        let [app, target] = [app, target].map(|s| unsafe { CStr::from_ptr(s) }.to_str());
+        let stream = session?.surface_at(app.ok()?, target.ok()?, focus).ok()?;
         Some(UiHost {
+            _session: stream.session,
             frames: Mutex::new(stream.frames),
             events: stream.events,
             stop: Mutex::new(Some(stream.stop)),
@@ -78,7 +100,7 @@ extern "C" fn ui_stop(host: &UiHost) {
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn ui_close(host: *mut UiHost) {
+unsafe extern "C" fn ui_surface_close(host: *mut UiHost) {
     // SAFETY: Called by the owner after the last borrow, exactly once.
     if !host.is_null() {
         drop(unsafe { Box::from_raw(host) })

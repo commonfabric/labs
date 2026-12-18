@@ -1086,7 +1086,7 @@ impl Read {
         if !admits_image(peer, &image) {
             return None;
         }
-        if let Some(args) = native {
+        if let Some(args) = &native {
             args.check_mount(&image, subscription.view)?;
         }
         // Check direct editor copies against session defaults, as on a
@@ -1113,7 +1113,8 @@ impl Read {
             positions,
             rows: vec![],
             plans: Default::default(),
-            mounted_membership: false,
+            // Losing public access withdraws a widget even if the owner can still read.
+            mounted_membership: native.as_ref().is_some_and(|args| args.widget),
             providers: Default::default(),
         })
     }

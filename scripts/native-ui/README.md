@@ -72,17 +72,20 @@ bash scripts/native-ui/Demo.command --mobile android
 
 Select Topics or Studio light in the app. Add the Fabric widget from the system
 widget picker. The card presentation exports `[UIwidget]` separately from
-`[UIandroid]` and `[UIswift]`. The server checks the read-only grant and public
-provider inputs. The Rust host also checks the final delivery, including nested
-labels. Widget links open the selected discussion. The widget has no verb
-bindings or trusted controls.
+`[UIandroid]` and `[UIswift]`. For the fictional board the mobile launcher
+offers a reviewed grant of reader access to `everyone` on the disposable server.
+A snapshot import stays private and cannot populate a widget.
 
-The iOS app follows the widget while active and writes a public snapshot to the
-app group. The WidgetKit timeline replaces the snapshot with a prompt to open
-the app after one hour. Android requests a snapshot on update and resize, with a
-periodic refresh request every 30 minutes. The OS controls actual refresh timing
-and can retain stale content. The public-only restriction is essential even when
-the app can display confidential data.
+The server checks the read-only grant, public membership and provider inputs.
+Before each export the host checks membership in the same space and generation,
+the view and row labels and every nested value. A missing row label on a delta
+inherits only from the same public row. When public access ends, the foreground
+app removes its snapshot. The operating system can still show a cached copy.
+
+Both apps write a timestamped snapshot while active. WidgetKit reads the app
+group file and asks the user to open the app after one hour. Android reads the
+saved file on update and resize. Neither widget opens a session or receives a
+control. Links open the discussion in the app.
 
 ## Try a local Topics snapshot
 
@@ -188,15 +191,31 @@ carries that SHA-256 digest. CSS belongs to the browser host.
 - `runtime/core/server/src/directory/application/native.rs` evaluates provider
   queries under the caller and transfers labeled data into the presenter. A
   provider change recomputes each subscribed root. The shared Rust library in
-  `host/` opens the signed client directly. Ratatui uses its Rust API. SwiftUI
-  uses the C interface and Android calls the same functions through JNI. The
-  library decodes deliveries and resolves opaque control handles against the
-  current frame. The light web panel uses this same host through its C
-  interface. The WebGL scene uses `render.py` and `cf session` for ordinary
-  interactions. Python also launches the disposable server and installs
+  `host/` shares one signed session across surfaces. Each surface owns its
+  subscription, control handles and latest frame. Refusals appear as
+  `actionError` on the frame. A withdrawn view ends its stream. Ratatui uses the
+  Rust API. SwiftUI uses the C interface and Android calls the same functions
+  through JNI. The library decodes deliveries and resolves opaque control
+  handles against the current frame. The light web panel uses this same host
+  through its C interface. The WebGL scene uses `render.py` and `cf session` for
+  ordinary interactions. Python also launches the disposable server and installs
   fixtures.
 - Ordinary controls carry arguments for a new signed event. The server withholds
   those controls when the composition sees confidential data.
+
+### Replica integration
+
+The prototype's remote backend emits `status: "current"`. A backend can also
+deliver `"stored"` frames, which the host renders without controls or review
+badges. Target outputs use the ordinary view protocol. The server binds the
+presenter plan and export in the identifier dictionary and sends a generation
+and the positions released for that view. A view without a space dependency can
+report zero. The user position is optional. The provider plan is pinned by
+installation.
+
+The Rust client starts with an empty held-plan list and no resume positions or
+generation. It expects a fresh baseline. A local backend still needs replica
+storage, resume, prediction and offline start.
 
 ## One reviewed action
 

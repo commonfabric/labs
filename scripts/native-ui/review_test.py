@@ -33,6 +33,20 @@ def guards():
         )
     finally:
         file.write_text(original)
+    # Repeat the CFC checks while everyone can read the space. A private
+    # membership alone would mask a missing field or existence check.
+    widget = json.loads(config("card", "widget").read_text())["follow"]
+    registry = D / "native" / widget.split("cfrow1:")[1].split("/")[0]
+    original = registry.read_text()
+    owner = call("identity")["did"]
+    try:
+        assert response(widget, env)["status"] == "first"
+        for shape in (False, True):
+            registry.write_text(json.dumps(dict(json.loads(original), test_reader=owner, test_shape=shape)))
+            check(response(widget, env))
+        print("Public space refused widget with restricted fields or row existence", flush=True)
+    finally:
+        registry.write_text(original)
     assert one(read(dst + "/locked")) is False
     dispatch(dst + "/setLevel", {"0": 20})
 

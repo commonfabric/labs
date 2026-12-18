@@ -278,14 +278,14 @@ engine holds no relation, verb, or route for it (SHARE-2).
 ## Native presentation hosts
 
 The [proposed presentation profile](09-client-and-rendering.md#native-presentations-proposal)
-uses a row client (CONN-1). A terminal and a phone may subscribe to different
-outputs of the same presentation.
+lets several surfaces select different outputs of a presentation. The
+prototype follows those outputs through a shared remote session.
 
 | Need | Requirements | How |
 | --- | --- | --- |
-| Follow a target output | READ-14, CLIENT-89 | The host follows a labeled data export and applies deltas in order. |
+| Draw a target output | READ-14, CLIENT-89 | The prototype follows a labeled export and applies deltas in order. |
 | Remove content after revocation | CLIENT-21, CLIENT-22 | A live host drops withdrawn rows and cached controls. |
-| Show a cached widget | CLIENT-89 | The proposed host accepts public snapshots only, since it cannot recall an operating system's cached copy. |
+| Show a cached widget | CLIENT-89, SPACE-11 | The application gives the widget a snapshot only if every label has empty confidentiality and everyone can read its space. |
 | Confirm a reviewed action across two pattern plans | Not served | LABEL-103 places the template in the handler's plan. Q22 leaves evidence from native controls open. |
 
 ## Weaver

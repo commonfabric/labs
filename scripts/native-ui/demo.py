@@ -1,7 +1,7 @@
 """Launch a private pair of native clients on a fresh local fixture."""
 
 from pathlib import Path
-import argparse, os, select, shutil, subprocess as sp, sys, tempfile, time
+import argparse, json, os, select, shutil, subprocess as sp, sys, tempfile, time
 
 parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group()
@@ -165,6 +165,11 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
             if options.mobile:
                 from mobile import launch as launch_mobile
 
+                if not seed:
+                    env = json.loads((fresh / "session.json").read_text())
+                    space = json.loads((fresh / "target.json").read_text())["space"]
+                    print("Allow everyone to read this fictional board to enable widgets.", flush=True)
+                    sp.run([bin / "cf", "grant", space, "everyone", "reader"], env=env, check=False)
                 launch_mobile(options.mobile, fresh, base / "target")
             elif gpu:
                 constellation()

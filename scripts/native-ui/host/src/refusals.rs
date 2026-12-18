@@ -62,7 +62,10 @@ async fn run() -> Result<()> {
             .find(|e| e["op"] == "update")
             .unwrap();
         let raw = edit["fields"].as_object().unwrap().values().next().unwrap();
-        let (root, frame) = Frame::decode(raw, &pin, &packet, &[0; 32])?;
+        let (root, frame) = Frame::decode(raw, &pin, &packet, &[0; 32], true)?;
+        let (stored, inert) = Frame::decode(raw, &pin, &packet, &[0; 32], false)?;
+        assert!(inert.controls.is_empty());
+        assert!(!stored.to_string().contains("reviewBadge"));
         let children = root["children"].as_array().unwrap();
         assert_eq!(
             children.last().unwrap()["reviewBadge"],
@@ -76,11 +79,11 @@ async fn run() -> Result<()> {
         for key in ["verb", "view"] {
             let mut wrong = pin.clone();
             wrong["review"][key] = json!("mismatch");
-            assert!(Frame::decode(raw, &wrong, &packet, &[0; 32]).is_err());
+            assert!(Frame::decode(raw, &wrong, &packet, &[0; 32], true).is_err());
         }
         let mut missing = packet.clone();
         missing["render_seq"] = J::Null;
-        assert!(Frame::decode(raw, &pin, &missing, &[0; 32]).is_err());
+        assert!(Frame::decode(raw, &pin, &missing, &[0; 32], true).is_err());
         let (address, mut review) = frame
             .controls
             .into_values()
@@ -153,6 +156,91 @@ async fn run() -> Result<()> {
             reply["status"]
         );
         println!("{case} refused");
+        if case == "reader" {
+            reader_refusal(base, &env, &pin, client).await?;
+        }
+    }
+    widget_access(base, &env, &load("card-widget.json")?).await
+}
+
+async fn reader_refusal(base: &Path, env: &J, pin: &J, reader: Client) -> Result<()> {
+    let (events, input) = channel::channel(1);
+    let (output, frames) = frames::channel();
+    let task = tokio::task::spawn_local(drive(Remote(reader), pin.clone(), input, output, 0));
+    let (frames, first) = receive(frames).await?;
+    fn button(node: &J) -> Option<&J> {
+        if node["key"] == "h" {
+            return Some(node);
+        }
+        node["children"].as_array()?.iter().find_map(button)
+    }
+    let high = button(&first["root"]).unwrap();
+    events
+        .send(json!({"action":high["action"],"value":high["value"],"text":""}))
+        .await?;
+    let (frames, notice) = receive(frames).await?;
+    assert_eq!(notice["actionError"], "Action refused");
+    assert_eq!(notice["root"], first["root"]);
+    let mut env = env.clone();
+    env["CF_JOURNAL"] = json!("other-writer");
+    let mut writer = connect(base, &env, None).await?;
+    let set = parse_lenient(pin["verbs"]["setLevel"].as_str().unwrap(), None)?;
+    let reply = writer
+        .call(&set, json!({"0":45}), random()?, &mut |_| Ok(false))
+        .await?;
+    assert_eq!(reply["status"], "committed");
+    let (_, next) = receive(frames).await?;
+    assert_eq!(next["cursor"], first["cursor"]);
+    assert!(next["actionError"].is_null());
+    assert!(next["root"].to_string().contains("45%"));
+    drop(events);
+    task.await??;
+    println!("Reader received a refusal and the next live update on the same surface");
+    Ok(())
+}
+
+async fn receive(frames: Frames) -> Result<(Frames, J)> {
+    tokio::task::spawn_blocking(move || {
+        let frame = frames.recv_timeout(std::time::Duration::from_secs(15))?;
+        Ok((frames, frame))
+    })
+    .await?
+}
+
+// Only the disposable, synthetic verification fixture grants public access.
+async fn widget_access(base: &Path, env: &J, pin: &J) -> Result<()> {
+    use commonfabric_core_client::{Entity, at};
+    use std::{sync::mpsc::RecvTimeoutError, time::Duration};
+    let address = parse_lenient(pin["follow"].as_str().unwrap(), None)?;
+    let mut admin = connect(base, env, None).await?;
+    let session = Session::open(base)?;
+    let timeout = Duration::from_secs(15);
+    let mut widget = None;
+    for method in ["grant", "revoke", "grant"] {
+        let action = at(&address, Entity::SpaceInstance, vec![method.into()])?;
+        let args = if method == "grant" {
+            json!({"subject":"","role":1})
+        } else {
+            json!({"subject":""})
+        };
+        let reply = admin
+            .call(&action, args, random()?, &mut |_| Ok(true))
+            .await?;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        if method == "grant" {
+            let card = session.surface("card", "widget")?;
+            let frame = card.frames.recv_timeout(timeout)?;
+            assert_eq!(frame["status"], "current");
+            assert_eq!(frame["root"]["kind"], "widget-stack");
+            widget = Some(card);
+        } else {
+            let card = widget.take().unwrap();
+            assert_eq!(
+                card.frames.recv_timeout(timeout),
+                Err(RecvTimeoutError::Disconnected)
+            );
+            println!("Revoking everyone withdrew the owner's live widget");
+        }
     }
     Ok(())
 }

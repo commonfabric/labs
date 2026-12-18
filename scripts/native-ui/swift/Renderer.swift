@@ -25,6 +25,8 @@ struct Node: Decodable, Sendable {
     }
 }
 struct Screen: Decodable, Sendable {
+    let status: String
+    let actionError: String?
     let cursor: Int
     let root: Node
 }
@@ -44,14 +46,23 @@ enum Delivery: Sendable {
     case closed
 }
 
+final class FabricSession: @unchecked Sendable {
+    let handle: OpaquePointer
+    init(_ directory: String) throws {
+        guard let h = ui_session_open(directory) else { throw CocoaError(.fileReadUnknown) }
+        handle = h
+    }
+    deinit { ui_session_close(handle) }
+}
+
 // The reader retains the allocation until ui_next returns after cancellation.
 final class Channel: @unchecked Sendable {
     let handle: OpaquePointer
-    init(_ app: String, target: String = "swiftUI", directory:String = "..", focus:UInt64 = 0) throws {
-        guard let h = ui_open(directory, app, target, focus) else { throw CocoaError(.fileReadUnknown) }
+    init(_ app: String, target: String = "swiftUI", session: FabricSession, focus:UInt64 = 0) throws {
+        guard let h = ui_surface_open(session.handle, app, target, focus) else { throw CocoaError(.fileReadUnknown) }
         handle = h
     }
-    deinit { ui_close(handle) }
+    deinit { ui_surface_close(handle) }
     func next() -> Screen? {
         guard let raw = ui_next(handle) else { return nil }
         defer { ui_release(raw) }
@@ -62,8 +73,8 @@ final class Channel: @unchecked Sendable {
 final class Feed: Sendable {
     let channel: Channel
     let messages: AsyncStream<Delivery>
-    init(app:String, directory:String="..", focus:UInt64=0, commands: Bool = false) throws {
-        channel = try Channel(app, directory: directory, focus: focus)
+    init(app:String, session: FabricSession, focus:UInt64=0, commands: Bool = false) throws {
+        channel = try Channel(app, session: session, focus: focus)
         let (stream, continuation) = AsyncStream<Delivery>.makeStream(bufferingPolicy: .bufferingNewest(8))
         messages = stream
         DispatchQueue.global().async { [channel] in
@@ -224,7 +235,7 @@ struct Surface: View {
 
 struct Reader: View {
     let app: String
-    var directory = ".."
+    var session: FabricSession?
     var focus: UInt64 = 0
     @StateObject private var mode=SceneMode()
     @State private var screen: Screen?
@@ -237,6 +248,8 @@ struct Reader: View {
         VStack {
             if problem { Text("Subscription ended. Reopen this window.") }
             else if let screen {
+                if screen.status == "stored" { Text("Stored snapshot") }
+                if let error = screen.actionError { Text(error).foregroundStyle(.red) }
                 if let key=mode.expanded, let scene=screen.root.scene(key) {
                     ScenePanel(node:scene,snapshot:false,send:send,expanded:true)
                 } else {
@@ -245,7 +258,7 @@ struct Reader: View {
             } else { ProgressView() }
         }.environmentObject(mode).task {
             do {
-                let source = try Feed(app:app,directory:directory,focus:focus)
+                let source = try Feed(app:app,session:session ?? FabricSession(".."),focus:focus)
                 feed = source
                 defer { source.stop() }
                 for await update in source.messages {
@@ -294,7 +307,7 @@ struct Reader: View {
         }
         NSApplication.shared.setActivationPolicy(.prohibited)
         let watch = args[2] == "--watch"
-        let source = try Feed(app:args[1],commands: watch)
+        let source = try Feed(app:args[1],session:FabricSession(".."),commands: watch)
         defer { source.stop() }
         var current: Screen?
         var number = 0

@@ -10,12 +10,14 @@ def bindings():
     name = "libfabric_ui_host" + (".dylib" if sys.platform == "darwin" else ".so")
     lib = c.CDLL(str(D / "build/debug" / name))
     for symbol, result, *arguments in [
-        ("ui_open", c.c_void_p, c.c_char_p, c.c_char_p, c.c_char_p, c.c_uint64),
+        ("ui_session_open", c.c_void_p, c.c_char_p),
+        ("ui_session_close", None, c.c_void_p),
+        ("ui_surface_open", c.c_void_p, c.c_void_p, c.c_char_p, c.c_char_p, c.c_uint64),
         ("ui_next", c.c_void_p, c.c_void_p),
         ("ui_release", None, c.c_void_p),
         ("ui_event", c.c_bool, c.c_void_p, c.c_char_p, c.c_size_t),
         ("ui_stop", None, c.c_void_p),
-        ("ui_close", None, c.c_void_p),
+        ("ui_surface_close", None, c.c_void_p),
     ]:
         fn = getattr(lib, symbol)
         fn.restype = result
@@ -115,7 +117,11 @@ class Display(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     with ThreadingHTTPServer(("127.0.0.1", 0), Display) as server:
         lib = bindings()
-        host = lib.ui_open(os.fsencode(D), sys.argv[1].encode(), b"web", 0)
+        session = lib.ui_session_open(os.fsencode(D))
+        try:
+            host = lib.ui_surface_open(session, sys.argv[1].encode(), b"web", 0)
+        finally:
+            lib.ui_session_close(session)
         if not host:
             raise RuntimeError("Web subscription unavailable")
         authority = "127.0.0.1:" + str(server.server_port)
@@ -131,4 +137,4 @@ if __name__ == "__main__":
                 ready.notify_all()
             lib.ui_stop(host)
             reader.join()
-            lib.ui_close(host)
+            lib.ui_surface_close(host)

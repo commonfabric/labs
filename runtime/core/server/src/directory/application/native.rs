@@ -191,6 +191,7 @@ fn event(vars: &Vars, e: &J, b: &J, base: &str) -> Option<J> {
 
 pub(super) struct Arguments {
     pub params: Vec<Datum>,
+    pub widget: bool,
     descriptor: Option<String>,
     active: Option<(J, String)>,
 }
@@ -522,7 +523,13 @@ pub(super) fn arguments(
     // A launcher can retain a widget after the caller loses access. Only
     // public projections from a read-only installation may cross this boundary.
     let widget = name == "[UIwidget]";
-    if widget && (!public || !cfg["verbs"].as_array()?.is_empty() || !g["mounts"][&name].is_null())
+    if widget
+        && (!public
+            || !super::super::views::members_label(live)
+                .confidentiality
+                .is_empty()
+            || !cfg["verbs"].as_array()?.is_empty()
+            || !g["mounts"][&name].is_null())
     {
         return None;
     }
@@ -667,6 +674,7 @@ pub(super) fn arguments(
     }
     Some(Some(Arguments {
         params: vec![data],
+        widget,
         descriptor: binding,
         active,
     }))

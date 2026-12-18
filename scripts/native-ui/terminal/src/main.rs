@@ -1,5 +1,5 @@
 use crossterm::event::{self, Event, KeyCode as K, KeyEventKind};
-use fabric_ui_host::Stream;
+use fabric_ui_host::Session;
 use ratatui::{
     backend::TestBackend,
     prelude::*,
@@ -201,10 +201,25 @@ fn draw(
         _ => f.render_widget(Paragraph::new("Unsupported control").red(), area),
     }
 }
+fn content(f: &mut Frame, screen: &Value) -> Rect {
+    let notice = if screen["status"] == "stored" {
+        Some("Stored snapshot")
+    } else {
+        screen["actionError"].as_str()
+    };
+    let Some(message) = notice else {
+        return f.area();
+    };
+    let [header, body] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(f.area());
+    f.render_widget(Paragraph::new(message).yellow(), header);
+    body
+}
+
 fn main() -> io::Result<()> {
     let a: Vec<_> = std::env::args().collect();
     let app = a.get(1).expect("Pass a registered source");
-    let stream = Stream::open(Path::new(".."), app, "terminal")?;
+    let stream = Session::open(Path::new(".."))?.surface(app, "terminal")?;
     let mut screen = stream.next()?;
     if a.len() > 2 {
         if a[2] == "--press" {
@@ -228,9 +243,10 @@ fn main() -> io::Result<()> {
             let mut term = Terminal::new(TestBackend::new(86, 22)).unwrap();
             let mut visible = None;
             term.draw(|f| {
+                let area = content(f, &screen);
                 draw(
                     f,
-                    f.area(),
+                    area,
                     &screen["root"],
                     &None,
                     0,
@@ -311,7 +327,10 @@ fn main() -> io::Result<()> {
             let root = &screen["root"];
             let mut visible = None;
             let drawn = t
-                .draw(|f| draw(f, f.area(), root, &draft, scroll, &nav, &mut visible))?
+                .draw(|f| {
+                    let area = content(f, &screen);
+                    draw(f, area, root, &draft, scroll, &nav, &mut visible)
+                })?
                 .area;
             if !event::poll(Duration::from_millis(50))? {
                 continue;

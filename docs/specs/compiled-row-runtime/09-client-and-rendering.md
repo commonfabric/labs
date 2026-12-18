@@ -100,103 +100,6 @@ dedicated worker.
 Behavior is claimed for this module only where a browser test exercises it
 against the registered components (T-CLIENT-1).
 
-### Native presentations (proposal)
-
-A terminal, a phone app and a widget can render a pattern's output as
-**row clients** (CONN-1). They share a subscription protocol, with no
-prediction or local evaluation of a provider query. This proposal adds a
-convention for selecting and interpreting outputs. READ-12 still prevents a
-row client from requesting a browser template. The protocol, browser host
-and CFC admission rules above and below remain in force.
-
-**Selection.** A pattern can supply its own target outputs or announce a
-separate presentation pattern. A host can also install a presentation for an
-unchanged provider. An announcement helps discovery. Installation binds a
-specific provider instance, presenter, their plans and the exported queries
-and verbs the presenter may use. The server checks the edge for the current
-viewer on every evaluation. An announcement grants no access. A missing
-binding, incompatible interface or change of plan requires a new binding.
-
-The host selects a supported output by name and schema. The prototype uses
-`[UIterminal]`, `[UIswift]`, `[UIandroid]`, `[UIwidget]` and `[UIgpu]`.
-A presentation that forwards its provider preserves the provider's `[UI]`
-and other exports. Each target has its own vocabulary. A common semantic
-output, such as a card, can be offered separately. An unsupported control
-cannot become an ordinary button by fallback. A scene can occupy one region
-of a view or the entire surface. The host verifies the referenced scene
-assets against the installed package and keeps execution within its own
-graphics policy.
-
-**Delivery and input.** A signed subscription names one output and its
-parameters. The server evaluates provider exports as the viewer, tracking
-the reads that invalidate the result. Row membership, order, counts,
-nested values and control availability all contribute to the observation.
-The host applies the initial result and subsequent deltas in sequence,
-including labels (CLIENT-89). An omitted row label leaves the earlier label
-in force. A renderer may skip intermediate complete snapshots only after
-the host has applied their deltas. Withdrawal clears affected content,
-cached copies and activation handles (CLIENT-21). Loss of the session
-invalidates its controls. Reopening requires fresh authorization.
-
-The renderer maps identity, names, roles, values and enabled state to
-platform accessibility services. It preserves focus by item identity when
-rows move. Keyboard, touch and assistive activation use the same current
-binding. Local drafts and selection confer no write authority. Navigation
-opens a new authorized subscription. A shared Rust decoder may serve several
-hosts through language bindings, with CONN-2 vectors at the decoder and
-tests for each binding. New wire behavior requires feature negotiation
-under CONN-5 through CONN-7.
-
-**Widgets.** A cached widget is a separate, read-only output. An operating
-system can display a snapshot after revocation. Only a projection cleared
-for public display, including existence, order and every field, may enter
-that cache. The widget carries no signing key, verb binding or receipt.
-Opening an item asks the app to authorize a fresh read. A live app on a
-small screen follows the usual subscription rules.
-
-**Reviewed actions and the release boundary.** The provider declares the
-protected write in pattern code (LANG-121). A presentation binds a control
-directly to that exported verb and supplies target-specific disclosure
-text. For example, the light's terminal button and phone button can use
-different wording while both show the provider's current level. A host
-reserves the review surface and signs only a fresh activation of the
-displayed control. Admission binds the presenter and provider plans,
-instance edge, output, target template, provider handler and row, current
-labeled disclosure, session, delivery and one-use event. It recomputes
-the binding under the caller. A digest identifies the template bytes.
-It says nothing about who vouched for them.
-
-A host may mark a binding as verified only after the server checks that
-the presentation returns its resolved disclosure unchanged and the host
-matches that delivery to the installed provider, protected verb, view and
-target template. Pattern code cannot supply the mark. It conveys neither
-publisher endorsement nor permission to commit the write.
-
-Any author can make a declaration in the development fixture. An installed
-fixture is insufficient for release. LABEL-103 requires a template in the
-handler's own plan. CLIENT-65, CLIENT-70 and CLIENT-73 require an endorsed
-binding and an isolated shell surface. [Q22](decisions.md) leaves native
-confirmation open. A proposed extension would accept a publisher's signed
-statement covering the target template and its exact provider binding,
-with a verifier that can accept new signed library entries without a client
-rebuild. Who may sign, how a statement expires or is revoked, and how the
-host isolates the control need rulings before production use. Until then
-production hosts must refuse cross-plan confirmation. SPACE-25 applies only
-to the space instance.
-
-**Verification for the proposal.** Extend the following scenarios when the
-profile is adopted.
-
-- For T-READ-6, follow two targets, update the provider, revoke access while
-  one renderer is slow, then reconnect. Neither host can reuse an old control.
-- For T-CLIENT-23, restrict fields and row membership separately. Check the
-  resulting labels, including a delta that omits a label. Neither restricted
-  result reaches the widget cache.
-- For T-CLIENT-24, change the declared wording and reinstall without rebuilding
-  the hosts. Refuse the old gesture and substitutions of the presenter,
-  provider, disclosure, delivery or signing session. A fresh valid gesture
-  commits once. A plain verb call cannot substitute for it.
-
 ### The protocol
 
 The transport and the session are [Server host](11-server-host.md)'s. This
@@ -757,6 +660,109 @@ the server and in the browser.
 - **CLIENT-64.** The word "authenticated" is used for a check of a signature
   or a keyed code that a verifier performs. A token the server issues for a
   client to present later is keyed and is verified where it is used.
+
+### Native presentations (proposal)
+
+A native host can draw target-specific outputs with platform controls.
+This proposal defines how to select and interpret those outputs. The
+host owns one session per reader and serves multiple surfaces. The
+prototype uses a remote row subscription for each surface. It cannot
+start offline or predict results. A host with a local core can supply
+the same surfaces from its replica. READ-12 still prevents a row client
+from requesting a browser template.
+
+**Selection.** A pattern can supply its own target outputs or announce a
+separate presentation pattern. A host can also install a presentation for an
+unchanged provider. An announcement helps discovery. Installation binds a
+specific provider instance, presenter, their plans and the exported queries
+and verbs the presenter may use. The server checks the edge for the current
+viewer on every evaluation. An announcement grants no access. A missing
+binding, incompatible interface or change of plan requires a new binding.
+
+The host selects a supported output by name and schema. The prototype uses
+`[UIterminal]`, `[UIswift]`, `[UIandroid]`, `[UIwidget]` and `[UIgpu]`.
+A presentation that forwards its provider preserves the provider's `[UI]`
+and other exports. Each target has its own vocabulary. A common semantic
+output, such as a card, can be offered separately. An unsupported control
+cannot become an ordinary button by fallback. A scene can occupy one region
+of a view or the entire surface. The host verifies the referenced scene
+assets against the installed package and keeps execution within its own
+graphics policy.
+
+**Delivery and input.** The host tracks one output and its parameters
+per surface. A frame identifies whether it comes from stored state or
+a current delivery. A stored frame in the prototype offers no controls
+or reviewed disclosure. A refused action produces a notice on the
+surface and leaves its view open. Withdrawal clears affected content,
+cached copies and activation handles (CLIENT-21).
+
+In the prototype the server evaluates provider exports as the viewer,
+tracking the reads that invalidate the result. Row membership, order,
+counts, nested values and control availability all contribute to the
+observation. The host applies the initial result and subsequent deltas
+in sequence, including labels (CLIENT-89). An omitted row label leaves
+the earlier label in force only for that row on the same subscription.
+A renderer may skip intermediate complete snapshots only after the host
+has applied their deltas. Loss of the session invalidates its controls.
+Reopening requires fresh authorization.
+
+The renderer maps identity, names, roles, values and enabled state to
+platform accessibility services. It preserves focus by item identity when
+rows move. Keyboard, touch and assistive activation use the same current
+binding. Local drafts and selection confer no write authority. Navigation
+selects a new authorized view. New wire behavior requires feature
+negotiation under CONN-5 through CONN-7.
+
+**Widgets.** The application writes a timestamped snapshot of a separate
+read-only output. Every value, including existence, order and nested
+fields, must have empty confidentiality and come from a space where
+`everyone` can read. Missing evidence prevents export. The host removes
+a withdrawn snapshot. The operating system may retain a copy. A widget
+holds no session, key, verb binding or receipt. Opening an item asks the
+app to authorize a fresh read.
+
+**Reviewed actions and the release boundary.** The provider declares the
+protected write in pattern code (LANG-121). A presentation binds a control
+directly to that exported verb and supplies target-specific disclosure
+text. For example, the light's terminal button and phone button can use
+different wording while both show the provider's current level. A host
+reserves the review surface and signs only a fresh activation of the
+displayed control. Admission binds the presenter and provider plans,
+instance edge, output, target template, provider handler and row, current
+labeled disclosure, session, delivery and one-use event. It recomputes
+the binding under the caller. A digest identifies the template bytes.
+It says nothing about who vouched for them.
+
+A host may mark a binding as verified only after the server checks that
+the presentation returns its resolved disclosure unchanged and the host
+matches that delivery to the installed provider, protected verb, view and
+target template. Pattern code cannot supply the mark. It conveys neither
+publisher endorsement nor permission to commit the write.
+
+Any author can make a declaration in the development fixture. An installed
+fixture is insufficient for release. LABEL-103 requires a template in the
+handler's own plan. CLIENT-65, CLIENT-70 and CLIENT-73 require an endorsed
+binding and an isolated shell surface. [Q22](decisions.md) leaves native
+confirmation open. A proposed extension would accept a publisher's signed
+statement covering the target template and its exact provider binding,
+with a verifier that can accept new signed library entries without a client
+rebuild. Who may sign, how a statement expires or is revoked, and how the
+host isolates the control need rulings before production use. Until then
+production hosts must refuse cross-plan confirmation. SPACE-25 applies only
+to the space instance.
+
+**Verification for the proposal.** Extend the following scenarios when the
+profile is adopted.
+
+- For T-READ-6, follow two targets, update the provider, revoke access while
+  one renderer is slow, then reconnect. Neither host can reuse an old control.
+- For T-CLIENT-23, restrict fields and row membership separately. Check the
+  resulting labels, including a delta that omits a label. Neither restricted
+  result reaches the widget cache.
+- For T-CLIENT-24, change the declared wording and reinstall without rebuilding
+  the hosts. Refuse the old gesture and substitutions of the presenter,
+  provider, disclosure, delivery or signing session. A fresh valid gesture
+  commits once. A plain verb call cannot substitute for it.
 
 ### Trusted actions
 

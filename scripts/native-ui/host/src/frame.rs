@@ -58,11 +58,18 @@ struct Context<'a> {
     pin: &'a J,
     receipt: &'a J,
     spec: Option<J>,
+    current: bool,
     salt: &'a [u8; 32],
 }
 
 impl Frame {
-    pub fn decode(raw: &J, pin: &J, receipt: &J, salt: &[u8; 32]) -> Result<(J, Self)> {
+    pub fn decode(
+        raw: &J,
+        pin: &J,
+        receipt: &J,
+        salt: &[u8; 32],
+        current: bool,
+    ) -> Result<(J, Self)> {
         let mut frame = Self::default();
         let spec = if pin["template"].is_null() {
             None
@@ -73,10 +80,11 @@ impl Frame {
             pin,
             receipt,
             spec,
+            current,
             salt,
         };
         let root = frame.node(raw, &ctx, 0)?;
-        if frame.mounted != ctx.spec.is_some() {
+        if current && frame.mounted != ctx.spec.is_some() {
             return Err("Missing review".into());
         }
         Ok((root, frame))
@@ -93,7 +101,7 @@ impl Frame {
         let style = string(n, "5")?;
         let text = string(n, "6")?;
         let value = number(&n["7"])?;
-        if kind == "trusted-slot" && depth == 1 && !self.mounted && n["1"] == false {
+        if ctx.current && kind == "trusted-slot" && depth == 1 && !self.mounted && n["1"] == false {
             self.mounted = true;
             return self.mount(serde_json::from_str(action)?, ctx);
         }
@@ -107,6 +115,9 @@ impl Frame {
             let slots = n["1"].as_object().ok_or("Invalid slots")?;
             for i in 0..slots.len() {
                 let slot = slots.get(&i.to_string()).ok_or("Missing slot")?;
+                if !ctx.current && depth == 0 && slot["3"] == "trusted-slot" {
+                    continue;
+                }
                 if let Some(list) = slot.as_array() {
                     for child in list {
                         children.push(self.node(child, ctx, depth + 1)?)
@@ -117,7 +128,7 @@ impl Frame {
             }
         }
         let mut token = String::new();
-        if !action.is_empty() {
+        if ctx.current && !action.is_empty() {
             let binding = if action == "select" {
                 Action::Select
             } else {

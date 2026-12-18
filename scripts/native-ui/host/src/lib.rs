@@ -1,18 +1,25 @@
-//! A host owns one signed lease and the activation state of its current frame.
+//! A session shares a signed lease. Each surface owns its current frame and controls.
 mod ffi;
 mod frame;
 mod frames;
 #[cfg(test)]
 mod refusals;
+mod widget;
 pub use frames::Frames;
 
 use commonfabric_core_client::{
-    Client, Credentials, Delivery, Edit, Journal, Label, Read, Result, parse_lenient, random,
+    Address, Client, ClientError, Credentials, FollowHandle, Journal, Read, Result, parse_lenient,
+    random,
 };
 use commonfabric_core_identity::SigningKey;
 use frame::{Action, Frame, fill};
 use serde_json::{Value as J, json};
-use std::{fs, io, path::Path, sync::Arc, thread};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+};
 use tokio::sync::{mpsc as channel, oneshot};
 use zeroize::Zeroizing;
 
@@ -20,14 +27,47 @@ pub struct Stream {
     pub frames: Frames,
     events: channel::Sender<J>,
     stop: oneshot::Sender<()>,
+    session: Session,
 }
 
-impl Stream {
-    pub fn open(base: &Path, app: &str, target: &str) -> io::Result<Self> {
-        Self::open_at(base, app, target, 0)
+#[derive(Clone)]
+pub struct Session {
+    base: PathBuf,
+    open: channel::Sender<Surface>,
+}
+
+struct Surface {
+    pin: J,
+    events: channel::Receiver<J>,
+    frames: frames::Publisher,
+    focus: u64,
+    exit: oneshot::Receiver<()>,
+}
+
+impl Session {
+    pub fn open(base: &Path) -> io::Result<Self> {
+        let env: J = serde_json::from_slice(&fs::read(base.join("session.json"))?)?;
+        let (open, requests) = channel::channel(16);
+        let root = base.to_owned();
+        thread::Builder::new()
+            .name("fabric-ui".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                if run_session(root, env, requests).is_err() {
+                    eprintln!("Native session ended")
+                }
+            })?;
+        Ok(Self {
+            base: base.to_owned(),
+            open,
+        })
     }
 
-    pub fn open_at(base: &Path, app: &str, target: &str, focus: u64) -> io::Result<Self> {
+    pub fn surface(&self, app: &str, target: &str) -> io::Result<Stream> {
+        self.surface_at(app, target, 0)
+    }
+
+    pub fn surface_at(&self, app: &str, target: &str, focus: u64) -> io::Result<Stream> {
         if focus > 9007199254740991 || (target == "widget" && focus != 0) {
             return Err(io::Error::other("Invalid starting item"));
         }
@@ -42,44 +82,33 @@ impl Stream {
             "swiftUI" => "[UIswift]",
             _ => return Err(io::Error::other("Invalid platform")),
         };
-        let read = |name: &str| -> io::Result<J> {
-            Ok(serde_json::from_slice(&fs::read(base.join(name))?)?)
-        };
-        let env = read("session.json")?;
-        let pin = read(&format!("{app}-{target}.json"))?;
+        let pin: J =
+            serde_json::from_slice(&fs::read(self.base.join(format!("{app}-{target}.json")))?)?;
         if pin["slot"] != slot {
             return Err(io::Error::other("Unexpected slot"));
         }
         let (tx, frames) = frames::channel();
         let (events, rx) = channel::channel(8);
         let (stop, exit) = oneshot::channel();
-        let root = base.to_owned();
-        thread::Builder::new()
-            .name("fabric-ui".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(move || {
-                let run = || -> Result<()> {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    tokio::task::LocalSet::new().block_on(&rt, async {
-                        tokio::select! {
-                            _=exit=>Ok(()),
-                            result=drive(&root,env,pin,rx,tx,focus)=>result,
-                        }
-                    })
-                };
-                if run().is_err() {
-                    eprintln!("Native subscription ended")
-                }
-            })?;
-        Ok(Self {
+        self.open
+            .try_send(Surface {
+                pin,
+                events: rx,
+                frames: tx,
+                focus,
+                exit,
+            })
+            .map_err(|_| io::Error::other("Session unavailable"))?;
+        Ok(Stream {
             frames,
             events,
             stop,
+            session: self.clone(),
         })
     }
+}
 
+impl Stream {
     pub fn next(&self) -> io::Result<J> {
         self.frames
             .recv()
@@ -93,6 +122,36 @@ impl Stream {
             .try_send(event)
             .map_err(|_| io::Error::other("Control unavailable"))
     }
+}
+
+fn run_session(base: PathBuf, env: J, mut requests: channel::Receiver<Surface>) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    tokio::task::LocalSet::new().block_on(&rt, async {
+        let backend = Remote(connect(&base, &env, None).await?);
+        while let Some(surface) = requests.recv().await {
+            let client = backend.clone();
+            tokio::task::spawn_local(async move {
+                let result = drive(
+                    client,
+                    surface.pin,
+                    surface.events,
+                    surface.frames,
+                    surface.focus,
+                );
+                tokio::select! {
+                    _ = surface.exit => (),
+                    outcome = result => {
+                        if outcome.is_err() {
+                            eprintln!("Native subscription ended")
+                        }
+                    },
+                }
+            });
+        }
+        Ok(())
+    })
 }
 
 async fn connect(
@@ -124,15 +183,101 @@ async fn connect(
     Ok(client)
 }
 
+// A local replica can supply stored frames before its first live delivery.
+#[derive(Clone, Copy, PartialEq)]
+enum Status {
+    Current,
+    Stored,
+}
+
+trait Backend {
+    type Feed;
+    async fn follow(&mut self, address: &Address, cursor: u64, widget: bool) -> Result<Self::Feed>;
+    async fn next(&mut self, feed: &mut Self::Feed) -> Result<(J, Status)>;
+    async fn unfollow(&mut self, feed: Self::Feed) -> Result<()>;
+    async fn call(&mut self, address: &Address, args: J) -> Result<J>;
+    async fn mounted_gesture(&mut self, address: &Address, review: &J, pin: &J) -> Result<J>;
+}
+
+#[derive(Clone)]
+struct Remote(Client);
+struct Subscription {
+    handle: FollowHandle,
+    widget: Option<widget::Export>,
+}
+
+impl Backend for Remote {
+    type Feed = Subscription;
+    async fn follow(
+        &mut self,
+        address: &Address,
+        cursor: u64,
+        widget: bool,
+    ) -> Result<Subscription> {
+        let mut parameters = vec![1, 0, 0, 0, 3];
+        parameters.extend_from_slice(&(cursor as f64).to_le_bytes());
+        let handle = self
+            .0
+            .follow_handle(
+                address,
+                Read {
+                    count: Some(1),
+                    parameters,
+                    ..Read::default()
+                },
+            )
+            .await?;
+        Ok(Subscription {
+            handle,
+            widget: widget.then(|| widget::Export::new(address)).transpose()?,
+        })
+    }
+    async fn next(&mut self, feed: &mut Subscription) -> Result<(J, Status)> {
+        let packet = feed.handle.labeled().await?;
+        if let Some(export) = &mut feed.widget {
+            export.check(&self.0, &packet).await?;
+        }
+        Ok((packet.json, Status::Current))
+    }
+    async fn unfollow(&mut self, feed: Subscription) -> Result<()> {
+        Ok(feed.handle.unfollow().await?)
+    }
+    async fn call(&mut self, address: &Address, args: J) -> Result<J> {
+        self.0
+            .call(address, args, random()?, &mut |_| Ok(false))
+            .await
+    }
+    async fn mounted_gesture(&mut self, address: &Address, review: &J, pin: &J) -> Result<J> {
+        self.0
+            .mounted_gesture(address, random()?, review, pin)
+            .await
+    }
+}
+
+fn committed(reply: Result<J>) -> Result<bool> {
+    match reply.map_err(ClientError::classify) {
+        Ok(reply) => match reply["status"].as_str() {
+            Some("committed" | "withheld") => Ok(true),
+            Some("rejected" | "refused") => Ok(false),
+            _ => Err("Unknown action outcome".into()),
+        },
+        Err(e)
+            if e.is_refused()
+                || matches!(&e,ClientError::Protocol(reason) if reason=="StaleRender") =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 async fn drive(
-    base: &Path,
-    env: J,
+    mut client: impl Backend,
     pin: J,
     mut events: channel::Receiver<J>,
     frames: frames::Publisher,
     mut cursor: u64,
 ) -> Result<()> {
-    let mut client = connect(base, &env, None).await?;
     let address = parse_lenient(pin["follow"].as_str().ok_or("Missing view")?, None)?;
     let salt = random::<32>()?;
     let trace = |op: &str, id: u64| {
@@ -145,30 +290,23 @@ async fn drive(
     loop {
         generation += 1;
         trace("follow", generation);
-        let mut parameters = vec![1, 0, 0, 0, 3];
-        parameters.extend_from_slice(&(cursor as f64).to_le_bytes());
         let mut stream = client
-            .follow_handle(
-                &address,
-                Read {
-                    count: Some(1),
-                    parameters,
-                    ..Read::default()
-                },
-            )
+            .follow(&address, cursor, pin["slot"] == "[UIwidget]")
             .await?;
+        let mut snapshot = J::Null;
         let mut frame = Frame::default();
         loop {
             let event = tokio::select! {
                 biased;
-                packet = stream.labeled() => {
-                    let packet = packet?;
-                    if pin["slot"] == "[UIwidget]" && !public_widget(&packet) {
-                        return Err("Widget requires public delivery".into());
-                    }
-                    let receipt = packet.json;
+                packet = client.next(&mut stream) => {
+                    let (receipt,status) = packet?;
                     trace(receipt["status"].as_str().ok_or("Missing status")?, generation);
-                    deliver(&receipt,&pin,&salt,&frames,&mut frame,generation)?;
+                    if let Some((root,next)) = decode(&receipt,&pin,&salt,status)? {
+                        frame = next;
+                        snapshot = json!({"root":root, "cursor":generation,
+                            "status": if status==Status::Stored {"stored"} else {"current"}});
+                        frames.publish(snapshot.clone())?;
+                    }
                     continue;
                 }
                 event = events.recv() => event,
@@ -187,7 +325,7 @@ async fn drive(
                 Action::Select => {
                     cursor = *value;
                     trace("cancel", generation);
-                    stream.unfollow().await?;
+                    client.unfollow(stream).await?;
                     break;
                 }
                 Action::Call(addr, args) => {
@@ -196,36 +334,29 @@ async fn drive(
                         continue;
                     }
                     trace("call", generation);
-                    client
-                        .call(&parse_lenient(addr, None)?, args, random()?, &mut |_| {
-                            Ok(false)
-                        })
-                        .await?
+                    client.call(&parse_lenient(addr, None)?, args).await
                 }
                 Action::Gesture(addr, review) => {
                     trace("gesture", generation);
                     client
-                        .mounted_gesture(&parse_lenient(addr, None)?, random()?, review, &pin)
-                        .await?
+                        .mounted_gesture(&parse_lenient(addr, None)?, review, &pin)
+                        .await
                 }
             };
-            frame.controls.remove(token);
-            if reply["status"] != "committed" {
-                return Err("Action refused".into());
+            if !committed(reply)? {
+                let mut notice = snapshot.clone();
+                notice["actionError"] = json!("Action refused");
+                frames.publish(notice)?;
+                continue;
             }
+            frame.controls.remove(token);
             trace("committed", generation);
         }
     }
 }
 
-fn deliver(
-    receipt: &J,
-    pin: &J,
-    salt: &[u8; 32],
-    frames: &frames::Publisher,
-    frame: &mut Frame,
-    generation: u64,
-) -> Result<()> {
+fn decode(receipt: &J, pin: &J, salt: &[u8; 32], status: Status) -> Result<Option<(J, Frame)>> {
+    let mut result = None;
     for edit in receipt["edits"].as_array().ok_or("Missing edits")? {
         match edit["op"].as_str() {
             Some("place") => continue,
@@ -236,32 +367,23 @@ fn deliver(
         if fields.len() != 1 {
             return Err("Unexpected row".into());
         }
-        let (root, next) =
-            Frame::decode(fields.values().next().ok_or("No node")?, pin, receipt, salt)?;
+        let (root, next) = Frame::decode(
+            fields.values().next().ok_or("No node")?,
+            pin,
+            receipt,
+            salt,
+            status == Status::Current,
+        )?;
         if pin["slot"] == "[UIwidget]"
-            && (root["kind"] != "widget-stack" || !next.controls.is_empty())
+            && (status == Status::Stored
+                || root["kind"] != "widget-stack"
+                || !next.controls.is_empty())
         {
             return Err("Expected a read-only widget".into());
         }
-        *frame = next;
-        frames.publish(json!({"root":root,"cursor":generation}))?;
-    }
-    Ok(())
-}
-
-// A launcher can retain content independently of the app. Check the final
-// projection too, including nested labels introduced by the presentation.
-fn public_widget(packet: &Delivery) -> bool {
-    let public = |label: &Label| label.confidentiality.is_empty();
-    packet.changes.values().flatten().all(|edit| match edit {
-        Edit::Existence(label) => public(label),
-        Edit::Update { label, fields, .. } => {
-            label.as_ref().is_none_or(public)
-                && fields
-                    .values()
-                    .flatten()
-                    .all(|field| field.labels.iter().all(public))
+        if result.replace((root, next)).is_some() {
+            return Err("Multiple roots".into());
         }
-        Edit::Remove(_) | Edit::Place { .. } => true,
-    })
+    }
+    Ok(result)
 }

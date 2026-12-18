@@ -529,7 +529,16 @@ pub struct FollowHandle {
 impl FollowHandle {
     /// Waits for the next baseline or delta. Idle views have no deadline.
     pub async fn next(&mut self) -> ClientResult<TypedDelivery> {
-        let packet = self.packet().await.map_err(ClientError::classify)?;
+        let packet = self.checked_packet().await.map_err(ClientError::classify)?;
+        let export = self
+            .export
+            .as_ref()
+            .filter(|e| packet.binding.is_none_or(|entry| entry.view == e.id));
+        TypedDelivery::decode(packet, export).map_err(ClientError::classify)
+    }
+
+    async fn checked_packet(&mut self) -> Result<Packet> {
+        let packet = self.packet().await?;
         // A plan can change between resolution and subscription, or while
         // following. Never name a field using a different plan's interface.
         if let Some(plan) = self.plan
@@ -540,13 +549,10 @@ impl FollowHandle {
             return Err(ClientError::Refused {
                 class: Some("plan-changed".into()),
                 message: "Plan changed. Reopen the subscription.".into(),
-            });
+            }
+            .into());
         }
-        let export = self
-            .export
-            .as_ref()
-            .filter(|e| packet.binding.is_none_or(|entry| entry.view == e.id));
-        TypedDelivery::decode(packet, export).map_err(ClientError::classify)
+        Ok(packet)
     }
 
     /// Waits for the socket task to send the unsubscribe. The protocol has no acknowledgment.
@@ -559,7 +565,7 @@ impl FollowHandle {
 
     /// Receive one labeled delivery with its subscription and review metadata.
     pub async fn labeled(&mut self) -> Result<Delivery> {
-        let packet = self.packet().await?;
+        let packet = self.checked_packet().await?;
         let mut result = delivery(
             &self.address,
             self.id,

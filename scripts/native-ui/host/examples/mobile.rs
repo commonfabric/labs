@@ -1,5 +1,5 @@
 //! Drive the installed mobile presentations on the disposable verification fixture.
-use fabric_ui_host::Stream;
+use fabric_ui_host::{Session, Stream};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 
@@ -22,13 +22,13 @@ fn find(node: &Value, kind: &str, text: &str) -> Option<Value> {
 }
 
 fn main() {
-    let base = Path::new("..");
-    let widget = Stream::open(base, "card", "widget").unwrap();
+    let session = Session::open(Path::new("..")).unwrap();
+    let widget = session.surface("card", "widget").unwrap();
     let first = frame(&widget);
     let row = find(&first, "widget-link", "Reading on a train").unwrap();
     assert_eq!(row["action"], "");
     let id = row["value"].as_u64().unwrap();
-    let android = Stream::open_at(base, "topics", "android", id).unwrap();
+    let android = session.surface_at("topics", "android", id).unwrap();
     let page = frame(&android);
     assert!(find(&page, "android-title", "Reading on a train").is_some());
     let field = find(&page, "android-input", "").unwrap();
@@ -39,7 +39,7 @@ fn main() {
         updated["size"].as_u64(),
         Some(row["size"].as_u64().unwrap() + 1)
     );
-    let light = Stream::open(base, "mobile", "android").unwrap();
+    let light = session.surface("mobile", "android").unwrap();
     let page = frame(&light);
     let stale = find(&page, "trusted-android-button", "Lock").unwrap();
     light

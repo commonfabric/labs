@@ -71,12 +71,14 @@ def check_presentation(alias, targets):
         print("Unrelated signer cannot write through the provider")
         for target, addr in zip(targets, addrs):
             r = response(addr, env, scope={"role": "reader"})
+            if target == "widget":
+                check(r)
+                check(response(addr, env))
+                print("Private widget refused for reader and owner")
+                continue
             assert r["status"] == "first"
             update = next(e for e in r["edits"] if e["op"] == "update")
             tree = decode(next(iter(update["fields"].values())))
-            if target == "widget":
-                assert set(controls(tree)) == {""}
-                continue
             if target == "gpu" or alias == "card":
                 assert set(controls(tree)) == {"", "select"}
                 continue
@@ -93,7 +95,7 @@ def check_presentation(alias, targets):
                 )
                 assert denied["status"] == "rejected", denied["status"]
         print(
-            "Reader saw all Topics views. Captured verb calls rejected for reader and empty verb scopes."
+            "Reader saw interactive Topics views. Captured verb calls rejected for reader and empty verb scopes."
         )
         for shape in [False, True]:
             for who in [owner, other]:

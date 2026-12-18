@@ -34,8 +34,15 @@ pub(crate) fn channel() -> (Publisher, Frames) {
 }
 
 impl Publisher {
-    pub(crate) fn publish(&self, value: Value) -> Result<(), &'static str> {
+    pub(crate) fn publish(&self, mut value: Value) -> Result<(), &'static str> {
         let mut slot = self.slot.lock().map_err(|_| "Frame unavailable")?;
+        // Preserve an unread refusal if a live update wins the race to draw.
+        if let Some(error) = slot.as_ref().and_then(|old| old.get("actionError"))
+            && value.is_object()
+            && value.get("actionError").is_none()
+        {
+            value["actionError"] = error.clone();
+        }
         if slot.replace(value).is_none() {
             self.ready.try_send(()).map_err(|e| match e {
                 TrySendError::Disconnected(_) => "Renderer unavailable",
@@ -89,6 +96,20 @@ mod tests {
         assert_eq!(frames.try_recv(), Err(TryRecvError::Empty));
         tx.publish(Value::from(33)).unwrap();
         assert_eq!(frames.recv_timeout(Duration::ZERO).unwrap(), 33);
+    }
+
+    #[test]
+    fn refusal_survives_coalescing_once() {
+        let (tx, frames) = channel();
+        tx.publish(serde_json::json!({"actionError":"Action refused","root":1}))
+            .unwrap();
+        tx.publish(serde_json::json!({"root":2})).unwrap();
+        assert_eq!(
+            frames.recv().unwrap(),
+            serde_json::json!({"root":2,"actionError":"Action refused"})
+        );
+        tx.publish(serde_json::json!({"root":3})).unwrap();
+        assert!(frames.recv().unwrap().get("actionError").is_none());
     }
 
     #[test]

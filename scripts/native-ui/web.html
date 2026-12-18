@@ -98,7 +98,7 @@
   }
   source.onerror = stop;
   source.onmessage = (event) => {
-    const { root } = JSON.parse(event.data);
+    const { root, status, actionError } = JSON.parse(event.data);
     if (
       root.kind !== "web-stack" ||
       root.children.some((n) =>
@@ -117,6 +117,8 @@
       if (n.action) panel.append(button(n));
       return panel;
     }));
+    if (status === "stored") view.prepend(create("small", "Stored snapshot"));
+    if (actionError) view.prepend(create("small", actionError));
   };
   </script>
 </html>

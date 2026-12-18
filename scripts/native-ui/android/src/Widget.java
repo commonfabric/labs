@@ -5,7 +5,9 @@ import android.appwidget.*;
 import android.content.*;
 import android.os.Bundle;
 import android.widget.RemoteViews;
-import java.util.concurrent.*;
+import android.util.AtomicFile;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
 import org.json.*;
 
 public final class Widget extends AppWidgetProvider {
@@ -13,25 +15,43 @@ public final class Widget extends AppWidgetProvider {
         onUpdate(context, manager, new int[]{id});
     }
 
+    private static AtomicFile snapshot(Context context) {
+        return new AtomicFile(new File(context.getFilesDir(), "widget.json"));
+    }
+
+    // The foreground app publishes only the public presentation and its time.
+    static void publish(Context context, String raw) {
+        AtomicFile file = snapshot(context);
+        FileOutputStream stream = null;
+        try {
+            if (raw == null) throw new JSONException("Withdrawn");
+            JSONObject frame = new JSONObject(raw);
+            if (!"current".equals(frame.getString("status"))) throw new JSONException("Unavailable");
+            JSONObject saved = new JSONObject().put("time", System.currentTimeMillis())
+                .put("root", frame.getJSONObject("root"));
+            stream = file.startWrite();
+            stream.write(saved.toString().getBytes(StandardCharsets.UTF_8));
+            file.finishWrite(stream);
+        } catch (IOException | JSONException e) {
+            if (stream != null) file.failWrite(stream);
+            file.delete();
+        }
+        AppWidgetManager manager = AppWidgetManager.getInstance(context);
+        int[] ids = manager.getAppWidgetIds(new ComponentName(context, Widget.class));
+        if (ids.length > 0) new Widget().onUpdate(context, manager, ids);
+    }
+
     public void onUpdate(Context context, AppWidgetManager manager, int[] ids) {
-        PendingResult pending = goAsync();
-        new Thread(() -> {
-            CompletableFuture<String> first = new CompletableFuture<>();
-            try (Session client = new Session(context.getFilesDir().getPath(), "card", "widget", 0, first::complete)) {
-                String raw = first.get(6, TimeUnit.SECONDS);
-                if (raw == null) throw new JSONException("Unavailable");
-                JSONObject root = new JSONObject(raw).getJSONObject("root");
-                for (int id : ids) {
-                    int height = manager.getAppWidgetOptions(id).getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT);
-                    manager.updateAppWidget(id, render(context, root, height >= 205 ? 3 : height >= 145 ? 2 : 1));
-                }
-            } catch (Exception e) {
-                android.util.Log.w("Fabric", "Widget refresh failed: " + e.getClass().getSimpleName());
-                manager.updateAppWidget(ids, empty(context));
-            } finally {
-                pending.finish();
+        try {
+            String raw = new String(snapshot(context).readFully(), StandardCharsets.UTF_8);
+            JSONObject root = new JSONObject(raw).getJSONObject("root");
+            for (int id : ids) {
+                int height = manager.getAppWidgetOptions(id).getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT);
+                manager.updateAppWidget(id, render(context, root, height >= 205 ? 3 : height >= 145 ? 2 : 1));
             }
-        }, "Fabric widget").start();
+        } catch (IOException | JSONException e) {
+            manager.updateAppWidget(ids, empty(context));
+        }
     }
 
     private RemoteViews empty(Context context) {

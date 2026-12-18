@@ -10,7 +10,9 @@ import org.json.*;
 
 public final class Panel extends Activity {
     private static final int ACCENT = Color.rgb(14, 89, 79);
-    private Session session;
+    private Session owner;
+    private Session.Surface session;
+    private Session.Surface widget;
     private int generation;
     private String app = "topics";
     private long focus;
@@ -50,11 +52,20 @@ public final class Panel extends Activity {
 
     public void onStart() {
         super.onStart();
+        Session active = new Session(getFilesDir().getPath());
+        owner = active;
+        widget = active.new Surface("card", "widget", 0, raw ->
+            runOnUiThread(() -> {
+                if (active == owner) Widget.publish(this, raw);
+            }));
         connect();
     }
 
     public void onStop() {
         disconnect();
+        widget.close();
+        owner.close();
+        owner = null;
         super.onStop();
     }
 
@@ -71,14 +82,22 @@ public final class Panel extends Activity {
         disconnect();
         int current = generation;
         scroll.addView(label("Opening…", 18, false));
-        session = new Session(getFilesDir().getPath(), app, "android", focus, raw ->
+        session = owner.new Surface(app, "android", focus, raw ->
             runOnUiThread(() -> {
                 if (current != generation) return;
                 if (picker != null) picker.dismiss();
                 scroll.removeAllViews();
                 try {
                     if (raw == null) throw new JSONException("Subscription closed");
-                    scroll.addView(render(new JSONObject(raw).getJSONObject("root")));
+                    JSONObject frame = new JSONObject(raw);
+                    LinearLayout body = new LinearLayout(this);
+                    body.setOrientation(LinearLayout.VERTICAL);
+                    if ("stored".equals(frame.getString("status")))
+                        body.addView(label("Stored snapshot", 16, false));
+                    if (frame.has("actionError"))
+                        body.addView(label(frame.getString("actionError"), 16, true));
+                    body.addView(render(frame.getJSONObject("root")));
+                    scroll.addView(body);
                 } catch (JSONException ex) {
                     disconnect();
                     scroll.addView(label("View unavailable. Reconnect to the demo.", 18, false));
