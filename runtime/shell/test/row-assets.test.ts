@@ -1407,6 +1407,19 @@ it("shares the saved appearance with native controls and follows the system agai
     await increment.click();
     await page.getByText("Counter is the 1st number").waitFor();
     await settled(page);
+    // A response without the module isolates the first paint from shell startup.
+    await page.route(
+      "**/main.js",
+      (route) => route.fulfill({ contentType: "text/javascript", body: "" }),
+      { times: 1 },
+    );
+    await page.reload();
+    expect(await increment.count()).toBe(0);
+    expect(
+      await page.evaluate(() =>
+        getComputedStyle(document.documentElement).colorScheme
+      ),
+    ).toBe("dark");
     await page.reload();
     await increment.waitFor();
     expect(await colors()).toEqual(dark);

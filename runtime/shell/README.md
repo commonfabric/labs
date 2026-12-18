@@ -13,7 +13,7 @@ Inspector stay in the header.
 In My Spaces, choose System, Light or Dark under Appearance. System follows the
 device. The shell remembers a light or dark choice in this browser. Changing
 appearance updates the open pattern without reloading it. Native HTML controls
-in the standalone shell use the same theme defaults as iframe guests. A pattern
+inside the pattern mount use the same theme defaults as iframe guests. A pattern
 can override those defaults with its own styles.
 
 History lets owners preview retained positions in the space and return to Live.

@@ -19,6 +19,8 @@ export function installTheme() {
   style.id = "row-theme";
   document.getElementById(style.id)?.remove();
   document.head.append(style);
+  // Let the stylesheet take over from the initial page's inline scheme.
+  document.documentElement.style.removeProperty("color-scheme");
 }
 
 /** A system preference leaves both CSS and cf-theme following the device. */
