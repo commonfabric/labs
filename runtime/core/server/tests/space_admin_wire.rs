@@ -1875,6 +1875,270 @@ export const Page = pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
+async fn outside_link_in_a_role_view_requires_public_read_access() {
+    let source = r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{}>) => ({
+    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
+}));
+"#;
+    check_role_link(source, false).await;
+}
+
+#[tokio::test]
+async fn mounted_role_link_tracks_public_read_access_through_its_parent() {
+    check_role_link(
+        r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{}>) => ({
+    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}));
+"#,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mounted_constant_link_in_a_role_region_tracks_public_read_access() {
+    check_role_link(
+        r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{}>) => ({
+    [UI]:<a href="https://example.com">Site</a>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
+const Gate = pattern((s: PatternState<{}>) => ({
+    [UI]:<div>{myRole()==="writer"?"Writer":"Other"}{myRole()==="writer" && <Panel/>}</div>
+}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Gate/></div>}));
+"#,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mounted_members_follow_grants_and_revocations_through_a_plain_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {members,myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Roster = pattern((s: PatternState<{}>) => ({
+    [UI]:<div>{myRole()==="writer"?"Writer":"Other"} {members().length}
+        {members().map(m=><p>{m.role==="reader"?"Guest":"Member"}</p>)}</div>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Roster/></section>}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut writer, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    let rows = &first.dictionaries.identifiers;
+    assert_value(rows, Value::text(&"Writer".into()));
+    assert_value(rows, Value::Number(2.0_f64.to_bits()));
+    assert_value(rows, Value::text(&"Member".into()));
+    for (nonce, change, count) in [
+        (11, SpaceVerb::Grant(person(3), Role::Reader), 3.0_f64),
+        (12, SpaceVerb::Revoke(person(3)), 2.0),
+    ] {
+        commit(&mut owner, target, nonce, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        let rows = &frame.dictionaries.identifiers;
+        assert_value(rows, Value::text(&"Writer".into()));
+        assert_value(rows, Value::Number(count.to_bits()));
+        assert_eq!(
+            contains_value(rows, Value::text(&"Guest".into())),
+            count == 3.0
+        );
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn live_presence_survives_mounted_membership_changes() {
+    use commonfabric_core_abi::session::CoreSupport;
+    use commonfabric_core_protocol::{
+        payload::{evidence::Binary, server::values},
+        presence::{Channel, FEATURE, Owner, Presence, PresenceLimits, Present, Room, Update},
+        wire::Writer,
+    };
+
+    let mut config = SessionConfig {
+        presence: Some(PresenceLimits {
+            max_presence_bytes: 64,
+            max_presence_rate_per_sec: 30,
+            max_room_entries: 8,
+            max_principal_room_entries: 2,
+            presence_flush_interval_ms: 16,
+        }),
+        ..Default::default()
+    };
+    config.features.offers.push(FEATURE.into());
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start_with(dir.path(), 99, config).await;
+    let source = r#"
+import {handler,members,pattern,present,UI,type PatternState,type Presence} from "@commonfabric/pattern-language";
+type State = {pointer:Presence<number>};
+const move = handler<void,State>((_,s)=>{s.pointer=3;});
+const Roster = pattern((s: PatternState<{}>) => ({[UI]:<p>{members().length}</p>}));
+export const Page = pattern((s: PatternState<State>) => ({
+    [UI]:<div><button onClick={move(s)}>Move</button><Roster/>
+        {present(s.pointer).map(e=><span>{e.value}</span>)}</div>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let relation = lock.relations.active["entry#Page/Presence"];
+    let room = Room {
+        space: target.0,
+        owner: Owner::Instance(instance.as_slice().try_into().unwrap()),
+        field: lock.fields[&relation].active["pointer"],
+        channel: Channel::Field,
+    };
+    let join = |signer| async move {
+        let (browser, _) = socket::open_with_features(
+            format!("ws://{}/ws", server.addr),
+            signer,
+            ClientKind::Engine(CoreSupport {
+                formats: vec![1],
+                profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+            }),
+            None,
+            vec!["base".into(), FEATURE.into()],
+        )
+        .await;
+        let (mut tab, first) =
+            socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+        assert_value(&first.dictionaries.identifiers, Value::number(2.));
+        let initial = Presence::decode(&receive(&mut tab).await).unwrap();
+        assert_eq!(initial.room, room);
+        assert_eq!(
+            initial.update,
+            Update::Delta {
+                changed: vec![],
+                removed: vec![]
+            }
+        );
+        tab
+    };
+    let mut owner = join(1).await;
+    let mut writer = join(2).await;
+    for (n, change, count) in [
+        (11, SpaceVerb::Grant(person(3), Role::Reader), 3.),
+        (12, SpaceVerb::Revoke(person(3)), 2.),
+    ] {
+        commit(&mut owner, target, n, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        assert_value(&frame.dictionaries.identifiers, Value::number(count));
+
+        let mut label = Writer::payload();
+        commonfabric_core_kernel::Label::default()
+            .write(&mut label)
+            .unwrap();
+        let mut value = Writer::payload();
+        values(&mut value, &Value::number(f64::from(n)), 0).unwrap();
+        let publication = Present {
+            room,
+            sub_id: 1,
+            label: label.finish(),
+            value: Some(value.finish()),
+        };
+        owner
+            .send(Message::Binary(publication.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let presence = Presence::decode(&receive(&mut writer).await).unwrap();
+        assert_eq!(presence.room, room);
+        let Update::Delta { changed, removed } = presence.update else {
+            panic!("{presence:?}")
+        };
+        assert!(removed.is_empty());
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].principal, id(1));
+        assert_eq!(changed[0].value, publication.value.unwrap());
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+async fn check_role_link(source: &str, mounted: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    let url = b"https://example.com";
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut writer, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    // The browser policy carries child window edits in the identifier table.
+    let rows = if mounted {
+        &first.dictionaries.identifiers
+    } else {
+        &first.rows
+    };
+    assert_value(rows, Value::text(&"Writer".into()));
+    assert_value(rows, Value::Opaque(vec![]));
+    assert!(!rows.windows(url.len()).any(|bytes| bytes == url));
+
+    // The writer's own role stays the same across both changes.
+    for (nonce, change, expected) in [
+        (
+            11,
+            SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+            url.to_vec(),
+        ),
+        (12, SpaceVerb::Revoke(Subject::Everyone), vec![]),
+    ] {
+        commit(&mut owner, target, nonce, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        let rows = if mounted {
+            &frame.dictionaries.identifiers
+        } else {
+            &frame.deltas[0].delta
+        };
+        assert_eq!(
+            rows.windows(url.len()).any(|bytes| bytes == url),
+            !expected.is_empty()
+        );
+        assert_value(rows, Value::Opaque(expected));
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_label_42_branch_and_main_withhold_a_composed_url_from_browser_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -2303,13 +2567,14 @@ impl Inbox {
     }
 }
 
-fn assert_value(rows: &[u8], value: Value) {
+fn contains_value(rows: &[u8], value: Value) -> bool {
     // Skip the single-field argument count and ID to match the typed value.
     let encoded = arguments(&[(1, value)].into()).unwrap();
-    assert!(
-        rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..]),
-        "{rows:?}"
-    );
+    rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
+}
+
+fn assert_value(rows: &[u8], value: Value) {
+    assert!(contains_value(rows, value), "{rows:?}");
 }
 
 #[tokio::test]

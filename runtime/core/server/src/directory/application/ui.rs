@@ -212,6 +212,25 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
+/// The directory supplies membership evidence and resolves destinations
+/// for a mounted plan in its own field namespace.
+pub(in crate::directory) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
+    child.reads_membership()
+        || child
+            .templates
+            .values()
+            .flat_map(|t| t.holes.values())
+            .any(|hole| {
+                matches!(
+                    hole.sink,
+                    SinkClass::BlobSource
+                        | SinkClass::InsideLink
+                        | SinkClass::OutsideLink
+                        | SinkClass::Title
+                )
+            })
+}
+
 /// Outside links require a checked projection even on a branch. Local
 /// composition could send the source row alongside a withheld destination.
 fn project_windows(
@@ -237,20 +256,7 @@ fn project_windows(
             continue;
         }
         let child = assets.entries.get(&hash)?.installed.verified();
-        if child
-            .templates
-            .values()
-            .flat_map(|t| t.holes.values())
-            .any(|hole| {
-                matches!(
-                    hole.sink,
-                    SinkClass::BlobSource
-                        | SinkClass::InsideLink
-                        | SinkClass::OutsideLink
-                        | SinkClass::Title
-                )
-            })
-        {
+        if needs_mounted_window(&child) {
             return Some(true);
         }
     }
@@ -335,6 +341,7 @@ impl Live {
     ) {
         views::release_links(
             plan,
+            views::LinkAudience::new(self.core.store().members()),
             image,
             |id| self.link_address(peer, id, dependencies),
             outside_url,
@@ -930,8 +937,14 @@ impl Destinations {
             id: crate::session::SessionId(u64::from_le_bytes(peer.id[..8].try_into().ok()?)),
             principal: peer.session.principal,
         };
-        self.window
-            .release(plan, actor, Some(&next), image, &mut Default::default());
+        self.window.release(
+            plan,
+            actor,
+            views::LinkAudience::new(live.core.store().members()),
+            Some(&next),
+            image,
+            &mut Default::default(),
+        );
         self.batch = position.batch;
         self.authority = Some(authority);
         self.foreign = foreign;
@@ -1121,8 +1134,35 @@ impl Browser {
             .ok()?;
         windows.origins = projection.origins;
         if project {
-            let collected =
-                windows.collect(live, peer, &eval, request, &display, &image, labels, 0, 0);
+            // All mounted readers share one snapshot for this delivery. Only
+            // their checked windows travel in the parent browser policy.
+            let roster = std::cell::OnceCell::new();
+            let with_members = |labels: &LabelDictionary| {
+                if !policy.space_members.is_empty() {
+                    return Some(&caller);
+                }
+                roster
+                    .get_or_init(|| {
+                        let entries = projection.mount_members.as_ref()?.snapshot()?;
+                        let mut mounted = policy.clone();
+                        mounted.space_members = entries.into_iter().map(Into::into).collect();
+                        Some(mounted.session(session, 0, labels).ok()?.0)
+                    })
+                    .as_ref()
+            };
+            let collected = windows.collect(
+                live,
+                peer,
+                &eval,
+                request,
+                &display,
+                &image,
+                labels,
+                0,
+                0,
+                views::LinkAudience::new(live.core.store().members()),
+                &with_members,
+            );
             dependencies.append(&mut windows.dependencies);
             if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
                 return None;
@@ -1255,6 +1295,7 @@ impl Browser {
             positions,
             image,
             rows,
+            mounted_membership: windows.reads_membership,
             plans: windows.plans,
             providers: windows.providers,
         })
@@ -1725,7 +1766,7 @@ mod tests {
         ));
     }
 
-    fn compile_links(source: &str) -> (ExecutablePlan, commonfabric_core_compiler::PlanLock) {
+    fn compile_bundle(source: &str) -> commonfabric_core_compiler::CompiledPlan {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
@@ -1744,6 +1785,11 @@ mod tests {
         else {
             panic!("{compiled:?}")
         };
+        *bundle
+    }
+
+    fn compile_links(source: &str) -> (ExecutablePlan, commonfabric_core_compiler::PlanLock) {
+        let bundle = compile_bundle(source);
         (
             decode_executable(&bundle.plan_bytes).unwrap(),
             bundle.updated_lock,
@@ -2319,6 +2365,98 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
     }
 
     #[test]
+    fn shared_template_link_tracks_public_grants_through_both_list_ancestors() {
+        use commonfabric_core_store::members::{Role, Subject};
+
+        let bundle = compile_bundle(
+            r#"
+import {members,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State = {items:Default<{name:string}[],[]>};
+const Badge = pattern((s:PatternState<{}>)=>({[UI]:<a href="https://example.com">Site</a>}));
+export const Page = pattern((s:PatternState<State>)=>({
+    [UI]:<div>{members().map(m=><p>{m.role}</p>)}{s.items.map(i=><p>{i.name}</p>)}{s.items.map(i=><Badge/>)}</div>
+}));
+"#,
+        );
+        let mut host = decode_executable(&bundle.plan_bytes).unwrap();
+        let root = crate::http::root_view(&host).unwrap();
+        let template = host.views[&root].template.unwrap();
+        // Both parents select the very same nested list window.
+        let TemplateNode::Element { children, .. } =
+            &mut host.templates.get_mut(&template).unwrap().root
+        else {
+            panic!()
+        };
+        let nested = children.pop().unwrap();
+        let TemplateNode::List { item: target, .. } = nested else {
+            panic!()
+        };
+        let [
+            TemplateNode::List { item: members, .. },
+            TemplateNode::List { item: public, .. },
+        ] = children.as_slice()
+        else {
+            panic!()
+        };
+        let (members, public) = (*members, *public);
+        for parent in [members, public] {
+            host.templates.get_mut(&parent).unwrap().root = nested.clone();
+        }
+        let (_, path) = windows::review_path(&host, root, target).unwrap();
+        assert!(path.contains(&host.templates[&members].view));
+        assert!(path.contains(&host.templates[&public].view));
+
+        let badge = decode_executable(&bundle.links[0].plan_bytes).unwrap();
+        let view = crate::http::root_view(&badge).unwrap();
+        let column = badge.templates[&badge.views[&view].template.unwrap()]
+            .holes
+            .values()
+            .next()
+            .unwrap()
+            .field;
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .set_member(Subject::Principal(PrincipalId([1; 32])), Some(Role::Owner))
+            .unwrap();
+        let verified = commonfabric_core_verify::verify_plan(&badge).unwrap();
+        let mut labels = LabelDictionary::new();
+        let (session, display) = BrowserPolicy::default()
+            .session(&link_member(1), 0, &labels)
+            .unwrap();
+        let world = World::default();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
+        let output = eval
+            .read_display(
+                view,
+                &display,
+                &[],
+                &mut labels,
+                100000,
+                &mut Default::default(),
+            )
+            .unwrap();
+        let packed = views::pack_window(&eval, &display, view, &output, &mut labels).unwrap();
+        let url = "https://example.com";
+        for role in [None, Some(Role::Reader), None] {
+            store.set_member(Subject::Everyone, role).unwrap();
+            let audience =
+                views::LinkAudience::new(store.members()).for_mount(&host, path.iter().copied());
+            let mut image = [((view, 0), packed.clone())].into();
+            views::release_links(&badge, audience, &mut image, |_| None, outside_url);
+            let expected = if role.is_some() { url } else { "" };
+            assert_eq!(
+                image[&(view, 0)].rows[0].fields[&column.0].value,
+                Some(Value::Opaque(expected.as_bytes().to_vec()))
+            );
+        }
+    }
+
+    #[test]
     fn t_label_42_link_release() {
         for (write, destination) in [
             ("s.bookmark=e.value;", "<a href={s.bookmark}>Bookmark</a>"),
@@ -2527,7 +2665,13 @@ export const Links=pattern((s:PatternState<State>)=>({
             let mut image =
                 view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display.clone(), &image, &mut labels).unwrap();
-            views::release_links(&plan, &mut image, |_| unreachable!(), outside_url);
+            views::release_links(
+                &plan,
+                Default::default(),
+                &mut image,
+                |_| unreachable!(),
+                outside_url,
+            );
             let mut actual = vec![];
             for output in image.values() {
                 for row in &output.rows {
@@ -2742,6 +2886,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             let mut resolved = vec![];
             views::release_links(
                 plan,
+                Default::default(),
                 &mut image,
                 |id| {
                     resolved.push(id);

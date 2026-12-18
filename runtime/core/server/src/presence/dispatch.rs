@@ -11,7 +11,8 @@ use std::{
     time::Instant,
 };
 
-pub(crate) type Reads = BTreeMap<u32, BTreeMap<Room, (PlanHash, Grant)>>;
+pub(crate) type Rooms = BTreeMap<Room, (PlanHash, Grant)>;
+pub(crate) type Reads = BTreeMap<u32, Rooms>;
 
 #[derive(Default)]
 struct Decisions {

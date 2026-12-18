@@ -61,17 +61,13 @@ function continuedText(
   return parts.join("");
 }
 
-/** The filtered notes array omits row IDs and permits identical messages. */
+/** Counts identical notes because the source and view use different row IDs. */
 function visibleNotes(rows: Awaited<ReturnType<typeof readView>>) {
   const counts = new Map<string, number>();
-  const [row] = rows.values();
-  if (rows.size !== 1 || row.size !== 1) return;
-  const [list] = row.values();
-  if (list.kind !== "array") return;
-  for (const item of list.items) {
-    if (item?.kind !== "record" || item.fields.size !== 2) return;
-    const name = actualValue(item.fields.get(0));
-    const text = actualValue(item.fields.get(1));
+  for (const row of rows.values()) {
+    if (row.size !== 2) return;
+    const name = actualValue(row.get(0));
+    const text = actualValue(row.get(1));
     if (name === undefined || text === undefined) return;
     const key = JSON.stringify([name, text]);
     counts.set(key, (counts.get(key) ?? 0) + 1);

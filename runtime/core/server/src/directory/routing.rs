@@ -80,6 +80,13 @@ struct Description {
     value: commonfabric_core_abi::describe::Described,
 }
 
+/// The relay replaces all subscriptions for a session and space together.
+#[derive(Default)]
+pub(super) struct PresenceReads {
+    pub engine: crate::presence::dispatch::Reads,
+    directory: crate::presence::dispatch::Reads,
+}
+
 pub(crate) struct Peer {
     parking: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
     description: Mutex<Option<Description>>,
@@ -98,6 +105,7 @@ pub(crate) struct Peer {
     pub(super) registry: crate::lifecycle::Sessions,
     /// Set by the transport when it dispatches negotiated presence messages.
     pub(crate) presence: std::sync::OnceLock<crate::presence::dispatch::Relay>,
+    presence_reads: Mutex<BTreeMap<SpaceId, PresenceReads>>,
     token: [u8; 32],
     pub closed: CancellationToken,
     output: mpsc::Sender<Scheduled>,
@@ -161,6 +169,7 @@ impl Peer {
                 verified,
                 registry,
                 presence: Default::default(),
+                presence_reads: Default::default(),
                 token,
                 output,
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
@@ -173,6 +182,27 @@ impl Peer {
                 pending: None,
             },
         )
+    }
+
+    /// Keeps the other delivery path's grants when one subscription set changes.
+    pub(super) fn update_presence(&self, space: SpaceId, update: impl FnOnce(&mut PresenceReads)) {
+        let Some(relay) = self.presence.get() else {
+            return;
+        };
+        let mut spaces = self.presence_reads.lock().unwrap();
+        let reads = spaces.entry(space).or_default();
+        let was_empty = reads.engine.is_empty() && reads.directory.is_empty();
+        update(reads);
+        if reads.engine.is_empty() && reads.directory.is_empty() {
+            spaces.remove(&space);
+            if !was_empty {
+                relay.replace(self.id, space, Default::default());
+            }
+            return;
+        }
+        let mut combined = reads.engine.clone();
+        combined.extend(reads.directory.clone());
+        relay.replace(self.id, space, combined);
     }
 
     pub(super) fn uses_home(&self, id: SpaceId) -> bool {
@@ -319,6 +349,26 @@ pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<P
 pub(super) struct Subscriber {
     pub(super) peer: Weak<Peer>,
     pub(super) demands: BTreeMap<u32, Demand>,
+}
+
+impl Subscriber {
+    /// Rebuilds room grants from the browser images admitted for this peer.
+    fn refresh_presence(&self, space: SpaceId, peer: &Peer) {
+        if peer.presence.get().is_none() {
+            return;
+        }
+        let mut directory = crate::presence::dispatch::Reads::new();
+        for (&sub, demand) in &self.demands {
+            if let Some(read) = &demand.application
+                && !read.deferred
+                && let Some(rooms) = &read.presence
+                && !rooms.is_empty()
+            {
+                directory.insert(sub, rooms.clone());
+            }
+        }
+        peer.update_presence(space, |reads| reads.directory = directory);
+    }
 }
 
 impl Drop for Subscriber {
@@ -3014,14 +3064,15 @@ impl Shared {
                             .expect("session subscriptions")
                             .insert(m.sub_id, id.to_vec());
                         live.prune_subscribers();
-                        live.subscribers
-                            .entry(peer.id)
-                            .or_insert_with(|| Subscriber {
-                                peer: Arc::downgrade(peer),
-                                demands: BTreeMap::new(),
-                            })
-                            .demands
-                            .insert(m.sub_id, demand);
+                        let subscriber =
+                            live.subscribers
+                                .entry(peer.id)
+                                .or_insert_with(|| Subscriber {
+                                    peer: Arc::downgrade(peer),
+                                    demands: BTreeMap::new(),
+                                });
+                        subscriber.demands.insert(m.sub_id, demand);
+                        subscriber.refresh_presence(id, peer);
                     }
                     if let Some((instance, installed, view)) = issues {
                         peer.send(bytes);
@@ -3079,6 +3130,7 @@ impl Shared {
                     return Ok(());
                 }
                 if let Some((delta, positions)) = delta {
+                    subscriber.refresh_presence(id, peer);
                     batch.deltas.push(SubscriptionDelta {
                         sub_id: m.sub_id,
                         request_id: Some(m.request_id),
@@ -3109,6 +3161,9 @@ impl Shared {
                     .remove(&m.sub_id);
                 if let Some(s) = live.subscribers.get_mut(&peer.id) {
                     s.demands.remove(&m.sub_id);
+                    peer.update_presence(id, |reads| {
+                        reads.directory.remove(&m.sub_id);
+                    });
                     peer.rooms.lock().unwrap().retain(|e| e.sub_id != m.sub_id);
                     if s.demands.is_empty() {
                         live.remove_subscriber(peer.id);
@@ -3749,6 +3804,8 @@ impl Live {
                             if demand.branch == branch && read.dependencies.contains(instance) => {}
                         (Some(read), Publication::Space | Publication::Removed(_))
                             if read.overlay.is_some()
+                                || read.mounted_membership
+                                || read.presence.is_some()
                                 || read
                                     .current(self, &peer, demand.branch)
                                     .is_some_and(|p| p.plan.reads_membership()) => {}
@@ -3836,6 +3893,7 @@ impl Live {
                         false
                     }
                 });
+                subscriber.refresh_presence(self.core.space_id(), &peer);
                 batch.replies.extend(outcome.into_iter().flatten());
                 if super::application::combine_deliveries(&mut batch, delivery, rows, &mut policies)
                     .is_none()

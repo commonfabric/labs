@@ -163,6 +163,16 @@ pub(super) async fn open_with_reader(
     kind: ClientKind,
     reads_for: Option<&[u8]>,
 ) -> (Socket, [u8; 32]) {
+    open_with_features(url, signer, kind, reads_for, vec!["base".into()]).await
+}
+
+pub(super) async fn open_with_features(
+    url: String,
+    signer: u8,
+    kind: ClientKind,
+    reads_for: Option<&[u8]>,
+    understands: Vec<String>,
+) -> (Socket, [u8; 32]) {
     let mut request = url.into_client_request().unwrap();
     let authority = request.uri().authority().unwrap().to_string();
     request
@@ -179,7 +189,7 @@ pub(super) async fn open_with_reader(
     };
     let open = Control::Open(Open {
         kind,
-        understands: vec!["base".into()],
+        understands,
         requires: vec![],
         client_nonce: [8; 16],
         signing_key: key(signer).did().to_string(),

@@ -17,6 +17,8 @@ pub(super) struct Windows {
     pub origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub mounts: Vec<views::Mount>,
+    pub reads_membership: bool,
+    needs_roster: BTreeMap<PlanHash, bool>,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
     pub providers: BTreeMap<[u8; 32], PlanHash>,
@@ -45,7 +47,7 @@ impl Windows {
         Some(assets)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn collect(
+    pub fn collect<'a>(
         &mut self,
         live: &Live,
         peer: &Peer,
@@ -56,6 +58,8 @@ impl Windows {
         labels: &mut LabelDictionary,
         parent: u32,
         depth: usize,
+        audience: views::LinkAudience,
+        with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
     ) -> Option<()> {
         let host = eval.plan();
         if !host
@@ -69,7 +73,15 @@ impl Windows {
             return None;
         }
         let owners = projected::owners(eval, request, display.clone(), image, labels).ok()?;
+        let mut audiences = BTreeMap::new();
         for (template, row) in owners {
+            let selected = *audiences.entry(template).or_insert_with(|| {
+                let path = review_path(host, request.view, template);
+                audience.for_mount(
+                    host,
+                    path.map_or_else(|| image.keys().map(|k| k.0).collect(), |(_, views)| views),
+                )
+            });
             let def = &host.templates[&template];
             for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
                 let (hash, instance, view, world, assets) = match node {
@@ -246,12 +258,23 @@ impl Windows {
                     _ => return None,
                 };
                 let verified = assets.entries.get(&hash)?.installed.verified();
+                // Register even a refused child so a grant can make it visible.
+                let needs_roster = *self.needs_roster.entry(hash).or_insert_with(|| {
+                    let roster = verified.reads_space_members();
+                    self.reads_membership |= roster || verified.reads_viewer_role();
+                    roster
+                });
+                let session = if needs_roster {
+                    with_members(labels)?
+                } else {
+                    eval.session
+                };
                 let bindings = Default::default();
                 let authority = Default::default();
                 let mut child = Evaluator::new(
                     &verified,
                     &world,
-                    eval.session,
+                    session,
                     eval.identity,
                     &bindings,
                     &authority,
@@ -279,7 +302,13 @@ impl Windows {
                     Err(_) if dynamic => continue,
                     Err(_) => return None,
                 };
-                live.release_links(peer, &verified, &mut image, &mut self.dependencies);
+                views::release_links(
+                    &verified,
+                    selected,
+                    &mut image,
+                    |id| live.link_address(peer, id, &mut self.dependencies),
+                    outside_url,
+                );
                 if member || dynamic {
                     if member {
                         self.providers.insert(*instance.as_bytes(), hash);
@@ -321,6 +350,8 @@ impl Windows {
                     labels,
                     self.mounts.len() as u32,
                     depth + 1,
+                    selected,
+                    with_members,
                 )?;
             }
         }
@@ -527,7 +558,8 @@ fn review_slot(plan: &ExecutablePlan, root: ViewId, target: TemplateId) -> Optio
     review_path(plan, root, target).map(|p| p.0)
 }
 
-fn review_path(
+/// Returns the unique window and all views that can select its template.
+pub(super) fn review_path(
     plan: &ExecutablePlan,
     root: ViewId,
     target: TemplateId,
@@ -537,18 +569,25 @@ fn review_path(
         0,
         std::collections::BTreeSet::from([root]),
     )];
-    let mut seen = std::collections::BTreeSet::new();
+    let mut paths = BTreeMap::new();
     let mut found = None;
     while let Some((id, slot, mut path)) = work.pop() {
-        if !seen.insert((id, slot)) {
-            continue;
-        }
         let template = plan.templates.get(&id)?;
         path.insert(template.view);
+        // A shared list can inherit additional selectors after its first
+        // visit. Propagate each new dependency through its descendants.
+        let selectors = paths
+            .entry((id, slot))
+            .or_insert_with(std::collections::BTreeSet::new);
+        if path.is_subset(selectors) {
+            continue;
+        }
+        selectors.extend(path);
         if id == target {
-            if found.replace(((template.view, slot), path)).is_some() {
+            if found.is_some_and(|other| other != slot) {
                 return None;
             }
+            found = Some(slot);
             continue;
         }
         let mut nodes = vec![&template.root];
@@ -557,19 +596,25 @@ fn review_path(
                 TemplateNode::Element { children, .. }
                 | TemplateNode::Component { children, .. }
                 | TemplateNode::Fragment { children } => nodes.extend(children),
-                TemplateNode::List { window, item, .. } => {
-                    work.push((*item, views::window_id(plan, window).ok()?, path.clone()))
-                }
+                TemplateNode::List { window, item, .. } => work.push((
+                    *item,
+                    views::window_id(plan, window).ok()?,
+                    selectors.clone(),
+                )),
                 TemplateNode::Region { arms, default, .. } => work.extend(
                     arms.values()
                         .chain(default)
-                        .map(|id| (*id, slot, path.clone())),
+                        .map(|id| (*id, slot, selectors.clone())),
                 ),
                 _ => {}
             }
         }
     }
-    found
+    let slot = found?;
+    Some((
+        (plan.templates[&target].view, slot),
+        paths.remove(&(target, slot))?,
+    ))
 }
 
 impl Live {

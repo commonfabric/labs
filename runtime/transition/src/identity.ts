@@ -16,6 +16,11 @@ import {
   createProfile,
   decodeDelegation as decodeControl,
   didFromPublicKey,
+  encodeDelegation,
+  fullScope,
+  issueDelegation,
+  parseDid,
+  SigningKey,
   verifyControl,
 } from "../../row-client/src/identity/mod.ts";
 
@@ -62,10 +67,7 @@ function verifyBinding(record: Binding) {
   if (verifySignatureSync(legacy, message, proof)) return did;
 }
 
-/**
- * A random profile key lives only inside createProfile. Retries reuse the
- * recorded public statement for this verified root and controller.
- */
+/** Reuses the public statement for a standalone identity lookup. */
 async function profileControl(
   directory: string,
   root: string,
@@ -90,10 +92,19 @@ async function profileControl(
     );
     bytes = await Deno.readFile(file);
   }
+  return checkedControl(bytes, controller);
+}
+
+/** Checks the persisted control against its controller and any known issuer. */
+function checkedControl(
+  bytes: Uint8Array<ArrayBuffer>,
+  controller: string,
+  issuer?: string,
+) {
   const statement = decodeControl(bytes);
   if (
     statement.delegate !== controller ||
-    !verifyControl(statement, statement.issuer, 0n)
+    !verifyControl(statement, issuer ?? statement.issuer, 0n)
   ) throw new Error("Invalid stored profile control");
   return { did: statement.issuer, control: bytes.toHex() };
 }
@@ -103,6 +114,59 @@ export async function transitionIdentities(
   records: Records,
   principals: Iterable<string> = [],
   { readOnly = false } = {},
+) {
+  return await resolveIdentities(
+    records,
+    principals,
+    (directory, root, did) => profileControl(directory, root, did, readOnly),
+  );
+}
+
+/**
+ * Creates a profile for each verified root in a new deployment. Its key
+ * must sign both the control and its Home genesis before disposal (IDENT-11).
+ */
+export async function deploymentIdentities(
+  records: Records,
+  principals: Iterable<string>,
+) {
+  const profiles: SigningKey[] = [];
+  const identities = await resolveIdentities(
+    records,
+    principals,
+    async (directory, _root, controller) => {
+      const key = new SigningKey();
+      const file = join(directory, parseDid(key.did)!.toHex() + ".control");
+      const statement = issueDelegation(key, {
+        delegate: controller,
+        kind: "represents",
+        scope: fullScope,
+        notBefore: 0n,
+      });
+      const bytes = encodeDelegation(statement);
+      await Deno.writeFile(file, bytes, { createNew: true, mode: 0o600 });
+      const stored = await Deno.readFile(file);
+      if (
+        stored.length !== bytes.length ||
+        !stored.every((byte, index) => byte === bytes[index])
+      ) throw new Error("Stored profile control differs from the signed bytes");
+      const control = checkedControl(stored, controller, key.did);
+      profiles.push(key);
+      return control;
+    },
+  );
+  return { identities, profiles };
+}
+
+/** Issues controls only after checking the root and its controller's binding. */
+async function resolveIdentities(
+  records: Records,
+  principals: Iterable<string>,
+  control: (
+    directory: string,
+    root: string,
+    controller: string,
+  ) => Promise<{ did: string; control: string }>,
 ) {
   const result = new Map<string, TransitionIdentity>();
   const profiles = records.profiles ?? [];
@@ -157,7 +221,7 @@ export async function transitionIdentities(
     }
     result.set(legacy, {
       legacy,
-      ...await profileControl(records.controls, root, controller.did, readOnly),
+      ...await control(records.controls, root, controller.did),
     });
   }
   for (const legacy of principals) {

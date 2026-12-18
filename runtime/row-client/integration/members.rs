@@ -14,10 +14,8 @@ fn main() {
     let dir = PathBuf::from(std::env::args_os().nth(1).unwrap());
     let plans = member::plans();
     if let Some(db) = std::env::args_os().nth(2) {
-        member::install(
-            std::path::Path::new(&db),
-            executable_hash(&plans[1]).unwrap(),
-        );
+        let (provider, _) = member::install(std::path::Path::new(&db), &plans[1]);
+        println!("{}", json!(provider.as_bytes()));
         return;
     }
     let [parent, child] = plans.each_ref().map(|p| executable_hash(p).unwrap());

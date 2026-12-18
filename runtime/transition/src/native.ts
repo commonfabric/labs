@@ -97,13 +97,14 @@ export async function serveNative<T>(
   }
 }
 
-/** Launches a private directory with a single authorized creator. */
+/** Allows each fresh profile to create its own Home in the private directory. */
 export async function serveDirectory<T>(
   dir: string,
   binary: string,
   creator: string,
   limit: number,
   run: (server: { url: string; server: string }) => Promise<T>,
+  profiles: readonly string[] = [],
 ) {
   Deno.mkdirSync(dir, { mode: 0o700 });
   const seed = crypto.getRandomValues(new Uint8Array(32));
@@ -115,7 +116,12 @@ export async function serveDirectory<T>(
   Deno.mkdirSync(assets);
   Deno.writeTextFileSync(
     join(dir, "creation.json"),
-    JSON.stringify({ creators: { [creator]: limit } }),
+    JSON.stringify({
+      creators: {
+        ...Object.fromEntries(profiles.map((did) => [did, 1])),
+        [creator]: limit,
+      },
+    }),
   );
   Deno.writeTextFileSync(
     config,
