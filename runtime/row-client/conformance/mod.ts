@@ -60,6 +60,7 @@ async function start(server: string, seed: string, config: string) {
 export async function withDeployment<T>(
   run: (deployment: Deployment) => Promise<T>,
   key = new SigningKey(),
+  issuers: readonly SigningKey[] = [],
 ): Promise<T> {
   const dir = await Deno.makeTempDir({ prefix: "row-conformance-" });
   try {
@@ -89,13 +90,26 @@ export async function withDeployment<T>(
     await Deno.writeTextFile(
       join(dir, "creation.json"),
       JSON.stringify({
-        creators: { [key.did]: 8 },
+        creators: {
+          [key.did]: 8,
+          ...Object.fromEntries(issuers.map((issuer) => [issuer.did, 1])),
+        },
         invitation_lifetime_ms: 120000,
       }),
     );
     let process: Awaited<ReturnType<typeof start>> | undefined;
     try {
       process = await start(server, file, config);
+      for (const issuer of [key, ...issuers]) {
+        await createSpace(
+          process.origin,
+          identity,
+          issuer,
+          undefined,
+          undefined,
+          issuer,
+        );
+      }
       const lineage = "01".repeat(32);
       const { space } = await createSpace(
         process.origin,
