@@ -34,10 +34,11 @@ const NUMBERS = [
   "need",
   "have",
   "rogueRunnerCount",
+  "pending",
 ] as const;
 
 /** The lists of a report, in the order the controller writes them. */
-const LISTS = ["reason", "deleted", "trimmed", "errors", "idleVms", "bootingVms"] as const;
+const LISTS = ["reason", "deleted", "trimmed", "errors", "idleVms", "bootingVms", "otherVms"] as const;
 
 /** What a report says, by the names the controller gives its fields. */
 export type ReportFields =
@@ -100,6 +101,7 @@ export function controllerReport(fields: Partial<ControllerReport> = {}): Contro
     relay: true,
     idleVms: null,
     bootingVms: null,
+    otherVms: null,
     requested: null,
     rogue: null,
     requestsLeft: null,

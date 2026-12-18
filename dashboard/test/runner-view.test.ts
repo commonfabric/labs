@@ -186,10 +186,19 @@ function boardOf(
   return buildBoard(jobs, runners, [], {}, (runId) => pulls.get(runId), recent);
 }
 
-// The board of the pool `cf-spot`, which has places for four jobs, as its
-// controller's report `fleet` says it stands.
-function fleetBoard(fleet: ControllerReport): Board {
-  return buildBoard([], [], [], { "cf-spot": 4 }, () => undefined, [], { "cf-spot": fleet });
+// The board of the pool `cf-spot`, which has places for six jobs, with
+// `jobs` running, as its controller's report `fleet` says it stands.
+function fleetBoard(fleet: ControllerReport, jobs: readonly ActiveJob[] = []): Board {
+  return buildBoard(jobs, [], [], { "cf-spot": 6 }, () => undefined, [], { "cf-spot": fleet });
+}
+
+// The board of the pool `cf-spot` with a VM finishing, a runner idle, a VM
+// starting, a VM unknown and a VM requested, in its places in that order,
+// shown in `view`: the VM finishing was shown running a job first.
+function showFleet(view: RunnersView): void {
+  const fleet = controllerReport({ idleVms: ["vm-a"], bootingVms: ["vm-b"], otherVms: ["vm-c", "vm-d"], requested: 1 });
+  view.show(fleetBoard(fleet, [job(1, 1, { runner: "vm-c", labels: ["self-hosted", "cf-spot"] })]), noOutcome, true);
+  view.show(fleetBoard(fleet), noOutcome, false);
 }
 
 // What the dashboard knows of a controller it is connected to, whose latest report is
@@ -633,18 +642,25 @@ describe("runner-view", () => {
             expect(texts(elements.chrome).map(({ text }) => text)).not.toContain("4");
           });
 
-          it("outlines a place holding an idle runner most strongly, one holding a starting VM less so, in dashes around a dot, and one held for a VM requested and an empty place least, the first in dashes", () => {
+          it("outlines a place holding an idle runner most strongly, one holding a starting VM less so, in dashes around a dot, one holding a VM finishing or unknown as strongly, solid, around a cross or a dash, and one held for a VM requested and an empty place least, the first in dashes", () => {
             const elements = mount();
-            const { view } = viewOf(elements);
+            const { view } = viewOf(elements, true);
 
-            view.show(fleetBoard(controllerReport({ idleVms: ["vm-a"], bootingVms: ["vm-b"], requested: 1 })), noOutcome, true);
+            showFleet(view);
 
             const rings = context2dOf(elements.chrome).marks.flatMap((mark) =>
               mark.kind === "stroke" && mark.shapes.length === 1 && mark.shapes[0].kind === "circle"
                 ? [[mark.color, mark.dashed]]
                 : []
             );
-            expect(rings).toEqual([["#202020", false], ["#606060", true], ["#909090", true], ["#909090", false]]);
+            expect(rings).toEqual([
+              ["#606060", false],
+              ["#202020", false],
+              ["#606060", true],
+              ["#606060", false],
+              ["#909090", true],
+              ["#909090", false],
+            ]);
             const circles = (kind: "fill" | "stroke") =>
               context2dOf(elements.chrome).marks.flatMap((mark) =>
                 (mark.kind === "fill" || mark.kind === "stroke") && mark.kind === kind && mark.shapes.length === 1 &&
@@ -652,9 +668,25 @@ describe("runner-view", () => {
                   ? [mark.shapes[0]]
                   : []
               );
-            const [, booting] = circles("stroke");
+            const [finishing, , booting, unknown] = circles("stroke");
             const dots = circles("fill").filter((dot) => dot.r < booting.r / 2);
             expect(dots).toEqual([{ kind: "circle", x: booting.x, y: booting.y, r: expect.any(Number) }]);
+            // The marks drawn as lines: a cross in the place of the VM
+            // finishing, and a level dash in that of the VM unknown.
+            const marks = context2dOf(elements.chrome).marks.flatMap((mark) =>
+              mark.kind === "stroke" && mark.shapes.some((shape) => shape.kind === "line") ? [mark] : []
+            );
+            expect(marks.map((mark) => [mark.color, mark.shapes.length])).toEqual([["#606060", 2], ["#606060", 1]]);
+            [finishing, unknown].forEach((ring, k) => {
+              for (const line of marks[k].shapes) {
+                if (line.kind !== "line") continue;
+                for (const [x, y] of [line.from, line.to]) {
+                  expect(Math.hypot(x - ring.x, y - ring.y)).toBeLessThan(ring.r);
+                }
+              }
+            });
+            const [dash] = marks[1].shapes;
+            expect(dash.kind === "line" && dash.from[1] === dash.to[1]).toBe(true);
           });
 
           it("labels no slot once the slots are too small to hold a label", () => {
@@ -1125,21 +1157,23 @@ describe("runner-view", () => {
             ]);
           });
 
-          it("names a place holding an idle runner, or a starting VM, by its machine, and says what is there, a VM requested or nothing, of any other", () => {
+          it("names a place holding an idle runner, a starting VM, or a VM finishing or unknown, by its machine, and says what is there, a VM requested or nothing, of any other", () => {
             const elements = mount();
-            const { view } = viewOf(elements);
-            view.show(fleetBoard(controllerReport({ idleVms: ["vm-a"], bootingVms: ["vm-b"], requested: 1 })), noOutcome, true);
+            const { view } = viewOf(elements, true);
+            showFleet(view);
 
-            const names = outlines(elements.chrome).slice(0, 4).map(({ x, y }) => {
+            const names = outlines(elements.chrome).slice(0, 6).map(({ x, y }) => {
               pointAt(elements.board, x, y);
               return named(elements);
             });
 
             expect(names).toEqual([
+              "vm-c: VM finishing",
               "vm-a: idle",
               "vm-b: VM starting up",
-              "cf-spot place 3: VM requested",
-              "cf-spot place 4: free",
+              "vm-d: job status unknown",
+              "cf-spot place 5: VM requested",
+              "cf-spot place 6: free",
             ]);
           });
 

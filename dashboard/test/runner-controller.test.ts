@@ -35,21 +35,24 @@ const FULL = {
   need: 330,
   have: 300,
   rogueRunnerCount: 1,
+  pending: 5,
   reason: ["webhook:queued"],
   deleted: ["vm-1", "vm-2"],
   trimmed: ["vm-3"],
   errors: ["a note"],
   idleVms: ["vm-4", "vm-5"],
   bootingVms: ["vm-6"],
+  otherVms: ["vm-7"],
 };
 
 /** What the controller's own encoder writes for `FULL`. */
 const CONTROLLER_BYTES = [
-  2, 0, 2, 0, 72, 0, 0, 1, 162, 125, 1, 202, 24, 0, 0, 1, 14, 0, 0, 0, 3, 0, 0, 0, 27, 0, 0, 0, 54, 0, 0, 0, 50,
+  2, 0, 2, 0, 76, 0, 0, 1, 162, 125, 1, 202, 24, 0, 0, 1, 14, 0, 0, 0, 3, 0, 0, 0, 27, 0, 0, 0, 54, 0, 0, 0, 50,
   0, 0, 0, 4, 0, 0, 1, 34, 0, 0, 1, 44, 0, 0, 0, 10, 0, 0, 2, 88, 0, 0, 51, 230, 0, 0, 3, 72, 0, 0, 0, 2, 0, 0,
-  1, 74, 0, 0, 1, 44, 0, 0, 0, 1, 6, 0, 1, 0, 14, 119, 101, 98, 104, 111, 111, 107, 58, 113, 117, 101, 117, 101,
-  100, 0, 2, 0, 4, 118, 109, 45, 49, 0, 4, 118, 109, 45, 50, 0, 1, 0, 4, 118, 109, 45, 51, 0, 1, 0, 6, 97, 32,
-  110, 111, 116, 101, 0, 2, 0, 4, 118, 109, 45, 52, 0, 4, 118, 109, 45, 53, 0, 1, 0, 4, 118, 109, 45, 54,
+  1, 74, 0, 0, 1, 44, 0, 0, 0, 1, 0, 0, 0, 5, 7, 0, 1, 0, 14, 119, 101, 98, 104, 111, 111, 107, 58, 113, 117, 101,
+  117, 101, 100, 0, 2, 0, 4, 118, 109, 45, 49, 0, 4, 118, 109, 45, 50, 0, 1, 0, 4, 118, 109, 45, 51, 0, 1, 0, 6,
+  97, 32, 110, 111, 116, 101, 0, 2, 0, 4, 118, 109, 45, 52, 0, 4, 118, 109, 45, 53, 0, 1, 0, 4, 118, 109, 45, 54,
+  0, 1, 0, 4, 118, 109, 45, 55,
 ];
 
 /** The report the dashboard reads from `FULL`. */
@@ -60,15 +63,16 @@ const FULL_REPORT: ControllerReport = {
   relay: true,
   idleVms: ["vm-4", "vm-5"],
   bootingVms: ["vm-6"],
-  // `have`, less those busy, idle and booting, and with those grown.
-  requested: 300 - 270 - 3 - 27 + 10,
+  otherVms: ["vm-7"],
+  // Those the instance group had yet to make, and those grown.
+  requested: 5 + 10,
   rogue: 1,
   requestsLeft: 13_286,
   notes: ["a note"],
 };
 
 /** A report in which every number is unknown, and every list empty. */
-const UNKNOWN = controllerReport({ idleVms: [], bootingVms: [] });
+const UNKNOWN = controllerReport({ idleVms: [], bootingVms: [], otherVms: [] });
 
 /** Returns what reading `bytes` one report at a time yields, until it ends. */
 async function reports(bytes: Uint8Array): Promise<(ControllerReport | null)[]> {
@@ -175,7 +179,7 @@ describe("runner-controller", () => {
         encodeReport(FULL, { fixed: 8 + 4 * 8 }),
       ));
 
-      const lists = { idleVms: ["vm-4", "vm-5"], bootingVms: ["vm-6"], notes: ["a note"] };
+      const lists = { idleVms: ["vm-4", "vm-5"], bootingVms: ["vm-6"], otherVms: ["vm-7"], notes: ["a note"] };
       expect(read).toEqual([
         { ...UNKNOWN, ...lists, at: NOW - 1_000 },
         { ...UNKNOWN, ...lists },
@@ -186,17 +190,28 @@ describe("runner-controller", () => {
     });
 
     it("returns no names of VMs from a controller that does not write them", async () => {
-      expect(await reports(encodeReport(FULL, { lists: 4 }))).toEqual([{ ...FULL_REPORT, idleVms: null, bootingVms: null }]);
+      expect(await reports(encodeReport(FULL, { lists: 4 }))).toEqual([
+        { ...FULL_REPORT, idleVms: null, bootingVms: null, otherVms: null },
+      ]);
     });
 
-    it("says no VMs are requested when the controller has more than it asked for, as when its counts are of different moments", async () => {
-      const [report] = await reports(encodeReport({ ...FULL, busy: 290 }));
+    it("returns no names of other VMs from a controller that names only those idle and booting", async () => {
+      expect(await reports(encodeReport(FULL, { lists: 6 }))).toEqual([{ ...FULL_REPORT, otherVms: null }]);
+    });
 
-      expect([report?.requested, FULL_REPORT.requested]).toEqual([0, 10]);
+    it("works out the VMs requested from those it counts when the controller does not say how many its group had yet to make", async () => {
+      const read = await reports(joined(
+        encodeReport({ ...FULL, pending: undefined }),
+        // More than it asked for, as when its counts are of different moments.
+        encodeReport({ ...FULL, pending: undefined, busy: 290 }),
+      ));
+
+      // `have`, less those busy, idle and booting, and with those grown.
+      expect(read.map((report) => report?.requested)).toEqual([300 - 270 - 3 - 27 + 10, 0]);
     });
 
     it("skips the numbers and lists it does not know, and reads the report after them", async () => {
-      const longer = encodeReport(FULL, { fixed: 8 + 4 * 16 + 6, extra: [["more"], []] });
+      const longer = encodeReport(FULL, { fixed: 8 + 4 * 17 + 6, extra: [["more"], []] });
 
       expect(await reports(joined(longer, encodeReport()))).toEqual([FULL_REPORT, UNKNOWN]);
     });
@@ -212,10 +227,11 @@ describe("runner-controller", () => {
 
     it("returns `undefined` when the stream ends partway through a report", async () => {
       const whole = encodeReport(FULL);
+      const counted = 5 + ((whole[3] << 8) | whole[4]) + 1;
 
       // Lengths that end in the head, in the fixed section, just after the
       // count of lists, inside a list's count, and inside the last string.
-      for (const length of [0, 3, 5, 40, 78, 79, whole.length - 1]) {
+      for (const length of [0, 3, 5, 40, counted, counted + 1, whole.length - 1]) {
         expect(await reports(whole.subarray(0, length))).toEqual([]);
       }
     });
