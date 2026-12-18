@@ -629,8 +629,8 @@ describe("local-jobs/api", () => {
               promptConfidentiality: bad,
             });
             expect(refused.status).toBe(400);
-            expect((await refused.json()).error).toBe(
-              "`promptConfidentiality` must be a list of CFC confidentiality clauses.",
+            expect((await refused.json()).error).toContain(
+              "`promptConfidentiality` must be a list of CFC confidentiality clauses: ",
             );
           }
           expect(store.list(10)).toEqual([]);
@@ -717,9 +717,9 @@ describe("local-jobs/api", () => {
           // job takes it at its next turn.
           expect(store.takeMessages(job.id, 1)).toEqual([MESSAGE.message]);
           // A retry under another label is another request.
-          expect(
-            (await post(`/jobs/${job.id}/messages`, MESSAGE)).status,
-          ).toBe(409);
+          const retried = await post(`/jobs/${job.id}/messages`, MESSAGE);
+          expect(retried.status).toBe(409);
+          expect((await retried.json()).code).toBe("idempotency_conflict");
           expect(
             (await post(`/jobs/${plain.id}/messages`, {
               ...MESSAGE,

@@ -117,6 +117,49 @@ describe("harness-job continuation", () => {
     });
   }
 
+  it("continues a follow-up under its conversation's prompt label, labelled or not, and refuses one under another before any model call", async () => {
+    const OWNER = "https://cfc.test/atom/owner";
+    const cases = [
+      { first: [OWNER], next: [OWNER], continues: true },
+      { first: undefined, next: undefined, continues: true },
+      { first: [OWNER], next: [], continues: false },
+      { first: undefined, next: [OWNER], continues: false },
+    ];
+    for (
+      const [i, { first: firstLabel, next: nextLabel, continues }] of cases
+        .entries()
+    ) {
+      const first = await run(
+        { ...spec, promptConfidentiality: firstLabel },
+        scriptedJob(() => answerReply("first")),
+        `first-${i}`,
+      );
+      expect(first.outcome).toBe("completed");
+      const script = scriptedJob(() => answerReply("next"));
+      const next = await run(
+        {
+          ...spec,
+          task: "Follow-up task",
+          promptConfidentiality: nextLabel,
+          continueFrom: { runRoot: first.report!.runRef! },
+        },
+        script,
+        `second-${i}`,
+      );
+      expect(next.outcome).toBe(continues ? "completed" : "failed");
+      expect(script.requests.length > 0).toBe(continues);
+      if (continues) {
+        const recorded = await readHarnessRunArtifacts(next.report!.runRef!);
+        expect(recorded.runState.runManifest?.cfc?.promptConfidentiality)
+          .toEqual(firstLabel);
+      } else {
+        expect(next).toMatchObject({
+          errorDetail: expect.stringContaining("prompt label mismatch"),
+        });
+      }
+    }
+  });
+
   it("continues a file-delivered opening task with an inline follow-up", async () => {
     const workspace = join(root, "conversation");
     const job = { ...spec, taskDelivery: "file" as const };

@@ -1061,7 +1061,12 @@ export class LocalJobStore {
                     directCommand?.person)) &&
               hashStringOf(JSON.parse(existing.attachments_json)) ===
                 hashStringOf(JSON.parse(attachments)) &&
-              existing.prompt_label_json === promptLabel
+              readCeilingsEqual(
+                existing.prompt_label_json === null
+                  ? undefined
+                  : JSON.parse(existing.prompt_label_json),
+                request.promptConfidentiality,
+              )
             ? { created: false }
             : conflict;
         }

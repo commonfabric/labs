@@ -88,6 +88,37 @@ test("parseLoomRunManifestJson keeps an agent runner's source, and reads none as
   );
 });
 
+test("parseLoomRunManifestJson refuses an agent runner's manifest that holds more than the prompt's label", () => {
+  for (
+    const extra of [
+      {
+        credentialOwner: {
+          type: "cf-harness.credential-owner-ref",
+          version: 1,
+          ownerKey: "local",
+        },
+      },
+      { modelProvider: "openai-codex" },
+      { promptSlot: { role: "direct-command" } },
+      { cfc: { promptConfidentiality: [], maxConfidentiality: [] } },
+      { cfc: { promptConfidentiality: [], enforcementMode: "observe" } },
+    ]
+  ) {
+    assertThrows(
+      () =>
+        parseLoomRunManifestJson(JSON.stringify({
+          type: "cf-harness.loom-run-manifest",
+          version: 1,
+          source: "agent-runner",
+          cfc: { promptConfidentiality: [] },
+          ...extra,
+        })),
+      Error,
+      "an agent-runner run manifest holds only cfc.promptConfidentiality",
+    );
+  }
+});
+
 test("parseLoomRunManifestJson rejects an unknown source", () => {
   assertThrows(
     () =>

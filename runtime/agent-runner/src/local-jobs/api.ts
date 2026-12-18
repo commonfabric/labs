@@ -289,10 +289,11 @@ const promptLabelOf = (
       cfc: { promptConfidentiality: value },
     }).cfc?.promptConfidentiality;
     return { label: label === undefined ? undefined : [...label] };
-  } catch {
+  } catch (error) {
     return {
       error:
-        "`promptConfidentiality` must be a list of CFC confidentiality clauses.",
+        "`promptConfidentiality` must be a list of CFC confidentiality clauses: " +
+        describeFailure(error),
     };
   }
 };

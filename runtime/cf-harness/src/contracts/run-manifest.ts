@@ -112,6 +112,14 @@ export const HARNESS_RUN_MANIFEST_SOURCES = ["loom", "agent-runner"] as const;
 export type HarnessRunManifestSource =
   typeof HARNESS_RUN_MANIFEST_SOURCES[number];
 
+/** What an `agent-runner` manifest may hold. */
+const AGENT_RUNNER_MANIFEST_KEYS: readonly string[] = [
+  "type",
+  "version",
+  "source",
+  "cfc",
+];
+
 export interface LoomRunManifest {
   type: typeof LOOM_RUN_MANIFEST_TYPE;
   version: 1;
@@ -318,6 +326,21 @@ export const normalizeLoomRunManifest = (
   if (source === undefined) {
     throw new Error(
       `unsupported run manifest source: ${String(input.source)}`,
+    );
+  }
+  // An agent runner's manifest declares the prompt's label and nothing else:
+  // the rest of a manifest is the Loom host's, and a field the runner did not
+  // mean would act unseen beside the source that skips the Loom rules.
+  if (
+    source === "agent-runner" &&
+    (Object.keys(input).some((key) =>
+      !AGENT_RUNNER_MANIFEST_KEYS.includes(key)
+    ) ||
+      (isObjectNotArray(input.cfc) &&
+        Object.keys(input.cfc).some((key) => key !== "promptConfidentiality")))
+  ) {
+    throw new Error(
+      "an agent-runner run manifest holds only cfc.promptConfidentiality",
     );
   }
   const promptSlot = input.promptSlot === undefined
