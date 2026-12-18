@@ -4,12 +4,12 @@
 #![forbid(unsafe_code)]
 
 use commonfabric_core_client::{
-    Address, Client, ClientConfig, ClientError, Condition, Entity, Journal, Read, Save,
-    SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient, space,
+    Address, Client, ClientConfig, ClientError, Condition, Credentials, Entity, Journal, Read,
+    Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient, space,
 };
 use commonfabric_core_ir::bundle::content_hash;
 use serde_json::{Value as Json, json};
-use std::{fs, path::Path, time::Duration};
+use std::{fs, path::Path, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, time::timeout};
 
 const SOURCE: &str = r#"
