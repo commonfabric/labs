@@ -314,6 +314,9 @@ pub struct SpacePositions {
 /// The counts, acknowledgments, and effects released by a durable commit.
 #[derive(Debug, Default)]
 pub struct BatchReport {
+    /// A WAL rollback shortened the accepted prefix after handlers ran.
+    /// Projections built from the original prefix must be discarded.
+    pub wal_retried: bool,
     pub events_processed: usize,
     pub accepted: usize,
     pub refused: usize,
@@ -790,6 +793,7 @@ impl<'a> Sequencer<'a> {
             }
         }
         let has_plane = options.write_plane.is_some();
+        let mut wal_retried = false;
         loop {
             let plane = prepared.plane_application(mode, &mut options.write_plane)?;
             if let Some(image) = image.as_deref_mut() {
@@ -867,6 +871,7 @@ impl<'a> Sequencer<'a> {
             });
             match outcome {
                 Ok(mut report) => {
+                    report.wal_retried = wal_retried;
                     report.outcomes = prepared
                         .events
                         .into_iter()
@@ -920,6 +925,7 @@ impl<'a> Sequencer<'a> {
                         options.write_plane = None;
                         options.derive = None;
                     }
+                    wal_retried = true;
                     prepared.events[last]
                         .0
                         .outcome

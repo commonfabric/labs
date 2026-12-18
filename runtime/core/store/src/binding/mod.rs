@@ -2253,25 +2253,6 @@ impl Snapshot<'_> {
         )
     }
 
-    /// Allows bounded teardown for partial builds, incompatible indexes
-    /// and the same plan's pre-lineage publication.
-    pub fn can_reset_text_site(&self, id: u32, definition: &[u8]) -> Result<bool> {
-        Ok(!self
-            .db
-            .query(
-                "SELECT 1 FROM search_formats LEFT JOIN text_sites USING(idx)
-                 WHERE idx=? AND (ready!=1 OR format!=? OR sqlite!=? OR definition=?)",
-                params![
-                    id,
-                    crate::search::FORMAT,
-                    crate::search::sqlite_version(),
-                    definition.get(32..)
-                ],
-                |_| Ok(()),
-            )?
-            .is_empty())
-    }
-
     /// Includes installed roots so a directory write retires any root
     /// publication that did not participate in the write.
     pub fn published_text_sites(

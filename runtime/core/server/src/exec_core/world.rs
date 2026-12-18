@@ -345,6 +345,10 @@ impl Worlds {
         self.entries.remove(&key);
         let mut rows = projection.world.rows.len();
         projection.retained_bytes = projection.world.projection_bytes()
+            // Expired rows are still reference targets even though they
+            // have no decoded row in the world.
+            + projection.references.len() * size_of::<([u8; 32], RelationId)>()
+            + projection.expired.len() * size_of::<RelationId>()
             + projection.classes.len() * 128
             + projection.local_classes.len() * 128;
         let mut bytes = projection.retained_bytes;
@@ -396,7 +400,17 @@ impl Worlds {
         }
     }
 
-    pub(super) fn committed(&mut self, generation: u64, batch: u64) {
+    pub(super) fn committed(&mut self, report: &BatchReport) {
+        // A later handler can consume a predecessor's dirty keys even if
+        // it declines. WAL retries reuse overlays without rerunning those
+        // handlers, so the durable changes cannot identify stale entries.
+        if report.wal_retried {
+            self.entries.clear();
+        }
+        self.advance(report.durable.generation, report.durable.batch);
+    }
+
+    fn advance(&mut self, generation: u64, batch: u64) {
         self.batch.finish();
         // Only complete entries with a contiguous edit stream can advance.
         // A failed rebuild may still hold the current batch's scratch rows.
@@ -861,7 +875,7 @@ mod tests {
                 event.upserts.push((relation, row.clone()));
                 drop(guard);
                 worlds.observe(&event);
-                worlds.committed(0, 2);
+                worlds.advance(0, 2);
             } else {
                 assert!(
                     projection
@@ -910,7 +924,7 @@ mod tests {
                 let mut event = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 event.deletes.push((key(&source, fixture::REL), target.id));
                 cache.observe(&event);
-                cache.committed(0, batch);
+                cache.advance(0, batch);
             }
             for (r, row) in [
                 (fixture::REL, (batch == 1).then_some(target)),
@@ -1098,7 +1112,7 @@ mod tests {
             }
             if batch > 1 {
                 cache.mark_changed(std::iter::once((relation, edited.id)));
-                cache.committed(0, batch);
+                cache.advance(0, batch);
             }
             let head = image::Positions {
                 batch,
@@ -1120,6 +1134,202 @@ mod tests {
             saved = Some(value.clone());
         }
         Ok(())
+    }
+
+    #[test]
+    fn wal_retry_discards_a_predecessor_materialized_by_a_declined_event() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let source = fixture::fixture();
+        store.install_plan(&source)?;
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let relation = key(&source, fixture::REL);
+        let mut row = empty([1; 32], [0; 32], 0, &store.indexes(relation)?);
+        row.fields.insert(fixture::KEY.0, Stored::Int(7));
+        let mut image = load(&store)?;
+        let head = image.sequenced().positions().clone();
+        let mut columns = client::storage_columns(&source, fixture::REL).unwrap();
+        columns.indexes = store.image_indexes(relation)?;
+        let data = image.accounting().build_relation(relation, &columns, [])?;
+        image.install_relation(data, &head, &[])?;
+        let root = image.sequenced().clone();
+        let labels = LabelStore::open(&store)?;
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let viewer = PrincipalId([9; 32]);
+        let mut cache = Worlds::default();
+        // Only the attempt containing the write exceeds the physical WAL budget.
+        rusqlite::Connection::open(store.path())?.execute_batch(&format!(
+            "CREATE TABLE padding(data BLOB);
+             CREATE TRIGGER oversized AFTER INSERT ON change_index BEGIN
+               INSERT INTO padding VALUES(zeroblob({}));
+             END;",
+            binding::COMMIT_PAGES * 4096,
+        ))?;
+        let event = |ingress| QueuedEvent {
+            ingress,
+            principal: viewer.0,
+            target: vec![1],
+            retry_key: None,
+            plan_hash: plan.hash().0,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: 1,
+            random_seed: [1; 32],
+        };
+        let report = Sequencer::open(&mut store, Default::default())?.submit_with_image(
+            vec![event(1), event(2)],
+            &mut |event: &QueuedEvent, view: &mut OverlayView<'_>| {
+                let outcome = if event.ingress == 1 {
+                    let mut write = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                    write.upserts.push((relation, row.clone()));
+                    write
+                } else {
+                    let projected = cache
+                        .project(&plan, viewer, &policy, &labels, &root, Some(view))
+                        .unwrap();
+                    assert_eq!(projected.world.rows.len(), 1);
+                    EventOverlay::new(EventOutcome::Refused(RefusalReason::Fault))
+                };
+                cache.observe(&outcome);
+                Ok(outcome)
+            },
+            BatchOptions::default(),
+            &mut image,
+        )?;
+        assert_eq!(
+            report.outcomes[0].1,
+            EventOutcome::Refused(RefusalReason::CommitPages)
+        );
+        assert_eq!(
+            report.outcomes[1].1,
+            EventOutcome::Refused(RefusalReason::Fault)
+        );
+        cache.committed(&report);
+        let after = cache.project(&plan, viewer, &policy, &labels, image.sequenced(), None)?;
+        assert!(after.world.rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn projection_cache_skips_oversized_collaborative_history() {
+        use commonfabric_core_ir::collaborative::{Change, Edit};
+        let mut projection = Projection::default();
+        let key = RowKey {
+            relation: fixture::REL,
+            id: Id::from_bytes([1; 32]),
+        };
+        let state = projection
+            .world
+            .text
+            .entry((key, fixture::KEY))
+            .or_default();
+        let change = Change {
+            from: 0,
+            to: 32 * 1024,
+            insert: vec![65; 32 * 1024],
+        };
+        for _ in 0..=MAX_CACHED_PROJECTION_BYTES / (64 * 1024) {
+            state
+                .edits
+                .push(Edit::new(change.to, vec![change.clone()]).unwrap());
+        }
+        let mut cache = Worlds::default();
+        cache.retain_projection((LineageId([1; 32]), [0; 32], [1; 32]), Box::new(projection));
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn projection_cache_skips_oversized_expired_row_references() {
+        let mut projection = Projection::default();
+        projection.expired.insert(fixture::REL);
+        for n in 0..=MAX_CACHED_PROJECTION_BYTES / size_of::<([u8; 32], RelationId)>() {
+            let mut id = [0; 32];
+            id[..size_of::<usize>()].copy_from_slice(&n.to_be_bytes());
+            projection.references.insert(id, fixture::REL);
+        }
+        assert!(projection.world.rows.is_empty());
+        let mut cache = Worlds::default();
+        cache.retain_projection((LineageId([1; 32]), [0; 32], [1; 32]), Box::new(projection));
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn projection_cache_skips_a_world_after_a_seek_duplicates_long_keys() {
+        use commonfabric_core_exec::Datum;
+        use fixture::{HANDLER, INT, KEY, REF, REL, instruction};
+
+        let mut plan = fixture::fixture();
+        plan.templates.clear();
+        plan.views.clear();
+        plan.queries.clear();
+        plan.constants.clear();
+        plan.functions.truncate(2);
+        plan.types[INT.0 as usize] = TypeDef::String;
+        let refs = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Array { element: REF });
+        let index = SearchIndexId(1);
+        plan.relations.get_mut(&REL).unwrap().indexes.insert(
+            index,
+            IndexDef::Ordered {
+                keys: commonfabric_core_verify::sorted_window_key(KEY, Direction::Ascending),
+            },
+        );
+        let mut read = plan.functions[0].clone();
+        read.body.instructions.push(instruction(
+            Some(refs),
+            Operation::RowSeek {
+                relation: REL,
+                index,
+                values: vec![ValueId(1)],
+                first: false,
+            },
+        ));
+        plan.functions[1].body.instructions = read.body.instructions;
+        plan.functions[1].effects = read.effects.clone();
+        let handler = plan.handlers.get_mut(&HANDLER).unwrap();
+        handler.bound = false;
+        handler.effects = read.effects.clone();
+        plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = read.effects;
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let first = fixture::baseline(&plan);
+        let mut projection = Projection::default();
+        let rows = (1..=6)
+            .map(|n| {
+                let mut row = fixture::confirmed(n, 1);
+                let text = format!("{n}{}", "a".repeat(1024 * 1024 - 1));
+                row.row
+                    .fields
+                    .insert(KEY.0, Stored::text(&Text::from(text.as_str())));
+                row
+            })
+            .collect();
+        projection
+            .update(&plan, &first.policy, &LabelStore::default(), rows, false)
+            .unwrap();
+        assert!(projection.world.projection_bytes() < MAX_CACHED_PROJECTION_BYTES / 2);
+        let labels = &mut projection.dictionary;
+        let (session, _) = first.policy.session(&first.session, 0, labels).unwrap();
+        let needle = Datum::new(Value::Text("miss".into()), labels.public());
+        let arg = Datum::new(Value::Record([(KEY.0, needle)].into()), labels.public());
+        Evaluator::new(
+            &verified,
+            &projection.world,
+            &session,
+            &SpaceIdentity::new(&[1; 32]),
+            &Default::default(),
+            &Default::default(),
+        )
+        .run_handler(HANDLER, vec![arg], 1, labels, 100_000)
+        .unwrap();
+        let mut cache = Worlds::default();
+        cache.retain_projection(
+            (plan.header.lineage, first.policy.instance, [1; 32]),
+            Box::new(projection),
+        );
+        assert!(cache.entries.is_empty());
     }
 
     #[test]
@@ -1287,11 +1497,11 @@ mod tests {
                 create.upserts.push((relation, changed.clone()));
             }
             cache.observe(&create);
-            cache.committed(0, 2 * n + 1);
+            cache.advance(0, 2 * n + 1);
             let mut delete = EventOverlay::new(EventOutcome::Accepted(vec![]));
             delete.deletes.push((relation, id));
             cache.observe(&delete);
-            cache.committed(0, 2 * n + 2);
+            cache.advance(0, 2 * n + 2);
             assert!(
                 cache
                     .entries
@@ -1340,7 +1550,7 @@ mod tests {
         let public = first.dictionary.public();
         first.classes.insert(42, public.clone());
         drop(first);
-        cache.committed(1, 2);
+        cache.advance(1, 2);
         let next = cache
             .project(&plan, p, &policy, &labels, at(2).sequenced(), None)
             .unwrap();

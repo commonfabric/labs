@@ -264,14 +264,7 @@ pub(super) fn install(
                     site.scan_only = true;
                     false
                 }
-                Err(Error::WalBudgetExceeded) => {
-                    // A reset can roll back along with the publication change.
-                    // Retire the old definition before any writes use the new plan.
-                    if demand.is_none() {
-                        store.write(|w| w.retire_text_sites(site.index.id))?;
-                    }
-                    continue;
-                }
+                Err(Error::WalBudgetExceeded) => continue,
                 result => result?,
             };
             if rebuild {
@@ -306,9 +299,9 @@ fn prepare(store: &mut Store, site: &Site, definition: &[u8]) -> binding::Result
     }
     let prepare = |w: &Writer| w.prepare_text_site(site.index, definition);
     match store.write(prepare) {
-        Err(Error::WalBudgetExceeded)
-            if store.read(|s| s.can_reset_text_site(site.index.id, definition))? =>
-        {
+        Err(Error::WalBudgetExceeded) => {
+            // The fast reset rolled back. Even a ready index belongs to an
+            // old definition when its ordinal is reused (SEARCH-18).
             store.clear_text_site(site.index.id)?;
             store.write(prepare)
         }
@@ -1258,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_replaced_site_stays_unpublished_on_demand() {
+    fn reused_root_ordinal_erases_oversized_postings_before_rebuilding() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let plan = search_plan();
@@ -1278,20 +1271,29 @@ mod tests {
         ));
         let mut sites = Sites::new();
         let queries = [QUERY].into();
-        for demand in [None, Some((hash, &queries))] {
-            install(&mut store, &assets, &mut sites, demand).unwrap();
-            assert!(sites.is_empty());
-            let db = rusqlite::Connection::open_with_flags(
-                &path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            let published: usize = db
-                .query_row("SELECT count(*) FROM text_sites", [], |r| r.get(0))
+        install(&mut store, &assets, &mut sites, None).unwrap();
+        assert!(sites.is_empty());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        for table in [
+            "text_sites",
+            "search_members",
+            "search_parts",
+            "search_term_stats",
+            "search_00000000_docsize",
+        ] {
+            let remaining: usize = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(published, 0);
-            assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+            assert_eq!(remaining, 0, "{table}");
         }
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+        install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
+        let replacement = definition(plan.header.lineage, hash, QUERY);
+        assert_eq!(
+            store.read(|s| s.text_site(&replacement)).unwrap(),
+            Some(site.index.id)
+        );
+        assert_matches_scan(&store, &plan, &sites[&plan.header.lineage], Some(1000));
     }
 
     #[test]

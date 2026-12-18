@@ -423,10 +423,12 @@ impl Read<'_, '_> {
                 self.fuel.remaining(),
                 self.row_bytes,
             );
+            // A nested collection read shares its caller's scan allowance.
+            let saved_omitted_fuel = self.omitted_fuel;
             if self.rejects_all(site, params, arguments).is_some() {
                 return Some(vec![]);
             }
-            self.omitted_fuel = 0;
+            self.omitted_fuel = saved_omitted_fuel;
             self.observation = before.0;
             *self.counts = before.1;
             self.fuel = Fuel::new(before.2);

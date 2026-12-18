@@ -3245,9 +3245,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         if let Some(observer) = &self.observer {
             observer(events.len(), resources.sequencer.store().take_work());
         }
-        resources
-            .worlds
-            .committed(report.durable.generation, report.durable.batch);
+        resources.worlds.committed(&report);
         if let Some(image) = &self.image {
             self.bindings.stage_release(image.sequenced());
         }

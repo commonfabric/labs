@@ -618,9 +618,7 @@ impl ExecSpaceCore {
         resources
             .worlds
             .mark_changed(report.changed.iter().copied());
-        resources
-            .worlds
-            .committed(report.durable.generation, report.durable.batch);
+        resources.worlds.committed(&report);
         let events = match call.input {
             Input::Client(request) => std::slice::from_ref(request),
             _ => &[][..],

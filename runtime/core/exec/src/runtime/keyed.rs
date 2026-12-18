@@ -259,6 +259,8 @@ struct Index {
     dirty: BTreeSet<RowKey>,
     ready: bool,
     #[cfg(not(target_arch = "wasm32"))]
+    key_bytes: usize,
+    #[cfg(not(target_arch = "wasm32"))]
     order: std::rc::Rc<()>,
 }
 
@@ -269,7 +271,9 @@ impl Indexes {
         self.0
             .iter()
             .map(|((_, fields), index)| {
-                index.previous.len() * (256 + 128 * fields.len()) + 64 * index.dirty.len()
+                index.previous.len() * (256 + 128 * fields.len())
+                    + 64 * index.dirty.len()
+                    + index.key_bytes
             })
             .sum()
     }
@@ -329,6 +333,10 @@ impl Indexes {
             if let Some((old, position, labels)) = index.previous.remove(&key) {
                 let entries = index.entries.get_mut(&old).unwrap();
                 entries.remove(&position);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    index.key_bytes -= key_bytes(&old, entries.is_empty());
+                }
                 if entries.is_empty() {
                     index.entries.remove(&old);
                 }
@@ -366,6 +374,21 @@ impl Indexes {
     }
 }
 
+/// Each row owns its inverse key. The forward index owns one more
+/// copy per distinct key, shared by all positions in its bucket.
+#[cfg(not(target_arch = "wasm32"))]
+fn key_bytes(key: &Key, distinct: bool) -> usize {
+    let bytes: usize = key
+        .iter()
+        .map(|part| match part {
+            ScalarKey::Text(t) | ScalarKey::Principal(t) => t.index_key().len(),
+            ScalarKey::Bytes(b) | ScalarKey::Opaque(b) => b.0.len(),
+            _ => 0,
+        })
+        .sum();
+    bytes * (1 + usize::from(distinct))
+}
+
 impl Index {
     fn insert(&mut self, world: &World, fields: &[FieldId], key: &RowKey, row: &Row) {
         let Some(value) = row_key(fields, row) else {
@@ -380,10 +403,12 @@ impl Index {
         let labels = self
             .labels
             .insert(contributors(row, fields).chain(occurrence.map(|v| &v.1)));
-        self.entries
-            .entry(value.clone())
-            .or_default()
-            .insert(position.clone());
+        let entries = self.entries.entry(value.clone()).or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.key_bytes += key_bytes(&value, entries.is_empty());
+        }
+        entries.insert(position.clone());
         self.previous.insert(key.clone(), (value, position, labels));
     }
 }
@@ -455,4 +480,50 @@ fn removing_a_staged_row_releases_its_key_label_but_keeps_the_order_observation(
     overlay.staged.push(stage(Change::Remove(id.clone())));
     overlay.rows.insert(id, None);
     assert_eq!(seek(&overlay), (vec![], vec![public], false));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn projection_bytes_charge_both_owned_copies_of_long_index_keys() {
+    use commonfabric_core_ir::identity::Id;
+
+    let mut world = World::default();
+    let public = LabelDictionary::new().public();
+    let relation = RelationId(1);
+    let field = FieldId(0);
+    let mut keys = vec![];
+    const MIB: usize = 1024 * 1024;
+    for n in 1..=6 {
+        let key = RowKey {
+            relation,
+            id: Id::from_bytes([n; 32]),
+        };
+        let value = Value::Bytes(Bytes(vec![n % 5; MIB]));
+        world.rows.insert(
+            key.clone(),
+            Row {
+                existence: public.clone(),
+                fields: [(field, Datum::new(value, public.clone()))].into(),
+            },
+        );
+        keys.push(key);
+    }
+    let rows = world.projection_bytes();
+    assert!(rows + 6 * MIB < 16 * MIB);
+    world
+        .rows
+        .keyed
+        .borrow_mut()
+        .refresh(&world, relation, &[field], None);
+    // Six inverse keys share five distinct forward keys.
+    assert!((rows + 11 * MIB..rows + 12 * MIB).contains(&world.projection_bytes()));
+    for key in keys {
+        world.rows.remove(&key);
+    }
+    world
+        .rows
+        .keyed
+        .borrow_mut()
+        .refresh(&world, relation, &[field], None);
+    assert!(world.projection_bytes() < MIB);
 }

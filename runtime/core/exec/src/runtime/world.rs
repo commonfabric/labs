@@ -293,9 +293,14 @@ impl Row {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl World {
-    /// Estimated size of the decoded rows and indexes after evaluation.
+    /// Estimated size of the decoded rows, text history and indexes after evaluation.
     pub fn projection_bytes(&mut self) -> usize {
+        use super::collaborative::{Address, TextState};
+
         self.rows.decoded_bytes()
+            + self.text.len() * size_of::<(Address, TextState)>()
+            + self.text.values().map(TextState::heap_bytes).sum::<usize>()
+            + self.positions.len() * size_of::<(Address, Address)>()
             + self.rows.cache.borrow().estimated_bytes()
             + self.rows.keyed.borrow().estimated_bytes()
     }
