@@ -352,10 +352,11 @@ impl BrowserBindings {
             .filter(|lineage| !pending.contains_key(lineage))
             .collect::<BTreeSet<_>>();
         for lineage in omitted {
-            // A directory system instance owns its own rows. Its inputs
-            // never participate in the browser root's seed or bindings.
+            // Independent directory instances own their rows. A configured
+            // installation always needs its own descriptor in the root graph.
             if store.installation(lineage)?.is_some()
-                || has_rows(lineage)?
+                || !self.directory_lineages.contains(&lineage)
+                    && has_rows(lineage)?
                     && !store
                         .active_plan(lineage)?
                         .is_some_and(crate::directory::system::standalone)

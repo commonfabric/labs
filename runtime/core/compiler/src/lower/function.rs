@@ -1287,10 +1287,13 @@ impl<'a> Lower<'a, '_> {
                 }
                 self.expected(f, e, ty)
             }
-            Expression::ChainExpression(c) => match &c.expression {
-                ChainElement::StaticMemberExpression(m) => self.chain(f, m),
-                _ => Err(f.fail("unsupported optional call")),
-            },
+            Expression::ChainExpression(c) => {
+                let member = c
+                    .expression
+                    .as_member_expression()
+                    .ok_or_else(|| f.fail("unsupported optional call"))?;
+                self.chain(f, member)
+            }
             Expression::NewExpression(n) => self.construct(f, n),
             Expression::Identifier(id)
                 if matches!(id.name.as_str(), "Infinity" | "NaN")
@@ -2443,7 +2446,7 @@ impl<'a> Lower<'a, '_> {
         // A state capture supplies every slot. Keep only the slots used
         // by the helper so callers inherit its actual input scopes.
         if inner.pure && !inner.slots.is_empty() {
-            view::compact_helper(&mut inner.block, &mut arguments)?;
+            view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
         }
         f.branch.extend(inner.branch.clone());
         let ty = result

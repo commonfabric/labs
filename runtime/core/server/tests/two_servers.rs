@@ -1797,3 +1797,73 @@ fn m10_6_measures_pushdown_and_one_wave_of_twenty_remote_spaces() {
         "handshake_bytes":handshake,"pushdown":samples,"fanout":fanout})
     );
 }
+
+#[path = "support/client_server.rs"]
+mod client_server;
+
+#[tokio::test]
+async fn regression_foreign_delegation_needs_verified_revocations() {
+    use client_server::{Server, credentials, key};
+    use commonfabric_core_client::{Entity, Failure, Journal, at};
+    let dir = tempfile::tempdir().unwrap();
+    let a = Server::start(&dir.path().join("a"), None, 99).await;
+    let b = Server::start(&dir.path().join("b"), None, 99).await;
+    let mut home = a.connect(Journal(dir.path().join("ada-a")), 1).await;
+    let mut remote = b.connect(Journal(dir.path().join("ada-b")), 1).await;
+    assert_eq!(
+        home.create(true, None, [1; 32]).await.unwrap()["status"],
+        "committed"
+    );
+    assert_eq!(
+        remote.create(false, None, [1; 32]).await.unwrap()["status"],
+        "committed"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        LinkKind::Represents,
+        LinkScope::ALL,
+        now,
+        Some(now + 120_000),
+    )
+    .unwrap();
+    let proof = Revocation::sign(&key(1), key(1).did().clone(), Target::Id(link.id)).unwrap();
+    let mut device = credentials(2);
+    Arc::get_mut(&mut device).unwrap().chain.push(link);
+    let refused = async |server: &commonfabric_core_client::Client| {
+        let Err(error) = server.open_further_session(device.clone()).await else {
+            panic!("accepted a device without verified authority")
+        };
+        assert_eq!(
+            error.downcast::<Failure>().unwrap().0["reason"],
+            "authentication"
+        );
+    };
+    // There is no leased mirror on B, even before the revocation.
+    refused(&remote).await;
+    let _local = home.open_further_session(device.clone()).await.unwrap();
+    let revoke = at(
+        &home.home_address().unwrap(),
+        Entity::SpaceInstance,
+        vec!["revoke-delegation".into()],
+    )
+    .unwrap();
+    let reply = home
+        .call(
+            &revoke,
+            serde_json::json!({"revocation": hex::encode(proof.encode().unwrap())}),
+            [2; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    refused(&home).await;
+    refused(&remote).await;
+    a.stop().await;
+    b.stop().await;
+}

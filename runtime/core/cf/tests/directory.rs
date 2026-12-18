@@ -179,6 +179,11 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
+        while line.starts_with("Damaged space ") {
+            eprint!("{line}");
+            line.clear();
+            stderr.read_line(&mut line).unwrap();
+        }
         let Some(addr) = line
             .trim()
             .strip_prefix("Compiled-row server listening on ")
@@ -3905,4 +3910,69 @@ export default pattern((s: PatternState<State>) => ({announcement:s.note}));"#).
     ]);
     let path = format!("{}/announcement", installed["instance"].as_str().unwrap());
     assert_eq!(scalar(&s.ok(&["read", &path])), "news");
+}
+
+#[test]
+fn regression_home_per_user_call() {
+    let s = Server::start();
+    fs::write(s.dir.path().join("preference.tsx"), r#"import { type Default, handler, pattern, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+type State = { preference: PerUser<Default<string, "">> };
+const change = handler<{text:string}, State>(({text}, s) => { s.preference = text; });
+export default pattern((s: PatternState<State>) => ({ change: change(s), preference: s.preference }));"#).unwrap();
+    let mut apps = vec![];
+    for created in [s.ok(&["create"]), s.ok(&["home", "create"])] {
+        let space = created["address"].as_str().unwrap();
+        let saved = s.ok(&[
+            "save",
+            space,
+            "preference.tsx",
+            "--first",
+            "--lock",
+            "pref.lock",
+        ]);
+        for _ in 0..2 {
+            let instance = s.ok(&["instantiate", space, saved["lineage"].as_str().unwrap()]);
+            let app = instance["instance"].as_str().unwrap();
+            change(&s, app, "plum");
+            apps.push(app.to_owned());
+        }
+    }
+    // Wake the Home root with independent instances that already own rows.
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    for app in apps {
+        let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+        change(&s, &app, "fig");
+    }
+
+    fn change(s: &Server, app: &str, text: &str) {
+        let reply = s.ok(&[
+            "call",
+            &format!("{app}/change"),
+            &json!({"text":text}).to_string(),
+        ]);
+        assert_eq!(reply["status"], "committed");
+        assert_eq!(scalar(&s.ok(&["read", &format!("{app}/preference")])), text);
+    }
+}
+
+#[test]
+fn regression_corrupt_space_is_isolated_at_restart() {
+    let s = Server::start();
+    let broken = s.ok(&["create"]);
+    let healthy = s.ok(&["create"]);
+    let space = broken["address"].as_str().unwrap();
+    let file = s.database(space);
+    let host = s.origin.replace("ws://", "cf://");
+    s.ok(&["members", space]);
+    drop(s._process);
+    drop(commonfabric_core_store::binding::Store::open(&file).unwrap());
+    fs::write(file, b"corrupt space").unwrap();
+    let s = Server::launch(s.dir, 9);
+    let local = |address: &str| address.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let good = local(healthy["address"].as_str().unwrap());
+    s.ok(&["members", &good]);
+    s.run(1, &["members", &local(space)], 11);
+    s.ok(&["members", &good]);
 }

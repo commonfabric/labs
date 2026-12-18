@@ -116,6 +116,7 @@ impl<'a> Lower<'a, '_> {
         let names = fields.keys().cloned().collect::<Vec<_>>();
         let ty = self.scalar(&Ty::Record(fields.into()))?;
         let collection = match self.plan.types[v.ty.0 as usize] {
+            TypeDef::Array { element } if !profile && element == ty => return Ok(v),
             TypeDef::Array { element }
                 if !profile
                     && matches!(

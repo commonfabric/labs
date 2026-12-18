@@ -7783,3 +7783,81 @@ const add = handler<{ mode: "archived" | "closed" | "open" }, State>(({ mode }, 
 export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     accepted(&request(source));
 }
+
+#[test]
+fn regression_loop_exits() {
+    use commonfabric_core_ir::plan::Exit;
+    let (_, plan) = accepted(&request(
+        r#"import {handler, pattern, type PatternState} from "@commonfabric/pattern-language";
+type State = { items: {name:string; done:boolean}[] };
+const change = handler<void, State>((_, s) => {
+  for (const r of s.items) { r.done = true; return; }
+});
+const abort = handler<void, State>((_, s) => {
+  for (const r of s.items) { r.done = true; throw new Error("stop"); }
+});
+function first(xs: string[]): string { for (const x of xs) { return x; } return "none"; }
+export default pattern((s: PatternState<State>) => ({
+  change: change(s), abort: abort(s), name: first(s.items.map(r => r.name))
+}));"#,
+    ));
+    for expected in ["void", "fault", "value"] {
+        assert!(
+            plan.functions.iter().any(|fun| fun.body.contains_op(|op| {
+                let Operation::Loop { body, .. } = op else {
+                    return false;
+                };
+                matches!(
+                    (&body.exit, expected),
+                    (Exit::Return { value: None }, "void")
+                        | (Exit::Return { value: Some(_) }, "value")
+                        | (Exit::Fault { .. }, "fault")
+                )
+            })),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
+fn regression_optional_chain_guards_each_link() {
+    let (_, plan) = accepted(&request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+type State = { a?: { b?: { c?: { d: string } } } };
+export default pattern((s: PatternState<State>) => ({ value: s.a?.b?.c?.d ?? "absent" }));"#,
+    ));
+    use commonfabric_core_ir::plan::Exit;
+    assert!(!plan.functions.iter().any(|fun| fun.body.contains_op(
+        |op| matches!(op,Operation::If {no,..} if matches!(no.body.exit,Exit::InvalidValue))
+    )));
+}
+
+#[test]
+fn regression_guest_presence_input() {
+    let mut req = guest_request();
+    req.modules.remove("contract.ts");
+    req.modules.remove("assets/a.png");
+    req.modules.insert("main.tsx".into(), r#"import {pattern, type PatternState, type Presence, present, guest, UI} from "@commonfabric/pattern-language";
+type Point = { name:string; x:number; y:number; focus:string };
+interface BoardContract { inputs: { pointers: Point[] }; verbs: {} }
+const Board = guest<BoardContract>({document:"./index.html",script:"./guest.js"});
+export default pattern((s: PatternState<{pointer: Presence<Point>}>) => ({
+  [UI]: <Board pointers={present(s.pointer).map(entry => entry.value)} />
+}));"#.into());
+    let (_, plan) = accepted(&req);
+    let loops = std::cell::Cell::new(0);
+    for fun in &plan.functions {
+        fun.body.contains_op(|op| {
+            if matches!(op, Operation::Loop { .. }) {
+                loops.set(loops.get() + 1);
+            }
+            false
+        });
+    }
+    assert_eq!(
+        loops.get(),
+        1,
+        "the projected records already match the guest contract"
+    );
+    assert!(plan.interface.queries.is_empty());
+}

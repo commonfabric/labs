@@ -221,6 +221,10 @@ impl SpaceSlot {
         matches!(self.record,Registration::Active{owner,..} if owner==id)
     }
 
+    pub(super) fn fenced(&self) -> bool {
+        matches!(self.record, Registration::Fenced)
+    }
+
     pub(super) fn fence(&mut self) {
         self.readers.lock().unwrap().take();
         self.record = Registration::Fenced;
@@ -420,7 +424,7 @@ impl Drop for Turn {
         resident.subscribed = subscribed;
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
-        resident.fenced = matches!(self.slot.record, Registration::Fenced);
+        resident.fenced = self.slot.fenced();
         if changed && let Some(signal) = &registry.signal {
             let _ = signal.try_send(());
         }
@@ -833,8 +837,6 @@ impl Directory {
             }
         }
         let catalog = Catalog::open(&root, import)?;
-        let mut deadlines = Vec::new();
-        let resume = reconcile(&root, &policy, &effects, &catalog, &mut deadlines)?;
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
@@ -874,6 +876,26 @@ impl Directory {
             following: Default::default(),
             _lock: lock,
         });
+        let mut deadlines = Vec::new();
+        let mut resume = Vec::new();
+        for active in shared.catalog.recovery()? {
+            let id = active.id;
+            let mut pending = Vec::new();
+            match reconcile(&shared, active, &mut pending) {
+                Ok(wake) => {
+                    deadlines.extend(pending);
+                    if wake {
+                        resume.push(id);
+                    }
+                }
+                Err(error) => {
+                    // Retain the recovery mark and the original files for repair.
+                    let mut turn = shared.available(id).ok_or("Space busy during recovery")?;
+                    turn.slot.fence();
+                    eprintln!("Damaged space {} fenced during recovery: {error}", hex(&id));
+                }
+            }
+        }
         shared.recover_rules()?;
         for (id, ingress, deadline) in deadlines {
             shared.schedule_issue(id, ingress, deadline, Default::default());
@@ -892,7 +914,10 @@ impl Directory {
         &self,
         policy: &mut crate::lifecycle::chain::Policy,
     ) -> HostResult<()> {
-        policy.revocations = self.shared.catalog.provider(policy.revocations.clone())?;
+        policy.revocations = self
+            .shared
+            .catalog
+            .provider(policy.revocations.clone(), Arc::downgrade(&self.shared))?;
         Ok(())
     }
 
@@ -970,59 +995,56 @@ impl Directory {
 }
 
 fn reconcile(
-    root: &Path,
-    policy: &CreationPolicy,
-    effects: &Registries,
-    catalog: &Catalog,
+    shared: &Shared,
+    active: super::catalog::Active,
     deadlines: &mut Vec<(SpaceId, u64, u64)>,
-) -> HostResult<Vec<SpaceId>> {
-    let mut resume = vec![];
-    for active in catalog.recovery()? {
-        let id = active.id;
-        let recovered = SpaceSlot::new(read_registration(root, id)?);
-        match recovered.record {
-            Registration::Active { owner, .. } if owner == active.owner => {
-                if let Some(live) = recovered.open(root, policy, id, effects)? {
-                    super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
-                    let live = live.drain_issues(None, policy)?.0;
-                    if !live.core.store().list_follows()?.is_empty() {
-                        catalog.replace_follows(id, &super::follow::index(&live)?)?;
-                        checkpoint(root, id, live.core.store())?;
-                    }
-                    if !live.core.store().revocations(PrincipalId(id))?.is_empty() {
-                        checkpoint(root, id, live.core.store())?;
-                    }
-                    let journal = layout::locate(&root.join("restore"), id)?;
-                    catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
-                    deadlines.extend(
-                        live.application
-                            .issue_deadlines
-                            .iter()
-                            .map(|(&ingress, &at)| (id, ingress, at)),
-                    );
-                    let pending = live.application.pending;
-                    let dirty = live.park()?;
-                    if pending {
-                        resume.push(id);
-                    } else if !dirty {
-                        catalog.parked(id)?;
-                    }
-                    continue;
+) -> HostResult<bool> {
+    let root = &shared.root;
+    let policy = &shared.policy;
+    let effects = &shared.effects;
+    let catalog = &shared.catalog;
+    let id = active.id;
+    let recovered = SpaceSlot::new(read_registration(root, id)?);
+    match recovered.record {
+        Registration::Active { owner, .. } if owner == active.owner => {
+            if let Some(live) = recovered.open(root, policy, id, effects)? {
+                super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
+                let live = live.drain_issues(None, policy)?.0;
+                if !live.core.store().list_follows()?.is_empty() {
+                    catalog.replace_follows(id, &super::follow::index(&live)?)?;
+                    checkpoint(root, id, live.core.store())?;
                 }
-                publish(root, id, &Registration::Deleted)?.sync_all()?;
+                if !live.core.store().revocations(PrincipalId(id))?.is_empty() {
+                    checkpoint(root, id, live.core.store())?;
+                }
+                let journal = layout::locate(&root.join("restore"), id)?;
+                catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
+                deadlines.extend(
+                    live.application
+                        .issue_deadlines
+                        .iter()
+                        .map(|(&ingress, &at)| (id, ingress, at)),
+                );
+                let pending = live.application.pending;
+                let dirty = live.park()?;
+                if !pending && !dirty {
+                    catalog.parked(id)?;
+                }
+                return Ok(pending);
             }
-            Registration::Deleted => (),
-            Registration::Unknown if active.creating => {
-                remove_unpublished(root, id)?;
-                catalog.release(id)?;
-                continue;
-            }
-            _ => return Err("Missing or inconsistent active registration".into()),
+            publish(root, id, &Registration::Deleted)?.sync_all()?;
         }
-        remove_data(root, id)?;
-        catalog.release(id)?;
+        Registration::Deleted => (),
+        Registration::Unknown if active.creating => {
+            remove_unpublished(root, id)?;
+            catalog.release(id)?;
+            return Ok(false);
+        }
+        _ => return Err("Missing or inconsistent active registration".into()),
     }
-    Ok(resume)
+    remove_data(root, id)?;
+    catalog.release(id)?;
+    Ok(false)
 }
 
 pub(super) fn read_registration(root: &Path, id: SpaceId) -> HostResult<Registration> {
@@ -1232,6 +1254,16 @@ impl SpaceSlot {
 }
 
 impl Shared {
+    pub(super) fn hosts_home(&self, id: SpaceId) -> bool {
+        if !matches!(read_registration(&self.root, id), Ok(Registration::Active {owner,..}) if owner == id)
+        {
+            return false;
+        }
+        self.registry
+            .lock()
+            .is_ok_and(|registry| !registry.slots.get(&id).is_some_and(|slot| slot.fenced))
+    }
+
     pub(super) fn parking_signal(&self) -> Option<mpsc::SyncSender<()>> {
         self.registry.lock().unwrap().signal.clone()
     }

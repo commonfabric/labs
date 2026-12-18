@@ -2651,3 +2651,85 @@ export const rows = test("optional singleton case", t => {
     );
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+#[test]
+fn regression_loop_return() {
+    loop_change("return;", "", "[true, false]");
+}
+
+#[test]
+fn regression_loop_throw() {
+    loop_change(
+        "throw new Error('stop');",
+        ".refused(\"handler\")",
+        "[false, false]",
+    );
+}
+
+fn loop_change(exit: &str, outcome: &str, done: &str) {
+    let dir = scenario(
+        &format!(
+            r#"import {{handler,pattern,type PatternState}} from "@commonfabric/pattern-language";
+type State = {{ items: {{done:boolean}}[] }};
+const change = handler<void, State>((_, s) => {{ for (const r of s.items) {{ r.done = true; {exit} }} }});
+export default pattern((s: PatternState<State>) => ({{ change: change(s), done: s.items.map(r => r.done) }}));"#
+        ),
+        &format!(
+            r#"import {{test}} from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const change = test("change", t => {{
+  const ada = t.owner("Ada");
+  const app = List({{items:[{{done:false}},{{done:false}}]}});
+  return [ada.sends(app.change, undefined){outcome}, ada.sees(app.done, {done})];
+}});"#
+        ),
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn regression_first_loop_value() {
+    let dir = scenario(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+function first(xs: string[]): string { for (const x of xs) { return x; } return "none"; }
+export default pattern((s: PatternState<{items:{name:string}[]}>) => ({ first: first(s.items.map(r => r.name)) }));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const check = test("first", t => {
+  const ada = t.owner("Ada");
+  const app = List({items:[{name:"plum"},{name:"fig"}]});
+  const empty = List({items:[]});
+  return [ada.sees(app.first, "plum"), ada.sees(empty.first, "none")];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn regression_optional_chain() {
+    let dir = scenario(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+type State = { a?: { b?: { c:string; nested?: { d:string } } } };
+export default pattern((s: PatternState<State>) => ({
+  indexed: s.a?.["b"]?.c ?? "absent",
+  upper: (s.a?.b?.c ?? "absent").toUpperCase(),
+  short: s.a?.b?.c ?? "absent", deep: s.a?.b?.nested?.d ?? "absent"
+}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("optional", t => {
+  const ada = t.owner("Ada");
+  const empty = App({});
+  const missing = App({a:{}});
+  const full = App({a:{b:{c:"plum",nested:{d:"fig"}}}});
+  return [
+    ada.sees(empty.indexed, "absent"), ada.sees(full.indexed, "plum"),
+    ada.sees(empty.upper, "ABSENT"), ada.sees(full.upper, "PLUM"),
+    ada.sees(empty.short, "absent"), ada.sees(empty.deep, "absent"),
+    ada.sees(missing.short, "absent"), ada.sees(missing.deep, "absent"),
+    ada.sees(full.short, "plum"), ada.sees(full.deep, "fig")
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}

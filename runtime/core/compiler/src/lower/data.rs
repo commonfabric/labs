@@ -610,14 +610,16 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    pub(super) fn chain(
-        &mut self,
-        f: &mut Frame,
-        m: &'a StaticMemberExpression<'a>,
-    ) -> Result<Value> {
-        let v = self.expr(f, &m.object)?;
+    pub(super) fn chain(&mut self, f: &mut Frame, m: &'a MemberExpression<'a>) -> Result<Value> {
+        let (_, name) = m
+            .static_property_info()
+            .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
+        let v = match m.object().as_member_expression() {
+            Some(inner) if inner.optional() => self.chain(f, inner)?,
+            _ => self.expr(f, m.object())?,
+        };
         self.map_optional(f, v, |lower, frame, row| {
-            lower.member(frame, row, m.property.name.as_str(), m.span)
+            lower.member(frame, row, name, m.span())
         })
     }
 

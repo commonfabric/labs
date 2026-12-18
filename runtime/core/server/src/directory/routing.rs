@@ -1466,7 +1466,7 @@ impl Shared {
         };
         let id = turn.id;
         let slot = &mut turn.slot;
-        if !peer.verified.covers(&id) {
+        if slot.fenced() || !peer.verified.covers(&id) {
             peer.refuse(&request);
             return Ok(());
         }

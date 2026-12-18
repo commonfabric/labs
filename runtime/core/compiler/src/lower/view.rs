@@ -2862,8 +2862,12 @@ fn compact_block(
     Ok(ids)
 }
 
-pub(super) fn compact_helper(block: &mut Block, arguments: &mut Vec<ValueId>) -> Result<()> {
-    let ids = compact_block(block, None)?;
+pub(super) fn compact_helper(
+    functions: &[Function],
+    block: &mut Block,
+    arguments: &mut Vec<ValueId>,
+) -> Result<()> {
+    let ids = compact_block(functions, block, None)?;
     prune(arguments, &ids);
     Ok(())
 }
