@@ -286,6 +286,7 @@ impl super::Directory {
                             return Ok(JournalRead::Resolved(BranchOutcome::Removal(id, receipt)));
                         }
                         for entry in events {
+                            let entry = entry.logged;
                             if entry.principal == actor.0
                                 && let EventOutcome::Invocation { mut receipt, .. } = entry.outcome
                                 && receipt.event.as_deref() == Some(&event)
