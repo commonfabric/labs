@@ -73,6 +73,15 @@ fn next_frame(now: tokio::time::Instant) -> tokio::time::Instant {
     start + std::time::Duration::from_millis((ticks + 1) * 16)
 }
 
+/// How a wave's refresh of one space ended.
+enum Refreshed {
+    Done,
+    Failed,
+    /// The gate refused a space the refresh needs; it resolves when the
+    /// gate's answer for that space next changes.
+    Refused(futures_util::future::BoxFuture<'static, ()>),
+}
+
 struct Description {
     space: SpaceId,
     instance: SpaceId,
@@ -2105,8 +2114,11 @@ impl Shared {
             // Ranks visit every input before its consumers. Keep the full path
             // for fence checks even after an upstream writer has finished.
             let mut ancestors = BTreeMap::<SpaceId, Arc<BTreeSet<SpaceId>>>::new();
+            // A space the gate refuses defers the wave rather than failing
+            // it: its rules stay queued until the gate's answer changes.
+            let mut refused = None;
             for group in ranks {
-                if failed {
+                if failed || refused.is_some() {
                     break;
                 }
                 let turns = group
@@ -2165,8 +2177,14 @@ impl Shared {
                     // Keep its cause and dependent causes for recovery.
                     if directory.projection_fenced(id, &ancestors[&id]) {
                         blocked.insert(id);
-                    } else if !matches!(result, Ok(true)) {
-                        failed = true;
+                    } else {
+                        match result {
+                            Ok(Refreshed::Done) => (),
+                            Ok(Refreshed::Refused(changed)) => {
+                                refused.get_or_insert(changed);
+                            }
+                            Ok(Refreshed::Failed) | Err(_) => failed = true,
+                        }
                     }
                 }
             }
@@ -2178,7 +2196,10 @@ impl Shared {
                     .filter(|c| !blocked.contains(&c.consumer) && !deferred.contains_key(&c.id))
                     .map(|c| c.id)
                     .collect::<Vec<_>>();
-                if !failed && let Err(e) = directory.catalog.finish_rules(&complete) {
+                if !failed
+                    && refused.is_none()
+                    && let Err(e) = directory.catalog.finish_rules(&complete)
+                {
                     eprintln!("Cannot settle rule wave: {e}");
                     failed = true;
                 }
@@ -2211,6 +2232,19 @@ impl Shared {
                 token.cancel();
             }
             if failed {
+                return;
+            }
+            if let Some(changed) = refused
+                && let Some(cut) = cut
+            {
+                tokio::select! {
+                    _ = directory.stop.cancelled() => (),
+                    () = changed => {
+                        if let Err(e) = directory.resume_cut(cut, peer) {
+                            eprintln!("Cannot resume refused rule wave: {e}");
+                        }
+                    }
+                }
                 return;
             }
             for id in participants.difference(&blocked).copied() {
@@ -2285,7 +2319,8 @@ impl Shared {
         mut spaces: BTreeSet<SpaceId>,
         wake: bool,
         cause: Option<RuleTurn>,
-    ) -> tokio::task::JoinHandle<bool> {
+    ) -> tokio::task::JoinHandle<Refreshed> {
+        use Refreshed::{Done, Failed, Refused};
         let directory = self.clone();
         self.tasks.spawn(async move {
             let upstream = ancestors.as_deref().unwrap_or(&homes);
@@ -2296,10 +2331,11 @@ impl Shared {
                     let mut turn = directory.projection_turn(space).await;
                     // Waiting here for a space the gate refuses could hold up a
                     // mover draining it, behind a wave that holds its writers,
-                    // so the refresh fails as it would on any other error.
+                    // so the refresh gives its turns up and says when to retry.
+                    let changed = directory.gate_changed(space);
                     match directory.admit_local(space) {
                         Ok(permit) => turn.permit = permit,
-                        Err(_) => return None,
+                        Err(_) => return Err(Refused(changed)),
                     }
                     turns.insert(space, turn);
                 }
@@ -2309,17 +2345,18 @@ impl Shared {
                     .acquire_owned()
                     .await
                     .expect("delivery pool");
-                Some((turns, permit))
+                Ok((turns, permit))
             };
             let (mut turns, permit) = match directory
                 .wait_projection(id, wake.then_some(&homes), upstream, acquire)
                 .await
             {
-                Ok(Some(Some(ready))) => ready,
-                Ok(Some(None) | None) => return false,
+                Ok(Some(Ok(ready))) => ready,
+                Ok(Some(Err(outcome))) => return outcome,
+                Ok(None) => return Failed,
                 Err(error) => {
                     eprintln!("Cannot recover projection: {error}");
-                    return false;
+                    return Failed;
                 }
             };
             let mut turn = turns.remove(&id).expect("target turn");
@@ -2328,7 +2365,7 @@ impl Shared {
                 if turn.slot.fenced()
                     || directory.projection_fenced(id, ancestors.as_deref().unwrap_or(&homes))
                 {
-                    return false;
+                    return Failed;
                 }
                 if wake
                     && let Err(e) = if turn.slot.live.is_some() {
@@ -2338,10 +2375,10 @@ impl Shared {
                     }
                 {
                     eprintln!("Cannot wake dependent space: {e}");
-                    return false;
+                    return Failed;
                 }
                 if cause.is_some() && turn.slot.live.is_none() {
-                    return false;
+                    return Failed;
                 }
                 if turn.slot.live.is_some()
                     && let Err(e) = turn.slot.update(|mut live| {
@@ -2355,7 +2392,7 @@ impl Shared {
                     })
                 {
                     eprintln!("Home refresh failed: {e}");
-                    return false;
+                    return Failed;
                 }
                 if !wake
                     && turn
@@ -2366,10 +2403,10 @@ impl Shared {
                 {
                     directory.deliver(turn);
                 }
-                true
+                Done
             })
             .await
-            .unwrap_or(false)
+            .unwrap_or(Failed)
         })
     }
 
@@ -4580,7 +4617,15 @@ pub(super) mod tests {
         directory: &super::super::Directory,
         peer: &Peer,
     ) -> HostResult<(SpaceId, SpaceId)> {
-        let key = SigningKey::from_seed(&[3; 32]);
+        create_seeded(directory, peer, 3)
+    }
+
+    fn create_seeded(
+        directory: &super::super::Directory,
+        peer: &Peer,
+        seed: u8,
+    ) -> HostResult<(SpaceId, SpaceId)> {
+        let key = SigningKey::from_seed(&[seed; 32]);
         let id = key.did().digest();
         let mut genesis = commonfabric_core_abi::space::Genesis {
             space_id: id,
@@ -4656,6 +4701,310 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// What a rule wave from a source to its consumer leaves once the gate
+    /// admits both: (the source's effects failed, the consumer's effects
+    /// failed, rules still queued, deliveries a source turn starts).
+    async fn settled(
+        shared: &Arc<super::super::create::Shared>,
+        source: SpaceId,
+        consumer: SpaceId,
+    ) -> HostResult<(bool, bool, usize, usize)> {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+        shared.tasks.close();
+        tokio::time::timeout(LIMIT, shared.tasks.wait()).await?;
+        let failed = shared.failed_effects.lock().unwrap().clone();
+        let queued = shared.catalog.pending_rules(None)?.len();
+        let turn = shared.turn(source).await?;
+        shared.deliver(turn);
+        let started = shared.tasks.len();
+        tokio::time::timeout(LIMIT, shared.tasks.wait()).await?;
+        Ok((
+            failed.contains(&source),
+            failed.contains(&consumer),
+            queued,
+            started,
+        ))
+    }
+
+    /// The wave reserving `id` gives its reservation up.
+    async fn reservation_ends(shared: &super::super::create::Shared, id: SpaceId) {
+        let token = shared.waves.lock().unwrap().reserved.get(&id).cloned();
+        if let Some(token) = token {
+            token.cancelled().await;
+        }
+    }
+
+    /// A mover seals a rule's consumer during the wave that fires it. The
+    /// wave defers: once the gate admits the consumer again the rule fires
+    /// and both spaces' effects are delivered as if no seal had happened.
+    #[tokio::test]
+    async fn a_rule_wave_the_gate_refuses_waits_for_the_gate() -> HostResult<()> {
+        use crate::interconnect::GateTable;
+        for seal in [false, true] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _out) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let gate = Arc::new(GateTable::default());
+            let directory = super::super::Directory::gated(
+                dir.path(),
+                super::super::CreationPolicy {
+                    default: Some(4),
+                    ..Default::default()
+                },
+                Some(gate.clone()),
+            )?;
+            let shared = &directory.shared;
+            let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+            gate.open(&name(3), 1);
+            gate.open(&name(5), 1);
+            let (source, _) = create_seeded(&directory, &peer, 3)?;
+            let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+            if seal {
+                gate.seal(&name(5));
+            }
+            shared.catalog.queue_rules(
+                source,
+                (0, 1),
+                &RuleWriter::new(peer.session.principal, None),
+                &[consumer].into(),
+            )?;
+            let cut = RuleCut {
+                source,
+                generation: 0,
+                position: 1,
+            };
+            shared.resume_cut(cut, None)?;
+            reservation_ends(shared, consumer).await;
+            if seal {
+                assert!(shared.failed_effects.lock().unwrap().is_empty());
+                assert_eq!(shared.catalog.pending_rules(None)?.len(), 1);
+                gate.open(&name(5), 2);
+            }
+            assert_eq!(
+                settled(shared, source, consumer).await?,
+                (false, false, 0, 1),
+                "sealed: {seal}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A restart replays a queued rule before the router has told the gate
+    /// which spaces the host serves. The replay waits for the gate.
+    #[tokio::test]
+    async fn a_restart_replays_its_rules_once_the_gate_admits_them() -> HostResult<()> {
+        use crate::interconnect::GateTable;
+        use std::time::Duration;
+        for known in [true, false] {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, peer, _out) = connect(&host);
+            let dir = tempfile::tempdir()?;
+            let policy = || super::super::CreationPolicy {
+                default: Some(4),
+                ..Default::default()
+            };
+            let name = |n: u8| crate::auth::did(&SigningKey::from_seed(&[n; 32]).did().digest());
+            let gate = Arc::new(GateTable::default());
+            gate.open(&name(3), 1);
+            gate.open(&name(5), 1);
+            let directory = super::super::Directory::gated(dir.path(), policy(), Some(gate))?;
+            let (source, _) = create_seeded(&directory, &peer, 3)?;
+            let (consumer, _) = create_seeded(&directory, &peer, 5)?;
+            directory.park_idle(Duration::ZERO)?;
+            directory.shared.catalog.queue_rules(
+                source,
+                (0, 1),
+                &RuleWriter::new(peer.session.principal, None),
+                &[consumer].into(),
+            )?;
+            directory.shutdown().await;
+            drop(directory);
+
+            let gate = Arc::new(GateTable::default());
+            if known {
+                gate.open(&name(3), 1);
+                gate.open(&name(5), 1);
+            }
+            let directory =
+                super::super::Directory::gated(dir.path(), policy(), Some(gate.clone()))?;
+            let shared = &directory.shared;
+            reservation_ends(shared, consumer).await;
+            assert!(shared.failed_effects.lock().unwrap().is_empty());
+            gate.open(&name(3), 1);
+            gate.open(&name(5), 1);
+            assert_eq!(
+                settled(shared, source, consumer).await?,
+                (false, false, 0, 1),
+                "known: {known}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A gate that says when a caller starts waiting for a space's writes to
+    /// drain, and when that wait ends.
+    #[derive(Default)]
+    struct Watched {
+        table: crate::interconnect::GateTable,
+        waiting: tokio::sync::Notify,
+        drained: tokio::sync::Notify,
+    }
+
+    impl crate::interconnect::InterconnectGate for Watched {
+        fn check(&self, space: &str, epoch: u64) -> Result<(), crate::interconnect::GateRefusal> {
+            self.table.check(space, epoch)
+        }
+
+        fn admit_write(
+            &self,
+            space: &str,
+            epoch: u64,
+        ) -> Result<crate::interconnect::WritePermit, crate::interconnect::GateRefusal> {
+            self.table.admit_write(space, epoch)
+        }
+
+        fn admit_local(
+            &self,
+            space: &str,
+        ) -> Result<crate::interconnect::WritePermit, crate::interconnect::GateRefusal> {
+            self.table.admit_local(space)
+        }
+
+        fn changes(&self, space: &str) -> tokio::sync::watch::Receiver<()> {
+            self.table.changes(space)
+        }
+
+        fn drained<'a>(&'a self, space: &str) -> futures_util::future::BoxFuture<'a, ()> {
+            let drained = self.table.drained(space);
+            Box::pin(async move {
+                self.waiting.notify_one();
+                drained.await;
+                self.drained.notify_one();
+            })
+        }
+    }
+
+    /// A gated directory with one live space the gate admits.
+    async fn watched() -> HostResult<(
+        tempfile::TempDir,
+        super::super::Directory,
+        Arc<Watched>,
+        SpaceId,
+        String,
+    )> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(Watched::default());
+        let name = crate::auth::did(&SigningKey::from_seed(&[3; 32]).did().digest());
+        gate.table.open(&name, 1);
+        let directory = super::super::Directory::gated(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+            Some(gate.clone()),
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        directory
+            .shared
+            .turn(id)
+            .await?
+            .slot
+            .wake(&directory.shared, id)?;
+        Ok((dir, directory, gate, id, name))
+    }
+
+    /// Eviction waits out every write the gate admitted before it refused
+    /// the space: while one is outstanding the space stays live.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eviction_waits_for_admitted_writes_to_drain() -> HostResult<()> {
+        let (_dir, directory, gate, id, name) = watched().await?;
+        let shared = directory.shared.clone();
+        let permit = shared.admit_local(id)?;
+        gate.table.seal(&name);
+        let evicting = tokio::spawn({
+            let shared = shared.clone();
+            async move { shared.evict(id).await }
+        });
+        tokio::pin!(evicting);
+        tokio::select! {
+            () = gate.waiting.notified() => (),
+            evicted = &mut evicting => panic!("evicted with a write outstanding: {evicted:?}"),
+        }
+        assert!(shared.turn_holding(id, None).await.slot.live.is_some());
+        drop(permit);
+        evicting.await??;
+        assert!(shared.turn_holding(id, None).await.slot.live.is_none());
+        Ok(())
+    }
+
+    /// The gate can admit the space again while eviction waits for its
+    /// writer, as when a move is abandoned: eviction then refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eviction_refuses_a_space_the_gate_admits_again() -> HostResult<()> {
+        let (_dir, directory, gate, id, name) = watched().await?;
+        let shared = directory.shared.clone();
+        gate.table.seal(&name);
+        let writer = shared.turn_holding(id, None).await;
+        let evicting = tokio::spawn({
+            let shared = shared.clone();
+            async move { shared.evict(id).await }
+        });
+        gate.drained.notified().await;
+        gate.table.open(&name, 1);
+        drop(writer);
+        assert!(evicting.await?.is_err());
+        assert!(shared.turn(id).await?.slot.live.is_some());
+        Ok(())
+    }
+
+    /// A predecessor lookup reads the space's files, so a space the gate
+    /// refuses is not looked up, and an admitted lookup is counted as a write
+    /// the space drains.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_predecessor_lookup_answers_only_for_a_space_the_gate_admits() -> HostResult<()> {
+        let (_dir, directory, gate, id, name) = watched().await?;
+        let pool = crate::http::lookup_pool()?;
+        let event = crate::protocol::EventMessage {
+            client_event_id: vec![1; 16],
+            space: id.to_vec(),
+            instance: vec![2; 32],
+            plan: None,
+            handler: 0,
+            created_at_ms: 0.0,
+            owning_row: None,
+            arguments: vec![],
+            session_values: vec![],
+            dependencies: vec![],
+            evidence: None,
+        };
+        let actor = commonfabric_core_exec::space_instance::PrincipalId([9; 32]);
+        let lookup = || directory.predecessor_settled(&pool, actor, &event, &[3; 16]);
+        assert!(!lookup().await?);
+        gate.table.seal(&name);
+        assert!(lookup().await.is_err());
+        assert_eq!(gate.table.in_flight(&name), 0);
+        gate.table.open(&name, 2);
+        assert!(!lookup().await?);
+        Ok(())
+    }
+
+    /// Journal maintenance writes a space's files, so it takes no turn on a
+    /// space the gate refuses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn maintenance_takes_no_turn_the_gate_refuses() -> HostResult<()> {
+        let (_dir, directory, gate, id, name) = watched().await?;
+        let shared = &directory.shared;
+        assert!(shared.maintenance_turn(id).await.is_some());
+        gate.table.seal(&name);
+        assert!(shared.maintenance_turn(id).await.is_none());
+        gate.table.open(&name, 2);
+        assert!(shared.maintenance_turn(id).await.is_some());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn background_writers_keep_until_the_gate_admits_their_space() -> HostResult<()> {
         use crate::interconnect::{GateRefusal, GateTable, InterconnectGate};
@@ -4687,10 +5036,13 @@ pub(super) mod tests {
         let mut waiting = Box::pin(shared.wait_delivery(id, &signal, due));
         signal.notify_one();
         assert!(futures_util::poll!(&mut waiting).is_pending());
-        // A refresh of its projections fails instead, since a rule wave
-        // holding writers behind it would hold up the drain.
+        // A refresh of its projections gives its turns up instead, since a
+        // rule wave holding writers behind it would hold up the drain.
         let refresh = shared.refresh_sources(id, [[7; 32]].into(), BTreeSet::new(), false, None);
-        assert!(!tokio::time::timeout(LIMIT, refresh).await??);
+        assert!(matches!(
+            tokio::time::timeout(LIMIT, refresh).await??,
+            Refreshed::Refused(_)
+        ));
         assert!(futures_util::poll!(&mut waiting).is_pending());
         tokio::time::timeout(LIMIT, gate.drained(&name)).await?;
 
@@ -9476,11 +9828,12 @@ export const Work=pattern((s:PatternState<State>)=>{
             // refresh by pulling its ancestors during its own cold start.
             drop(turn);
             write(source, 10, 2, peer.session.principal.0)?;
-            assert!(
+            assert!(matches!(
                 shared
                     .refresh_sources(hub, [source].into(), None, BTreeSet::new(), true, None)
-                    .await?
-            );
+                    .await?,
+                Refreshed::Done
+            ));
             let turn = shared.turn(hub).await.unwrap();
             let live = turn.slot.live.as_ref().unwrap();
             assert_eq!(

@@ -600,12 +600,18 @@ impl Sweeper {
                                 None
                             }
                         };
+                        // The checkpoint opens and writes the space's files
+                        // outside its turn, but not outside the gate's count:
+                        // the space does not drain, and so is not evicted,
+                        // until the checkpoint is done.
+                        let permit = turn.permit.take();
                         drop(turn);
                         if let Some(job) = passive
                             && let Err(error) = job.run()
                         {
                             eprintln!("Passive restore checkpoint failed: {error}");
                         }
+                        drop(permit);
                         #[cfg(feature = "measure")]
                         super::measurement::record(
                             super::measurement::Observation::JournalMaintenance(false),
@@ -1997,10 +2003,16 @@ impl Shared {
             Err(_) => Ok(()),
         };
         refused()?;
+        // Background catch-up holds files of the spaces it reads and
+        // writes between its slices, under no permit: end those jobs, and
+        // again once the writes have drained, for a slice admitted before
+        // the gate refused the space can have kept or started one.
+        self.end_jobs(id).await?;
         tokio::select! {
             _ = self.stop.cancelled() => return Err(stopped.into()),
             () = gate.drained(&name) => (),
         }
+        self.end_jobs(id).await?;
         // The gate admits nothing more, so this turn asks it nothing.
         let turn = tokio::select! {
             _ = self.stop.cancelled() => return Err(stopped.into()),
@@ -2009,6 +2021,14 @@ impl Shared {
         refused()?;
         let shared = self.clone();
         tokio::task::spawn_blocking(move || shared.close(turn)).await?
+    }
+
+    /// Ends and joins the background catch-up jobs that write or read `id`,
+    /// off the async runtime: a job finishes its slice first.
+    async fn end_jobs(self: &Arc<Self>, id: SpaceId) -> HostResult<()> {
+        let shared = self.clone();
+        tokio::task::spawn_blocking(move || shared.cold.lock().unwrap().end_jobs(id)).await?;
+        Ok(())
     }
 
     fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
