@@ -442,6 +442,7 @@ impl<'a> Lower<'a, '_> {
         let mut f = self.frame(&module, true);
         let mut elements = function::Allocations::default();
         if let Some(ComparatorArray { caller, array, .. }) = &mut source {
+            f.branch.clone_from(&caller.branch);
             elements = caller.project(&array.allocations, Element);
             // Comparators accept only scalar literal captures. Preserve the
             // mapper diagnostic for a reference to its protected source.

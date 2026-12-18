@@ -4999,6 +4999,59 @@ fn projection_keeps_an_unused_call_that_writes_to_a_set() {
 }
 
 #[test]
+fn projection_keeps_a_faulting_guard_through_helper_calls() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{bad: boolean}>) => {
+        const guard = (bad: boolean): void => { if (bad) throw new Error("bad"); };
+        const check = (bad: boolean): void => { guard(bad); };
+        check(s.bad);
+        return { ok: true };
+    });"#;
+    let (compiled, plan) = accepted(&request(source));
+    let output = compiled
+        .flows
+        .iter()
+        .find(|flow| flow.sink == "output ok")
+        .unwrap();
+    assert!(
+        plan.functions[output.function as usize]
+            .body
+            .contains_op(|op| matches!(op, Operation::Call { .. }))
+    );
+}
+
+#[test]
+fn nested_helpers_cannot_return_wrapped_reducer_collections() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const m = new COLLECTION();
+        const result = [m, m].reduce((acc, x) => {
+            const escape = HELPER;
+            escape();
+            return acc;
+        });
+        return { present: result.has("k") };
+    });"#;
+    for (collection, helper) in [
+        ("Map<string, number>", "() => ({ m: acc })"),
+        (
+            "Map<string, number>",
+            "(): Map<string, number> | undefined => acc",
+        ),
+        ("Set<string>", "() => [acc]"),
+    ] {
+        let source = source
+            .replace("COLLECTION", collection)
+            .replace("HELPER", helper);
+        let error = refused(&request(&source), "Type error");
+        assert!(
+            error.message.contains("Map and Set must stay"),
+            "{helper}: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn an_inline_reducer_cannot_return_a_map_from_a_nested_helper() {
     let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
     export default pattern((s: PatternState<{}>) => {
@@ -5068,6 +5121,26 @@ fn projection_keeps_an_unused_sort_that_writes_through_an_element() {
             && f.body
                 .contains_op(|op| matches!(op, Operation::ArraySort { .. }))
     }));
+}
+
+#[test]
+fn comparator_writes_carry_the_enclosing_branch_into_later_reads() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{flag: boolean}>) => {
+        const seen = new Set<string>();
+        const unused = s.flag ? [seen, seen].toSorted((a, b) => { a.add("x"); return 0; }).length : 0;
+        return { present: seen.has("x") };
+    });"#;
+    let (compiled, _) = accepted(&request(source));
+    let flow = compiled
+        .flows
+        .iter()
+        .find(|flow| flow.sink == "output present")
+        .unwrap();
+    assert!(
+        flow.value.iter().any(|input| input.read == "flag"),
+        "{flow:?}"
+    );
 }
 
 #[test]

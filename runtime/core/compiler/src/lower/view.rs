@@ -2576,29 +2576,32 @@ fn loop_result(body: &Block) -> Option<&ValueId> {
 
 /// A collection is private when all its aliases are confined to the
 /// computation being discarded. Elements of a fresh array can still be shared.
-struct CollectionEffects<'a> {
+struct ProjectionEffects<'a> {
     functions: &'a [Function],
     visiting: Set<FunctionId>,
 }
 
-impl CollectionEffects<'_> {
-    fn call_may_mutate(&mut self, function: FunctionId, private: Set<ValueId>) -> bool {
+impl ProjectionEffects<'_> {
+    fn call_has_effects(&mut self, function: FunctionId, private: Set<ValueId>) -> bool {
         if !self.visiting.insert(function) {
             return true;
         }
         let body = &self.functions[function.0 as usize].body;
-        let writes = self.block(body, private).is_break();
+        let observable = self.block(body, private).is_break();
         self.visiting.remove(&function);
-        writes
+        observable
     }
 
-    /// Stop at the first write through a shared alias. Otherwise report
+    /// Stop at a fault or a write through a shared alias. Otherwise report
     /// whether every path yields a private collection.
     fn block(
         &mut self,
         block: &Block,
         mut private: Set<ValueId>,
     ) -> std::ops::ControlFlow<(), bool> {
+        if matches!(block.exit, Exit::Fault { .. }) {
+            return std::ops::ControlFlow::Break(());
+        }
         let mut next = block.parameters.len() as u32;
         for ins in &block.instructions {
             let local = self.operation(&ins.operation, &|id| private.contains(id))?;
@@ -2631,7 +2634,7 @@ impl CollectionEffects<'_> {
         let mut effect = |arm: &Arm| self.block(&arm.body, forwarded(&arm.arguments));
         let local = match op {
             Block { arm } => effect(arm)?,
-            // Visit both arms for writes even when the first yields a captured value.
+            // Visit both arms for effects even when the first yields a captured value.
             If { yes, no, .. } => effect(yes)? & effect(no)?,
             Switch { arms, default, .. } => {
                 let mut all_private = true;
@@ -2654,14 +2657,14 @@ impl CollectionEffects<'_> {
                 function,
                 arguments,
             } => {
-                if self.call_may_mutate(*function, forwarded(arguments)) {
+                if self.call_has_effects(*function, forwarded(arguments)) {
                     return Break(());
                 }
                 false
             }
             // The sort receiver is a shallow copy. Both comparator parameters
             // can refer to collections that predate the copy.
-            ArraySort { compare, .. } if self.call_may_mutate(*compare, Set::new()) => {
+            ArraySort { compare, .. } if self.call_has_effects(*compare, Set::new()) => {
                 return Break(());
             }
             op if collection_target(op).is_some_and(|id| !private(&id)) => return Break(()),
@@ -2762,7 +2765,7 @@ fn compact_block(
             next += 1;
         }
     }
-    let mut effects = CollectionEffects {
+    let mut effects = ProjectionEffects {
         functions,
         visiting: Set::new(),
     };

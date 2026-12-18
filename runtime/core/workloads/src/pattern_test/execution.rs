@@ -1828,6 +1828,33 @@ export const add = test("create a row", t => {
 }
 
 #[test]
+fn projection_faults_only_when_the_void_guard_throws() {
+    let plan = compile_scenario(
+        r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+export default pattern((s: PatternState<{ bad: boolean }>) => {
+  const guard = (bad: boolean): void => { if (bad) throw new Error("bad"); };
+  guard(s.bad);
+  return { ok: true };
+});"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("guard a projection", t => {
+  const ada = t.owner("Ada");
+  const good = App({ bad: false });
+  const bad = App({ bad: true });
+  return [ada.sees(good.ok, true), ada.sees(bad.ok, true)];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    runner.step(&test.steps[0].action).unwrap();
+    assert_eq!(
+        runner.step(&test.steps[1].action).unwrap_err(),
+        "query refused: Refused"
+    );
+}
+
+#[test]
 fn both_engines_visit_appended_items_in_for_of() {
     check_created_titles(
         r#"const xs = [1];
