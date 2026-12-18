@@ -1583,40 +1583,9 @@ mod tests {
     #[test]
     fn projection_cache_skips_a_world_after_a_seek_duplicates_long_keys() {
         use commonfabric_core_exec::Datum;
-        use fixture::{HANDLER, INT, KEY, REF, REL, instruction};
+        use fixture::{HANDLER, KEY};
 
-        let mut plan = fixture::fixture();
-        plan.templates.clear();
-        plan.views.clear();
-        plan.queries.clear();
-        plan.constants.clear();
-        plan.functions.truncate(2);
-        plan.types[INT.0 as usize] = TypeDef::String;
-        let refs = TypeId(plan.types.len() as u32);
-        plan.types.push(TypeDef::Array { element: REF });
-        let index = SearchIndexId(1);
-        plan.relations.get_mut(&REL).unwrap().indexes.insert(
-            index,
-            IndexDef::Ordered {
-                keys: commonfabric_core_verify::sorted_window_key(KEY, Direction::Ascending),
-            },
-        );
-        let mut read = plan.functions[0].clone();
-        read.body.instructions.push(instruction(
-            Some(refs),
-            Operation::RowSeek {
-                relation: REL,
-                index,
-                values: vec![ValueId(1)],
-                first: false,
-            },
-        ));
-        plan.functions[1].body.instructions = read.body.instructions;
-        plan.functions[1].effects = read.effects.clone();
-        let handler = plan.handlers.get_mut(&HANDLER).unwrap();
-        handler.bound = false;
-        handler.effects = read.effects.clone();
-        plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = read.effects;
+        let plan = fixture::seek_plan();
         let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
         let first = fixture::baseline(&plan);
         let mut projection = Projection::default();
