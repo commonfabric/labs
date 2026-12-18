@@ -792,7 +792,7 @@ pub(super) struct Demand {
     presented: Option<commonfabric_core_exec::space_instance::Presentation>,
     row: Option<crate::describe::ReferencedRow>,
     pub(super) parameters: Vec<u8>,
-    pub(super) application: Option<super::application::Read>,
+    pub(super) application: Option<super::application::Subscription>,
 }
 
 impl Demand {
@@ -810,7 +810,17 @@ impl Demand {
             }
             let plan = live.instance_plan(peer, m.instance.as_slice().try_into().ok()?, branch)?;
             let mut request = m.clone();
-            let read = super::application::Read::new(peer, plan, &mut request, options)?;
+            let read = live
+                .with_space_engine(|engine| {
+                    Ok(super::application::Subscription::new(
+                        engine,
+                        peer,
+                        plan,
+                        &mut request,
+                        options,
+                    ))
+                })
+                .ok()??;
             return Some(Self {
                 request: m.request_id,
                 resumed: m.positions.is_some(),

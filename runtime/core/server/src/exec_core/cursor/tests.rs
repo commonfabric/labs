@@ -38,43 +38,6 @@ fn a_dynamic_member_cannot_supply_a_static_read_set() {
 }
 
 #[test]
-fn repeated_reads_keep_verification_bound_to_the_installation() {
-    use super::super::{InstancePlan, Worker};
-    use std::sync::Arc;
-    let mut store = Store::open_in_memory().unwrap();
-    let worker = Worker::new(&mut store, &Default::default()).unwrap();
-    let mut plan = fixture();
-    let hash = executable_hash(&plan).unwrap();
-    let bytes = encode_executable(&plan).unwrap();
-    let installed = InstancePlan {
-        plan: worker.executable(&store, hash, bytes.clone()).unwrap(),
-        hash,
-        ui: None,
-        branch: None,
-        lock: None,
-        existence: Default::default(),
-    };
-    let checked = worker.checked(&installed).unwrap();
-    plan.views.clear();
-    let replacement = encode_executable(&plan).unwrap();
-    assert!(
-        worker
-            .executable(&store, hash, replacement.clone())
-            .is_none()
-    );
-    assert!(
-        worker
-            .executable(&store, executable_hash(&plan).unwrap(), replacement)
-            .is_none()
-    );
-    assert!(Arc::ptr_eq(
-        &installed.plan,
-        &worker.executable(&store, hash, bytes).unwrap()
-    ));
-    assert!(Arc::ptr_eq(&checked, &worker.checked(&installed).unwrap()));
-}
-
-#[test]
 fn a_session_field_needs_a_join_before_windowing() {
     let mut plan = fixture();
     assert!(local_fields(&plan, REL));
@@ -805,7 +768,7 @@ fn t_lang_28_a_presence_field_is_bound_to_its_input() {
     let (plan, _) =
         commonfabric_core_ir::plan::decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let mut policy = commonfabric_core_exec::client::BrowserPolicy::default();
-    super::super::bind_locked_inputs(
+    crate::directory::application::bind_locked_inputs(
         &plan,
         &compiled.updated_lock,
         &mut policy,

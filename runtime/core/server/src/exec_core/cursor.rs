@@ -32,8 +32,9 @@ use crate::{
 };
 
 /// The relations a request names and the indexes that can supply them.
-pub(in crate::directory) struct Named {
-    pub(super) posting_query: Option<QueryId>,
+#[derive(Clone)]
+pub(crate) struct Named {
+    pub(crate) posting_query: Option<QueryId>,
     seeks: BTreeSet<(RelationId, SearchIndexId)>,
     relations: BTreeSet<RelationId>,
     windows: BTreeMap<RelationId, SortedWindow>,
@@ -44,11 +45,11 @@ pub(in crate::directory) struct Named {
 }
 
 impl Named {
-    pub(super) fn window_relations(&self) -> impl Iterator<Item = RelationId> + '_ {
+    pub(crate) fn window_relations(&self) -> impl Iterator<Item = RelationId> + '_ {
         self.windows.keys().copied()
     }
 
-    pub(super) fn demand(
+    pub(crate) fn demand(
         &mut self,
         demand: &commonfabric_core_exec::eval::indexed::groups::Demand,
     ) {
@@ -59,7 +60,7 @@ impl Named {
 
     /// The reference load for a scan that exhausts the evaluator budget.
     /// Keep only the verified index operations and include every relation.
-    pub(super) fn window_reference(&self, plan: &ExecutablePlan) -> Option<Self> {
+    pub(crate) fn window_reference(&self, plan: &ExecutablePlan) -> Option<Self> {
         (!self.windows.is_empty()).then(|| Self {
             relations: plan.relations.keys().copied().collect(),
             windows: self.windows.clone(),
@@ -70,17 +71,17 @@ impl Named {
         })
     }
 
-    pub(super) fn searching(&self) -> bool {
+    pub(crate) fn searching(&self) -> bool {
         self.search.is_some()
     }
 
-    pub(super) fn indexed(&self) -> bool {
+    pub(crate) fn indexed(&self) -> bool {
         !self.windows.is_empty() || self.search.is_some() || self.posting_query.is_some()
     }
 }
 
 /// Only a live peer's direct verb has a complete local effect summary.
-pub(super) fn direct<L, P>(
+pub(crate) fn direct<L, P>(
     live: Option<L>,
     peer: Option<P>,
     branch: bool,
@@ -90,11 +91,11 @@ pub(super) fn direct<L, P>(
 }
 
 /// A grant can supply a second clearance at the row check.
-pub(super) fn bounded(granted: bool, admits: impl FnOnce() -> bool) -> bool {
+pub(crate) fn bounded(granted: bool, admits: impl FnOnce() -> bool) -> bool {
     !granted && admits()
 }
 
-pub(super) fn local_fields(plan: &ExecutablePlan, relation: RelationId) -> bool {
+pub(crate) fn local_fields(plan: &ExecutablePlan, relation: RelationId) -> bool {
     plan.interface
         .field_scopes
         .keys()
@@ -146,7 +147,7 @@ fn sources<'a>(
 /// Direct reads bind both principal and session key to the viewer. The
 /// connection ID, controls, room snapshot and external authorities are
 /// private to each connection and must not contribute to a shared image.
-pub(super) fn session_independent(plan: &ExecutablePlan) -> bool {
+pub(crate) fn session_independent(plan: &ExecutablePlan) -> bool {
     plan.interface.requires.is_empty()
         && plan.sub_plans.is_empty()
         && !plan.inputs.values().any(|i| i.wish.is_some())
@@ -165,7 +166,7 @@ pub(super) fn session_independent(plan: &ExecutablePlan) -> bool {
 /// Collects every possible list and conditional arm before evaluating the
 /// selectors. A static child receives only the captured host collections
 /// and references. Its own view numbers belong to a separate namespace.
-pub(super) fn mounted(
+pub(crate) fn mounted(
     plan: &ExecutablePlan,
     root: ViewId,
     resolve_relations: bool,
@@ -270,9 +271,7 @@ pub(super) fn mounted(
 /// filtering has the same row dependencies as a unary map. Ask the core
 /// to prove the lookup on that shape once at installation. The evaluator
 /// always receives the original verified plan.
-pub(in crate::directory) fn projected_windows(
-    plan: &ExecutablePlan,
-) -> BTreeMap<QueryId, SortedWindow> {
+pub(crate) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, SortedWindow> {
     let mut shape = None;
     let mut windows = BTreeMap::new();
     for (&id, query) in &plan.queries {
@@ -341,7 +340,7 @@ fn shared_order(plan: &ExecutablePlan, window: &SortedWindow) -> bool {
 
 /// Only a sole use can replace a whole collection with a page. The
 /// subscriber's count applies to the root, never to a nested list.
-pub(super) fn view(
+pub(crate) fn view(
     plan: &ExecutablePlan,
     root: ViewId,
     caller: &[Literal],
@@ -420,7 +419,7 @@ pub(crate) fn prediction_windows(plan: &ExecutablePlan, root: ViewId) -> BTreeSe
 /// The relations an event of `handler` names: those of its effect summary,
 /// and those of the rows its argument and state inputs can reference. A
 /// handler that sends an event or creates an instance is not bounded.
-pub(super) fn handler(
+pub(crate) fn handler(
     plan: &ExecutablePlan,
     handler: HandlerId,
     arguments: PlanSet<RelationId>,
@@ -500,7 +499,7 @@ pub(super) fn handler(
 
 /// The relations whose one row for each scope holds the plan's inputs, as the
 /// lock names them: the root each is named under, and its number in the lock.
-pub(super) fn singletons<'a>(
+pub(crate) fn singletons<'a>(
     plan: &'a ExecutablePlan,
     lock: &'a PlanLock,
 ) -> impl Iterator<Item = (&'a str, u32, RelationId, &'a RelationDef)> {
@@ -514,7 +513,7 @@ pub(super) fn singletons<'a>(
 
 /// What a projection loads for a request: the relations it scans, and the
 /// relation it reads the start of an index of.
-pub(super) struct Loaded {
+pub(crate) struct Loaded {
     pub seeks: BTreeSet<(RelationId, SearchIndexId)>,
     pub scanned: BTreeSet<RelationId>,
     pub windows: BTreeMap<RelationId, SortedWindow>,
@@ -523,7 +522,7 @@ pub(super) struct Loaded {
 }
 
 impl Loaded {
-    pub(super) fn scan(&self, relation: RelationId, borrowed: bool) -> bool {
+    pub(crate) fn scan(&self, relation: RelationId, borrowed: bool) -> bool {
         borrowed || self.scanned.contains(&relation)
     }
 }
@@ -534,7 +533,7 @@ impl Loaded {
 /// relation the request reads as a window of an index is scanned only where
 /// one of those needs it too. Returns `None` where the plan does not bound
 /// them.
-pub(super) fn loaded(
+pub(crate) fn loaded(
     plan: &ExecutablePlan,
     lock: Option<&[u8]>,
     named: Named,
@@ -586,7 +585,7 @@ pub(super) fn loaded(
 
 /// The same two alternatives as the projection's row check. A grant
 /// supplies its own clearance and ceiling, never one half of either test.
-pub(super) struct Viewer<'a> {
+pub(crate) struct Viewer<'a> {
     pub store: &'a LabelStore,
     pub clearance: &'a Clearance,
     pub has_read_grant: bool,
@@ -598,7 +597,7 @@ pub(super) struct Viewer<'a> {
 impl Viewer<'_> {
     /// A read bound applies to every stored label before evaluation.
     /// Admission includes labels on rows outside the requested range.
-    pub(super) fn admits_projection_class(&self, id: u32) -> bool {
+    pub(crate) fn admits_projection_class(&self, id: u32) -> bool {
         if self.has_read_grant {
             self.allows(id)
         } else {
@@ -606,7 +605,7 @@ impl Viewer<'_> {
         }
     }
 
-    pub(super) fn projection_admitted(
+    pub(crate) fn projection_admitted(
         &self,
         snapshot: &Snapshot<'_>,
         key: RelationKey,
@@ -615,7 +614,7 @@ impl Viewer<'_> {
         snapshot.projection_admitted(key, owner, |id| self.admits_projection_class(id))
     }
 
-    pub(super) fn withheld_membership(
+    pub(crate) fn withheld_membership(
         &self,
         snapshot: &Snapshot<'_>,
         key: RelationKey,
@@ -644,7 +643,7 @@ impl Viewer<'_> {
 /// A strict query cannot silently omit a withheld contributor (LABEL-39).
 /// The ordinary evaluator decides ambiguous cases. No seek, including a
 /// NaN probe, runs in a class outside the viewer's authority.
-pub(super) fn window_rows(
+pub(crate) fn window_rows(
     snapshot: &Snapshot<'_>,
     viewer: &Viewer<'_>,
     key: RelationKey,
@@ -661,7 +660,7 @@ pub(super) fn window_rows(
 /// Only physical candidates are shared. Each projection still applies its
 /// own dictionary, clearance, session columns and release checks. Keeping
 /// one bounded page also bounds retention across abandoned subscriptions.
-pub(super) struct SharedPage {
+pub(crate) struct SharedPage {
     key: RelationKey,
     index: commonfabric_core_store::schema::Index,
     count: u32,
@@ -671,11 +670,11 @@ pub(super) struct SharedPage {
 }
 
 impl SharedPage {
-    pub(super) fn current(&self, generation: u64, batch: u64) -> Option<(RelationKey, &[Row])> {
+    pub(crate) fn current(&self, generation: u64, batch: u64) -> Option<(RelationKey, &[Row])> {
         ((self.generation, self.batch) == (generation, batch)).then_some((self.key, &self.rows))
     }
 
-    pub(super) fn advance(
+    pub(crate) fn advance(
         slot: &mut Option<Self>,
         report: &commonfabric_core_store::sequencer::BatchReport,
     ) {
@@ -691,8 +690,20 @@ impl SharedPage {
     }
 }
 
-impl super::Worker {
-    pub(super) fn public_page(
+/// Retain one bounded public page per space. The generation and batch
+/// check also applies after an installation or role change.
+#[derive(Default)]
+pub(crate) struct Pages {
+    pub page: std::sync::Mutex<Option<SharedPage>>,
+    pub last_view: std::sync::Mutex<std::sync::Weak<commonfabric_core_exec::client::views::Image>>,
+}
+
+impl Pages {
+    pub(crate) fn advance(&self, report: &commonfabric_core_store::sequencer::BatchReport) {
+        SharedPage::advance(&mut self.page.lock().expect("index page"), report);
+    }
+
+    pub(crate) fn public_page(
         &self,
         snapshot: &Snapshot<'_>,
         key: RelationKey,
@@ -709,8 +720,8 @@ impl super::Worker {
         }
         let count = window.rows.unwrap();
         let head = snapshot.image_positions()?;
-        let mut page = self.page.borrow_mut();
-        if !super::read::check_loads()
+        let mut page = self.page.lock().expect("index page");
+        if !check_loads()
             && let Some(old) = page.as_ref()
             && (old.key, old.index, old.count, old.generation, old.batch)
                 == (key, window.index, count, head.generation, head.batch)
@@ -735,7 +746,7 @@ impl super::Worker {
 
 /// Configured collections span authors. Only the public class can use a
 /// single unscoped index page without merging label observations.
-pub(super) fn configured_window(
+pub(crate) fn configured_window(
     snapshot: &Snapshot<'_>,
     key: RelationKey,
     window: &SortedWindow,
@@ -787,7 +798,7 @@ pub(super) fn configured_window(
 
 /// Resolves the same singleton and default as the evaluator. A missing
 /// value, an expired binding or withheld provenance requires ordinary evaluation.
-pub(super) fn prefix(
+pub(crate) fn prefix(
     plan: &ExecutablePlan,
     window: &SortedWindow,
     policy: &super::BrowserPolicy,
@@ -889,7 +900,7 @@ fn scanned(
 /// projection makes on the labels of each row it loads. Where one class
 /// fails, a row the request does not read can refuse the whole projection,
 /// so the projection has to load that row to decide.
-pub(super) fn admits_every_class(store: &LabelStore, peer: &Peer) -> bool {
+pub(crate) fn admits_every_class(store: &LabelStore, peer: &Peer) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))
         .all(|id| {
@@ -900,7 +911,7 @@ pub(super) fn admits_every_class(store: &LabelStore, peer: &Peer) -> bool {
 }
 
 /// A class with unbound expiry slots has no label for projection admission.
-pub(super) fn resolved_class(store: &LabelStore, id: u32) -> Option<&FactoredLabel> {
+pub(crate) fn resolved_class(store: &LabelStore, id: u32) -> Option<&FactoredLabel> {
     store.dictionary().resolve(store.label(id)?).ok()
 }
 
@@ -915,4 +926,11 @@ fn admits_class(
         integrity: shape.integrity().to_vec(),
     };
     shape.exchange_units().is_empty() && (id != 0 || label == Label::default()) && admits(&label)
+}
+
+/// Whether `CF_CHECK_LOADS` asks each read to be computed a second time
+/// from every relation and compared.
+pub(crate) fn check_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CF_CHECK_LOADS").is_some())
 }

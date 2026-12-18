@@ -371,7 +371,7 @@ impl Live {
         };
         let labels = &mut projection.labels;
         let controls = self.mounted_controls(peer, 0, instance, installed.hash)?;
-        let saved = ui::apply_controls(
+        let saved = bindings::apply_controls(
             &controls,
             plan,
             &projection.policy,
@@ -393,7 +393,7 @@ impl Live {
             &authority,
         );
         let (_, selected) = review_path(plan, request.view, id)?;
-        let members = ui::collection(
+        let members = bindings::collection(
             &projection.classes,
             &selected,
             self,
@@ -410,7 +410,7 @@ impl Live {
             &mut projection.dependencies,
         )?;
         let mut scoped;
-        if let Some(ui::Members::Configured(provider)) = &members
+        if let Some(bindings::Members::Configured(provider)) = &members
             && !provider.deferred.is_empty()
         {
             scoped = eval.world.clone();
@@ -428,7 +428,7 @@ impl Live {
                 &eval,
                 &display,
                 labels,
-                ui::is_directory(&installed),
+                bindings::is_directory(&installed),
                 Some(&selected),
             )?
             .ok()?;
@@ -516,7 +516,7 @@ impl Live {
         if let Some(dictionary) = dictionary {
             *dictionary = std::mem::take(&mut projection.labels);
         } else {
-            ui::restore_controls(saved, &projection.policy, &mut projection.world)?;
+            bindings::restore_controls(saved, &projection.policy, &mut projection.world)?;
         }
         Some(Action {
             disclosed,

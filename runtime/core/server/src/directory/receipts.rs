@@ -813,7 +813,8 @@ impl Live {
                     )?);
                 }
                 let writer = if verb.id() == SpaceVerbId::Leave {
-                    self.application.writer_turn(self.core.store())?
+                    self.application
+                        .writer_turn(self.core.store(), self.engine.as_mut())?
                 } else {
                     None
                 };

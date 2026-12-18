@@ -275,7 +275,7 @@ fn world(
         classes.insert(
             class,
             labels
-                .intern(ui::portable(store.class_shape(class)?)?)
+                .intern(bindings::portable(store.class_shape(class)?)?)
                 .ok()?,
         );
     }

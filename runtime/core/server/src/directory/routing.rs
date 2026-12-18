@@ -445,7 +445,7 @@ pub(super) struct Provisional {
     window: Window,
 }
 
-impl super::application::Read {
+impl super::application::Subscription {
     // Releasing the preview budget leaves the subscription's revision intact.
     fn keep_overlay(&mut self, mut overlay: Provisional) {
         self.provisional_rev = overlay.window.revision();
@@ -484,7 +484,7 @@ impl Provisional {
         &mut self,
         live: &Live,
         viewer: &Peer,
-        read: &super::application::Read,
+        read: &super::application::Subscription,
     ) -> Option<()> {
         // Return the old snapshot and replacements before competing for space.
         self.base = None;
@@ -1712,6 +1712,7 @@ impl Shared {
                 };
                 let trigger = demand.branch.is_none() && read.change_trigger();
                 for &source in read
+                    .window
                     .lease
                     .targets()
                     .iter()
@@ -2733,19 +2734,44 @@ impl Shared {
         let mut invocation = None;
         if branch.is_none()
             && let Request::View(message, options) = &request
-            && (peer.engine || matches!(message, ClientMessage::Event(_)))
-            && super::engine::handles(live, peer, message)
         {
-            if let ClientMessage::Event(event) = message {
-                invocation = super::engine::invocation(
-                    live,
-                    peer,
-                    event,
-                    &self.policy,
-                    access == Role::Sender,
-                );
-            }
-            if invocation.is_none() {
+            // Only browser sessions use the queue wire format. A checked row
+            // export keeps its RowBinding even on a browser connection.
+            let queued = |sub| {
+                !live
+                    .subscribers
+                    .get(&peer.id)
+                    .is_some_and(|s| s.demands.contains_key(&sub))
+                    && live.engine.as_ref().is_some_and(|e| e.has_client(peer))
+            };
+            let session = match message {
+                ClientMessage::Event(event) if event.instance != live.instance => {
+                    invocation = super::engine::invocation(
+                        live,
+                        peer,
+                        event,
+                        &self.policy,
+                        access == Role::Sender,
+                    );
+                    invocation.is_none()
+                }
+                ClientMessage::Subscribe(m) if peer.engine && m.instance != live.instance => m
+                    .instance
+                    .as_slice()
+                    .try_into()
+                    .ok()
+                    .and_then(|instance| live.instance_plan(peer, instance, None))
+                    .is_none_or(|installed| {
+                        matches!(
+                            live.application.delivery_kind(&installed, m),
+                            crate::exec_core::window::DeliveryKind::Session
+                        )
+                    }),
+                ClientMessage::Window(m) => peer.engine && queued(m.sub_id),
+                ClientMessage::Unsubscribe(m) => peer.engine && queued(m.sub_id),
+                _ => false,
+            };
+            if session {
                 if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
                     peer.refuse(&request);
                     return Ok(());
@@ -2952,7 +2978,7 @@ impl Shared {
                 let available = {
                     let subs = peer.subs.lock().expect("session subscriptions");
                     match subs.get(&m.sub_id) {
-                        None => subs.len() < Limits::default().max_subscriptions_per_session,
+                        None => subs.len() < peer.limits.max_subscriptions_per_session,
                         // A discontinuity prompts one replacement baseline on the same ID.
                         Some(space) => {
                             space == &id
@@ -3347,6 +3373,7 @@ impl Shared {
                 {
                     peer.ids.lock().unwrap().sent(id, instance);
                 }
+                let mut frames = BTreeMap::new();
                 let mut ended = Vec::new();
                 if matches!(
                     verb,
@@ -3365,7 +3392,7 @@ impl Shared {
                 {
                     slot.update(|live| {
                         live.withdraw_reader(peer, &self.policy, &mut ended)?
-                            .membership_changed(&self.policy)
+                            .membership_changed(&self.policy, peer.id, &mut frames)
                     })?;
                 } else if committed
                     && changed
@@ -3391,9 +3418,9 @@ impl Shared {
                     client_event_id: m.client_event_id.clone(),
                     kind: result,
                 };
-                live.publish(
-                    peer,
-                    Some(event),
+                live.release_frames(
+                    Some((peer.as_ref(), event)),
+                    frames,
                     changed || live.core.deleted(),
                     branch,
                     if matches!(verb, SpaceVerbId::Bind | SpaceVerbId::Remove)
@@ -3783,6 +3810,12 @@ impl Live {
                             if branch != demand.branch
                                 || !affected(instance)
                                     && !destination.as_ref().is_some_and(affected)
+                                    && (branch.is_some()
+                                        || !self
+                                            .with_space_engine(|engine| {
+                                                Ok(read.window.changed(engine))
+                                            })
+                                            .unwrap_or(true))
                             {
                                 return true;
                             }
@@ -4063,7 +4096,7 @@ impl Live {
                         .demands
                         .get_mut(&delta.sub_id)
                         .and_then(|d| d.application.as_mut())
-                        .and_then(super::application::Read::take_session_inputs)
+                        .and_then(super::application::Subscription::take_session_inputs)
                     {
                         ids.session_inputs(self.core.space_id(), delta.sub_id, inputs);
                     }
@@ -5040,12 +5073,44 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
 
     #[test]
     fn instantiated_note_stream_follows_its_subscription() -> HostResult<()> {
+        check_editor_stream(include_str!(
+            "../../../../../patterns/system/notes/note.tsx"
+        ))
+    }
+
+    #[test]
+    fn a_mounted_roster_keeps_the_editor_stream_and_presence_grant() -> HostResult<()> {
+        check_editor_stream(
+            r#"
+import {handler,members,pattern,UI,type PatternState,type Default,type Text} from "@commonfabric/pattern-language";
+const Roster = pattern((s: PatternState<{}>) => ({[UI]:<p>{members().length}</p>}));
+interface PageState { body: Default<Text,"">; title: Default<string,""> }
+const rename = handler<void,PageState>((_,s)=>{s.title="Named";});
+export const Page = pattern((s: PatternState<PageState>) => ({
+    title:s.title, rename:rename(s), [UI]:<div><cf-code-editor $value={s.body}/><Roster/></div>
+}));
+"#,
+        )
+    }
+
+    fn check_editor_stream(source: &str) -> HostResult<()> {
         use commonfabric_core_abi::collaborative::{
             Action, Delivery, Editor, Request as Control, Update,
         };
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let (_lease, mut peer, mut output) = connect(&host);
         Arc::get_mut(&mut peer).unwrap().engine = true;
+        use commonfabric_core_protocol::presence::{Channel, Owner, PresenceLimits};
+        let relay = crate::presence::dispatch::Relay::new(PresenceLimits {
+            max_presence_bytes: 256,
+            max_presence_rate_per_sec: 30,
+            max_room_entries: 8,
+            max_principal_room_entries: 2,
+            presence_flush_interval_ms: 16,
+        })
+        .unwrap();
+        relay.connect(peer.id, peer.session.principal.0);
+        assert!(peer.presence.set(relay).is_ok());
         let root = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
             root.path(),
@@ -5059,11 +5124,7 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
-        let (instance, ..) = install_setter(
-            live,
-            &peer,
-            include_str!("../../../../../patterns/system/notes/note.tsx"),
-        )?;
+        let (instance, ..) = install_setter(live, &peer, source)?;
         let plan = live.instance_plan(&peer, instance, None).unwrap();
         let (&view, holes) = plan.plan.interface.text_editors.first_key_value().unwrap();
         let editor = Editor {
@@ -5072,6 +5133,19 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
             hole: holes.first_key_value().unwrap().0.0,
         };
         subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view.0, 1)?;
+        let has_caret = || {
+            peer.presence_reads
+                .lock()
+                .unwrap()
+                .get(&id)
+                .and_then(|reads| reads.engine.get(&1))
+                .is_some_and(|rooms| {
+                    rooms.keys().any(|r| {
+                        r.channel == Channel::Caret && r.owner == Owner::Instance(instance)
+                    })
+                })
+        };
+        assert!(has_caret(), "editor did not receive a caret grant");
         let mut request = |editor, action| -> HostResult<Update> {
             shared.serve(
                 &mut turn.slot,
@@ -5164,6 +5238,7 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
                 );
             }
         }
+        assert!(has_caret(), "editor lost its caret grant after an edit");
         assert_eq!(
             edit.unwrap(),
             Update::Edit {
@@ -6678,11 +6753,6 @@ export const Form = pattern((s: PatternState<State>) => ({
                 arguments,
                 ..setter_message(id_byte, "")
             });
-            assert!(super::super::engine::handles(
-                turn.slot.live.as_ref().unwrap(),
-                &peer,
-                &message
-            ));
             shared.serve(
                 &mut turn.slot,
                 &peer,
@@ -6694,6 +6764,16 @@ export const Form = pattern((s: PatternState<State>) => ({
             )?;
             let bytes = output.try_recv()?.0;
             let (frame, _) = FrameMessage::decode_batch(&bytes)?;
+            assert!(
+                turn.slot
+                    .live
+                    .as_ref()
+                    .unwrap()
+                    .engine
+                    .as_ref()
+                    .unwrap()
+                    .has_client(&peer)
+            );
             assert_eq!(committed.try_recv()?, 1);
             if handler == add {
                 assert!(
@@ -6828,13 +6908,6 @@ export const Form = pattern((s: PatternState<State>, { viewer }) => {
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
         let mut serve = |message| {
-            if !on_branch {
-                assert!(super::super::engine::handles(
-                    turn.slot.live.as_ref().unwrap(),
-                    &peer,
-                    &message
-                ));
-            }
             shared.serve(
                 &mut turn.slot,
                 &peer,

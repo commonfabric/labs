@@ -340,7 +340,12 @@ impl Projection {
                     .chain([&r.row.labels.existence, &r.row.labels.derived])
             })
             .chain(self.policy.bindings.values())
-            .map(|&id| Some((id, ui::portable(reads::resolved_class(&self.classes, id)?)?)))
+            .map(|&id| {
+                Some((
+                    id,
+                    bindings::portable(cursor::resolved_class(&self.classes, id)?)?,
+                ))
+            })
             .collect()
     }
 

@@ -174,12 +174,19 @@ the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
 content of the space. The setting has no field in the configuration file and is
 read once at startup.
 
-Set `CF_CHECK_LOADS` to any value to check that the directory application loads
-every relation its view reads and event handlers depend on. The server runs each
-read and handler a second time against all relations of the instance and panics
-if rows, labels, positions, dependencies, or bounds differ. The separate engine
-projection path is outside this check. Use the setting for tests and diagnosis.
-It has no field in the configuration file and is read once at startup.
+The space engine keeps a checked image for each subscription. Row exports use
+the declared output columns even on a browser connection. Indexed windows can
+read a bounded page from SQLite without promoting the collection into the
+resident image. Public pages can be shared at the same generation and batch.
+Each recipient still passes its own authority and release checks.
+
+Set `CF_CHECK_LOADS` to any value to compare narrowed reads and handler inputs
+with a full load of the instance. The server panics if the two evaluations
+disagree on rows, labels, positions, dependencies, or bounds. The comparison
+deliberately scans relations and disables page reuse. Leave it unset when
+measuring indexed read costs. It does not apply to projections over already
+resident inputs. The server reads the setting once at startup. It has no field
+in the configuration file.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact

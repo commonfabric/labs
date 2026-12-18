@@ -38,6 +38,7 @@ type Viewer = (LineageId, [u8; 32], [u8; 32]);
 
 #[derive(Default)]
 pub struct Worlds {
+    pub(super) windows: std::collections::VecDeque<super::window::Page>,
     pub(super) uploads: BTreeMap<u64, (commonfabric_core_exec::Datum, LabelDictionary)>,
     pub(super) batch: collaborative::Batch,
     pub(super) active: BTreeMap<(SessionId, u32), Viewer>,
@@ -579,6 +580,7 @@ impl Worlds {
 
     /// A binding change can replace seeded rows without a row edit.
     pub(crate) fn invalidate_bindings(&mut self) {
+        self.windows.clear();
         self.entries.clear();
     }
 

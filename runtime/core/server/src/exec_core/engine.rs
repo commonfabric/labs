@@ -495,6 +495,10 @@ impl LoadedInstance {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn pages(&self) -> Arc<super::cursor::Pages> {
+        self.bindings.pages.clone()
+    }
+
     /// The application verifies dynamic instance plans outside the configured
     /// installation. Share the same leases for their authenticated bindings.
     pub(crate) fn track_directory_instance(
@@ -747,6 +751,7 @@ impl ExecSpaceCore {
         store: &Store,
         report: &BatchReport,
     ) -> HostResult<()> {
+        self.bindings.pages.advance(report);
         let image = self.image.as_mut().ok_or("Missing directory image")?;
         let before = image.sequenced().positions().batch;
         if before.checked_add(1) != Some(report.durable.batch) && before != report.durable.batch {
@@ -1017,6 +1022,7 @@ impl ExecSpaceCore {
         report: &BatchReport,
         exports: BTreeMap<Text, PublishedExport>,
     ) -> HostResult<BatchDelivery> {
+        self.bindings.pages.advance(report);
         let image = self.image.as_mut().ok_or("Missing image")?;
         let head = &report.durable;
         if head != resources.sequencer.durable() {

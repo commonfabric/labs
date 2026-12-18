@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 type Result<T> = std::result::Result<T, AdminError>;
 
-pub(in crate::directory) fn has_reference(v: &Value) -> bool {
+pub(crate) fn has_reference(v: &Value) -> bool {
     match v {
         Value::Ref(_) => true,
         Value::Blob(file) => file.upload.is_none(),
@@ -329,7 +329,7 @@ impl Inputs {
             for class in policy.bindings.values().copied().chain([0]) {
                 let shape = classes
                     .class_shape(class)
-                    .and_then(ui::portable)
+                    .and_then(bindings::portable)
                     .ok_or_else(invalid)?;
                 let mut label = floor.clone();
                 label.confidentiality.extend(shape.confidentiality);
@@ -390,7 +390,7 @@ impl Inputs {
         for &class in policy.bindings.values().chain(raised.values()) {
             let shape = classes
                 .class_shape(class)
-                .and_then(ui::portable)
+                .and_then(bindings::portable)
                 .ok_or_else(invalid)?;
             map.insert(class, labels.intern(shape).map_err(|_| invalid())?);
         }

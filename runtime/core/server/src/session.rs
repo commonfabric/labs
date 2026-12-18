@@ -143,7 +143,7 @@ pub(crate) struct Packet {
     pub bytes: Vec<u8>,
 
     /// Checked head for a subscribe reply encoded as a catch-up frame.
-    pub baseline: Option<Box<FirstMessage>>,
+    pub baseline: Option<Box<crate::resolve::MountIdentity>>,
 
     kind: PacketKind,
     positions: Vec<(u32, Positions)>,
@@ -156,12 +156,7 @@ impl Packet {
         if self.kind == PacketKind::Terminal {
             0
         } else {
-            self.bytes.len()
-                + self.baseline.as_ref().map_or(0, |first| {
-                    first.dictionaries.identifiers.len()
-                        + first.rows.len()
-                        + first.support_rows.len()
-                })
+            self.bytes.len() + self.baseline.as_ref().map_or(0, |head| head.queued_bytes())
         }
     }
 }
@@ -403,7 +398,7 @@ impl Session {
         &self,
         mut message: ServerMessage,
         replacements: &[&FirstMessage],
-        baseline: Option<Box<FirstMessage>>,
+        baseline: Option<Box<crate::resolve::MountIdentity>>,
     ) {
         let mut output = self.output.lock().expect("session output lock");
         let replies = match &message {
@@ -520,7 +515,7 @@ impl Session {
         bytes: Option<Vec<u8>>,
         kind: PacketKind,
         positions: Vec<(u32, Positions)>,
-        baseline: Option<Box<FirstMessage>>,
+        baseline: Option<Box<crate::resolve::MountIdentity>>,
     ) {
         if self.closed.is_cancelled() {
             return;
@@ -596,6 +591,76 @@ mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn reconnect_keeps_row_identities_within_the_reply_budget() {
+        use crate::{
+            protocol::SubscriptionDelta,
+            resolve::{MountIdentity, SessionIds},
+        };
+        use commonfabric_core_protocol::{payload::server::values, wire::Writer};
+        let principal = PrincipalId([1; 32]);
+        let (session, mut rx) = Session::authenticated(
+            ActingSession {
+                id: SessionId(1),
+                principal,
+            },
+            principal,
+            1,
+            96 * 1024,
+            Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        );
+        let mut rows = 1u32.to_le_bytes().to_vec();
+        rows.extend(1u32.to_le_bytes());
+        rows.extend([2; 32]);
+        rows.extend([0; 14]);
+        rows.extend(1u32.to_le_bytes());
+        rows.extend(1u32.to_le_bytes());
+        rows.extend(0u32.to_le_bytes());
+        rows.push(1);
+        let mut field = Writer::payload();
+        values(
+            &mut field,
+            &commonfabric_core_store::schema::Value::Bytes(vec![8; 64 * 1024]),
+            0,
+        )
+        .unwrap();
+        rows.extend(field.finish());
+        let first = FirstMessage {
+            seq: 1,
+            sub_id: 7,
+            request_id: 4,
+            positions: Default::default(),
+            dictionaries: Default::default(),
+            rows,
+            support_rows: vec![],
+            changes: None,
+        };
+        let mut delta = first.rows.clone();
+        delta.insert(4, 0);
+        session.enqueue(
+            ServerMessage::Frame(FrameMessage {
+                deltas: vec![SubscriptionDelta {
+                    sub_id: 7,
+                    request_id: Some(4),
+                    positions: first.positions,
+                    delta,
+                }],
+                ..Default::default()
+            }),
+            &[],
+            Some(Box::new(MountIdentity::new(&first))),
+        );
+        assert!(!session.closed.is_cancelled());
+        let packet = session.next_write(Some(rx.try_recv().unwrap())).unwrap();
+        assert!(packet.bytes.len() > 64 * 1024 && packet.queued_bytes() <= 96 * 1024);
+        let mut ids = SessionIds::default();
+        let head = *packet.baseline.unwrap();
+        assert_eq!(head.sub_id, 7);
+        ids.mount([1; 32], head);
+        assert!(ids.contains([1; 32], [2; 32]));
+        assert!(!ids.contains([1; 32], [8; 32]));
+    }
 
     #[test]
     fn protocol_resync_preserves_the_complete_reply() {

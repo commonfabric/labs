@@ -22,7 +22,81 @@ pub struct SessionIds {
     order: std::collections::VecDeque<(Identifier, Identifier)>,
 }
 
+/// Identifier provenance for a checked subscription head. Only the writer
+/// installs it, after the reply survives outbound queue pressure.
+pub(crate) struct MountIdentity {
+    pub sub_id: u32,
+    target: Option<(Identifier, Identifier)>,
+    view: Visible,
+    delivered: Vec<Identifier>,
+}
+
+impl MountIdentity {
+    pub(crate) fn new(m: &crate::protocol::FirstMessage) -> Self {
+        use commonfabric_core_abi::resolve::{first_target, released_mounts};
+        let table = &m.dictionaries.identifiers;
+        let mut delivered = Vec::new();
+        let mut view = Visible {
+            mounts: released_mounts(table, false)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+
+        delivered.extend(view.mounts.iter().copied());
+        for rows in [&m.rows, &m.support_rows] {
+            if view.apply(rows, false, &mut delivered).is_err() {
+                for id in
+                    commonfabric_core_abi::resolve::released_rows(rows, false).unwrap_or_default()
+                {
+                    view.mounts.insert(id);
+                    delivered.push(id);
+                }
+            }
+        }
+
+        Self {
+            sub_id: m.sub_id,
+            target: first_target(table),
+            view,
+            delivered,
+        }
+    }
+
+    pub(crate) fn queued_bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + self.delivered.capacity() * size_of::<Identifier>()
+            + self.view.mounts.len() * size_of::<Identifier>()
+            + self.view.counts.len() * size_of::<(Identifier, usize)>()
+            + self.view.rows.len() * size_of::<((Source, Identifier), References)>()
+            + self
+                .view
+                .rows
+                .values()
+                .flat_map(|fields| fields.values())
+                .map(|ids| {
+                    size_of::<(u32, BTreeSet<Identifier>)>() + ids.len() * size_of::<Identifier>()
+                })
+                .sum::<usize>()
+    }
+}
+
 impl SessionIds {
+    pub(crate) fn mount(&mut self, space: Identifier, mut head: MountIdentity) {
+        if let Some((actual, instance)) = head.target
+            && actual == space
+        {
+            head.view.instance = Some(instance);
+            self.sent(space, instance);
+        }
+        for id in head.delivered {
+            self.sent(space, id);
+        }
+        self.live.insert((space, head.sub_id), head.view);
+    }
+
     /// Records a released identifier only on the session that received it.
     pub fn sent(&mut self, space: Identifier, id: Identifier) {
         // Only one-shot results and receipts share the history budget.
@@ -514,39 +588,10 @@ impl SessionIds {
         policies: &[std::ops::Range<usize>],
     ) {
         use crate::protocol::{Disposition, Outcome, ServerMessage, Shown, call};
-        use commonfabric_core_abi::resolve::{first_target, released_mounts};
+        use commonfabric_core_abi::resolve::released_mounts;
         match message {
             ServerMessage::First(m) => {
-                let table = &m.dictionaries.identifiers;
-                let mut delivered = Vec::new();
-                let mut view = Visible {
-                    instance: first_target(table)
-                        .filter(|(actual, _)| *actual == space)
-                        .map(|(_, instance)| instance),
-                    mounts: released_mounts(table, false)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect(),
-                    ..Default::default()
-                };
-                if let Some(instance) = view.instance {
-                    delivered.push(instance);
-                }
-                delivered.extend(view.mounts.iter().copied());
-                for rows in [&m.rows, &m.support_rows] {
-                    if view.apply(rows, false, &mut delivered).is_err() {
-                        for id in commonfabric_core_abi::resolve::released_rows(rows, false)
-                            .unwrap_or_default()
-                        {
-                            view.mounts.insert(id);
-                            delivered.push(id);
-                        }
-                    }
-                }
-                for id in delivered {
-                    self.sent(space, id);
-                }
-                self.live.insert((space, m.sub_id), view);
+                self.mount(space, MountIdentity::new(m));
             }
             ServerMessage::Frame(m) => {
                 let table = &m.dictionaries.identifiers;

@@ -927,15 +927,10 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                             } else {
                                 session.subscribed(message);
                                 if let Some(frame) = frame {
-                                    // Only the identifier table and row payloads
-                                    // contribute to the resumed mount's identities.
-                                    first.dictionaries.plans = Vec::new();
-                                    first.dictionaries.labels = Vec::new();
-                                    first.changes = None;
                                     session.enqueue(
                                         ServerMessage::Frame(frame),
                                         &[],
-                                        Some(Box::new(first)),
+                                        Some(Box::new(crate::resolve::MountIdentity::new(&first))),
                                     );
                                     return Ok(());
                                 }

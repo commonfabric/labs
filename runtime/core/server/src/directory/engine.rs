@@ -135,15 +135,14 @@ impl std::fmt::Display for EnginePanic {
 
 impl std::error::Error for EnginePanic {}
 
-struct EngineWorlds {
+pub(crate) struct EngineWorlds {
     id: SpaceId,
     // Parked or idle engines must not keep a queue open during shutdown.
     worker: Weak<std::sync::mpsc::Sender<Job>>,
 }
 
 impl EngineWorlds {
-    #[cfg(test)]
-    fn run<T: Send + 'static>(
+    pub(super) fn run<T: Send + 'static>(
         &self,
         step: impl FnOnce(&mut Worlds) -> HostResult<T> + Send + 'static,
     ) -> HostResult<T> {
@@ -179,6 +178,27 @@ impl EngineWorlds {
     }
 }
 
+impl ExecSpaceCore {
+    fn worker(&mut self, pool: &WorldPool, id: SpaceId) -> HostResult<Arc<EngineWorlds>> {
+        let worker = self.projection_thread();
+        if worker.is_none() {
+            *worker = Some(pool.attach(id)?);
+        }
+        Ok(worker.as_ref().unwrap().clone())
+    }
+}
+
+impl Live {
+    pub(super) fn projection_worker(&self) -> HostResult<Arc<EngineWorlds>> {
+        let directory = self
+            .application
+            .directory
+            .upgrade()
+            .ok_or("Directory stopped")?;
+        self.with_space_engine(|engine| engine.worker(&directory.worlds, self.core.space_id()))
+    }
+}
+
 impl Drop for EngineWorlds {
     fn drop(&mut self) {
         // Retirement and reattachment are ordered by the same space turn.
@@ -197,6 +217,7 @@ pub(super) type BrowserFrames = BTreeMap<SpaceId, FrameDelivery>;
 pub(super) struct Engine {
     id: SpaceId,
     journal_gap_gen: u64,
+    membership_reply: Option<(SpaceId, FrameDelivery)>,
     landing: Option<Instance>,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
@@ -283,7 +304,7 @@ impl Engine {
         }
     }
 
-    fn has_client(&self, peer: &Peer) -> bool {
+    pub(super) fn has_client(&self, peer: &Peer) -> bool {
         self.clients.contains_key(&peer.id)
     }
 
@@ -532,16 +553,27 @@ pub(super) fn invocation(
     {
         return Some(export);
     }
+    // Cursor-backed templates share the same checked mount authority.
+    // Their controls live with the subscription, including on refresh.
+    let cursor_mounted = live.subscribers.get(&peer.id).is_some_and(|subscriber| {
+        subscriber.demands.values().any(|demand| {
+            demand.branch.is_none()
+                && demand.application.as_ref().is_some_and(|read| {
+                    read.is_browser() && read.instance() == instance && read.hash == installed.hash
+                })
+        })
+    });
     if crate::exec_core::is_refresh(event) {
-        return None;
+        return cursor_mounted.then_some(Invocation::Action);
     }
     let classify = |plan: &ExecutablePlan| {
         !plan.interface.verbs.contains_key(&VerbId(event.handler))
             || plan.handlers.contains_key(&HandlerId(event.handler))
-                && (live
-                    .engine
-                    .as_ref()
-                    .is_some_and(|e| e.mounted(peer, instance, installed.hash))
+                && (cursor_mounted
+                    || live
+                        .engine
+                        .as_ref()
+                        .is_some_and(|e| e.mounted(peer, instance, installed.hash))
                     || !peer
                         .ids
                         .lock()
@@ -566,7 +598,8 @@ pub(super) fn invocation(
         return Some(export);
     }
     let handler = HandlerId(event.handler);
-    (event.evidence.is_some()
+    (cursor_mounted
+        || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(&installed, handler)
         || installed.plan.interface.opened_handlers.contains(&handler))
@@ -630,55 +663,6 @@ pub(super) fn any_provider(
     false
 }
 
-pub(super) fn handles(live: &Live, peer: &Peer, message: &ClientMessage) -> bool {
-    use commonfabric_core_ir::plan::{SinkClass, ViewId};
-    let directory = |sub| {
-        live.subscribers
-            .get(&peer.id)
-            .is_some_and(|s| s.demands.contains_key(&sub))
-    };
-    let target = match message {
-        ClientMessage::Subscribe(m) => &m.instance,
-        ClientMessage::Event(m) => &m.instance,
-        ClientMessage::Window(m) => {
-            return !directory(m.sub_id)
-                && live.engine.as_ref().is_some_and(|e| e.has_client(peer));
-        }
-        ClientMessage::Unsubscribe(m) => {
-            return !directory(m.sub_id)
-                && live.engine.as_ref().is_some_and(|e| e.has_client(peer));
-        }
-        ClientMessage::DesignateRoot { .. } => return false,
-    };
-    if target == &live.instance {
-        return false;
-    }
-    let Some(installed) = target
-        .as_slice()
-        .try_into()
-        .ok()
-        .and_then(|instance| live.instance_plan(peer, instance, None))
-    else {
-        return true;
-    };
-    let plan = &installed.plan;
-    // A row export needs its RowBinding even on a browser connection.
-    if matches!(message, ClientMessage::Subscribe(m) if plan.interface.outputs.contains_key(&ViewId(m.view)))
-    {
-        return false;
-    }
-    // Plain indexed pages use the directory's bounded scan and its limit disclosure.
-    let indexed = plan.relations.len() == 1
-        && plan.relations.values().all(|r| !r.indexes.is_empty())
-        && plan
-            .templates
-            .values()
-            .flat_map(|t| t.holes.values())
-            .all(|h| !matches!(h.sink, SinkClass::InsideLink | SinkClass::BlobSource))
-        && !super::application::projected_windows(plan).is_empty();
-    !indexed
-}
-
 impl Live {
     pub(super) fn attach_head(&self, directory: &Shared) -> HostResult<()> {
         let id = self.core.space_id();
@@ -694,6 +678,7 @@ impl Live {
             engine.directory_home(&self.core, &directory.homes)?;
         }
         directory.heads.insert(id, engine.head_reader());
+        self.application.pages.replace(engine.pages());
         self.application.space.replace(Some(engine));
         Ok(())
     }
@@ -723,7 +708,7 @@ impl Live {
                 .values_mut()
                 .filter_map(|d| d.application.as_mut())
             {
-                read.lease.reattach(engine);
+                read.window.lease.reattach(engine);
             }
         }
         Ok(())
@@ -763,15 +748,30 @@ impl Live {
         let id = self.core.space_id();
         let root = self.reader.borrow_mut().read(|s| s.root_instance())?;
         let one_shot = match &message {
-            ClientMessage::Subscribe(m) if once => {
-                if peer.subs.lock().unwrap().contains_key(&m.sub_id) {
+            ClientMessage::Subscribe(m) => {
+                let available = {
+                    let subs = peer.subs.lock().unwrap();
+                    match subs.get(&m.sub_id) {
+                        None => subs.len() < peer.limits.max_subscriptions_per_session,
+                        // Only the owning queue may replace a resumed baseline.
+                        Some(space) => {
+                            !once
+                                && space == &id
+                                && !self
+                                    .subscribers
+                                    .get(&peer.id)
+                                    .is_some_and(|s| s.demands.contains_key(&m.sub_id))
+                        }
+                    }
+                };
+                if !available {
                     peer.refuse(&crate::http::socket::Request::View(
                         message,
                         Default::default(),
                     ));
                     return Ok(self);
                 }
-                Some(m.sub_id)
+                once.then_some(m.sub_id)
             }
             _ => None,
         };
@@ -1019,7 +1019,15 @@ impl Live {
         }
     }
 
-    pub(super) fn membership_changed(mut self, policy: &CreationPolicy) -> HostResult<Self> {
+    pub(super) fn membership_changed(
+        mut self,
+        policy: &CreationPolicy,
+        author: SpaceId,
+        frames: &mut BrowserFrames,
+    ) -> HostResult<Self> {
+        if let Some(engine) = &mut self.engine {
+            engine.membership_reply = Some((author, Default::default()));
+        }
         let store = self.core.store();
         let change = store
             .last_member_change()?
@@ -1060,6 +1068,12 @@ impl Live {
             }
             let (store, resume) = self.core.pause_rows()?;
             self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
+        }
+        if let Some(engine) = &mut self.engine
+            && let Some((_, pending)) = engine.membership_reply.take()
+            && !pending.deltas.is_empty()
+        {
+            frames.insert(author, pending);
         }
         Ok(self)
     }
@@ -1197,11 +1211,12 @@ impl Engine {
         Ok((
             Engine {
                 journal_gap_gen: 0,
+                membership_reply: None,
                 id,
                 landing: root,
                 queue,
+                worlds: core.worker(&directory.worlds, id)?,
                 core: core.into(),
-                worlds: directory.worlds.attach(id)?,
                 members,
                 paused: Some(paused),
                 publication: None,
@@ -1409,23 +1424,54 @@ impl Engine {
                 while let Ok(wake) = client.output.try_recv() {
                     if let Some(packet) = client.session.next_write(Some(wake)) {
                         let bytes = packet.bytes;
-                        let message = ServerMessage::decode(&bytes);
+                        let mut message = ServerMessage::decode(&bytes);
+                        // Join the author's checked roster delta to the
+                        // directory receipt before advancing its visible IDs.
+                        if let Some((author, pending)) = &mut self.membership_reply
+                            && *author == peer.id
+                            && packet.baseline.is_none()
+                            && let Ok(ServerMessage::Frame(frame)) = &mut message
+                            && frame.outcomes.is_empty()
+                            && frame.replies.is_empty()
+                            && !frame.deltas.is_empty()
+                        {
+                            // A subscription can occur only once in a frame.
+                            if frame.deltas.iter().any(|delta| {
+                                pending.deltas.iter().any(|d| d.sub_id == delta.sub_id)
+                            }) || super::application::append_delta(
+                                &mut pending.dictionaries,
+                                std::mem::take(&mut frame.dictionaries),
+                            )
+                            .is_none()
+                            {
+                                peer.closed.cancel();
+                                break;
+                            }
+                            pending.deltas.append(&mut frame.deltas);
+                            continue;
+                        }
                         if let Ok(message) = &message {
                             // A catch-up delta ends at the checked head. Its starting
                             // image belongs to the previous connection.
-                            let baseline =
-                                packet.baseline.map(|first| ServerMessage::First(*first));
-                            let delivery = baseline.as_ref().unwrap_or(message);
                             let mut ids = peer.ids.lock().unwrap();
-                            ids.delivery(self.id, delivery);
-                            // Session inputs have synthesized keys and no stored rows.
-                            // Register them only for the lifetime of this delivered mount.
-                            if let ServerMessage::First(first) = delivery {
+                            let sub = if let Some(head) = packet.baseline {
+                                let sub = head.sub_id;
+                                ids.mount(self.id, *head);
+                                Some(sub)
+                            } else {
+                                ids.delivery(self.id, message);
+                                if let ServerMessage::First(first) = message {
+                                    Some(first.sub_id)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(sub) = sub {
                                 let inputs = self
                                     .core
                                     .get_mut()
-                                    .session_inputs(client.session.acting.id, first.sub_id);
-                                ids.session_inputs(self.id, first.sub_id, inputs);
+                                    .session_inputs(client.session.acting.id, sub);
+                                ids.session_inputs(self.id, sub, inputs);
                             }
                         }
                         if matches!(message, Ok(ServerMessage::Refusal(_)))
@@ -1881,6 +1927,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let pool = WorldPool::new(1)?;
     let mut engine = Engine {
         journal_gap_gen: 0,
+        membership_reply: None,
         id: [1; 32],
         landing: Some(Instance {
             id,
@@ -2957,8 +3004,11 @@ mod recovery {
             let queue = {
                 let turn = shared.available(id).unwrap();
                 let live = turn.slot.live.as_ref().unwrap();
-                assert!(handles(live, &writer, &subscribe()));
-                assert!(handles(live, &writer, &event(1)));
+                assert!(live.engine.as_ref().unwrap().mounted(
+                    &writer,
+                    *root.id.as_bytes(),
+                    root.plan
+                ));
                 assert!(live.subscribers.is_empty());
                 live.engine.as_ref().unwrap().queue.clone()
             };

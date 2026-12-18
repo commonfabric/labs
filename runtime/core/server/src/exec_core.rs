@@ -3,9 +3,11 @@
 mod collaborative;
 pub(crate) mod columns;
 pub mod composition;
+pub(crate) mod cursor;
 pub(crate) mod demand;
 mod editor;
 mod engine;
+pub(crate) mod window;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
 pub(crate) use editor::{Cursor, Stream};
 pub use engine::{
@@ -161,6 +163,8 @@ struct Peer {
 
 /// Installed instances share verified plans and retain independent input bindings.
 pub struct BrowserBindings {
+    pages: Arc<cursor::Pages>,
+    worker: Option<Arc<crate::directory::EngineWorlds>>,
     directory_image: Option<MemoryImage>,
     opening_actor: Option<PrincipalId>,
     directory_lineages: BTreeSet<LineageId>,
@@ -410,6 +414,8 @@ impl BrowserBindings {
             admission: Arc::new(std::sync::RwLock::new(assets.clone())),
             assets,
             seed,
+            pages: Default::default(),
+            worker: None,
             directory_image: None,
             opening_actor: None,
             directory_lineages: Default::default(),
@@ -2078,6 +2084,7 @@ impl BrowserBindings {
                                 .map(|(id, relation)| client::RowEdit::Remove { relation, id }),
                         );
                     }
+                    presence_dirty |= !demand.projected_editors.is_empty() && !edits.is_empty();
                     let changes = views::diff(
                         peer.recipient.views(sub).ok_or("Missing previous output")?,
                         &current,
@@ -3297,6 +3304,10 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn projection_thread(&mut self) -> &mut Option<Arc<crate::directory::EngineWorlds>> {
+        &mut self.bindings.worker
+    }
+
     pub(crate) fn subscription_requests(&self, id: SessionId) -> Vec<(u32, u32)> {
         self.bindings
             .peers

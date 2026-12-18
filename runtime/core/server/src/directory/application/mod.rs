@@ -12,16 +12,16 @@ pub(super) use context::Edit;
 mod event;
 mod member;
 pub(super) use member::Members;
-mod read;
-mod reads;
-pub(crate) use reads::prediction_windows;
-pub(super) use reads::projected_windows;
-mod ui;
+mod subscription;
+use crate::exec_core::cursor;
+pub(crate) use cursor::prediction_windows;
+
+mod bindings;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
 pub(crate) use windows::review_path;
 
-pub(super) use ui::{Ui, append_delta, combine_deliveries, outside_url};
+pub(super) use bindings::{Ui, append_delta, combine_deliveries, outside_url};
 
 use super::{CreationPolicy, Peer, create::Live, views::InstancePlan};
 use crate::queue::journal;
@@ -32,6 +32,7 @@ use crate::{
     lifecycle::now,
     protocol::Positions,
 };
+pub(crate) use bindings::Controls;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
@@ -51,11 +52,10 @@ use commonfabric_core_store::{
 };
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 pub(super) use event::Setter;
-pub(super) use read::Read;
-pub(crate) use read::delivered_file;
-pub(super) use read::{Fanout, Preview, Released};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
-pub(crate) use ui::Controls;
+pub(super) use subscription::Subscription;
+pub(crate) use subscription::delivered_file;
+pub(super) use subscription::{Fanout, Preview, Released};
 
 pub(crate) use crate::exec_core::columns::SessionColumns;
 
@@ -64,8 +64,7 @@ pub(super) struct Worker {
     // The queue takes ownership of this core when its first session joins.
     pub(super) journal: Option<super::restore::Journal>,
     pub space: RefCell<Option<ExecSpaceCore>>,
-    page: RefCell<Option<reads::SharedPage>>,
-    last_view: RefCell<std::sync::Weak<commonfabric_core_exec::client::views::Image>>,
+    pub(super) pages: RefCell<Arc<cursor::Pages>>,
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
@@ -76,7 +75,7 @@ pub(super) struct Worker {
     assets: RefCell<Option<crate::http::RetainedPlans>>,
     asset_position: std::cell::Cell<Option<(u64, u64, i64)>>,
     executable: RefCell<BTreeMap<PlanHash, Executable>>,
-    mounts: RefCell<ui::Mounts>,
+    mounts: RefCell<bindings::Mounts>,
     pub home: bool,
     pub directory: std::sync::Weak<super::create::Shared>,
     pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
@@ -129,9 +128,23 @@ struct Executable {
 impl Worker {
     pub(super) fn clear_page(&mut self) {
         self.asset_position.set(None);
-        self.page.get_mut().take();
+        self.pages.get_mut().page.lock().expect("index page").take();
         self.changed = None;
     }
+    pub(super) fn delivery_kind(
+        &self,
+        installed: &InstancePlan,
+        request: &crate::protocol::SubscribeMessage,
+    ) -> crate::exec_core::window::DeliveryKind {
+        let cached = self.executable.borrow();
+        let windows = cached.get(&installed.hash).map(|entry| &entry.windows);
+        crate::exec_core::window::DeliveryKind::select(
+            &installed.plan,
+            request,
+            windows.unwrap_or(&BTreeMap::new()),
+        )
+    }
+
     /// Keeps verification evidence with the immutable code for hot installations.
     /// The byte comparison also covers a replacement under a stale store key.
     pub(super) fn executable(
@@ -165,7 +178,7 @@ impl Worker {
         cached.insert(
             hash,
             Executable {
-                windows: reads::projected_windows(&plan),
+                windows: cursor::projected_windows(&plan),
                 checked,
                 bytes,
                 plan: plan.clone(),
@@ -211,6 +224,7 @@ impl Worker {
     pub(super) fn writer_turn(
         &mut self,
         store: &Store,
+        queue: Option<&mut super::engine::Engine>,
     ) -> commonfabric_core_store::binding::Result<
         Option<(
             &mut ReadAdmission,
@@ -220,8 +234,19 @@ impl Worker {
         if let (Some(a), Some(state)) = (&mut self.admission, &mut self.sequencing.state)
             && !a.needs_ingress()
             && a.ingress_bound() == commonfabric_core_store::events::reserved_bound(store)?
-            && state.holds(store)?
         {
+            // A browser publication hands the current writer claim to the
+            // queue. Borrow it back for Leave only while the application
+            // still owns the latest ingress block.
+            if let Some(queue) = queue
+                && queue.paused().sequencing().holds(store)?
+                && state.take_newer_epoch(queue.paused().sequencing())
+            {
+                self.sequencing.positions.clear();
+            }
+            if !state.holds(store)? {
+                return Ok(None);
+            }
             a.forget_retries();
             return Ok(Some((a, state)));
         }
@@ -318,6 +343,7 @@ impl Worker {
         Ok(Self {
             journal: None,
             space_id: Default::default(),
+            pages: RefCell::new(core.pages()),
             space: RefCell::new(Some(core)),
             response_writer: None,
             writer: Default::default(),
@@ -325,8 +351,7 @@ impl Worker {
             #[cfg(test)]
             issue_time: None,
             changed: None,
-            page: Default::default(),
-            last_view: Default::default(),
+
             assets: Default::default(),
             asset_position: Default::default(),
             executable: Default::default(),
@@ -378,6 +403,7 @@ impl ProviderExpiry {
 }
 
 enum Capture {
+    Window,
     Provider,
     Preview,
 }
@@ -388,8 +414,9 @@ struct HistoricalRender {
 }
 
 struct Projection {
+    page: Option<crate::exec_core::window::Inputs>,
     mount_members: Option<commonfabric_core_store::members::Members>,
-    preview_rows: Option<read::PreviewRows>,
+    preview_rows: Option<subscription::PreviewRows>,
     historical: Option<Box<HistoricalRender>>,
     provider_rows: Option<Vec<ConfirmedRow>>,
     provider_expiry: ProviderExpiry,
@@ -573,16 +600,19 @@ impl Live {
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
+    #[allow(clippy::too_many_arguments)]
     fn projection_of(
         &self,
         peer: &Peer,
         instance: [u8; 32],
         installed: &InstancePlan,
         skip: bool,
-        named: Option<reads::Named>,
+        named: Option<cursor::Named>,
         windows: &std::collections::BTreeSet<RelationId>,
+        capture: Option<Capture>,
     ) -> Option<Projection> {
         let mut execution = self.execution();
+        execution.capture = capture;
         execution.windows = Some(windows);
         let current = execution.project_with(
             peer.session.principal,
@@ -628,7 +658,7 @@ impl Execution<'_> {
         installed: &InstancePlan,
         skip: bool,
         mut labels: LabelDictionary,
-        named: Option<reads::Named>,
+        named: Option<cursor::Named>,
     ) -> Option<Projection> {
         let plan = &installed.plan;
         let delegated = peer.filter(|_| installed.branch.is_none()).and_then(|p| {
@@ -733,7 +763,7 @@ impl Execution<'_> {
                     .map(Into::into)
                     .collect());
             }
-            let Some(live) = self.live.filter(|_| !read::check_loads()) else {
+            let Some(live) = self.live.filter(|_| !cursor::check_loads()) else {
                 return Ok(snapshot
                     .scan_relation(key)?
                     .into_iter()
@@ -898,7 +928,7 @@ impl Execution<'_> {
                 if !other_owners.is_empty() {
                     return None;
                 }
-                let mut load = reads::loaded(
+                let mut load = cursor::loaded(
                     plan,
                     installed.lock.as_deref(),
                     named,
@@ -912,8 +942,8 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                if !reads::bounded(peer.verified.has_read_grant(), || {
-                    reads::admits_every_class(&store, peer)
+                if !cursor::bounded(peer.verified.has_read_grant(), || {
+                    cursor::admits_every_class(&store, peer)
                 }) {
                     // Keep every other relation subject to the projection's
                     // admission checks when the peer has a restricted scope.
@@ -1231,7 +1261,7 @@ impl Execution<'_> {
         let mut search_classes = std::collections::BTreeSet::new();
         if !seeks.is_empty() || pending_search.is_some() {
             let peer = peer?;
-            let viewer = reads::Viewer {
+            let viewer = cursor::Viewer {
                 store: &store,
                 clearance: &clearance,
                 has_read_grant: peer.verified.has_read_grant(),
@@ -1271,7 +1301,7 @@ impl Execution<'_> {
         for (key, window) in pending_windows {
             let relation = window.relation;
             let peer = peer?;
-            let viewer = reads::Viewer {
+            let viewer = cursor::Viewer {
                 store: &store,
                 clearance: &clearance,
                 has_read_grant: peer.verified.has_read_grant(),
@@ -1279,12 +1309,12 @@ impl Execution<'_> {
                 admits: &|label| peer.verified.admits_label(label),
                 delegated: &|label| peer.verified.admits_read_label(label),
             };
-            let prefix = reads::prefix(plan, &window, &policy, &rows, &viewer);
+            let prefix = cursor::prefix(plan, &window, &policy, &rows, &viewer);
             let selected = reader
                 .read(|snapshot| {
                     if configured {
                         if let Some(prefix) = prefix
-                            && let Some(found) = self.application.public_page(
+                            && let Some(found) = self.application.pages.borrow().public_page(
                                 snapshot,
                                 key,
                                 &window,
@@ -1305,7 +1335,7 @@ impl Execution<'_> {
                         return Ok(None);
                     }
                     if let Some(prefix) = prefix
-                        && let Some(found) = reads::window_rows(
+                        && let Some(found) = cursor::window_rows(
                             snapshot,
                             &viewer,
                             key,
@@ -1374,7 +1404,7 @@ impl Execution<'_> {
         }
         let local =
             if installed.branch.is_some() && installed.ui.is_some() && skip {
-                ui::local_rows(plan, &policy, &rows)
+                bindings::local_rows(plan, &policy, &rows)
             } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
                 // Pin candidates before materialization consumes the page. Only
                 // a fully released row may enter the recipient's prediction set.
@@ -1394,7 +1424,7 @@ impl Execution<'_> {
                                     row.field_labels.get(f).unwrap_or(&row.labels.derived)
                                 }))
                                 .all(|&id| {
-                                    reads::resolved_class(&store, id).is_some_and(|shape| {
+                                    cursor::resolved_class(&store, id).is_some_and(|shape| {
                                         clearance.allows(shape)
                                             || delegated.is_some_and(|p| {
                                                 crate::describe::clearance_at(p, &store, time)
@@ -1402,7 +1432,7 @@ impl Execution<'_> {
                                             })
                                     })
                                 })
-                            && reads::local_fields(plan, entry.relation)
+                            && cursor::local_fields(plan, entry.relation)
                     })
                     .cloned()
                     .collect()
@@ -1417,8 +1447,8 @@ impl Execution<'_> {
             .chain(&search_classes)
             .chain(withheld_membership.iter().map(|(_, id)| id))
         {
-            let shape = reads::resolved_class(&store, id)?;
-            classes.insert(id, labels.intern(ui::portable(shape)?).ok()?);
+            let shape = cursor::resolved_class(&store, id)?;
+            classes.insert(id, labels.intern(bindings::portable(shape)?).ok()?);
         }
         let mut handles = Vec::new();
         let mut pins = BTreeMap::new();
@@ -1460,7 +1490,7 @@ impl Execution<'_> {
                 .chain([&row.labels.existence, &row.labels.derived])
             {
                 if let std::collections::btree_map::Entry::Vacant(slot) = classes.entry(id) {
-                    let shape = reads::resolved_class(&store, id)?;
+                    let shape = cursor::resolved_class(&store, id)?;
                     if !shape.exchange_units().is_empty() {
                         return None;
                     }
@@ -1511,7 +1541,7 @@ impl Execution<'_> {
                     || loaded
                         .as_ref()
                         .is_some_and(|load| !load.scan(relation, false))
-                    || !reads::local_fields(plan, relation)
+                    || !cursor::local_fields(plan, relation)
                     || external_fields
                         .iter()
                         .any(|field| field.relation == relation)
@@ -1558,10 +1588,11 @@ impl Execution<'_> {
             && plan.inputs.values().all(|d| d.wish.is_none())
         {
             match capture {
+                Capture::Window => {}
                 Capture::Provider => provider_rows = Some(rows.clone()),
                 Capture::Preview => {
                     let directory = self.application.directory.upgrade()?;
-                    preview_rows = Some(read::PreviewRows::capture(
+                    preview_rows = Some(subscription::PreviewRows::capture(
                         &rows,
                         &policy,
                         &directory.preview_bytes,
@@ -1571,194 +1602,232 @@ impl Execution<'_> {
         }
         #[cfg(feature = "measure")]
         super::measurement::record(super::measurement::Observation::Rows(rows.len()));
-        let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
-        inputs::apply_references(plan, &references, &mut world, &mut labels)?;
-        world.issue_instance = Some(Id::from_bytes(instance));
-        for (relation, id) in grouped_labels {
-            let value = labels
-                .intern(ui::portable(reads::resolved_class(&store, id)?)?)
-                .ok()?;
-            let joined = labels
-                .join_ids(world.existence.get(&relation)?, &value)
-                .ok()?;
-            world.existence.insert(relation, joined);
-        }
-        for (relation, class) in withheld_membership {
-            let label = labels
-                .join_ids(world.existence.get(&relation)?, &classes[&class])
-                .ok()?;
-            world.existence.insert(relation, label);
-        }
-        world.append_positions = append_positions.into_iter().collect();
-        let mut origins = BTreeMap::new();
-        for item in patterns {
-            item.restore(self.live?, &mut world, &mut origins, &store, &mut labels)?;
-        }
-        inputs::attach(plan, &policy, &mut world)?;
-        if installed.branch.is_none() {
-            use commonfabric_core_store::sequencer::text;
-            for ((row, column), history) in &mut world.text {
-                let field = text::Field {
-                    relation: RelationKey {
-                        lineage: plan.header.lineage,
-                        relation: row.relation,
-                    },
-                    row: *row.id.as_bytes(),
-                    field: column.0,
-                };
-                history.floor = reader.read(|s| text::floor(s, field)).ok()?;
-                history.edits = reader
-                    .read(|s| text::since(s, field, history.floor))
-                    .ok()?
-                    .ok()?
-                    .into_iter()
-                    .map(|e| e.edit)
-                    .collect();
-            }
-        }
-        crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
-        if let Some(id) = self.core.map(|c| c.space_id()) {
-            world.wishes.reset(id);
-        }
         let session = BrowserSession {
             principal: did(&principal),
             id: peer.map_or_else(Vec::new, |p| p.id.to_vec()),
         };
-        if !plan.rules.is_empty() && installed.branch.is_none() {
-            let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-            provider_expiry.include(self.join_responses(
-                installed,
-                &policy,
-                &store,
-                &caller,
-                &mut world,
-                &mut labels,
-            )?);
-        }
-        let homes = &self.application.homes;
-        let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
-        if plan.inputs.iter().any(|(input, slot)| {
-            !policy.inputs.contains_key(input)
-                && slot
-                    .wish
-                    .as_ref()
-                    .is_some_and(|wish| wish.source == WishSource::Home)
-        }) {
-            dependencies.insert(actor.0);
-            if let Some(person) = fallback.person {
-                dependencies.insert(person.0);
-            }
-        }
-        let home_inputs = if fallback.needs_binding() {
-            let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-            // A linked consumer needs the same verified imports for its
-            // Home parameters as it does for the view itself.
-            let assets;
-            let checked;
-            let verified: VerifiedPlan = if let Some(asset) = self.member_asset {
-                asset.installed.verified()
-            } else if installed.branch.is_none() && !plan.sub_plans.is_empty() {
-                assets = self
-                    .application
-                    .assets(self.core?.store(), installed.hash)
-                    .ok()?;
-                assets.root(installed.hash)?.installed.verified()
-            } else {
-                checked = self.application.checked(installed)?;
-                checked.verified()
-            };
-            fallback
-                .bind(
-                    &verified,
-                    &mut world,
-                    &caller,
-                    &self.application.identity,
-                    &mut labels,
-                )
-                .ok()?
-        } else {
-            BTreeMap::new()
-        };
-        // Only the authenticated root declaration can establish that an
-        // optional local wish has no export. A denied read stays unavailable.
-        if !configured
+        // A self-contained page can be decoded and updated entirely on
+        // the engine worker. Composed sources need the host's live turns.
+        let direct = matches!(self.capture, Some(Capture::Window))
             && installed.branch.is_none()
-            && let (Some(live), Some(peer)) = (self.live, peer)
-            && peer.verified.unrestricted()
-            && !peer.session.acts_for
-        {
-            for (&input, slot) in &plan.inputs {
-                let Some(wish) = &slot.wish else { continue };
-                if wish.source != WishSource::Space
-                    || !matches!(plan.types[slot.ty.0 as usize], TypeDef::Optional { .. })
-                    || world.inputs.contains_key(&input)
-                {
-                    continue;
-                }
-                let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
-                    world.wishes.no_root(live.core.space_id());
-                    continue;
-                };
-                let Some(bytes) = reader.read(|s| s.plan_bytes(root.plan)).ok()? else {
-                    continue;
-                };
-                let root_plan = decode_executable(&bytes).ok()?;
-                if executable_hash(&root_plan).ok()? != root.plan
-                    || !live.core.live_instance(root.id)
-                    || reader
-                        .read(|s| s.instance_label(root.id))
-                        .ok()?
-                        .unwrap_or(0)
-                        != 0
-                    || root_plan
-                        .interface
-                        .outputs
+            && historical.is_none()
+            && self.application.directory.strong_count() > 0
+            && delegated.is_none()
+            && references.is_empty()
+            && patterns.is_empty()
+            && grouped_labels.is_empty()
+            && withheld_membership.is_empty()
+            && pending_search.is_none()
+            && mounted.sites.is_empty()
+            && plan.interface.requires.is_empty()
+            && plan.rules.is_empty()
+            && plan.sub_plans.is_empty()
+            && plan.inputs.values().all(|d| d.wish.is_none())
+            && plan.relations.values().all(|r| {
+                r.scope == Scope::PerSpace
+                    && r.fields
                         .values()
-                        .any(|o| o.name.current == wish.name)
-                {
-                    continue;
+                        .all(|f| f.storage != StorageClass::CollaborativeText)
+            })
+            && inputs::member_input(plan).is_none()
+            && rows.len() <= 4096;
+        let (page, world, origins, home_inputs) = if direct {
+            (
+                Some(crate::exec_core::window::Inputs {
+                    rows,
+                    classes: std::mem::take(&mut classes),
+                }),
+                World::default(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+        } else {
+            let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+            inputs::apply_references(plan, &references, &mut world, &mut labels)?;
+            world.issue_instance = Some(Id::from_bytes(instance));
+            for (relation, id) in grouped_labels {
+                let value = labels
+                    .intern(bindings::portable(cursor::resolved_class(&store, id)?)?)
+                    .ok()?;
+                let joined = labels
+                    .join_ids(world.existence.get(&relation)?, &value)
+                    .ok()?;
+                world.existence.insert(relation, joined);
+            }
+            for (relation, class) in withheld_membership {
+                let label = labels
+                    .join_ids(world.existence.get(&relation)?, &classes[&class])
+                    .ok()?;
+                world.existence.insert(relation, label);
+            }
+            world.append_positions = append_positions.into_iter().collect();
+            let mut origins = BTreeMap::new();
+            for item in patterns {
+                item.restore(self.live?, &mut world, &mut origins, &store, &mut labels)?;
+            }
+            inputs::attach(plan, &policy, &mut world)?;
+            if installed.branch.is_none() {
+                use commonfabric_core_store::sequencer::text;
+                for ((row, column), history) in &mut world.text {
+                    let field = text::Field {
+                        relation: RelationKey {
+                            lineage: plan.header.lineage,
+                            relation: row.relation,
+                        },
+                        row: *row.id.as_bytes(),
+                        field: column.0,
+                    };
+                    history.floor = reader.read(|s| text::floor(s, field)).ok()?;
+                    history.edits = reader
+                        .read(|s| text::since(s, field, history.floor))
+                        .ok()?
+                        .ok()?
+                        .into_iter()
+                        .map(|e| e.edit)
+                        .collect();
                 }
-                for (&q, query) in &plan.queries {
-                    for param in &query.parameters {
-                        if matches!(param.source,ParameterSource::Input{input:i} if i==input) {
-                            world
-                                .query_parameters
-                                .entry((q, param.id))
-                                .or_insert_with(|| {
-                                    commonfabric_core_exec::Datum::new(
-                                        commonfabric_core_exec::Value::Undefined,
-                                        labels.public(),
-                                    )
-                                });
+            }
+            crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
+            if let Some(id) = self.core.map(|c| c.space_id()) {
+                world.wishes.reset(id);
+            }
+            if !plan.rules.is_empty() && installed.branch.is_none() {
+                let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+                provider_expiry.include(self.join_responses(
+                    installed,
+                    &policy,
+                    &store,
+                    &caller,
+                    &mut world,
+                    &mut labels,
+                )?);
+            }
+            let homes = &self.application.homes;
+            let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
+            if plan.inputs.iter().any(|(input, slot)| {
+                !policy.inputs.contains_key(input)
+                    && slot
+                        .wish
+                        .as_ref()
+                        .is_some_and(|wish| wish.source == WishSource::Home)
+            }) {
+                dependencies.insert(actor.0);
+                if let Some(person) = fallback.person {
+                    dependencies.insert(person.0);
+                }
+            }
+            let home_inputs = if fallback.needs_binding() {
+                let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+                // A linked consumer needs the same verified imports for its
+                // Home parameters as it does for the view itself.
+                let assets;
+                let checked;
+                let verified: VerifiedPlan = if let Some(asset) = self.member_asset {
+                    asset.installed.verified()
+                } else if installed.branch.is_none() && !plan.sub_plans.is_empty() {
+                    assets = self
+                        .application
+                        .assets(self.core?.store(), installed.hash)
+                        .ok()?;
+                    assets.root(installed.hash)?.installed.verified()
+                } else {
+                    checked = self.application.checked(installed)?;
+                    checked.verified()
+                };
+                fallback
+                    .bind(
+                        &verified,
+                        &mut world,
+                        &caller,
+                        &self.application.identity,
+                        &mut labels,
+                    )
+                    .ok()?
+            } else {
+                BTreeMap::new()
+            };
+            // Only the authenticated root declaration can establish that an
+            // optional local wish has no export. A denied read stays unavailable.
+            if !configured
+                && installed.branch.is_none()
+                && let (Some(live), Some(peer)) = (self.live, peer)
+                && peer.verified.unrestricted()
+                && !peer.session.acts_for
+            {
+                for (&input, slot) in &plan.inputs {
+                    let Some(wish) = &slot.wish else { continue };
+                    if wish.source != WishSource::Space
+                        || !matches!(plan.types[slot.ty.0 as usize], TypeDef::Optional { .. })
+                        || world.inputs.contains_key(&input)
+                    {
+                        continue;
+                    }
+                    let Some(root) = reader.read(|s| s.root_instance()).ok()? else {
+                        world.wishes.no_root(live.core.space_id());
+                        continue;
+                    };
+                    let Some(bytes) = reader.read(|s| s.plan_bytes(root.plan)).ok()? else {
+                        continue;
+                    };
+                    let root_plan = decode_executable(&bytes).ok()?;
+                    if executable_hash(&root_plan).ok()? != root.plan
+                        || !live.core.live_instance(root.id)
+                        || reader
+                            .read(|s| s.instance_label(root.id))
+                            .ok()?
+                            .unwrap_or(0)
+                            != 0
+                        || root_plan
+                            .interface
+                            .outputs
+                            .values()
+                            .any(|o| o.name.current == wish.name)
+                    {
+                        continue;
+                    }
+                    for (&q, query) in &plan.queries {
+                        for param in &query.parameters {
+                            if matches!(param.source,ParameterSource::Input{input:i} if i==input) {
+                                world
+                                    .query_parameters
+                                    .entry((q, param.id))
+                                    .or_insert_with(|| {
+                                        commonfabric_core_exec::Datum::new(
+                                            commonfabric_core_exec::Value::Undefined,
+                                            labels.public(),
+                                        )
+                                    });
+                            }
                         }
                     }
-                }
-                dependencies.insert(*root.id.as_bytes());
-            }
-        }
-        if let Some(person) = delegated.or(fallback.person) {
-            let permitted = crate::describe::clearance_at(person, &store, time);
-            let auth = &peer?.verified;
-            let direct = self.core.is_some_and(|core| {
-                core.role(actor).is_some_and(|r| r.can_read())
-                    && auth.covers(&core.space_id())
-                    && auth.cap().can_read()
-            });
-            for value in classes.values() {
-                let shape = labels.resolve(value).ok()?;
-                let label = ui::portable(shape)?;
-                let own = direct && clearance.allows(shape) && auth.admits_label(&label);
-                let via_person = delegated == Some(person)
-                    && permitted.allows(shape)
-                    && auth.admits_read_label(&label);
-                if !own && !via_person {
-                    return None;
+                    dependencies.insert(*root.id.as_bytes());
                 }
             }
-            let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
-            policy.access.facts.push(fact.clone());
-            policy.access.display.push(fact);
-        }
+            if let Some(person) = delegated.or(fallback.person) {
+                let permitted = crate::describe::clearance_at(person, &store, time);
+                let auth = &peer?.verified;
+                let direct = self.core.is_some_and(|core| {
+                    core.role(actor).is_some_and(|r| r.can_read())
+                        && auth.covers(&core.space_id())
+                        && auth.cap().can_read()
+                });
+                for value in classes.values() {
+                    let shape = labels.resolve(value).ok()?;
+                    let label = bindings::portable(shape)?;
+                    let own = direct && clearance.allows(shape) && auth.admits_label(&label);
+                    let via_person = delegated == Some(person)
+                        && permitted.allows(shape)
+                        && auth.admits_read_label(&label);
+                    if !own && !via_person {
+                        return None;
+                    }
+                }
+                let fact = commonfabric_core_kernel::Atom::User(did(&person.0));
+                policy.access.facts.push(fact.clone());
+                policy.access.display.push(fact);
+            }
+            (None, world, origins, home_inputs)
+        };
         if !mounted.sites.is_empty() {
             mounted.classes = if pending_search.is_some() {
                 classes.clone()
@@ -1767,6 +1836,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
+            page,
             mount_members,
             preview_rows,
             historical,
@@ -1885,7 +1955,7 @@ fn bind_columns(
     public: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<()> {
     let mut resolved = 0;
-    for (root, number, relation, def) in reads::singletons(plan, lock) {
+    for (root, number, relation, def) in cursor::singletons(plan, lock) {
         let mut seed = commonfabric_core_store::image::Row::default();
         for (name, &field) in &lock.fields.get(&number)?.active {
             let field = FieldId(field);
@@ -2076,4 +2146,42 @@ fn admission(store: &mut Store) -> HostResult<ReadAdmission> {
     let (config, mut reservations) = reservations(store)?;
     let block = reservations.take_block(store)?;
     Ok(ReadAdmission::open(store, config, block)?)
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_reads_keep_verification_bound_to_the_installation() {
+    use crate::exec_core::fixture::*;
+    use std::sync::Arc;
+    let mut store = Store::open_in_memory().unwrap();
+    let worker = Worker::new(&mut store, &Default::default()).unwrap();
+    let mut plan = fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let bytes = encode_executable(&plan).unwrap();
+    let installed = InstancePlan {
+        plan: worker.executable(&store, hash, bytes.clone()).unwrap(),
+        hash,
+        ui: None,
+        branch: None,
+        lock: None,
+        existence: Default::default(),
+    };
+    let checked = worker.checked(&installed).unwrap();
+    plan.views.clear();
+    let replacement = encode_executable(&plan).unwrap();
+    assert!(
+        worker
+            .executable(&store, hash, replacement.clone())
+            .is_none()
+    );
+    assert!(
+        worker
+            .executable(&store, executable_hash(&plan).unwrap(), replacement)
+            .is_none()
+    );
+    assert!(Arc::ptr_eq(
+        &installed.plan,
+        &worker.executable(&store, hash, bytes).unwrap()
+    ));
+    assert!(Arc::ptr_eq(&checked, &worker.checked(&installed).unwrap()));
 }

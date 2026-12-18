@@ -124,8 +124,13 @@ fn values(bytes: &[u8], delta: bool) -> Vec<Value> {
 async fn row_tab(addr: std::net::SocketAddr, instance: [u8; 32], view: u32) -> socket::Socket {
     let (mut row, _) = socket::open_kind(format!("ws://{addr}/ws"), 2, ClientKind::Row).await;
     row.instance = instance;
+    subscribe_output(&mut row, view, 1).await;
+    row
+}
+
+async fn subscribe_output(row: &mut socket::Socket, view: u32, sub_id: u32) {
     let subscribe = ClientMessage::Subscribe(SubscribeMessage {
-        sub_id: 1,
+        sub_id,
         request_id: 7,
         space: installed::id(7).to_vec(),
         instance: row.instance.to_vec(),
@@ -142,9 +147,54 @@ async fn row_tab(addr: std::net::SocketAddr, instance: [u8; 32], view: u32) -> s
     row.send(Message::Binary(subscribe.encode().unwrap().into()))
         .await
         .unwrap();
-    let first = socket::receive(&mut row).await;
+    let first = socket::receive(row).await;
     assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
-    row
+}
+
+#[tokio::test]
+async fn a_browser_retains_its_template_and_checked_row_export_on_one_connection() {
+    let data = tempfile::tempdir().unwrap();
+    let (lock, plan, hash) = seed(data.path(), 7, COUNTER, &[1, 2]);
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let (mut browser, _) = socket::connect_view(
+        addr,
+        7,
+        hash,
+        1,
+        false,
+        lock.views.active["entry#Board.[UI]"],
+    )
+    .await;
+    let count = lock.views.active["entry#Board.count"];
+    assert!(plan.interface.outputs.contains_key(&ViewId(count)));
+    subscribe_output(&mut browser, count, 2).await;
+    let mut row = row_tab(addr, browser.instance, count).await;
+    for i in 1..=2 {
+        bump(
+            &mut row,
+            hash,
+            plan.interface.verbs.keys().next().unwrap().0,
+            i,
+        )
+        .await;
+        assert!(!delta(&mut row, true).await.is_empty());
+        let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+            panic!("Expected a joint publication")
+        };
+        assert_eq!(frame.deltas.len(), 2, "{frame:?}");
+        for id in [1, 2] {
+            let change = frame.deltas.iter().find(|d| d.sub_id == id).unwrap();
+            assert!(
+                change
+                    .delta
+                    .windows(8)
+                    .any(|v| v == f64::from(i).to_le_bytes())
+            );
+        }
+    }
+    drop((browser, row));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

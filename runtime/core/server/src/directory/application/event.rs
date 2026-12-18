@@ -75,7 +75,9 @@ pub(in crate::directory) struct Setter {
 
 impl Setter {
     pub(in crate::directory) fn payload_bytes(&self) -> usize {
-        self.value.as_ref().map_or(0, super::read::payload_bytes)
+        self.value
+            .as_ref()
+            .map_or(0, super::subscription::payload_bytes)
     }
 
     // Apply replacements in burst order to the viewer's checked singleton.
@@ -350,7 +352,7 @@ impl Live {
         {
             directory.columns.removed(application.space_id, report);
         }
-        super::reads::SharedPage::advance(application.page.get_mut(), report);
+
         application.changed = Some((
             report.durable.batch,
             report.changed.iter().map(|(_, id)| *id).collect(),
@@ -1923,7 +1925,7 @@ impl Execution<'_> {
                     input, installed, instance, handler, event, registry, full, None,
                 )
             };
-            if !super::read::check_loads() {
+            if !super::cursor::check_loads() {
                 return prepare(false);
             }
             let edits = installed.ui.as_ref().map(|ui| &ui.edits);
@@ -2038,7 +2040,7 @@ impl Execution<'_> {
             && installed.branch.is_none()
             && plan.interface.listing_reads.is_empty()
             && !plan.relations.values().any(|r| r.allow_skip);
-        let mut projection = match super::reads::direct(
+        let mut projection = match super::cursor::direct(
             self.live,
             peer,
             installed.branch.is_some(),
@@ -2056,15 +2058,15 @@ impl Execution<'_> {
                     )
                     .ok_or(ReasonClass::Invalid)?;
                     client::event_relations(plan, definition.argument_row_type, &argument)
-                        .and_then(|targets| super::reads::handler(plan, handler, targets))
+                        .and_then(|targets| super::cursor::handler(plan, handler, targets))
                 } else {
                     None
                 };
                 let windows = named
                     .iter()
-                    .flat_map(super::reads::Named::window_relations)
+                    .flat_map(super::cursor::Named::window_relations)
                     .collect();
-                live.projection_of(peer, instance, installed, share, named, &windows)
+                live.projection_of(peer, instance, installed, share, named, &windows, None)
             }
             None => self.project_for(actor, peer, instance, installed, false),
         }
@@ -2242,7 +2244,7 @@ impl Execution<'_> {
                 .arguments
                 .get(index)
                 .and_then(|a| classes.class_shape(a.label))
-                .and_then(super::ui::portable)
+                .and_then(super::bindings::portable)
                 .ok_or(ReasonClass::Policy)
         };
         let mut external = BTreeMap::new();
@@ -2294,7 +2296,7 @@ impl Execution<'_> {
         let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let fetched = std::cell::RefCell::new(commonfabric_core_exec::World::default());
-        let recompute = full && super::read::check_loads();
+        let recompute = full && super::cursor::check_loads();
         let seek = |range: &commonfabric_core_exec::runtime::KeyRange,
                     limit: usize,
                     dictionary: &mut commonfabric_core_kernel::LabelDictionary| {
@@ -2326,8 +2328,8 @@ impl Execution<'_> {
             for &id in ids {
                 let label = dictionary
                     .intern(
-                        super::ui::portable(
-                            super::reads::resolved_class(&classes, id).ok_or(Refusal::Refused)?,
+                        super::bindings::portable(
+                            super::cursor::resolved_class(&classes, id).ok_or(Refusal::Refused)?,
                         )
                         .ok_or(Refusal::Refused)?,
                     )
@@ -2371,8 +2373,8 @@ impl Execution<'_> {
                         .chain([&row.labels.existence, &row.labels.derived])
                     {
                         if let std::collections::btree_map::Entry::Vacant(slot) = mapped.entry(id) {
-                            let label = super::ui::portable(
-                                super::reads::resolved_class(&classes, id)
+                            let label = super::bindings::portable(
+                                super::cursor::resolved_class(&classes, id)
                                     .ok_or(Refusal::Refused)?,
                             )
                             .ok_or(Refusal::Refused)?;
@@ -3014,7 +3016,7 @@ impl Execution<'_> {
                                 labels
                                     .resolve(l)
                                     .ok()
-                                    .and_then(super::ui::portable)
+                                    .and_then(super::bindings::portable)
                                     .ok_or(ReasonClass::Policy)
                             };
                             if !commonfabric_core_kernel::can_write(
@@ -4562,7 +4564,7 @@ impl Live {
         instance: [u8; 32],
         installed: &InstancePlan,
         branch: Option<u64>,
-    ) -> Option<(super::ui::Controls, u64)> {
+    ) -> Option<(super::bindings::Controls, u64)> {
         if message.evidence.is_some() || message.owning_row.is_some() {
             return None;
         }

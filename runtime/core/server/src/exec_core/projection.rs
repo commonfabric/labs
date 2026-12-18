@@ -372,15 +372,6 @@ impl Read<'_> {
                         .unwrap_or_default();
                     let view = &plan.views[&id];
                     let q = &plan.queries[&view.query];
-                    let args = if window.is_none()
-                        || q.parameters
-                            .iter()
-                            .any(|p| p.source == ParameterSource::Caller)
-                    {
-                        params.as_slice()
-                    } else {
-                        &[]
-                    };
                     let mut evaluate = || {
                         let source = q.nodes.first().and_then(|n| match n.operator {
                             Operator::Scan { relation }
@@ -397,55 +388,20 @@ impl Read<'_> {
                             classes: &projection.classes,
                         });
                         step = "read_view";
-                        let mut output = if access.is_none() && demand.projected_only {
-                            evaluator.read_display(
-                                id,
-                                &display,
-                                args,
-                                dictionary,
-                                16_777_216,
-                                &mut counters,
-                            )?
-                        } else {
-                            evaluator.read_view(
-                                id,
-                                args,
-                                access,
-                                dictionary,
-                                16_777_216,
-                                &mut counters,
-                            )?
-                        };
-                        step = "window";
-                        if let Some(w) = window {
-                            output = evaluator.template_window(
-                                view.query,
-                                w,
-                                args,
-                                &output,
-                                dictionary,
-                                16_777_216,
-                                &mut counters,
-                            )?;
-                        } else {
-                            if let Some(after) = request.window.after {
-                                let at = output
-                                    .rows
-                                    .iter()
-                                    .position(|r| r.id == after)
-                                    .ok_or(Refusal::Refused)?;
-                                output.rows.drain(..=at);
-                            }
-                            if let Some(count) = request.window.count {
-                                output.rows.truncate(count as usize);
-                            }
-                        }
-                        step = "pack";
-                        let mut packed = if demand.project_children {
-                            views::pack_window(&evaluator, &display, id, &output, dictionary)?
-                        } else {
-                            views::pack(&evaluator, &display, id, &output, dictionary)?
-                        };
+                        let (output, mut packed) = super::window::project_view(
+                            &evaluator,
+                            request,
+                            &display,
+                            id,
+                            window,
+                            &params,
+                            dictionary,
+                            &mut counters,
+                            access,
+                            demand.projected_only,
+                            demand.project_children,
+                            Refusal::Refused,
+                        )?;
                         if let Some(properties) = demand.text_properties.get(&id) {
                             step = "component_property";
                             redact_properties(
