@@ -51,6 +51,7 @@ pub(super) struct PendingRule {
     pub writer: super::routing::RuleWriter,
 }
 
+#[derive(Clone, Copy)]
 pub struct Active {
     pub id: SpaceId,
     pub owner: SpaceId,
@@ -152,6 +153,24 @@ impl Catalog {
                 })
             })?
             .collect::<Result<_, _>>()?)
+    }
+
+    /// The space's entry in [`recovery`](Self::recovery), if any.
+    pub fn active(&self, id: SpaceId) -> HostResult<Option<Active>> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT owner,creating FROM active WHERE space_id=?",
+                [id],
+                |r| {
+                    Ok(Active {
+                        id,
+                        owner: r.get(0)?,
+                        creating: r.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     pub fn reserve(&self, id: SpaceId, owner: SpaceId, limit: usize) -> HostResult<bool> {

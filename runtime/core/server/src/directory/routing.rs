@@ -2404,8 +2404,10 @@ impl Shared {
             return;
         }
         turn.slot.delivering = Some(Arc::default());
+        let (abort, registration) = futures_util::future::AbortHandle::new_pair();
+        turn.slot.delivery = Some(abort);
         let shared = self.clone();
-        self.tasks.spawn(async move {
+        let delivery = async move {
             let permit = tokio::select! {
                 biased;
                 _ = shared.stop.cancelled() => return,
@@ -2416,7 +2418,9 @@ impl Shared {
             {
                 eprintln!("Directory effect delivery failed: {error}");
             }
-        });
+        };
+        self.tasks
+            .spawn(futures_util::future::Abortable::new(delivery, registration));
     }
 
     // Refresh and delivery acquire the space turns before the worker.
@@ -2515,6 +2519,7 @@ impl Shared {
                     }
                 }
                 turn.slot.delivering = None;
+                turn.slot.delivery = None;
                 let notices = match turn.slot.live.as_ref() {
                     Some(live) => live.notices()?,
                     None => vec![],
@@ -4708,6 +4713,51 @@ pub(super) mod tests {
         tokio::time::timeout(LIMIT, shared.tasks.wait()).await?;
         assert_eq!(gate.in_flight(&name), 0);
         assert_eq!(directory.park_idle(Duration::ZERO)?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_gated_directory_recovers_each_space_once_the_gate_admits_it() -> HostResult<()> {
+        use crate::interconnect::GateTable;
+        use std::time::Duration;
+        const LIMIT: Duration = Duration::from_secs(10);
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let policy = || super::super::CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        };
+        let gate = Arc::new(GateTable::default());
+        let name = crate::auth::did(&SigningKey::from_seed(&[3; 32]).did().digest());
+        gate.open(&name, 1);
+        let directory = super::super::Directory::gated(dir.path(), policy(), Some(gate))?;
+        let (id, _) = create_space(&directory, &peer)?;
+        // An interrupted creation: a reservation and data, but no record.
+        let unpublished = [9; 32];
+        let catalog = &directory.shared.catalog;
+        assert!(catalog.reserve(unpublished, peer.session.principal.0, 2)?);
+        let data = super::super::layout::prepare(&directory.shared.root.join("data"), unpublished)?;
+        std::fs::create_dir(&data)?;
+        std::fs::write(data.join("space.sqlite"), b"partial")?;
+        // Exit with the space open.
+        directory.shutdown().await;
+        drop(directory);
+
+        let gate = Arc::new(GateTable::default());
+        let directory = super::super::Directory::gated(dir.path(), policy(), Some(gate.clone()))?;
+        let shared = &directory.shared;
+        assert!(shared.catalog.active(id)?.is_some());
+        assert!(data.exists());
+        gate.open(&name, 1);
+        gate.open(&crate::auth::did(&unpublished), 1);
+        shared.tasks.close();
+        tokio::time::timeout(LIMIT, shared.tasks.wait()).await?;
+        // Recovery parked the space and removed the unpublished one.
+        assert!(shared.catalog.active(id)?.is_none());
+        assert!(shared.catalog.active(unpublished)?.is_none());
+        assert!(!data.exists());
+        assert_eq!(directory.open_spaces(), 0);
         Ok(())
     }
 

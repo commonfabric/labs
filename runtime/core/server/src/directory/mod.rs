@@ -378,6 +378,7 @@ pub mod measurement {
 }
 
 pub(crate) mod restore;
+pub(crate) use create::Shared;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
 pub(crate) use routing::{DeliveryQueue, Peer};
 mod admin;

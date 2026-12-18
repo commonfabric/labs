@@ -1165,10 +1165,11 @@ pub async fn serve(
         auth.deployment.config.builds.clone_from(&builds.listed);
     }
     let interconnect = auth.interconnect.take();
-    if let Some(interconnect) = &interconnect
-        && !directory.shared.answers_to(&interconnect.gate)
-    {
-        return Err("The directory must answer to the interconnect's gate".into());
+    if let Some(interconnect) = &interconnect {
+        if !directory.shared.answers_to(&interconnect.gate) {
+            return Err("The directory must answer to the interconnect's gate".into());
+        }
+        interconnect.spaces.attach(&directory.shared);
     }
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
@@ -1291,7 +1292,7 @@ async fn accepted_streams_disable_nagle() {
 /// Accepts routers on the interconnect until shutdown, which closes every
 /// connection and so ends their streams.
 async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect::Interconnect) {
-    let crate::interconnect::Interconnect { endpoint, gate } = interconnect;
+    let crate::interconnect::Interconnect { endpoint, gate, .. } = interconnect;
     loop {
         let incoming = tokio::select! {
             _ = state.stopping.cancelled() => break,

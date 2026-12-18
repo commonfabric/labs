@@ -331,8 +331,21 @@ committed, failed or been abandoned. To move a space, seal its gate, await
 admitted, and nothing commits after it. `GateTable` is a gate the operator sets
 directly. Its epochs only grow, including after it forgets a space.
 
-Opening a directory recovers the spaces that were open when the last process
-exited, before the gate is asked about any of them.
+`Interconnect::spaces` returns a `SpaceControl` for the server that accepts
+the interconnect. Its `evict_space` closes every file the server holds open for
+a space the gate refuses, once `drained` resolves and the space's writer is
+free, and leaves its database checkpointed with an empty WAL. The space's own
+files then hold all of it: its registration, its data directory and its restore
+journal. A deployment without a catalog imports a space from those three alone.
+The server forgets an evicted space as if it had exited: a session subscribed to
+it must subscribe again, and the next request the gate admits reopens it from
+its files. A space with effects still to deliver stays marked for recovery.
+
+With a gate, the server neither opens nor changes the files of a space that was
+open when the last process exited until the gate admits it. The first turn the
+gate admits recovers the space before anything else uses it, and then delivers
+its pending effects. A space that fails to recover stays unavailable; the server
+still starts. Without a gate, opening a directory recovers every such space.
 
 A router verifies its client's `open` with
 `lifecycle::chain::verify_routed_open`, given the statement the client signed

@@ -14,6 +14,7 @@ mod fixture;
 mod socket;
 
 use std::{
+    collections::BTreeMap,
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -37,7 +38,7 @@ use commonfabric_core_server::{
     http::serve_directory,
     interconnect::{
         self, GateRefusal, GateTable, HostMsg, Interconnect, InterconnectGate, MAX_FRAME_BYTES,
-        MAX_HOST_FRAME, StreamOpenHeader, WireError, WritePermit,
+        MAX_HOST_FRAME, SpaceControl, StreamOpenHeader, WireError, WritePermit,
     },
     lifecycle::{SessionConfig, Sessions, chain::verify_routed_open, open_bytes},
     protocol::*,
@@ -180,6 +181,7 @@ struct Host {
     /// Where the session socket and the HTTP routes listen.
     http: SocketAddr,
     gate: Arc<Gate>,
+    spaces: SpaceControl,
     sessions: Sessions,
     /// Issues host certificates; routers trust it.
     hosts: Ca,
@@ -217,6 +219,7 @@ impl Host {
         )
         .unwrap();
         let addr = endpoint.local_addr().unwrap();
+        let spaces = endpoint.spaces();
         let auth = Auth::new(key(99), SessionConfig::default())
             .unwrap()
             .with_interconnect(endpoint);
@@ -249,6 +252,7 @@ impl Host {
             addr,
             http,
             gate,
+            spaces,
             sessions,
             hosts,
             routers,
@@ -260,8 +264,29 @@ impl Host {
 
     /// The file holding space `n`'s rows.
     fn database(&self, n: u8) -> PathBuf {
-        let data = self.dir.path().join("directory/data");
-        sharded_path(&data, id(n)).join("space.sqlite")
+        self.own_files(n)[1].join("space.sqlite")
+    }
+
+    /// Space `n`'s own files: its record, its data directory and its
+    /// restore journal.
+    fn own_files(&self, n: u8) -> [PathBuf; 3] {
+        let root = self.dir.path().join("directory");
+        ["records", "data", "restore"].map(|tree| sharded_path(&root.join(tree), id(n)))
+    }
+
+    /// Resolves once the server answers HTTP, which it does only after its
+    /// directory has opened.
+    async fn serving(&self) {
+        let mut stream = TcpStream::connect(self.http).await.unwrap();
+        let request = format!(
+            "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            self.http
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = vec![];
+        let read = stream.read_to_end(&mut reply);
+        timeout(socket::LIMIT, read).await.unwrap().unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200"), "{reply:?}");
     }
 
     async fn stop(self) {
@@ -390,6 +415,20 @@ impl Route {
         };
         assert_eq!(self.next().await, None);
         refusal
+    }
+
+    /// The stream's refusal, after any messages the host sent before it.
+    async fn refused_after_messages(&mut self) -> GateRefusal {
+        loop {
+            match self.next().await {
+                Some(HostMsg::Crab(_)) => (),
+                Some(HostMsg::Refused(refusal)) => {
+                    assert_eq!(self.next().await, None);
+                    return refusal;
+                }
+                None => panic!("The stream ended without a refusal"),
+            }
+        }
     }
 }
 
@@ -992,6 +1031,233 @@ async fn a_sealed_space_drains_once_its_admitted_writes_have_committed() {
     assert_eq!(next.gate.in_flight(space.as_str()), 0);
     next.stop().await;
     host.stop().await;
+}
+
+/// The files under `dir` that this process holds open.
+#[cfg(target_os = "linux")]
+fn open_files(dir: &Path) -> Vec<PathBuf> {
+    let dir = dir.canonicalize().unwrap();
+    fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|fd| fs::read_link(fd.ok()?.path()).ok())
+        .filter(|file| file.starts_with(&dir))
+        .collect()
+}
+
+/// Copies `files` into the same places under `to`, a directory root that
+/// `from` holds.
+fn copy_into(from: &Path, to: &Path, files: &[PathBuf]) {
+    for file in files {
+        let target = to.join(file.strip_prefix(from).unwrap());
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        if file.is_dir() {
+            copy(file, &target);
+        } else {
+            fs::copy(file, target).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_evicted_space_closes_its_files_and_moves_with_them_alone() {
+    let host = Host::start().await;
+    for n in [10, 11] {
+        host.gate.open(space(n).as_str(), 1);
+    }
+    let space = space(10);
+    let (_endpoint, connection) = host.router().await;
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut route, 10).await);
+    let mut watcher = Route::open(&connection, 1, 10, 1).await;
+    let ServerMessage::First(_) =
+        ServerMessage::decode(&watcher.exchange(subscription(target, 3)).await).unwrap()
+    else {
+        panic!("Subscription refused")
+    };
+    let mut writes = vec![];
+    for n in 2..5 {
+        writes.push(commit(&mut route, target, n, grant(n + 10)).await);
+    }
+    let (local, token) =
+        socket::open_kind(format!("ws://{}/ws", host.http), 1, ClientKind::Row).await;
+    assert_eq!(upload(&host, token, 10).await, 200);
+    // Another space on the same host stays as it is.
+    let mut other = Route::open(&connection, 1, 11, 1).await;
+    let elsewhere = (id(11), created(&mut other, 11).await);
+    let data = &host.own_files(10)[1];
+    #[cfg(target_os = "linux")]
+    assert!(!open_files(data).is_empty());
+
+    host.gate.seal(space.as_str());
+    host.spaces.evict_space(space.as_str()).await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(open_files(data), Vec::<PathBuf>::new());
+    let wal = data.join("space.sqlite-wal");
+    assert!(fs::metadata(&wal).map_or(true, |wal| wal.len() == 0));
+    let closed = GateRefusal::GateClosed { current: Some(1) };
+    assert_eq!(watcher.refused_after_messages().await, closed);
+    assert_eq!(route.refused().await, closed);
+    // Evicting again finds nothing open.
+    host.spaces.evict_space(space.as_str()).await.unwrap();
+
+    // A fresh root imports the space from its own files alone.
+    let moved = tempfile::tempdir().unwrap();
+    let root = host.dir.path().join("directory");
+    copy_into(&root, &moved.path().join("directory"), &host.own_files(10));
+    let next = Host::serve(moved).await;
+    next.gate.open(space.as_str(), 2);
+    let (_next_endpoint, next_connection) = next.router().await;
+    let mut moved_route = Route::open(&next_connection, 1, 10, 2).await;
+    for write in &writes {
+        assert!(matches!(
+            settled(&mut moved_route, target, write).await,
+            SettledState::Found(call::Outcome {
+                disposition: Disposition::Committed { .. },
+                ..
+            })
+        ));
+    }
+    commit(&mut moved_route, target, 5, grant(15)).await;
+    next.stop().await;
+
+    // The first host reopens the space from its files once readmitted.
+    host.gate.open(space.as_str(), 2);
+    let mut reopened = Route::open(&connection, 1, 10, 2).await;
+    for write in &writes {
+        assert!(matches!(
+            settled(&mut reopened, target, write).await,
+            SettledState::Found(_)
+        ));
+    }
+    let ServerMessage::First(_) =
+        ServerMessage::decode(&reopened.exchange(subscription(target, 4)).await).unwrap()
+    else {
+        panic!("Subscription refused")
+    };
+    let later = commit(&mut reopened, target, 6, grant(16)).await;
+    assert!(matches!(
+        settled(&mut reopened, target, &later).await,
+        SettledState::Found(_)
+    ));
+    commit(&mut other, elsewhere, 7, grant(17)).await;
+    drop(local);
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_space_the_gate_refuses_is_evicted() {
+    let host = Host::start().await;
+    let space = space(10);
+    assert!(host.spaces.evict_space("did:example:10").await.is_err());
+    host.gate.open(space.as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut route, 10).await);
+    commit(&mut route, target, 1, grant(3)).await;
+    let data = &host.own_files(10)[1];
+    #[cfg(target_os = "linux")]
+    let open = open_files(data);
+
+    let error = host.spaces.evict_space(space.as_str()).await.unwrap_err();
+    assert!(error.to_string().contains("refuses"), "{error}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(open_files(data), open);
+    commit(&mut route, target, 2, grant(4)).await;
+
+    let spaces = host.spaces.clone();
+    host.stop().await;
+    let error = spaces.evict_space(space.as_str()).await.unwrap_err();
+    assert!(error.to_string().contains("stopped"), "{error}");
+}
+
+/// Every file under `paths`, with its bytes and when it last changed.
+fn snapshot(paths: &[PathBuf]) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+    let mut files = BTreeMap::new();
+    for path in paths {
+        if path.is_dir() {
+            let entries = fs::read_dir(path).unwrap();
+            let children: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+            files.extend(snapshot(&children));
+        } else {
+            let modified = fs::metadata(path).unwrap().modified().unwrap();
+            files.insert(path.clone(), (fs::read(path).unwrap(), modified));
+        }
+    }
+    files
+}
+
+/// Makes `dir` and everything in it read-only, or writable again.
+#[cfg(unix)]
+fn read_only(dir: &Path, on: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        fs::set_permissions(
+            &path,
+            fs::Permissions::from_mode(if on { 0o444 } else { 0o644 }),
+        )
+        .unwrap();
+    }
+    fs::set_permissions(
+        dir,
+        fs::Permissions::from_mode(if on { 0o555 } else { 0o755 }),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_recovers_a_space_only_once_the_gate_admits_it() {
+    let host = Host::start().await;
+    let space = space(10);
+    host.gate.open(space.as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut route, 10).await);
+    let mut writes = vec![];
+    for n in 1..4 {
+        writes.push(commit(&mut route, target, n, grant(n + 10)).await);
+    }
+    // The space is still open: this is what a crash leaves.
+    let crashed = tempfile::tempdir().unwrap();
+    copy(
+        &host.dir.path().join("directory"),
+        &crashed.path().join("directory"),
+    );
+    host.stop().await;
+
+    let root = crashed.path().join("directory");
+    let own = ["records", "data", "restore"].map(|tree| sharded_path(&root.join(tree), id(10)));
+    let wal = own[1].join("space.sqlite-wal");
+    assert!(fs::metadata(&wal).unwrap().len() > 0, "No WAL to recover");
+    let before = snapshot(&own);
+    // Recovering the space would have to write to its data directory.
+    #[cfg(unix)]
+    read_only(&own[1], true);
+    let next = Host::serve(crashed).await;
+    next.serving().await;
+    let (_endpoint, connection) = next.router().await;
+    let mut early = Route::open(&connection, 1, 10, 1).await;
+    assert_eq!(
+        early.refused().await,
+        GateRefusal::GateClosed { current: None }
+    );
+    #[cfg(unix)]
+    read_only(&own[1], false);
+    assert_eq!(snapshot(&own), before);
+
+    next.gate.open(space.as_str(), 2);
+    let mut route = Route::open(&connection, 1, 10, 2).await;
+    for write in &writes {
+        assert!(matches!(
+            settled(&mut route, target, write).await,
+            SettledState::Found(call::Outcome {
+                disposition: Disposition::Committed { .. },
+                ..
+            })
+        ));
+    }
+    commit(&mut route, target, 4, grant(14)).await;
+    next.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
