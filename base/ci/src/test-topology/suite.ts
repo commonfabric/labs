@@ -270,8 +270,8 @@ export interface Judged {
  * The paths a change reaches something by: a unit whose runner cannot be
  * pointed at a path, a repository gate, a package whose coverage is being
  * measured. Everything a change makes mandatory beyond the diff naming a
- * unit outright is decided from one of these, so that one vocabulary
- * answers the question wherever it comes up.
+ * unit, or a test file a unit runs, outright is decided from one of these,
+ * so that one vocabulary answers the question wherever it comes up.
  *
  * An entry is a glob over repository-relative paths, as `@std/path` reads
  * one: `*` stands for any run of characters within one segment of a path,
