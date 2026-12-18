@@ -1101,7 +1101,7 @@ after the database is closed and reopened.
   That is a working instance of the shared layout, with the cost that no
   field is a column and every read goes through the one generic index.
 - **A declared index led by the owner.** Instances of one lineage in a
-  space share the lineage's tables (D8, LIFE-15). STORE-6 gives a declared
+  space share the lineage's tables (LIFE-15). STORE-6 gives a declared
   index the key of visibility class, order key, and row identifier, so a
   window of one instance would pass over the index entries of every other
   instance of the lineage. A second form of a declared index, led by the

@@ -785,11 +785,12 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
   [CALL-29](20-invocation-and-outcomes.md#what-an-outcome-holds) completes
   and is reported: the plan, the view, the bound, its value, and the
   amount used. The share is a constant of the deployment, proposed at
-  80%. The report goes to the operator's telemetry and to whoever may
-  read the plan's diagnostics. It is a count of work, so it carries the
-  label of the rows it counted and is delivered as LABEL-34 says. A view
-  is reported once for each bound until its use falls below the share
-  again, and not once for each evaluation.
+  80%. The amount a view uses depends on the classes its viewer may read,
+  so use is counted for each viewer class. The report is a count of work.
+  It carries the label of the rows it counted, goes to the operator's
+  instrumentation, and reaches any other reader only as LABEL-34 allows.
+  A view is reported once for each bound and viewer class until its use
+  falls below the share again, and not once for each evaluation.
 
 ## Failure modes this design rules out
 

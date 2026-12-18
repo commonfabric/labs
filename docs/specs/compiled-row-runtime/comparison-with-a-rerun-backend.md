@@ -339,8 +339,7 @@ already says of fuel and counts of work.
 
 Do not take the failure of the whole function. This runtime's outcomes are
 finer: a fault in a function applied to one row is a property of that row
-([Core execution](04-core-execution.md#fuel)), and VIEW-30 and VIEW-89 turn
-a walk that spends its budget into a derived relation.
+([Core execution](04-core-execution.md#fuel)).
 
 **Where.** VIEW-94 in [module 07](07-queries-views-and-rules.md#counts),
 with T-VIEW-29 and a row in that module's table of failure modes. The share
@@ -353,10 +352,10 @@ backend logs a warning at 3,072. The bound is on fan-out: how many separate
 places one call reads, apart from how many rows.
 
 **This runtime.** A query over many spaces issues its reads together
-(XSPACE-8, SEARCH-37), and by the owner's decision a search across many
-spaces starts as one query per space with the results merged. Each space
-costs at least a seek per readable class, a wake if it is parked, and a
-message if it is on another server. No clause bounds the number of spaces.
+(XSPACE-8), and a search across many spaces sums each space's statistics
+and merges each space's rows (SEARCH-37). Each space costs at least a seek
+per readable class, a wake if it is parked, and a message if it is on
+another server. No clause bounds the number of spaces.
 
 **Verdict: adapt.** The number of spaces is the count here that grows with
 a person's data and not with what was asked for, as the reference system's
