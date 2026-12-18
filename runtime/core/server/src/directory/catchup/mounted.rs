@@ -346,9 +346,11 @@ impl Shared {
         id: SpaceId,
         inputs: &BTreeSet<SpaceId>,
     ) -> HostResult<()> {
+        let changed = self.projection_changed();
         loop {
-            let bound = self.projection_bound.notified();
-            if self.projection_ready(id, inputs)? {
+            let bound = changed.notified();
+            // A fenced branch may never reattach its projection engine.
+            if self.projection_fenced(id, inputs) || self.projection_ready(id, inputs)? {
                 return Ok(());
             }
             #[cfg(test)]
@@ -496,7 +498,7 @@ impl Directory {
         );
         drop(cold);
         drop(turn);
-        self.shared.projection_bound.notify_waiters();
+        self.shared.projection_changed().notify_waiters();
         Ok(())
     }
 }

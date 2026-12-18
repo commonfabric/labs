@@ -338,6 +338,7 @@ impl Maintenance {
 
 #[derive(Default)]
 struct Registry {
+    projection_changed: Arc<tokio::sync::Notify>,
     maintenance: Maintenance,
     slots: BTreeMap<SpaceId, Resident>,
     signal: Option<mpsc::SyncSender<()>>,
@@ -424,7 +425,11 @@ impl Drop for Turn {
         resident.subscribed = subscribed;
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
+        let newly_fenced = !resident.fenced && self.slot.fenced();
         resident.fenced = self.slot.fenced();
+        if newly_fenced {
+            registry.projection_changed.notify_waiters();
+        }
         if changed && let Some(signal) = &registry.signal {
             let _ = signal.try_send(());
         }
@@ -671,7 +676,6 @@ pub(crate) struct Shared {
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
-    pub(super) projection_bound: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) awaiting_projection: tokio::sync::Notify,
     #[cfg(test)]
@@ -849,7 +853,6 @@ impl Directory {
             heads: homes.heads.clone(),
             homes,
             cold,
-            projection_bound: Default::default(),
             #[cfg(test)]
             awaiting_projection: Default::default(),
             #[cfg(test)]
@@ -1264,9 +1267,19 @@ impl Shared {
 
     /// A fenced slot stays resident even without a writer or reader.
     pub(super) fn fenced(&self, id: SpaceId) -> bool {
+        self.projection_fenced(id, &BTreeSet::new())
+    }
+
+    pub(super) fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
         self.registry.lock().map_or(true, |registry| {
-            registry.slots.get(&id).is_some_and(|slot| slot.fenced)
+            std::iter::once(&id)
+                .chain(inputs)
+                .any(|space| registry.slots.get(space).is_some_and(|slot| slot.fenced))
         })
+    }
+
+    pub(super) fn projection_changed(&self) -> Arc<tokio::sync::Notify> {
+        self.registry.lock().unwrap().projection_changed.clone()
     }
 
     pub(super) fn parking_signal(&self) -> Option<mpsc::SyncSender<()>> {

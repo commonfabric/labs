@@ -1978,8 +1978,13 @@ impl Shared {
                     break;
                 }
                 let turns = group
-                    .into_iter()
-                    .filter_map(|(id, inputs)| {
+                    .iter()
+                    .filter_map(|(&id, inputs)| {
+                        if !inputs.is_disjoint(&blocked) || directory.projection_fenced(id, inputs)
+                        {
+                            blocked.insert(id);
+                            return None;
+                        }
                         let wake = rule_targets.contains(&id);
                         let cause = pending.iter().find(|c| c.consumer == id).map(|c| RuleTurn {
                             cause: c.clone(),
@@ -1991,7 +1996,11 @@ impl Shared {
                         if !current && cause.is_none() {
                             return None;
                         }
-                        let inputs = if current { inputs } else { BTreeSet::new() };
+                        let inputs = if current {
+                            inputs.clone()
+                        } else {
+                            BTreeSet::new()
+                        };
                         // A join can race a sibling's retry on their common
                         // source. Reserve the input turns in space order before
                         // evaluating it so both branches use one stable cut.
@@ -2000,11 +2009,19 @@ impl Shared {
                         } else {
                             BTreeSet::new()
                         };
-                        Some(directory.refresh_sources(id, inputs, reservations, wake, cause))
+                        Some((
+                            id,
+                            directory.refresh_sources(id, inputs, reservations, wake, cause),
+                        ))
                     })
                     .collect::<Vec<_>>();
-                for turn in turns {
-                    if !matches!(turn.await, Ok(true)) {
+                for (id, turn) in turns {
+                    let result = turn.await;
+                    // A maintenance turn can fence a participant after reservation.
+                    // Keep its cause and dependent causes for recovery.
+                    if directory.projection_fenced(id, &group[&id]) {
+                        blocked.insert(id);
+                    } else if !matches!(result, Ok(true)) {
                         failed = true;
                     }
                 }
@@ -2013,7 +2030,7 @@ impl Shared {
                 let deferred = deferred.lock().unwrap();
                 let complete = pending
                     .iter()
-                    .filter(|c| !deferred.contains_key(&c.id))
+                    .filter(|c| !blocked.contains(&c.consumer) && !deferred.contains_key(&c.id))
                     .map(|c| c.id)
                     .collect::<Vec<_>>();
                 if !failed && let Err(e) = directory.catalog.finish_rules(&complete) {
@@ -2046,7 +2063,7 @@ impl Shared {
             if failed {
                 return;
             }
-            for id in participants {
+            for id in participants.difference(&blocked).copied() {
                 let turn = directory.turn(id).await;
                 if turn
                     .slot
@@ -2137,6 +2154,9 @@ impl Shared {
             };
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                if turn.slot.fenced() || directory.projection_fenced(id, &homes) {
+                    return false;
+                }
                 if wake && let Err(e) = if turn.slot.live.is_some() {
                     directory.refresh_open(id, &mut turn.slot, Some(&homes))
                 } else {
@@ -6935,6 +6955,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Restart,
         DamagedSource,
         DamagedConsumer,
+        FencedAfterReservation,
+        FencedDuringProjectionWait,
         QueueFailure,
         EngineWrite(EngineCase),
         StaleAuthority,
@@ -6978,6 +7000,21 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     async fn damaged_consumer_keeps_its_pending_rule_without_blocking_healthy_effects()
     -> HostResult<()> {
         check_rule_delivery(false, Role::Writer, AuthorityCase::DamagedConsumer).await
+    }
+
+    #[tokio::test]
+    async fn fencing_a_reserved_consumer_preserves_sibling_effects() -> HostResult<()> {
+        check_rule_delivery(false, Role::Writer, AuthorityCase::FencedAfterReservation).await
+    }
+
+    #[tokio::test]
+    async fn fencing_a_consumer_waiting_for_its_projection_releases_the_wave() -> HostResult<()> {
+        check_rule_delivery(
+            false,
+            Role::Writer,
+            AuthorityCase::FencedDuringProjectionWait,
+        )
+        .await
     }
 
     #[tokio::test]
@@ -7187,6 +7224,8 @@ export const Work=pattern((s:PatternState<State>)=>{
                     | AuthorityCase::QueueFailure
                     | AuthorityCase::DamagedSource
                     | AuthorityCase::DamagedConsumer
+                    | AuthorityCase::FencedAfterReservation
+                    | AuthorityCase::FencedDuringProjectionWait
             );
         if deferred {
             let budget = &mut plan.rules.values_mut().next().unwrap().budget;
@@ -7480,6 +7519,60 @@ export const Work=pattern((s:PatternState<State>)=>{
                     .map(|(id, _)| (*id, EXPORT))
                     .collect::<Vec<_>>(),
             )?;
+            if matches!(
+                case,
+                AuthorityCase::FencedAfterReservation | AuthorityCase::FencedDuringProjectionWait
+            ) {
+                let waiting = matches!(case, AuthorityCase::FencedDuringProjectionWait);
+                for (id, input) in [(hub, source), (subscriber, hub)] {
+                    let export = (waiting && id == hub).then_some((input, EXPORT));
+                    shared.catalog.replace_dependencies(
+                        id,
+                        &[(input, EdgeKind::RuleTrigger)],
+                        export.as_slice(),
+                    )?;
+                }
+                let queue = |position, targets| -> HostResult<()> {
+                    shared.catalog.queue_rules(
+                        source,
+                        (0, position),
+                        &RuleWriter::new(first, None),
+                        &targets,
+                    )?;
+                    shared.resume_cut(
+                        RuleCut {
+                            source,
+                            generation: 0,
+                            position,
+                        },
+                        None,
+                    )
+                };
+                let mut maintenance = shared.turn(hub).await;
+                queue(1, [hub, subscriber, consumer].into())?;
+                assert!(shared.waves.lock().unwrap().reserved.contains_key(&hub));
+                if waiting {
+                    shared.awaiting_projection.notified().await;
+                }
+                maintenance.slot.fence();
+                drop(maintenance);
+                shared.tasks.close();
+                shared.tasks.wait().await;
+                for id in [source, consumer] {
+                    assert!(!shared.failed_effects.lock().unwrap().contains(&id));
+                }
+                let pending = shared.catalog.pending_rules(None)?;
+                assert_eq!(
+                    pending.iter().map(|c| c.consumer).collect::<BTreeSet<_>>(),
+                    [hub, subscriber].into()
+                );
+                assert_eq!(calls.lock().unwrap().len(), 1);
+                write(source, 19, 2, first.0)?;
+                queue(2, [consumer].into())?;
+                shared.tasks.wait().await;
+                assert_eq!(calls.lock().unwrap().len(), 2);
+                return Ok(());
+            }
             if let AuthorityCase::EngineWrite(engine_case) = case {
                 use commonfabric_core_exec::{Datum, client::Event};
                 use commonfabric_core_store::instances::Instance;
