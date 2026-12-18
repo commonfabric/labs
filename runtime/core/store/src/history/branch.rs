@@ -300,7 +300,23 @@ impl Branch {
         let mut events = Vec::new();
         for entry in entries {
             match entry {
-                Ok(Entry::Event { event, .. }) => events.push(*event),
+                Ok(Entry::Event {
+                    mut event,
+                    external,
+                    provenance,
+                    ..
+                }) => {
+                    if external {
+                        log::arguments::restore(
+                            Some(snapshot.db()),
+                            std::slice::from_mut(event.as_mut()),
+                        )?;
+                    }
+                    events.push(BranchEvent {
+                        logged: *event,
+                        provenance,
+                    });
+                }
                 Ok(Entry::Policy(_)) => {}
                 _ => return Err(invalid),
             }
