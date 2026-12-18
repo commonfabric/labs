@@ -72,6 +72,7 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
             Provenance::load(&log)?.record(&into, &fetched).save(&log)?;
             Ok(json!({
                 "status":"found",
+                "ref":fetched.parent.reference,
                 "lineage":fetched.lineage,
                 "number":fetched.number,
                 "recordedFor":into,
@@ -89,6 +90,7 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
             Provenance::load(&log)?.record(&dir, &fetched).save(&log)?;
             Ok(json!({
                 "status":"found",
+                "ref":fetched.parent.reference,
                 "lineage":fetched.lineage,
                 "number":fetched.number,
                 "dir":dir,
@@ -193,8 +195,9 @@ fn open_browser(url: &str) -> bool {
 
 struct Fetched {
     reply: Value,
-    lineage: String,
+    lineage: Option<String>,
     number: u64,
+    parent: Parent,
 }
 
 async fn fetch(index: &Index, key: &SigningKey, reference: &str) -> Result<Fetched> {
@@ -205,15 +208,16 @@ async fn fetch(index: &Index, key: &SigningKey, reference: &str) -> Result<Fetch
             &json!({"ref":reference,"includeSource":true}),
         )
         .await?;
-    let lineage = reply["lineage"]
-        .as_str()
-        .filter(|l| !l.is_empty())
-        .ok_or("The index named no lineage")?
-        .to_owned();
+    let lineage = reply["lineage"].as_str().map(str::to_owned);
     let number = reply["number"]
         .as_u64()
         .ok_or("The index named no version number")?;
+    let pseudonym = reply["pseudonym"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .ok_or("The index named no pseudonym")?;
     Ok(Fetched {
+        parent: Parent::of(pseudonym, number),
         reply,
         lineage,
         number,
@@ -323,34 +327,39 @@ impl Program {
     }
 }
 
-/// One version a shared version came from.
+/// One version a shared version came from, named as `PSEUDONYM@NUMBER`.
+/// A lineage identifier alone does not name an entry: the index keys
+/// entries by member and lineage.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Parent {
-    pub lineage: String,
-    pub number: u64,
+    #[serde(rename = "ref")]
+    pub reference: String,
 }
 
 impl Parent {
+    fn of(pseudonym: &str, number: u64) -> Self {
+        Self {
+            reference: format!("{pseudonym}@{number}"),
+        }
+    }
+
     fn parse(text: &str) -> Result<Self> {
-        let (lineage, number) = text
+        let (pseudonym, number) = text
             .rsplit_once('@')
-            .and_then(|(l, n)| Some((l, n.parse().ok()?)))
-            .filter(|(l, _)| !l.is_empty())
-            .ok_or_else(|| usage("Expected a parent as LINEAGE@NUMBER"))?;
-        Ok(Self {
-            lineage: lineage.into(),
-            number,
-        })
+            .and_then(|(p, n)| Some((p, n.parse::<u64>().ok()?)))
+            .filter(|(p, _)| !p.is_empty())
+            .ok_or_else(|| usage("Expected a parent as PSEUDONYM@NUMBER"))?;
+        Ok(Self::of(pseudonym, number))
     }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Fetch {
     dir: PathBuf,
-    lineage: String,
-    number: u64,
+    #[serde(flatten)]
+    parent: Parent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pseudonym: Option<String>,
+    lineage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bundle: Option<String>,
     at: u64,
@@ -382,19 +391,13 @@ impl Provenance {
     }
 
     fn record(mut self, dir: &Path, fetched: &Fetched) -> Self {
-        let reply = &fetched.reply;
-        self.fetches.retain(|f| {
-            !(f.dir == dir && f.lineage == fetched.lineage && f.number == fetched.number)
-        });
+        self.fetches
+            .retain(|f| !(f.dir == dir && f.parent == fetched.parent));
         self.fetches.push(Fetch {
             dir: dir.to_owned(),
+            parent: fetched.parent.clone(),
             lineage: fetched.lineage.clone(),
-            number: fetched.number,
-            pseudonym: reply["pseudonym"]
-                .as_str()
-                .or(reply["handle"].as_str())
-                .map(Into::into),
-            bundle: reply["bundle"].as_str().map(Into::into),
+            bundle: fetched.reply["bundle"].as_str().map(Into::into),
             at: commonfabric_core_client::now(),
         });
         self
@@ -415,12 +418,8 @@ impl Provenance {
     fn parents_for(&self, dir: &Path, lineage: &str) -> Vec<Parent> {
         let mut parents: Vec<Parent> = vec![];
         for fetch in self.fetches.iter().filter(|f| f.dir == dir) {
-            let parent = Parent {
-                lineage: fetch.lineage.clone(),
-                number: fetch.number,
-            };
-            if parent.lineage != lineage && !parents.contains(&parent) {
-                parents.push(parent);
+            if fetch.lineage.as_deref() != Some(lineage) && !parents.contains(&fetch.parent) {
+                parents.push(fetch.parent.clone());
             }
         }
         parents
@@ -571,13 +570,7 @@ impl Index {
             429 => "budget",
             _ => return Err(Failure(json!({"status":"fault","http":status,"index":reply})).into()),
         };
-        let mut failure = json!({"status":"refused","class":class,"http":status,"index":reply});
-        if status == 409 {
-            failure["message"] = json!(
-                "Another member shares this lineage. Share a copy: remove the lock and save it again to start a new lineage."
-            );
-        }
-        Err(Failure(failure).into())
+        Err(Failure(json!({"status":"refused","class":class,"http":status,"index":reply})).into())
     }
 }
 
@@ -671,10 +664,7 @@ mod tests {
             source_text("img.png", &[0, 255, 1]).unwrap(),
         );
         let lock = br#"{"lineage":"ab"}"#;
-        let parents = [Parent {
-            lineage: "cd".into(),
-            number: 2,
-        }];
+        let parents = [Parent::of("quiet-fox", 2)];
         let body = share_body(
             "ab",
             "main.tsx",
@@ -695,7 +685,7 @@ mod tests {
         );
         assert_eq!(body["program"]["lock"], r#"{"lineage":"ab"}"#);
         assert_eq!(body["meta"], json!({"description":"d"}));
-        assert_eq!(body["parents"], json!([{"lineage":"cd","number":2}]));
+        assert_eq!(body["parents"], json!([{"ref":"quiet-fox@2"}]));
         assert_eq!(body["channel"], "beta");
         // Recomputed from the wire form, as the index would.
         let mut files = BTreeMap::new();
@@ -730,9 +720,10 @@ mod tests {
 
         let log_path = temp.path().join("log/provenance.json");
         let fetched = |lineage: &str, number| Fetched {
-            reply: json!({"pseudonym":"quiet-fox"}),
-            lineage: lineage.into(),
+            reply: json!({}),
+            lineage: Some(lineage.into()),
             number,
+            parent: Parent::of(&format!("p-{lineage}"), number),
         };
         Provenance::load(&log_path)
             .unwrap()
@@ -750,25 +741,10 @@ mod tests {
         assert_eq!(log.fetches.len(), 3);
         assert_eq!(
             log.parents_for(&dir, "new"),
-            [
-                Parent {
-                    lineage: "bb".into(),
-                    number: 1
-                },
-                Parent {
-                    lineage: "aa".into(),
-                    number: 3
-                },
-            ]
+            [Parent::of("p-bb", 1), Parent::of("p-aa", 3),]
         );
         // A lineage's own earlier versions are not its parents.
-        assert_eq!(
-            log.parents_for(&dir, "aa"),
-            [Parent {
-                lineage: "bb".into(),
-                number: 1
-            }]
-        );
+        assert_eq!(log.parents_for(&dir, "aa"), [Parent::of("p-bb", 1)]);
     }
 
     #[test]
@@ -783,14 +759,8 @@ mod tests {
     }
 
     #[test]
-    fn parents_parse_from_lineage_and_number() {
-        assert_eq!(
-            Parent::parse("ab@3").unwrap(),
-            Parent {
-                lineage: "ab".into(),
-                number: 3
-            }
-        );
+    fn parents_parse_from_pseudonym_and_number() {
+        assert_eq!(Parent::parse("ab@3").unwrap(), Parent::of("ab", 3));
         assert!(Parent::parse("ab").is_err());
         assert!(Parent::parse("@3").is_err());
     }

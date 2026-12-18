@@ -318,7 +318,7 @@ pub enum IndexCommand {
         tag: Vec<String>,
         #[arg(long)]
         channel: Option<Channel>,
-        /// A further parent as LINEAGE@NUMBER (repeatable)
+        /// A further parent as PSEUDONYM@NUMBER (repeatable)
         #[arg(long)]
         parent: Vec<String>,
     },
