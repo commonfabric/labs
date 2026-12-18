@@ -49,9 +49,8 @@ export interface Member {
 const roles = { READ: 1, WRITE: 2, OWNER: 3 };
 
 /** Opens a dedicated stream for signed creation replies. */
-export async function directory(session: Session, key: SigningKey) {
-  const identity = session.server;
-  const socket = await sessionSocket(session.origin, identity);
+async function creator(origin: string, identity: string, key: SigningKey) {
+  const socket = await sessionSocket(origin, identity);
   const closed = Promise.withResolvers<void>();
   socket.onclose = () => closed.resolve();
   try {
@@ -86,6 +85,56 @@ export async function directory(session: Session, key: SigningKey) {
     }
   }
 
+  return {
+    async close() {
+      socket.close();
+      await closed.promise;
+    },
+    async create(signer = new SigningKey()): Promise<Created> {
+      const genesis = {
+        space: parseDid(signer.did)!.toHex(),
+        firstOwner: parseDid(key.did)!.toHex(),
+        createdAtMs: BigInt(Date.now()),
+      };
+      const statement = genesisSigningBytes(genesis);
+      const reply = await exchange({
+        kind: "create",
+        requestId: ++requestId,
+        genesis: {
+          ...genesis,
+          signature: signer.sign(statement).toHex(),
+        },
+      });
+      if (
+        reply.kind !== "created" || reply.result.kind !== "created" ||
+        reply.result.space !== genesis.space
+      ) throw new Error("Directory refused signed creation");
+      return {
+        space: genesis.space,
+        instance: reply.result.spaceInstance,
+        did: signer.did,
+        genesisHash: sha256(statement).toHex(),
+      };
+    },
+  };
+}
+
+/** Creates a self-owned Home so the server can check profile revocations. */
+export async function createProfileHome(
+  origin: string,
+  server: string,
+  key: SigningKey,
+) {
+  const client = await creator(origin, server, key);
+  try {
+    await client.create(key);
+  } finally {
+    await client.close();
+  }
+}
+
+/** Creates carried spaces and administers them as the transition principal. */
+export async function directory(session: Session, key: SigningKey) {
   async function invoke(
     created: Created,
     handler: number,
@@ -146,37 +195,7 @@ export async function directory(session: Session, key: SigningKey) {
   }
 
   return {
-    async close() {
-      socket.close();
-      await closed.promise;
-    },
-    async create(): Promise<Created> {
-      const signer = new SigningKey();
-      const genesis = {
-        space: parseDid(signer.did)!.toHex(),
-        firstOwner: parseDid(key.did)!.toHex(),
-        createdAtMs: BigInt(Date.now()),
-      };
-      const statement = genesisSigningBytes(genesis);
-      const reply = await exchange({
-        kind: "create",
-        requestId: ++requestId,
-        genesis: {
-          ...genesis,
-          signature: signer.sign(statement).toHex(),
-        },
-      });
-      if (
-        reply.kind !== "created" || reply.result.kind !== "created" ||
-        reply.result.space !== genesis.space
-      ) throw new Error("Directory refused signed creation");
-      return {
-        space: genesis.space,
-        instance: reply.result.spaceInstance,
-        did: signer.did,
-        genesisHash: sha256(statement).toHex(),
-      };
-    },
+    ...await creator(session.origin, session.server, key),
     async install(created: Created, pattern: Pattern) {
       const entry = basename(pattern.source);
       const planHash = sha256(Deno.readFileSync(pattern.plan)).toHex();

@@ -34,12 +34,13 @@ deno run -A --frozen --config deno.jsonc runtime/transition/cli.ts \
    Otherwise discard the new deployment and resume the old one.
 
 Keep the loopback host isolated from other clients during the run. The tool
-starts an empty `commonfabric-row-server` and authorizes only the transition
-principal to create spaces. The server receives signed genesis requests,
-conditional pattern saves, instantiations, application calls and membership
-changes over CRAB. Each grant and revoke has its own server nonce and signed
-terminal evidence. The tool revokes each temporary member after checking and
-leaves each carried space. A wildcard role still applies to any signed user.
+starts an empty `commonfabric-row-server`. The transition principal creates the
+carried spaces and directory. Each new profile has a quota of one space to
+create its own Home. The server receives signed genesis requests, conditional
+pattern saves, instantiations, application calls and membership changes over
+CRAB. Each grant and revoke has its own server nonce and signed terminal
+evidence. The tool revokes each temporary member after checking and leaves each
+carried space. A wildcard role still applies to any signed user.
 
 The server stops before the final integrity check. The tool then publishes
 `open.json` for a separate, owner-controlled start. The directory stores each
@@ -94,12 +95,15 @@ provenance. Choosing a different document can select a different decision.
   cannot supply identities.
 - A profile root value is the hex-encoded full, unexpired Ed25519 memory
   delegation to its person. The tool verifies it and makes a fresh profile with
-  an IDENT-11 control to the carried person. An existing private `controls`
-  directory retains only public statements for retry. The profile signing key is
-  discarded.
+  an IDENT-11 control to the carried person. The profile signs its Home genesis
+  as sole owner so the server can check revocations. The tool then discards the
+  profile key. Supply an existing private `controls` directory. It holds only
+  public statements named by the profile's hex digest with a `.control` suffix.
+  Retrying in a new deployment creates a fresh profile and Home. Use the
+  successful run's `principalMap` to identify the profile.
 - The report includes `principalMap`, identity failures, omitted member entries
-  and item coordinates. Homes, spaces without a valid ACL and spaces without a
-  carried owner are skipped. The transition owns a separate directory. Its
+  and item coordinates. The tool skips source Homes and spaces that lack a valid
+  ACL or a carried owner. The transition owns a separate directory. Its
   server-side view compares the authenticated viewer with the typed recipient of
   each address.
 

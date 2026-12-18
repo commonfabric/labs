@@ -6,7 +6,7 @@ import { Database } from "jsr:@db/sqlite@0.13.0";
 
 import type { FabricValue } from "@commonfabric/data-model";
 import { jsonFromFabricValue } from "@commonfabric/data-model/codecs";
-import { Identity } from "@commonfabric/identity";
+import { ED25519_SIGNATURE_LENGTH, Identity } from "@commonfabric/identity";
 import {
   isCfcLabelReference,
   isReadableStoredCfcEnvelope,
@@ -24,19 +24,21 @@ import { type Declaration, immutable, snapshot } from "./source.ts";
 import type { Space } from "./transition.ts";
 
 /** Creates a verifiable binding for an ephemeral rehearsal member. */
-async function bind(key: SigningKey) {
-  const person = await Identity.generate();
-  const legacy = person.did();
-  const statement = new TextEncoder().encode(
-    "commonfabric/identity/binding\n" + legacy + "\n" + key.did,
-  );
-  const proof = await person.sign(statement);
+async function bind() {
+  const mldsa65Seed = crypto.getRandomValues(new Uint8Array(32));
+  const key = new SigningKey(mldsa65Seed);
+  const person = await Identity.generate({
+    mldsa65Seed,
+    ed25519Signing: "mldsa65",
+  });
+  // A bound proof ends with the identity's own binding signature.
+  const proof = await person.sign(new Uint8Array());
   if (proof.error) throw proof.error;
   return {
-    legacy,
-    publicKey: key.sign(new Uint8Array()).subarray(0, 1952).toHex(),
+    legacy: person.did(),
+    publicKey: key.publicKey.toHex(),
     mldsa65Did: key.did,
-    signature: proof.ok.toHex(),
+    signature: proof.ok.slice(-ED25519_SIGNATURE_LENGTH).toHex(),
   };
 }
 
@@ -77,7 +79,7 @@ export async function corpus(
   const spaces: Record<string, Space> = {};
   const acl: Record<string, string> = {};
   for (const role of ["OWNER", "READ"]) {
-    const binding = await bind(new SigningKey());
+    const binding = await bind();
     acl[binding.legacy] = role;
     const file = role + ".sqlite";
     spaces[file] = {

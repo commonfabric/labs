@@ -10,8 +10,13 @@ import {
 
 import { SigningKey } from "../../row-client/src/identity/mod.ts";
 import { boards } from "./boards.ts";
-import { type Created, directory, type Member } from "./directory.ts";
-import { transitionIdentities, type TransitionIdentity } from "./identity.ts";
+import {
+  type Created,
+  createProfileHome,
+  directory,
+  type Member,
+} from "./directory.ts";
+import { deploymentIdentities, type TransitionIdentity } from "./identity.ts";
 import { carryMaps, encodeArguments } from "./maps.ts";
 import { buildServer, serveDirectory } from "./native.ts";
 import type { Session } from "./session.ts";
@@ -530,7 +535,7 @@ export async function runTransition(options: Options): Promise<Report> {
       paths,
     );
     options.onStep?.("read");
-    const identities = await transitionIdentities({
+    const { identities, profiles: profileKeys } = await deploymentIdentities({
       bindings,
       profiles,
       controls: options.controls,
@@ -579,6 +584,13 @@ export async function runTransition(options: Options): Promise<Report> {
         key.did,
         jobs.filter((j) => !j.result.reason).length + 1,
         async (server) => {
+          while (profileKeys.length) {
+            await createProfileHome(
+              server.url,
+              server.server,
+              profileKeys.pop()!,
+            );
+          }
           const { items, checks, index } = await populate(
             server,
             target,
@@ -601,6 +613,7 @@ export async function runTransition(options: Options): Promise<Report> {
             viewers: checks,
           };
         },
+        profileKeys.map((key) => key.did),
       );
     } finally {
       Deno.removeSync(dir, { recursive: true });
