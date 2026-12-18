@@ -944,24 +944,23 @@ its queue is on the left and its runners are on the right, in boxes:
 - A runner whose name is one of its labels, or one of its labels followed by a
   dash and a word, as `ci-mac-01-3` is, and that has another label saying what
   it is for, is on the machine the first label names. Each machine is a box with
-  a slot for each of its runners. An offline runner's slot is red and crossed
-  out. Machines that share a label other than their names form one pool.
+  a slot for each of its runners. Machines that share a label other than their
+  names form one pool.
 - A runner that GitHub lists with no labels of its own, beyond those that say
   what system it runs, when it had some, is out of service, as a CI Mac's
-  runners are while an update takes their labels away so that they take no
-  jobs. It stays where the labels it had put it, and counts as neither idle nor
-  offline. A machine's runner out of service has its slot outlined in dashes,
-  and its box and the board's summary count it as out of service. A machine
-  whose runners are all out of service has its box striped across. The server
-  remembers the labels of its own each runner GitHub lists has, or last had, in
-  `fabric-wall-runners-labels.json` in its cache directory, holding the file's
-  lock and starting from what is there, so a restart forgets none. When two
-  reads of the runners overlap, what the one that started later found stands,
-  except that a runner it listed and knew no labels for keeps any the earlier
-  one found. The server forgets a runner once two reads in turn have not listed
-  it, as GitHub's list, read a page at a time, can leave out a runner while
-  others come and go. A runner that never had labels of its own is pooled as
-  any other is.
+  runners are while an update takes their labels away so that they take no jobs.
+  It stays where the labels it had put it, and counts as neither idle nor
+  offline. A machine's box and the board's summary count a runner out of service
+  as out of service. A machine whose runners are all out of service has its box
+  striped across. The server remembers the labels of its own each runner GitHub
+  lists has, or last had, in `fabric-wall-runners-labels.json` in its cache
+  directory, holding the file's lock and starting from what is there, so a
+  restart forgets none. When two reads of the runners overlap, what the one that
+  started later found stands, except that a runner it listed and knew no labels
+  for keeps any the earlier one found. The server forgets a runner once two
+  reads in turn have not listed it, as GitHub's list, read a page at a time, can
+  leave out a runner while others come and go. A runner that never had labels of
+  its own is pooled as any other is.
 - Other self-hosted runners, such as virtual machines made for each job, are
   pooled by their labels. A job that asks for a runner group rather than labels
   is pooled by that group, queued or running.
@@ -992,9 +991,31 @@ controller's latest report keeps. A machine that goes leaves its place empty. A
 larger runner's box, or that of autoscaled runners, has a place for each job its
 pool can run at once, when that is known and so many are left of the 512 the
 board gives out to its pools in turn. Any other box, such as one of GitHub's own
-runners, has as many places as it has needed. An idle runner's place is
-outlined more strongly than an empty place, in the color of the board's
-headings, and a place's tooltip names its machine.
+runners, has as many places as it has needed. A place's tooltip names its
+machine.
+
+Every slot and place is drawn the same way, whatever its box, as a ring. The
+ring is dotted for an empty place, a place held for a VM requested, and a runner
+out of service, and solid for everything else. A dot in the middle is a VM that
+is not yet a runner: dotted round it, a VM requested; solid, a VM booting. A
+runner, idle or running a job, is outlined most strongly, in the color of the
+board's headings, and a running job's ball covers its ring. A VM booting,
+finishing, or unknown is outlined less strongly, the last two around a cross or
+a question mark. An empty place, a VM requested, and a runner out of service are
+outlined most faintly. While the slots are big enough to hold a label, a
+machine's runner that is idle, or out of service and running no job, shows the
+runner's name, or its first letter, inside the ring. An offline runner in
+service has a red ring, crossed out.
+
+A slot that changes how it looks changes over a quarter of a second: its ring's
+dots grow into a solid line or shrink back to dots, its dot and marks grow or
+fade, and its color shifts, so that each change shows one machine changing what
+it does. A place that comes to show another machine than it did, or a VM
+requested where a machine was, first empties, over a quarter of a second, and
+then changes to its new look over another, so that one machine never seems to
+turn into another. A slot new to the board changes in the same way from an empty
+place. While the system asks for reduced motion, and when the board is shown
+afresh, slots change at once.
 
 The controller that sizes the `cf-spot` fleet (`tofu/ci-runners` in the infra
 repository) streams a report of each of its passes, which the server reads
@@ -1012,17 +1033,13 @@ which frees the place for another VM. Such a VM is finishing if the page showed
 it running a job: its job has ended, and the controller has yet to delete it.
 The page remembers that while the controller names the VM as neither idle nor
 booting, and, while it shows the box without a report, while the VM keeps its
-place. Otherwise the VM is unknown: the page does not know
-what it is doing, as for a VM whose job the page has not yet heard of, or one
-whose job ended before the page opened. A job running on a machine the page
-cannot name runs on one of these VMs, unknown ones first, and stands for it: the
-job has a place of its own, and that VM has none. A VM booting is outlined in
-dashes around a dot, less strongly than an idle runner; a VM finishing or
-unknown is outlined as strongly as one booting, but solid, around a cross or a
-level dash; and a place held for a VM requested is outlined in dashes as faintly
-as an empty place. A machine missing from the controller's latest report is
-gone, and leaves its place empty, when the controller names all its VMs. With a
-controller that names only those idle and booting, a machine missing from its
+place. Otherwise the VM is unknown: the page does not know what it is doing, as
+for a VM whose job the page has not yet heard of, or one whose job ended before
+the page opened. A job running on a machine the page cannot name runs on one of
+these VMs, unknown ones first, and stands for it: the job has a place of its
+own, and that VM has none. A machine missing from the controller's latest report
+is gone, and leaves its place empty, when the controller names all its VMs. With
+a controller that names only those idle and booting, a machine missing from its
 latest report, as one it counts busy before the page learns of its job is, keeps
 its place while the place stays empty, for a minute of the controller's passes.
 The places of VMs requested never move: there are more of them only in empty

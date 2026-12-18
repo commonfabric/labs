@@ -253,6 +253,7 @@ describe("runner-board", () => {
             slots: [1, 2, 3].map((n) => ({
               id: `acme/ci-mac-01-${n}`,
               name: `ci-mac-01-${n}`,
+              machine: `ci-mac-01-${n}`,
               label: `${n}`,
               online: true,
               outOfService: false,
@@ -1079,6 +1080,7 @@ describe("runner-board", () => {
       expect(box.slots).toEqual([1, 2].map((id, place) => ({
         id: `${AUTOSCALED_POOL}\n${BOX}#${place}`,
         name: [first, second][place],
+        machine: [first, second][place],
         label: "",
         online: true,
         outOfService: false,

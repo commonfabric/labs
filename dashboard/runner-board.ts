@@ -169,6 +169,12 @@ export interface Slot {
   /** What tells it apart from every other slot. */
   readonly id: string;
   readonly name: string;
+  /**
+   * The machine it shows: its runner's name, or for a place, the name of the
+   * machine it holds, or `#` and the ID of the job it holds when the board
+   * cannot name the job's machine; `null` for a place that holds none.
+   */
+  readonly machine: string | null;
   /** The runner's name without its machine's. */
   readonly label: string;
   readonly online: boolean;
@@ -617,6 +623,7 @@ export function buildBoard(
           return {
             id: `${runner.owner}/${runner.name}`,
             name: runner.name,
+            machine: runner.name,
             label: label === "" ? runner.name : label,
             online: runner.online,
             outOfService: runner.outOfService,
@@ -1046,6 +1053,7 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
           return {
             id: `${boxKey}#${place}`,
             name: machine === null || machine.key.startsWith("#") ? `${pool.title} place ${place + 1}` : machine.key,
+            machine: machine?.key ?? null,
             label: "",
             online: true,
             outOfService: false,

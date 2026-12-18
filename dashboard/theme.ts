@@ -8,7 +8,7 @@
  */
 
 import type { Status } from "./types.ts";
-import { LIGHT_STATUS_TEXT, STATUS_COLOR, STATUS_TEXT } from "./palette.ts";
+import { LIGHT_STATUS_TEXT, rgb, STATUS_COLOR, STATUS_TEXT } from "./palette.ts";
 
 export type DashboardTheme = "dark" | "light";
 export type DashboardThemeMode = DashboardTheme | "system";
@@ -99,11 +99,6 @@ const LIGHT_VARIABLES = variables(
   LIGHT_STATUS_TEXT,
 );
 
-function colorChannels(hex: string): [number, number, number] {
-  const value = parseInt(hex.slice(1), 16);
-  return [(value >> 16) & 255, (value >> 8) & 255, value & 255];
-}
-
 function colorHex(channels: readonly number[]): string {
   return `#${
     channels.map((channel) => Math.round(channel).toString(16).padStart(2, "0"))
@@ -112,8 +107,8 @@ function colorHex(channels: readonly number[]): string {
 }
 
 function mixColor(color: string, target: string, amount: number): string {
-  const source = colorChannels(color);
-  const destination = colorChannels(target);
+  const source = rgb(color);
+  const destination = rgb(target);
   return colorHex(
     source.map((channel, index) =>
       channel + (destination[index] - channel) * amount
@@ -122,7 +117,7 @@ function mixColor(color: string, target: string, amount: number): string {
 }
 
 function luminance(color: string): number {
-  const channels = colorChannels(color).map((channel) => {
+  const channels = rgb(color).map((channel) => {
     const value = channel / 255;
     return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
   });
