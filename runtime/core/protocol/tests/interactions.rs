@@ -37,8 +37,9 @@ fn c1_interactions() {
                 let server = v["serverDid"].as_str().unwrap();
                 match Control::decode(&f).unwrap() {
                     Control::Open(o) => {
-                        let public = verify_principal_signature(
-                            &o.signing_key,
+                        let public = o.signing_key.as_slice().try_into().unwrap();
+                        commonfabric_core_identity::verify_signature(
+                            &public,
                             &open_bytes(&[1; 16], server, "example.org"),
                             &o.signature,
                         )

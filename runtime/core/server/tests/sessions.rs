@@ -167,7 +167,7 @@ impl Server {
         getrandom::fill(&mut client_nonce).unwrap();
         let signature = key(1)
             .try_sign(&open_bytes(&nonce, server, authority))
-            .unwrap()
+            .unwrap()[1952..]
             .to_vec();
         (
             socket,
@@ -176,7 +176,7 @@ impl Server {
                 understands: requires,
                 requires: vec!["base".into()],
                 client_nonce,
-                signing_key: key(1).did().to_string(),
+                signing_key: key(1).public_key().to_vec(),
                 signature,
                 chain: vec![],
                 scope: None,
@@ -470,7 +470,7 @@ async fn t_conn_4_nonce_is_single_use_and_bound_to_identity_authority_and_deadli
         let (mut s, mut m) = server.challenge().await;
         match i {
             0 => m.signature[0] ^= 1,
-            1 => m.signing_key = key(2).did().to_string(),
+            1 => m.signing_key = key(2).public_key().to_vec(),
             2 => m.chain.push(vec![1]),
             _ => m.scope = Some(vec![]),
         }

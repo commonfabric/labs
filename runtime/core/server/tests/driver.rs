@@ -490,7 +490,7 @@ mod vectors {
                 json!({"kind":"challenge","nonce":hex(nonce),"identity":identity,"time":time.to_string(),"offers":offers,"requires":requires})
             }
             Control::Open(m) => {
-                let mut value = json!({"kind":"open","clientKind":"row","understands":m.understands,"requires":m.requires,"clientNonce":hex(m.client_nonce),"signingKey":m.signing_key,"signature":hex(&m.signature),"chain":m.chain.iter().map(hex).collect::<Vec<_>>()});
+                let mut value = json!({"kind":"open","clientKind":"row","understands":m.understands,"requires":m.requires,"clientNonce":hex(m.client_nonce),"signingKey":hex(&m.signing_key),"signature":hex(&m.signature),"chain":m.chain.iter().map(hex).collect::<Vec<_>>()});
                 if let ClientKind::Engine(core) = &m.kind {
                     value["clientKind"] = json!("engine");
                     value["core"] = json!({"formats":core.formats,"profiles":core.profiles.iter().map(hex).collect::<Vec<_>>()});

@@ -701,14 +701,14 @@ async fn open(addr: SocketAddr, n: u8, instance: [u8; 32]) -> Socket {
     };
     let signature = key(n)
         .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-        .unwrap()
+        .unwrap()[1952..]
         .to_vec();
     let data = Control::Open(Open {
         kind: ClientKind::Row,
         understands: requires,
         requires: vec!["base".into()],
         client_nonce: [n; 16],
-        signing_key: key(n).did().to_string(),
+        signing_key: key(n).public_key().to_vec(),
         signature,
         chain: vec![],
         scope: None,
@@ -1046,8 +1046,8 @@ fn bounded_owner() -> commonfabric_core_server::lifecycle::chain::Verified {
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
-        signing_key: signer.did().to_string(),
-        signature: signer.try_sign(b"scope").unwrap().to_vec(),
+        signing_key: signer.public_key().to_vec(),
+        signature: signer.try_sign(b"scope").unwrap()[1952..].to_vec(),
         chain: vec![link.encode().unwrap()],
         scope: None,
         client: None,

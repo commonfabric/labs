@@ -9,6 +9,7 @@ import {
   parseDid,
   SigningKey,
   verifyPrincipalSignature,
+  verifySignature,
 } from "../identity/mod.ts";
 import {
   type Bytes,
@@ -98,16 +99,16 @@ describe("RowDriver", () => {
           );
           const open = decodeControl(await read());
           if (open.kind !== "open") throw new Error("Expected open");
-          expect(open.signingKey).toBe(key.did);
-          expect(verifyPrincipalSignature(
-            key.did,
+          expect(open.signingKey).toEqual(key.publicKey);
+          expect(verifySignature(
+            open.signingKey,
             Uint8Array.of(
               ...utf8("cf-row/open\0"),
               ...nonce(n),
               ...utf8(identity + new URL(socket.url).host),
             ),
             open.signature,
-          )).toBe(true);
+          )).toBe(key.did);
           return {
             ...open,
             anchor: sessionAnchor(

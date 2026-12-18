@@ -15,8 +15,8 @@ mod socket;
 use commonfabric_core_abi::{Core, session::*};
 use commonfabric_core_exec::roles::{Role, SpaceRoles};
 use commonfabric_core_identity::{
-    Covered, Delegation, DelegationId, Kind, MlDsa65Did, Revocation, Role as Ceiling, Scope,
-    Target, verify_principal_signature,
+    Covered, Delegation, DelegationId, Kind, MlDsa65Did, PUBLIC_KEY_LEN, Revocation,
+    Role as Ceiling, Scope, SigningKey, Target, verify_principal_signature,
 };
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{Atom, Label};
@@ -97,8 +97,8 @@ fn open(signer: u8, links: &[Delegation], scope: Option<Scope>, challenge: &[u8]
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
-        signing_key: did(signer).to_string(),
-        signature: key(signer).try_sign(challenge).unwrap().to_vec(),
+        signing_key: key(signer).public_key().to_vec(),
+        signature: key(signer).try_sign(challenge).unwrap()[1952..].to_vec(),
         chain: links.iter().map(|link| link.encode().unwrap()).collect(),
         scope: scope.map(|s| s.encode().unwrap()),
         client: None,
@@ -157,6 +157,52 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
         request.signature = vec![0; size];
         refused(&request, 10);
     }
+}
+
+/// Reads the fixture that the row client's session test reads.
+#[test]
+fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../abi/vectors/open.json")).unwrap();
+    let text = |name: &str| v[name].as_str().unwrap();
+    let bytes = |hex: &serde_json::Value| ::hex::decode(hex.as_str().unwrap()).unwrap();
+    let open = |hex: &serde_json::Value| match Control::decode(&bytes(hex)) {
+        Some(Control::Open(open)) => open,
+        _ => panic!("Expected open"),
+    };
+    let nonce = bytes(&v["nonce"]).try_into().unwrap();
+    let challenge = open_bytes(&nonce, text("identity"), text("authority"));
+    let signer = SigningKey::from_seed(&bytes(&v["seed"]).try_into().unwrap());
+
+    let valid = open(&v["valid"]);
+    let proof = signer.try_sign_deterministic(&challenge).unwrap();
+    assert_eq!(valid.signing_key, proof[..PUBLIC_KEY_LEN]);
+    assert_eq!(valid.signature, proof[PUBLIC_KEY_LEN..]);
+    assert_eq!(
+        Control::Open(valid.clone()).encode().unwrap(),
+        bytes(&v["valid"])
+    );
+    let session = verify_open(&key(99), &valid, &challenge, None, 0).unwrap();
+    assert_eq!(session.principal().as_str(), text("signer"));
+
+    for case in v["wrongLength"].as_array().unwrap() {
+        assert!(
+            Control::decode(&bytes(&case["hex"])).is_none(),
+            "{}",
+            case["name"]
+        );
+    }
+    let mut short = valid.clone();
+    short.signing_key.pop();
+    assert!(verify_open(&key(99), &short, &challenge, None, 0).is_err());
+    let mut long = valid.clone();
+    long.signature.push(0);
+    assert!(verify_open(&key(99), &long, &challenge, None, 0).is_err());
+
+    let other = open(&v["otherKey"]);
+    assert_eq!(other.signature, valid.signature);
+    assert_ne!(other.signing_key, valid.signing_key);
+    assert!(verify_open(&key(99), &other, &challenge, None, 0).is_err());
 }
 
 #[test]

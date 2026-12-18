@@ -51,13 +51,16 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   evidence of a gesture, and in a server's description. Every key that the
   engine or a client of it makes is an ML-DSA-65 key: a person's, a
   device's, a space's, a profile's, an agent's, and a deployment's.
-  Statements that open an exchange or outlast one (`open`, a genesis, a
+  Statements that open an exchange or outlast one (a genesis, a
   delegation, a revocation, and a server's description) carry
-  self-describing signatures by their principal's key, while session
-  events, installing `save` messages, batch seals, and gesture evidence
-  carry key-indexed signatures by the session's authenticated signing key
-  (IDENT-4, CLIENT-112). No limit on the length of a field or a message is
-  below what `open` needs for a chain of four delegations
+  self-describing signatures by their principal's key. `open` carries the
+  same two parts, the signing key's public key and its signature, as
+  separate fields
+  ([CONN-8](17-connection-and-compatibility.md#opening-a-session)).
+  Session events, installing `save` messages, batch seals, and gesture
+  evidence carry key-indexed signatures by the session's authenticated
+  signing key (IDENT-4, CLIENT-112). No limit on the length of a field or
+  a message is below what `open` needs for a chain of four delegations
   ([IDENT-7](#a-delegation)).
 - **IDENT-2.** A principal is a person, a profile, an agent, or a service.
   The identifier does not say which, and no check reads the kind. The four

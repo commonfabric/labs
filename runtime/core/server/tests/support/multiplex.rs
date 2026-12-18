@@ -47,10 +47,10 @@ pub(super) async fn further_at(
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
-        signing_key: did(&id(1)),
+        signing_key: key(1).public_key().to_vec(),
         signature: key(1)
             .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()
+            .unwrap()[1952..]
             .to_vec(),
         chain,
         scope: None,

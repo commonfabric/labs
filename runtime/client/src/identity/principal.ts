@@ -131,6 +131,27 @@ export class SigningKey {
   }
 }
 
+/**
+ * Checks a raw signature against a public key that travels apart from it, in
+ * the context of that key's identifier.
+ *
+ * @returns The key's identifier, or `undefined` when the check fails.
+ */
+export function verifySignature(
+  key: Uint8Array,
+  payload: Uint8Array,
+  signature: Uint8Array,
+) {
+  if (
+    key.length !== keyLength ||
+    signature.length !== PRINCIPAL_SIGNATURE_LENGTH - keyLength ||
+    isStatement(payload)
+  ) return;
+  const did = didFromPublicKey(key);
+  const context = utf8.encode(did);
+  if (ml_dsa65.verify(signature, payload, key, { context })) return did;
+}
+
 /** Checks the exact proof form, key identifier, payload and principal context. */
 export function verifyPrincipalSignature(
   did: string,
