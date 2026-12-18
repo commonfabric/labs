@@ -197,7 +197,9 @@ describe("PatternIndexClient", () => {
       patternId: "pat-1",
       includeSource: true,
     });
-    expect(pattern.program?.files[0].contents).toBe("export default 1;");
+    expect(pattern.program?.files[0]).toMatchObject({
+      contents: "export default 1;",
+    });
   });
 
   it("asks getPattern for no source when the caller omits the flag", async () => {
@@ -562,7 +564,14 @@ describe("PatternIndexClient", () => {
       [{ main: "/main.tsx" }, "program.files is not an array"],
       [
         { main: "/main.tsx", files: [...files, { name: "/b.tsx" }] },
-        "program.files[1].contents is not a string",
+        "program.files[1] carries neither or both of contents and sha256",
+      ],
+      [
+        {
+          main: "/main.tsx",
+          files: [...files, { name: "/b.json", sha256: 7 }],
+        },
+        "program.files[1].sha256 is not a string",
       ],
       [
         { main: "/main.tsx", files: [{ contents: "SOURCE_MARKER" }] },

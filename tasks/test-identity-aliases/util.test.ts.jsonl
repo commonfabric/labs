@@ -1,0 +1,1 @@
+{"date": "2026-12-11", "from": {"k": "unit", "s": "memory", "n": "fromDID rejects DID methods other than did:key"}, "to": {"k": "unit", "s": "memory", "n": "fromDID rejects DID methods no principal's DID has"}}

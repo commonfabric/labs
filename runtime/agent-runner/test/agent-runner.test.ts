@@ -27,7 +27,11 @@ import {
   createHarnessHandleTable,
   mintAddressHandle,
 } from "@commonfabric/cf-harness/handle-table";
-import { createSession, Identity } from "@commonfabric/identity";
+import {
+  createSession,
+  Identity,
+  type PrincipalDID,
+} from "@commonfabric/identity";
 import { waitForCellValue } from "@commonfabric/integration/wait-for-cell-value";
 import { PiecesController } from "@commonfabric/piece/ops";
 import { type Cell, Runtime } from "@commonfabric/runner";
@@ -81,7 +85,7 @@ const defer = <T>() => {
 
 describe("agent runner", () => {
   let signer: Identity;
-  let home: `did:key:${string}`;
+  let home: PrincipalDID;
   let servers: Record<string, Server>;
   let runtimes: Runtime[];
   let managers: EmulatedStorageManager[];

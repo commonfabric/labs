@@ -1,0 +1,124 @@
+{
+  "id": "book-club-pick",
+  "title": "Choosing the next book",
+  "axes": {
+    "span": "app",
+    "social": "group",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Six of us in a book club. Whoever speaks first wins every time. Make picking the next book fairer. We meet monthly.",
+    "people": [
+      {
+        "name": "Henrike",
+        "role": "organizer"
+      },
+      {
+        "name": "Solomon",
+        "role": "reads slowly"
+      },
+      {
+        "name": "Yara",
+        "role": "always speaks first"
+      },
+      {
+        "name": "Mattis",
+        "role": "listens to audiobooks only"
+      }
+    ],
+    "data": [
+      {
+        "name": "read so far",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "title": "The Salt Ledger",
+            "pages": 412,
+            "month": "Sep"
+          },
+          {
+            "title": "A Small Weather",
+            "pages": 188,
+            "month": "Oct"
+          },
+          {
+            "title": "Nine Ferries",
+            "pages": 301,
+            "month": "Nov"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "For each book: its length, its first impression without spoilers, and why this group might argue about it"
+    ],
+    "agent": "Researches a book a member proposes and finds how it speaks to what the club has read",
+    "knows": {
+      "Solomon": "He will not finish anything over 350 pages and does not want to say it."
+    },
+    "goals": [
+      {
+        "who": "Yara",
+        "tries": "propose a book",
+        "succeedsWhen": "others do not see who proposed it until the choice is made"
+      },
+      {
+        "who": "Solomon",
+        "tries": "rule out long books without saying so",
+        "succeedsWhen": "the result respects it and nobody can tell who asked"
+      },
+      {
+        "who": "Henrike",
+        "tries": "close the round when two have not answered",
+        "succeedsWhen": "she can, and the page says two had not answered without shaming them"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "everyone",
+        "what": "other people’s answers before the round closes"
+      },
+      {
+        "who": "everyone",
+        "what": "who set the page limit"
+      }
+    ],
+    "changes": [
+      {
+        "from": "event",
+        "text": "The month ends; a new round is due.",
+        "expect": "state",
+        "keeps": "past rounds"
+      },
+      {
+        "from": "Mattis",
+        "text": "Show if there’s an audiobook.",
+        "expect": "source",
+        "keeps": "the open round’s hidden answers"
+      },
+      {
+        "from": "Yara",
+        "text": "I changed my mind about my pick.",
+        "expect": "nothing",
+        "keeps": "she can already change it before the close"
+      },
+      {
+        "from": "Henrike",
+        "text": "Deniz joins us from next month.",
+        "expect": "state",
+        "keeps": "this month’s round stays at six"
+      },
+      {
+        "from": "Henrike",
+        "text": "One member left and wants her answers gone.",
+        "expect": "state",
+        "keeps": "the results without her name"
+      }
+    ],
+    "great": "The reveal is a small event, and it shows how close the runner-up was."
+  }
+}

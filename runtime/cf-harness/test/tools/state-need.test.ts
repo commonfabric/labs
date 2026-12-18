@@ -345,6 +345,9 @@ describe("state_need", () => {
       consents?: boolean;
       naming?: string;
 
+      /** What the consent checker waits for before it answers. */
+      checking?: () => Promise<void>;
+
       /** Called as the finder is asked. */
       finding?: () => void;
 
@@ -376,11 +379,12 @@ describe("state_need", () => {
         : {}),
     });
     const asked: BrowsingAgentSpec[] = [];
-    engine.setBrowsingAgentRunner((spec): Promise<BrowsingAgentOutcome> => {
-      asked.push(spec);
-      if (spec.role === "finder") options.finding?.();
-      return Promise.resolve(
-        spec.role === "finder"
+    engine.setBrowsingAgentRunner(
+      async (spec): Promise<BrowsingAgentOutcome> => {
+        asked.push(spec);
+        if (spec.role === "finder") options.finding?.();
+        if (spec.role === "consent-checker") await options.checking?.();
+        return spec.role === "finder"
           ? {
             id: "run-finder",
             status: "answered",
@@ -397,9 +401,9 @@ describe("state_need", () => {
                 ? consentChoicesOf(spec.consent)[0].name
                 : NO_CONSENT),
             confidentiality: [...options.holding ?? []],
-          },
-      );
-    });
+          };
+      },
+    );
     const read: ReadingRunSpec[] = [];
     engine.setReadingRunRunner((spec) => {
       read.push(spec);
@@ -1266,6 +1270,40 @@ describe("state_need", () => {
     expect(sessions.taskNeeds).toBe(MAX_TASK_RELEASES);
   });
 
+  it("counts one of two needs that the consent checker is asked about while one place is left, and refuses the other before it searches", async () => {
+    await using empty = answering([]);
+    for (let need = 1; need < MAX_TASK_RELEASES; need++) {
+      await state(empty.url, OFFICE);
+    }
+    const searches = empty.requests.length;
+    const bothAsked = Promise.withResolvers<void>();
+    let waiting = 0;
+    const checking = () => {
+      if (++waiting === 2) bothAsked.resolve();
+      return bothAsked.promise;
+    };
+    const stated = () =>
+      state(empty.url, OFFICE, {
+        holding: READ_A_PAGE,
+        consents: true,
+        checking,
+      });
+
+    const outcomes = await Promise.all([stated(), stated()]);
+
+    const refused = outcomes.filter(({ output }) => output.status === "error");
+    expect(refused).toHaveLength(1);
+    expect(refused[0].output).toMatchObject({ code: "refused" });
+    expect(refused[0].asked.map((spec) => spec.role)).toEqual([
+      "consent-checker",
+    ]);
+    expect(empty.requests).toHaveLength(searches + 1);
+    expect(receipts).toContainEqual(
+      expect.objectContaining({ outcome: "refused", reason: "count" }),
+    );
+    expect(sessions.taskNeeds).toBe(MAX_TASK_RELEASES);
+  });
+
   it("releases a value to the task with words in place of a payment card number", async () => {
     await using commandHost = answering([card()]);
     const card4 = "4111 1111 1111 1111";
@@ -1325,6 +1363,28 @@ describe("state_need", () => {
       expect(asked).toEqual([]);
     }
     expect(commandHost.requests).toEqual([]);
+  });
+
+  it("refuses a need that names a passage, before anything is searched, and searches for one that names none", async () => {
+    await using commandHost = answering([card()]);
+    const passage = sessions.mintRef({
+      kind: "passage",
+      text: "Dr. Lee, 1 Main St",
+      site: "https://dentists.example",
+      confidentiality: [],
+    });
+
+    const { output, asked } = await state(commandHost.url, {
+      ...OFFICE,
+      why: `to reach ${passage}`,
+    });
+
+    expect(output).toMatchObject({ status: "error", code: "not_allowed" });
+    expect(asked).toEqual([]);
+    expect(commandHost.requests).toEqual([]);
+    expect((await state(commandHost.url, OFFICE)).output.status).toBe(
+      "released",
+    );
   });
 
   it("belongs to the main agent of a run with a command host", async () => {

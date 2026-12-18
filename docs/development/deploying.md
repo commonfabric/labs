@@ -62,6 +62,48 @@ chmod +x cf
 The archive also includes `SHA256SUMS`. The independently pinned digest above
 checks the downloaded binary against the version the consumer selected.
 
+## Reaching the bastion
+
+Each deploy job reaches the bastion with the runner's own OpenSSH client. Its
+step "Pin the bastion's host keys", the same in every such job, writes the
+client a configuration of its own in the job's temporary directory: the
+address from `BASTION_HOST`, the private key from `BASTION_SSH_PRIVATE_KEY`,
+and a known-hosts file listing exactly the host keys in the repository
+variable `BASTION_HOST_KEYS`, with `StrictHostKeyChecking yes`. The client
+refuses a server that presents any other host key, and gives up on a connection
+whose server stops answering its keepalive messages. A remote command has no
+time limit of its own: the Rapids and replica service jobs end at their job
+limits, and the production job, which sets none, at GitHub's. Every later call names
+that configuration (`ssh -F "$RUNNER_TEMP/bastion/config" bastion …`).
+
+`BASTION_HOST_KEYS` holds one host public key per line, such as
+`ssh-ed25519 AAAAC3…`: the first two fields of the bastion's
+`/etc/ssh/ssh_host_<type>_key.pub`, read from the host or from infra and not
+from a scan of its address. The client accepts the bastion presenting any key
+listed, so a connection is only as hard to impersonate as the weakest key in
+the list. The variable therefore lists the bastion's strongest host key alone,
+today its Ed25519 key, and not the ECDSA P-256 or RSA keys it also holds. It is
+a variable rather than a secret because host keys are public, and a variable's
+value can be read back where a secret's cannot. To replace the pinned key,
+install the new key on the bastion, list both keys in the variable, and only
+then remove the old key from the variable and from the bastion.
+
+The configuration offers only the hybrid post-quantum key exchange methods the
+runner's OpenSSH implements, `mlkem768x25519-sha256` first and then
+`sntrup761x25519-sha512` (named `sntrup761x25519-sha512@openssh.com` before
+OpenSSH 9.9), so a server that offers none of them is refused
+rather than reached over classical key exchange. The step connects once, before
+any deploy, and prints the key exchange and the host key the bastion
+negotiated. Ubuntu 24.04's OpenSSH 9.6, on the runner and on the bastion,
+negotiates `sntrup761x25519-sha512@openssh.com`; `mlkem768x25519-sha256`
+needs OpenSSH 9.9 or later on both ends.
+
+A step sends the values a wrapper reads from its environment as `declare -x`
+lines on the remote shell's standard input, so the bastion's process list does not
+show the token. A step whose output a later step reads saves the bastion's
+standard output as its `stdout` output; standard error goes to the job log
+alone.
+
 ## Estuary deployment and verification
 
 **Manual Production Deployment** (`deploy-production.yml`) runs from `main`.
@@ -82,7 +124,12 @@ without cancelling an in-progress run.
 
 After deployment, or immediately in verification-only mode, the workflow uses
 the existing bastion connection to read `/api/meta` from every Estuary worker
-and from `https://estuary.saga-castor.ts.net/api/meta`. Which workers those are
+and from `https://estuary.saga-castor.ts.net/api/meta`. From the bastion it
+signs in to Estuary as `deploy` with whichever of OpenSSH's default key files
+the `bastion` account holds, such as `~/.ssh/id_ecdsa` and `~/.ssh/id_ed25519`,
+which OpenSSH tries in that order. Infra can therefore replace the bastion's
+key without a change here, as long as the new key has a default name or an
+`IdentityFile` line in that account's SSH configuration. Which workers those are
 comes from the host: infra records the Toolshed layout Estuary last completed
 in `/opt/cf/releases/toolshed-capacity.json`, as an object of `api` and
 `storage` instance counts, and the workers listen on consecutive ports from
@@ -135,8 +182,8 @@ The coordinator dispatches `rapids-release.yml` on Labs `main` with the single
 required string input `infra_sha`. The run is named `Deploy Rapids <infra_sha>`.
 The `rapids-release-deploy` concurrency group serializes runs without canceling
 an in-progress deployment. The job has a 60-minute total limit covering setup,
-validation, deployment, and receipt upload. Within that budget, the remote
-command has a 45-minute limit. The receiver performs these steps in order:
+validation, deployment, and receipt upload. The receiver performs these steps
+in order:
 
 1. Require a 40-character lowercase hexadecimal SHA and ask GitHub whether it
    is an ancestor of infra `main`, before checking out or executing infra code.
@@ -161,9 +208,8 @@ command has a 45-minute limit. The receiver performs these steps in order:
 5. Pass the captured `RAPIDS_RECEIPT:<base64-json>` output to
    `releases/rapids_deploy.py <infra_sha> --save-receipt <path>`. The validator
    binds the receipt to the candidate, the Labs workflow SHA, run and attempt,
-   and the expected worker set and SHAs. The captured stream includes remote
-   stderr and the SSH action's success banner; the parser requires exactly one
-   receipt marker line.
+   and the expected worker set and SHAs. The captured stream is the bastion's
+   standard output, and the parser requires exactly one receipt marker line.
 6. Upload only the verified receipt as
    `rapids-deployment-<run_id>-<run_attempt>`, retained for 90 days. A failed
    validation or deployment stops this sequence before proof is uploaded.
@@ -223,9 +269,8 @@ it finds, rather than skip it, is a change in that repository.
 
 ## The toolshed's heap limit
 
-The toolshed runs with `--max-old-space-size=16384`: the binary
-(`tasks/build-binaries.ts`), `scripts/start-local-dev.sh`, and the package's
-`dev` and `production` tasks all set it. Under V8's default of about 4 GB, the
+The deployed Deno toolshed runs with `--max-old-space-size=16384`.
+Under V8's default of about 4 GB, the
 main thread, which holds the memory server, outgrew its limit on Estuary and
 took its process down every 20 minutes or so (2026-11-16). V8 takes the flag
 over the limit each serving worker is started with, so a worker's heap could
@@ -235,20 +280,19 @@ was given, and then holds the worker to its limit itself: it ends a worker
 whose heartbeats report a heap of the limit or more twice in a row. The
 compiled binary reads no V8 flags when it starts (it ignores `DENO_V8_FLAGS`,
 `NODE_OPTIONS` and `--v8-flags`), so the only V8 flags a deployment runs with
-are the ones built in. The binary is built with
-`--perf-basic-prof-only-functions` and
-`--interpreted-frames-native-stack`: V8 writes each compiled function's name to
-`/tmp/perf-<pid>.map`, so `sudo perf record -t <thread> -g` and `perf report`
-on the host name the JavaScript a thread runs, a stalled serving worker's
-included. The map grows for as long as the process runs.
-`--perf-basic-prof-only-functions` also switches on V8's event log, so the
-binary is built with `--no-logfile-per-isolate` and `--logfile=+` as well: each
-isolate writes its log to an unnamed temporary file rather than to an
-`isolate-<address>-<pid>-v8.log` file in the working directory. The system frees
-a serving worker's file when the worker ends, and the main thread's when the
-process ends. The log has a line for each chunk of memory V8 allocates or
-frees, so it grows for as long as its isolate runs. On Linux the file is in
-`/tmp`, where a directory listing does not show it; `ls -l /proc/<pid>/fd` does.
+are the ones built in. To let `perf` name the JavaScript a thread runs,
+including a stalled serving worker, build the Deno toolshed with
+`--v8-flags=` that also includes `--perf-basic-prof-only-functions`,
+`--interpreted-frames-native-stack`, `--no-logfile-per-isolate` and
+`--logfile=+`. The first makes V8 write each compiled function's name to
+`/tmp/perf-<pid>.map`, which grows for as long as the process runs and is left
+behind when it ends; with it, `sudo perf record -t <thread> -g` and
+`perf report` on the host name the functions a thread runs. The second gives functions still in V8's interpreter a
+native frame of their own, so `perf` names them too. The first also turns on
+V8's event log, which would otherwise grow an `isolate-<address>-<pid>-v8.log`
+file in the working directory for each isolate; the last two give each
+isolate's log an unnamed temporary file instead, which the system frees when
+the isolate ends.
 A toolshed runs a serving worker per served space, up to
 `SERVER_EXECUTION_MAX_WORKERS` of them (default 4; more only while spaces
 separated at a heap limit each hold a worker of their own, until one of those

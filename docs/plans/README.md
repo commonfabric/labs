@@ -19,6 +19,12 @@ a record: archive it to `docs/history/plans/` following the procedure in
   Milestones 0 to 6 measure today's runtime, build the core, and hold every
   single-server latency target on hand-written plans before a compiler is
   written.
+- [Improving pattern creation with an evaluation loop](pattern-creation-eval/README.md)
+  splits pattern creation at a framework-agnostic spec seam into two evaluation
+  pipelines sharing one calibrated judge: one that improves spec generation and
+  research from invented situations, and one that starts from fixed curriculum
+  specs to improve the compiled row runtime's builder prompt, documentation,
+  examples, compiler error messages, harness, and pattern language.
 - [Sending a pattern's navigation to the document that raised it](navigate-to-the-raising-document.md)
   carries the document an event came from through to the navigation, in
   process and through a served intent's root event id, so that when several

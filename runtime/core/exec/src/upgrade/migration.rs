@@ -77,6 +77,7 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
             return Err(Error::Downgrade);
         }
         let plan = verify_upgrade(&input).map_err(Error::Rejected)?;
+        space.require_bindings(&input)?;
         // A single-lineage input cannot simultaneously replace a consumer.
         for contract in input.consumers {
             if input.upgraded_consumers.contains(&contract.consumer)
@@ -465,7 +466,7 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
         let version = Version {
             inherited,
             maintenance: maintenance.clone(),
-            previous: self.space.generation,
+            previous: self.space.generation(),
             link: succession,
             relations: self.work.keys().copied().collect(),
             sites: self
@@ -475,6 +476,8 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
                 .copied()
                 .collect(),
         };
+        // An interleaved writer hook can change bindings without touching a row.
+        self.space.require_bindings(&self.input)?;
         let cutover_batch = self.space.publish(
             self.stage.finish()?,
             &self.event,

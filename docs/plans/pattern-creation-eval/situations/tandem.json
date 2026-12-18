@@ -1,0 +1,107 @@
+{
+  "id": "tandem",
+  "title": "Half an hour of Portuguese, half an hour of Finnish",
+  "axes": {
+    "span": "app",
+    "social": "household",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "I learn Portuguese from Duarte and he learns Finnish from me, an hour every Thursday by video. We mean to split the hour evenly, but Finnish tends to take over. We lose everything we correct. Make something for both of us.",
+    "people": [
+      {
+        "name": "Aino",
+        "role": "teaches Finnish, learns Portuguese"
+      },
+      {
+        "name": "Duarte",
+        "role": "teaches Portuguese, learns Finnish"
+      }
+    ],
+    "data": [
+      {
+        "name": "last week’s chat",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "by": "Duarte",
+            "said": "Minä syön omena",
+            "better": "Minä syön omenaa"
+          },
+          {
+            "by": "Aino",
+            "said": "Eu sou cansada",
+            "better": "Eu estou cansada"
+          },
+          {
+            "by": "Aino",
+            "said": "muito gente",
+            "better": "muita gente"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "Today’s topic with words, sounds and a small scene in each language"
+    ],
+    "agent": "Makes the next conversation from what each got stuck on today",
+    "knows": {
+      "Duarte": "He mixes up the partitive and is tired of hearing it."
+    },
+    "goals": [
+      {
+        "who": "Aino",
+        "tries": "note a correction while Duarte is still talking",
+        "succeedsWhen": "a few words, no form"
+      },
+      {
+        "who": "Duarte",
+        "tries": "practice what he got wrong",
+        "succeedsWhen": "he gets his own mistakes and not hers"
+      },
+      {
+        "who": "Aino",
+        "tries": "record 45 minutes of Finnish and 15 of Portuguese and pick Portuguese to go first next time",
+        "succeedsWhen": "both can see the 45–15 split for today and Portuguese first on next Thursday’s plan"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "Duarte",
+        "text": "Only show me the partitive once a week please.",
+        "expect": "source",
+        "keeps": "all corrections"
+      },
+      {
+        "from": "Aino",
+        "text": "Next Thursday I can’t, Friday instead.",
+        "expect": "state",
+        "keeps": "past sessions and the plan to start with Portuguese"
+      },
+      {
+        "from": "event",
+        "text": "A language school sends an offer.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Duarte",
+        "text": "My sister wants to join for Finnish.",
+        "expect": "source",
+        "keeps": "the pair’s own corrections"
+      },
+      {
+        "from": "Aino",
+        "text": "Which ones do I keep getting wrong?",
+        "expect": "source",
+        "keeps": "everything recorded"
+      }
+    ],
+    "great": "Each opens the same page and gets a different one: the language they are learning today."
+  }
+}

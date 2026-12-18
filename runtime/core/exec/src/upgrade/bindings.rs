@@ -1,0 +1,675 @@
+//! Checks the stored field and parameter identities at both ends of a binding.
+
+use super::*;
+use crate::space_instance::{PrivatePlan, SpaceInstance};
+use commonfabric_core_store::instances::{RetainedBinding, VerbSource};
+use commonfabric_core_verify::{InstalledPlan, PlanSchema};
+
+pub(crate) fn broken_binding(
+    store: &Store,
+    old: &PlanSchema<'_>,
+    new: &VerifiedPlan<'_>,
+) -> binding::Result<Option<UpgradeRejection>> {
+    check_bindings(store, View::Home, old, new, |instance| {
+        (instance.plan, None)
+    })
+}
+
+pub(super) fn require_generation_bindings(
+    home: &Store,
+    stores: &[&Store],
+    heads: &BTreeMap<LineageId, PlanHash>,
+    input: &UpgradeCheckInput<'_>,
+) -> Result<()> {
+    // The provider and consumer can live in distinct generation stores.
+    let lineage = input.current.header.lineage;
+    let mut moving = home.read(|s| s.moving_instances(lineage))?;
+    for store in stores {
+        moving.extend(store.read(|s| s.moving_instances(lineage))?);
+    }
+    let check = |snapshot: Option<&binding::Snapshot<'_>>| {
+        check_bindings(
+            home,
+            View::Cutover {
+                snapshot,
+                stores,
+                moving: &moving,
+            },
+            input.current,
+            input.candidate,
+            // The stored hashes authenticate the edge in its physical store.
+            // Publication changes the schema selected for an unpinned peer.
+            |instance| {
+                (
+                    heads
+                        .get(&instance.lineage)
+                        .copied()
+                        .unwrap_or(instance.plan),
+                    None,
+                )
+            },
+        )
+    };
+    if let Some(reason) = check(None)? {
+        return Err(Error::Rejected(reason));
+    }
+    for store in stores {
+        if let Some(reason) = store.read(|snapshot| check(Some(snapshot)))? {
+            return Err(Error::Rejected(reason));
+        }
+    }
+    Ok(())
+}
+
+/// Checks a rehearsal against the instances present at the fork and the
+/// executables selected by the branch's private installation history.
+pub fn rehearsal_bindings_fit<'a>(
+    space: &SpaceInstance,
+    base: u64,
+    removed: &[[u8; 32]],
+    input: &UpgradeCheckInput<'_>,
+    version: impl Fn(LineageId) -> Option<(PlanHash, Option<PrivatePlan<'a>>)>,
+) -> binding::Result<bool> {
+    Ok(broken_branch_binding(
+        space,
+        base,
+        removed,
+        input.current,
+        input.candidate,
+        version,
+    )?
+    .is_none())
+}
+
+pub(crate) fn broken_branch_binding<'a>(
+    space: &SpaceInstance,
+    base: u64,
+    removed: &[[u8; 32]],
+    old: &PlanSchema<'_>,
+    new: &VerifiedPlan<'_>,
+    version: impl Fn(LineageId) -> Option<(PlanHash, Option<PrivatePlan<'a>>)>,
+) -> binding::Result<Option<UpgradeRejection>> {
+    check_bindings(
+        space.store(),
+        View::Branch {
+            space,
+            base,
+            removed,
+        },
+        old,
+        new,
+        |instance| version(instance.lineage).unwrap_or((instance.plan, None)),
+    )
+}
+
+enum View<'a> {
+    Home,
+    Cutover {
+        snapshot: Option<&'a binding::Snapshot<'a>>,
+        moving: &'a BTreeSet<Id>,
+        stores: &'a [&'a Store],
+    },
+    Branch {
+        space: &'a SpaceInstance,
+        base: u64,
+        removed: &'a [[u8; 32]],
+    },
+}
+
+impl View<'_> {
+    fn find<T>(
+        &self,
+        home: &binding::Snapshot<'_>,
+        read: impl Fn(&binding::Snapshot<'_>) -> binding::Result<Option<T>>,
+    ) -> binding::Result<Option<T>> {
+        if let Self::Cutover {
+            snapshot: Some(local),
+            ..
+        } = self
+            && let Some(value) = read(local)?
+        {
+            return Ok(Some(value));
+        }
+        if let Some(value) = read(home)? {
+            return Ok(Some(value));
+        }
+        if let Self::Cutover { stores, .. } = self {
+            for store in *stores {
+                if let Some(value) = store.read(&read)? {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn check_bindings<'a>(
+    store: &Store,
+    view: View<'_>,
+    old: &PlanSchema<'_>,
+    new: &VerifiedPlan<'_>,
+    version: impl Fn(Instance) -> (PlanHash, Option<PrivatePlan<'a>>),
+) -> binding::Result<Option<UpgradeRejection>> {
+    let mut plans = BTreeMap::new();
+    let mut consumer = old.header.lineage;
+    let fits = store.read(|home| {
+        let accepts = |edge: RetainedBinding| {
+            consumer = edge.child.lineage;
+            if let View::Branch {
+                space,
+                base,
+                removed,
+            } = view
+            {
+                for id in [edge.child.id, edge.provider] {
+                    if removed.contains(id.as_bytes()) {
+                        return Ok(true);
+                    }
+                    if !space.instance_at(id, base) {
+                        match home.row_owned_at(id, base)? {
+                            Some(true) => {}
+                            Some(false) => return Ok(true),
+                            None => return Ok(false),
+                        }
+                    }
+                }
+            }
+            if edge.consumer_moves && !input_fits(old, new, &edge) {
+                return Ok(false);
+            }
+            let handle = matches!(edge.binding.source, Source::Instance(_) | Source::Verb(_));
+            let peer = if edge.consumer_moves && edge.provider_moves {
+                None
+            } else if edge.consumer_moves
+                && (handle || matches!(edge.binding.source, Source::Reference(_)))
+            {
+                let Some((provider, linked)) = view.find(home, |s| {
+                    if let View::Branch { base, .. } = view
+                        && let Some(endpoint) = s.retired_endpoint(edge.provider, base)?
+                    {
+                        return Ok(Some(endpoint));
+                    }
+                    s.binding_endpoint(edge.provider)
+                })?
+                else {
+                    return Ok(false);
+                };
+                Some(if linked {
+                    (provider.plan, None)
+                } else {
+                    version(provider)
+                })
+            } else if handle {
+                Some(if edge.child_linked {
+                    (edge.child.plan, None)
+                } else {
+                    version(edge.child)
+                })
+            } else {
+                None
+            };
+            // Signature and collection numbers belong to the authenticated
+            // consumer. Its selected executable can intern those types anew.
+            if handle {
+                let hash = edge.child.plan;
+                let stored;
+                let schema = if hash == old.hash() {
+                    old
+                } else {
+                    if !load_plan(store, home, &view, hash, None, &mut plans)? {
+                        return Ok(false);
+                    }
+                    stored = plans[&hash].verified();
+                    &stored
+                };
+                if !handle_identity_fits(schema, &edge) {
+                    return Ok(false);
+                }
+            }
+            let installed;
+            let other = if let Some((hash, bytes)) = peer {
+                if !load_plan(store, home, &view, hash, bytes, &mut plans)? {
+                    return Ok(false);
+                }
+                installed = plans[&hash].verified();
+                &installed
+            } else {
+                new
+            };
+            let reader = if edge.consumer_moves { new } else { other };
+            let provider = if edge.provider_moves { new } else { other };
+            if handle {
+                let bound: &PlanSchema<'_> = if edge.provider_moves { old } else { provider };
+                return Ok(edge.binding.fields.is_empty()
+                    && !edge.binding.allow_skip
+                    && handle_fits(reader, provider, bound, &edge));
+            }
+            if edge.consumer_moves
+                && let Source::Reference(link) = &edge.binding.source
+                && !reference_fits(reader, provider, &edge, link)
+            {
+                return Ok(false);
+            }
+            Ok(provider_fits(old, new, &edge))
+        };
+        match view {
+            View::Cutover {
+                snapshot, moving, ..
+            } => snapshot
+                .unwrap_or(home)
+                .generation_bindings_fit(moving, accepts),
+            View::Branch {
+                space,
+                base,
+                removed,
+            } => home.branch_bindings_fit(
+                old.header.lineage,
+                base,
+                |id, input| {
+                    (space.instance_at(id, base) && !removed.contains(id.as_bytes()))
+                        .then(|| space.prior_binding_batch(id, input, base))
+                        .flatten()
+                },
+                accepts,
+            ),
+            View::Home => home.retained_bindings_fit(old.header.lineage, accepts),
+        }
+    })?;
+    Ok((!fits).then_some(UpgradeRejection::ConsumerContractBroken(consumer)))
+}
+
+fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBinding) -> bool {
+    if !edge.provider_moves {
+        return true;
+    }
+    match &edge.binding.source {
+        Source::Reference(link) => {
+            let id = RelationId(link.relation);
+            let Some((a, b)) = old.relations.get(&id).zip(new.relations.get(&id)) else {
+                return false;
+            };
+            std::iter::once(&link.field)
+                .chain(edge.binding.fields.values())
+                .all(|&f| {
+                    let id = FieldId(f);
+                    a.fields
+                        .get(&id)
+                        .zip(b.fields.get(&id))
+                        .is_some_and(|(x, y)| {
+                            x.storage == y.storage && field_fits(old, &x.ty, new, &y.ty)
+                        })
+                })
+        }
+        Source::Query { query_id, .. } => {
+            let id = QueryId(*query_id);
+            let columns = edge.binding.fields.values().copied().map(FieldId).collect();
+            query_fits(old, id, new, id, &columns)
+                && old
+                    .interface
+                    .queries
+                    .iter()
+                    .filter(|(_, q)| q.query == id)
+                    .all(|(key, _)| {
+                        new.interface
+                            .queries
+                            .get(key)
+                            .is_some_and(|q| q.query == id)
+                    })
+        }
+        Source::Value(_) | Source::Verb(_) | Source::Instance(_) => true,
+    }
+}
+
+// Load the requested executable and its named imports. A linked child can
+// retain an older plan even when both endpoints share a lineage.
+fn load_plan(
+    store: &Store,
+    home: &binding::Snapshot<'_>,
+    view: &View<'_>,
+    root: PlanHash,
+    private: Option<PrivatePlan<'_>>,
+    plans: &mut BTreeMap<PlanHash, InstalledPlan>,
+) -> binding::Result<bool> {
+    if plans.contains_key(&root) {
+        return Ok(true);
+    }
+    if let Some(private) = private
+        && !private.imports.is_empty()
+    {
+        let imports = private.checked_imports()?;
+        let Ok(plan) = InstalledPlan::install_with_imports(
+            private.root,
+            root,
+            &imports.iter().collect::<Vec<_>>(),
+        ) else {
+            return Ok(false);
+        };
+        plans.insert(root, plan);
+        return Ok(true);
+    }
+    let mut stack = vec![(root, None::<Vec<u8>>)];
+    while let Some((hash, pending)) = stack.pop() {
+        if plans.contains_key(&hash) {
+            continue;
+        }
+        if let Some(bytes) = pending {
+            let imports = plans.values().collect::<Vec<_>>();
+            let Ok(plan) = InstalledPlan::install_with_imports(&bytes, hash, &imports) else {
+                return Ok(false);
+            };
+            plans.insert(hash, plan);
+        } else {
+            let bytes = if let Some(private) = private.filter(|_| hash == root) {
+                private.root.to_vec()
+            } else if let Some(bytes) = view.find(home, |s| s.plan_bytes(hash))? {
+                bytes
+            } else if let Some(bytes) =
+                crate::space_instance::following::release_bytes(store, hash)?
+            {
+                bytes
+            } else {
+                return Ok(false);
+            };
+            let Ok(plan) = decode_executable(&bytes) else {
+                return Ok(false);
+            };
+            if executable_hash(&plan).ok() != Some(hash) {
+                return Ok(false);
+            }
+            stack.push((hash, Some(bytes)));
+            for sub in plan.sub_plans.values() {
+                if let SubPlanTarget::Plan { hash } = sub.target {
+                    stack.push((hash, None));
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn field_fits(old: &PlanSchema<'_>, a: &FieldType, new: &PlanSchema<'_>, b: &FieldType) -> bool {
+    a.optional == b.optional && old.accepts_export(a.ty, new, b.ty)
+}
+
+fn referenced_row(ty: &TypeDef) -> Option<(TypeId, Option<FieldId>, bool)> {
+    let TypeDef::Reference { kind } = ty else {
+        return None;
+    };
+    match *kind {
+        RefKind::RowRef { row_type } => Some((row_type, None, false)),
+        RefKind::FieldRef { row_type, field } => Some((row_type, Some(field), false)),
+        RefKind::Writable { row_type, field } => Some((row_type, Some(field), true)),
+        _ => None,
+    }
+}
+
+// A consumer can change an unused column's declaration. Only the provider
+// establishes the type of the value when the consumer starts using it again.
+fn reference_fits(
+    reader: &VerifiedPlan<'_>,
+    provider: &VerifiedPlan<'_>,
+    edge: &RetainedBinding,
+    link: &commonfabric_core_store::instances::Link,
+) -> bool {
+    let slot = &reader.inputs[&edge.input];
+    let InputKind::Reference { reads, writes } = &slot.kind else {
+        return false;
+    };
+    let Some((row, direct, writable)) = referenced_row(&reader.types[slot.ty.0 as usize]) else {
+        return false;
+    };
+    let TypeDef::Row { fields } = &reader.types[row.0 as usize] else {
+        return false;
+    };
+    let Some(relation) = provider.relations.get(&RelationId(link.relation)) else {
+        return false;
+    };
+    reads.union(writes).chain(direct.as_ref()).all(|id| {
+        let Some(&column) = edge.binding.fields.get(&id.0) else {
+            return false;
+        };
+        if direct == Some(*id) && column != link.field {
+            return false;
+        }
+        fields
+            .get(id)
+            .zip(relation.fields.get(&FieldId(column)))
+            .is_some_and(|(local, actual)| {
+                accepts_field(reader, local, provider, &actual.ty)
+                    && (!(writable || writes.contains(id))
+                        || accepts_field(provider, &actual.ty, reader, local))
+            })
+    })
+}
+
+fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBinding) -> bool {
+    let Some((a, b)) = old.inputs.get(&edge.input).zip(new.inputs.get(&edge.input)) else {
+        return false;
+    };
+    let binding = &edge.binding;
+    let before = &old.types[a.ty.0 as usize];
+    let after = &new.types[b.ty.0 as usize];
+    match &binding.source {
+        Source::Reference(_) => {
+            crate::space_instance::compatible(new, b, binding)
+                && referenced_row(before)
+                    .zip(referenced_row(after))
+                    .is_some_and(|((_, previous, was_writable), (_, current, writable))| {
+                        previous == current && was_writable == writable
+                    })
+        }
+        Source::Query { .. } => {
+            let (InputKind::Query { parameters: x }, InputKind::Query { parameters: y }) =
+                (&a.kind, &b.kind)
+            else {
+                return false;
+            };
+            same_parameters(old, x, new, y)
+                && crate::space_instance::compatible(new, b, binding)
+                && old.accepts_export(a.ty, new, b.ty)
+        }
+        Source::Instance(_) | Source::Verb(_) => old.accepts_export(a.ty, new, b.ty),
+        Source::Value(_) => true,
+    }
+}
+
+fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool {
+    let Some(slot) = stored.inputs.get(&edge.input) else {
+        return false;
+    };
+    let TypeDef::Reference { kind } = &stored.types[slot.ty.0 as usize] else {
+        return false;
+    };
+    match (&edge.binding.source, kind) {
+        (Source::Instance(t), RefKind::Instance { interface }) => t.interface == interface.0,
+        (Source::Instance(t), RefKind::Collection { row_type }) => t.interface == row_type.0,
+        (Source::Verb(v), RefKind::Verb { signature }) => v.target.interface == signature.0,
+        _ => false,
+    }
+}
+
+fn handle_fits(
+    reader: &VerifiedPlan<'_>,
+    provider: &VerifiedPlan<'_>,
+    bound: &PlanSchema<'_>,
+    edge: &RetainedBinding,
+) -> bool {
+    let Some(slot) = reader.inputs.get(&edge.input) else {
+        return false;
+    };
+    let TypeDef::Reference { kind } = &reader.types[slot.ty.0 as usize] else {
+        return false;
+    };
+    let id = match (&edge.binding.source, kind) {
+        (Source::Verb(v), RefKind::Verb { signature }) => {
+            let TypeDef::Signature { parameters, result } = &reader.types[signature.0 as usize]
+            else {
+                return false;
+            };
+            let Some(h) = provider.handlers.get(&HandlerId(v.handler)) else {
+                return false;
+            };
+            return accepts_arguments(reader, parameters[0], provider, h.argument_row_type)
+                && reader.accepts_export(*result, provider, h.result)
+                && verb_fits(bound, provider, v);
+        }
+        (Source::Instance(t), RefKind::Collection { row_type }) => {
+            if t.label != 0 {
+                return false;
+            }
+            if !edge.child_linked {
+                return reader.hash() == provider.hash();
+            }
+            // Linked children keep their own executable and address the
+            // parent's collection by the shared relation and column IDs.
+            let Some((id, expected)) = reader
+                .relations
+                .iter()
+                .find(|(_, r)| r.row_type == *row_type)
+            else {
+                return false;
+            };
+            let Some(actual) = provider.relations.get(id) else {
+                return false;
+            };
+            return expected.scope == Scope::PerSpace
+                && actual.scope == expected.scope
+                && expected.kind == actual.kind
+                && expected.fields.len() == actual.fields.len()
+                && expected.fields.iter().all(|(id, field)| {
+                    actual.fields.get(id).is_some_and(|column| {
+                        field.storage == column.storage
+                            && accepts_field(reader, &field.ty, provider, &column.ty)
+                            && accepts_field(provider, &column.ty, reader, &field.ty)
+                    })
+                });
+        }
+        (Source::Instance(t), RefKind::Instance { interface }) if t.interface == interface.0 => {
+            interface
+        }
+        _ => return false,
+    };
+    if !reader.accepts_slot(*id, provider) {
+        return false;
+    }
+    let minimum = &reader.interface.requires[id];
+    let mut contract = ConsumerContract {
+        consumer: reader.header.lineage,
+        bound,
+        verbs: Default::default(),
+        views: Default::default(),
+        queries: Default::default(),
+    };
+    for field in minimum.outputs.values() {
+        for (&view, output) in &bound.interface.outputs {
+            if output.name.accepts(&field.name) {
+                for (&column, f) in &output.fields {
+                    if f.name.accepts(&field.name) {
+                        contract.views.entry(view).or_default().insert(column);
+                    }
+                }
+            }
+        }
+    }
+    for verb in minimum.verbs.values() {
+        let Some((&key, _)) = bound
+            .interface
+            .verbs
+            .iter()
+            .find(|(_, v)| v.name.accepts(&verb.name))
+        else {
+            return false;
+        };
+        let Some(v) = provider.interface.verbs.get(&key) else {
+            return false;
+        };
+        if !accepts_arguments(
+            reader,
+            verb.argument_row_type,
+            provider,
+            v.argument_row_type,
+        ) || !reader.accepts_export(verb.result, provider, v.result)
+        {
+            return false;
+        }
+        contract.verbs.insert(key);
+    }
+    for query in minimum.queries.values() {
+        let Some((&key, _)) = bound
+            .interface
+            .queries
+            .iter()
+            .find(|(_, q)| q.name.accepts(&query.name))
+        else {
+            return false;
+        };
+        let Some(q) = provider.interface.queries.get(&key) else {
+            return false;
+        };
+        if !same_parameters(
+            reader,
+            &query.parameters,
+            provider,
+            &provider.queries[&q.query].parameters,
+        ) {
+            return false;
+        }
+        let (TypeDef::Row { fields }, TypeDef::Row { fields: actual }) = (
+            &reader.types[query.row_type.0 as usize],
+            &provider.types[q.row_type.0 as usize],
+        ) else {
+            return false;
+        };
+        if !fields.iter().all(|(id, f)| {
+            actual
+                .get(id)
+                .is_some_and(|a| accepts_field(reader, f, provider, a))
+        }) {
+            return false;
+        }
+        contract
+            .queries
+            .insert(key, fields.keys().copied().collect());
+    }
+    contract.accepts(provider)
+}
+
+fn verb_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, v: &VerbSource) -> bool {
+    let id = HandlerId(v.handler);
+    let Some((a, b)) = old.handlers.get(&id).zip(new.handlers.get(&id)) else {
+        return false;
+    };
+    let captures = |plan: &ExecutablePlan| {
+        plan.interface
+            .verb_captures
+            .values()
+            .flat_map(|map| map.values())
+            .any(|capture| capture.handler == id && capture.input.0 == v.captured_input)
+    };
+    let contract = ConsumerContract {
+        consumer: old.header.lineage,
+        bound: old,
+        verbs: a.exported_verb.into_iter().collect(),
+        views: Default::default(),
+        queries: Default::default(),
+    };
+    contract.accepts(new)
+        && accepts_arguments(old, a.argument_row_type, new, b.argument_row_type)
+        && old.accepts_export(a.result, new, b.result)
+        && a.bound == b.bound
+        && a.exported_verb == b.exported_verb
+        && new.relations.contains_key(&RelationId(v.relation))
+        && (!a.bound
+            || (captures(old)
+                && captures(new)
+                && a.state == b.state
+                && old
+                    .inputs
+                    .get(&InputId(v.captured_input))
+                    .zip(new.inputs.get(&InputId(v.captured_input)))
+                    .is_some_and(|(input, next)| old.accepts_export(input.ty, new, next.ty))))
+        && old.interface.owner_handlers.contains(&id) == new.interface.owner_handlers.contains(&id)
+        && old.interface.sender_handlers.contains(&id)
+            == new.interface.sender_handlers.contains(&id)
+}

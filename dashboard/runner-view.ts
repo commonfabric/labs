@@ -4,17 +4,19 @@
  * board changes, and the jobs' balls on two more, one for the balls of jobs
  * on the board and one over it for those leaving it, moved and drawn every
  * frame while any moves. `followRunners()` connects the page to the server's
- * socket and feeds what it hears to a `RunnersView`.
+ * socket and feeds what it receives to a `RunnersView`.
  *
  * Everything here runs in the browser, handed to it by name by
  * runners-page.ts, so each declaration uses only the others, those of the
- * other runner modules, and its own nested helpers.
+ * other runner modules, `rgb()` of palette.ts, and its own nested helpers.
  */
 
 import {
+  copySteadiness,
   type Board,
   boardTokens,
   buildBoard,
+  type ControllerState,
   FAILURE_WINDOW_MS,
   type LargerRunner,
   newSteadiness,
@@ -28,6 +30,7 @@ import {
   type Trouble,
 } from "./runner-board.ts";
 import { BallRenderer } from "./runner-gl.ts";
+import { rgb } from "./palette.ts";
 import { RUN_PALETTES, type RunColor, RunColors } from "./run-colors.ts";
 import { JobTracker, type Outcome } from "./runner-jobs.ts";
 import {
@@ -39,7 +42,7 @@ import {
   type Rect,
   type TextStyle,
 } from "./runner-layout.ts";
-import { RUNNER_MAXIMUMS } from "./runner-maximums.ts";
+import { CONTROLLED_POOL, RUNNER_MAXIMUMS } from "./runner-maximums.ts";
 import {
   FLIGHT_STEP,
   heapDiameter,
@@ -63,14 +66,15 @@ export interface RunnersElements {
   readonly effects: HTMLCanvasElement;
   readonly legend: HTMLElement;
   readonly tooltip: HTMLElement;
-  /** The badge that says, as on the dashboard's other live pages, whether the page hears the server. */
+  /** The badge that says, as on the dashboard's other live pages, whether the page is connected to the server. */
   readonly badge: HTMLElement;
   /**
-   * The line that says how the relay and GitHub's API are doing, which
-   * holds `relay`, `chart`, `latency` and `failures`.
+   * The line that says how the relay, GitHub's API and the controller of
+   * `CONTROLLED_POOL` are doing, which holds `controller`, `relay`, `chart`,
+   * `latency` and `failures`.
    */
   readonly status: HTMLElement;
-  /** Whether the relay is heard. */
+  /** Whether the relay is connected. */
   readonly relay: HTMLElement;
   /** The chart of how late each recent delivery arrived, as a bar for each. */
   readonly chart: HTMLElement;
@@ -78,6 +82,8 @@ export interface RunnersElements {
   readonly latency: HTMLElement;
   /** How many requests to GitHub's API failed lately. */
   readonly failures: HTMLElement;
+  /** How the controller of `CONTROLLED_POOL` is. */
+  readonly controller: HTMLElement;
 }
 
 /**
@@ -101,6 +107,75 @@ export const LATENCY_LATE_MS = 5_000;
 
 /** How late a delivery arrived, in milliseconds, whose bar is as tall as the chart. */
 export const LATENCY_TOP_MS = 8_000;
+
+/**
+ * How few requests may be left of the GitHub allowance of the controller of
+ * `CONTROLLED_POOL` before the status line says so: a tenth of the 15,000 an
+ * hour that GitHub gives its App's installation. The controller keeps a
+ * twentieth for the requests that never wait, and once it is down to that,
+ * its counts of the queue wait for the allowance to refill.
+ */
+export const CONTROLLER_REQUESTS_LOW = 1_500;
+
+/** How long a slot takes to change from one look to the next, in seconds. */
+export const SLOT_CHANGE_S = 0.25;
+
+/** The parts of a slot's look; see `Look`. */
+export const LOOK_PARTS = [
+  "dotted",
+  "dot",
+  "cross",
+  "question",
+  "slash",
+  "label",
+  "text",
+  "text-muted",
+  "text-faint",
+  "failed",
+] as const;
+
+/**
+ * How a slot is drawn, as a weight for each part from 0, not drawn, to 1:
+ * its ring dotted rather than solid; a dot in its middle; a cross, a level
+ * dash, or a slash across it; its runner's label; and the color of its ring
+ * and marks, as weights of the page's colors that add up to 1. A slot that
+ * changes how it looks passes through the looks between, each weight moving
+ * from the one to the other.
+ */
+type Look = Readonly<Record<(typeof LOOK_PARTS)[number], number>>;
+
+/** The weights of a look with nothing drawn, from which each look starts. */
+export const BLANK: Look = {
+  dotted: 0,
+  dot: 0,
+  cross: 0,
+  question: 0,
+  slash: 0,
+  label: 0,
+  text: 0,
+  "text-muted": 0,
+  "text-faint": 0,
+  failed: 0,
+};
+
+/** A look, and the machine a slot that looks so shows, if any. */
+interface Shown {
+  readonly look: Look;
+  readonly machine: string | null;
+}
+
+/** How a place that holds nothing looks: a faint dotted ring. */
+export const FREE: Shown = { look: { ...BLANK, dotted: 1, "text-faint": 1 }, machine: null };
+
+/**
+ * A slot's change of look, along `path` from `at`, in seconds, each leg
+ * taking `SLOT_CHANGE_S`. No leg goes from one machine to another: between
+ * two, the path goes through `FREE`.
+ */
+interface SlotChange {
+  path: readonly Shown[];
+  at: number;
+}
 
 /** A job's ball while its job is on the board. */
 interface Ball {
@@ -165,6 +240,10 @@ export class RunnersView {
   #renderer: BallRenderer;
   #effectsDrawn = false;
   #carry = 0;
+  /** Each slot's change of look, by the slot's ID. */
+  #looks = new Map<string, SlotChange>();
+  /** When the slots were last drawn, in seconds. */
+  #chromeAt = -Infinity;
 
   /**
    * Constructs an instance that draws in `elements`, opens a job's page with
@@ -227,9 +306,18 @@ export class RunnersView {
    * leaves, pools are set out in order, and queues drop into their heaps from
    * just above. Shown to `regrow`, the board lets its circles grow again; a
    * queue's heap still sizes its balls as `HeapWorld.plan()` says. While the system
-   * asks for less motion, the board changes without moving anything.
+   * asks for less motion, the board changes without moving anything. A board
+   * not to `remember`, as one shown while the page knows nothing, is shown
+   * without changing where the boards after it put their pools, boxes and
+   * machines.
    */
-  show(board: Board, outcome: (id: number) => Outcome | undefined, afresh: boolean, regrow = false): void {
+  show(
+    board: Board,
+    outcome: (id: number) => Outcome | undefined,
+    afresh: boolean,
+    regrow = false,
+    remember = true,
+  ): void {
     const still = this.#still();
     const animate = !afresh && !still;
     if (!animate) this.#gone = [];
@@ -243,7 +331,7 @@ export class RunnersView {
     }
     const now = this.#now();
     const { width, height } = this.#size();
-    const steadied = steadyBoard(board, this.#steadiness);
+    const steadied = steadyBoard(board, remember ? this.#steadiness : copySteadiness(this.#steadiness));
     const present = new Set(boardTokens(board).map((token) => token.id));
     const ending = [...this.#balls.values()].filter((ball) =>
       !present.has(ball.token.id) && outcome(ball.token.id) !== undefined
@@ -288,7 +376,7 @@ export class RunnersView {
       const planned = heapDiameter(area.jobs.length, area.rect.width, area.rect.height, layout.size);
       let heap = this.#heaps.get(area.pool);
       if (heap === undefined) {
-        heap = { rect: area.rect, world: new HeapWorld(area.rect.width, area.rect.height, planned) };
+        heap = { rect: area.rect, world: new HeapWorld(area.rect.width, area.rect.height, planned, now) };
         this.#heaps.set(area.pool, heap);
       }
       heap.rect = area.rect;
@@ -423,6 +511,25 @@ export class RunnersView {
       });
     }
     this.#balls = next;
+    // Each slot changes from how it looks now, or, new to the board, from
+    // empty, to its new look. One that shows another machine than it does now
+    // empties first, unless its new look is empty.
+    const looks = new Map<string, SlotChange>();
+    for (const { slot } of layout.slots) {
+      const to = { look: RunnersView.#look(slot), machine: slot.machine };
+      const was = this.#looks.get(slot.id) ?? { path: [FREE], at: now };
+      const last = was.path[was.path.length - 1];
+      if (!animate) {
+        looks.set(slot.id, { path: [to], at: now });
+      } else if (last.machine === to.machine && RunnersView.#same(last.look, to.look)) {
+        looks.set(slot.id, was);
+      } else {
+        const from = RunnersView.#shownAt(was, now);
+        const replaced = from.machine !== null && from.machine !== to.machine && !RunnersView.#same(to.look, FREE.look);
+        looks.set(slot.id, { path: replaced ? [from, FREE, to] : [from, to], at: now });
+      }
+    }
+    this.#looks = looks;
     this.#drawChrome();
     this.#describeRuns(steadied);
     this.#name();
@@ -515,6 +622,11 @@ export class RunnersView {
       return true;
     });
     if (this.#gone.length > 0) moving = true;
+    // The slots are drawn again while any had yet to finish changing its look
+    // when they were last drawn.
+    const ends = [...this.#looks.values()].map((change) => change.at + SLOT_CHANGE_S * (change.path.length - 1));
+    if (ends.some((end) => end > this.#chromeAt)) this.#drawChrome();
+    if (ends.some((end) => end > now)) moving = true;
     this.#drawBalls(now);
     if (moving) this.#request();
     else this.#clock = 0;
@@ -679,31 +791,78 @@ export class RunnersView {
       context.restore();
     }
     context.globalAlpha = 1;
-    // A place is outlined only while empty, to show the hole.
+    // Each slot is drawn as it looks now, in its mix of the page's colors.
+    const now = this.#now();
+    this.#chromeAt = now;
+    const tones = (["text", "text-muted", "text-faint", "failed"] as const).map((name) => ({
+      name,
+      channels: rgb(name === "failed" ? OUTCOME_COLORS.failed : color(name)),
+    }));
     for (const { slot, rect } of layout.slots) {
-      if (slot.place && slot.job !== null) continue;
-      context.beginPath();
-      context.arc(rect.x + rect.width / 2, rect.y + rect.height / 2, rect.width / 2 - 0.5, 0, 2 * Math.PI);
+      const change = this.#looks.get(slot.id);
+      const look = change === undefined ? RunnersView.#look(slot) : RunnersView.#shownAt(change, now).look;
+      const tone = `#${
+        [0, 1, 2].map((channel) => {
+          const value = tones.reduce((sum, { name, channels }) => sum + channels[channel] * look[name], 0);
+          return Math.round(value).toString(16).padStart(2, "0");
+        }).join("")
+      }`;
+      const x = rect.x + rect.width / 2;
+      const y = rect.y + rect.height / 2;
+      const r = rect.width / 2 - 0.5;
+      context.strokeStyle = tone;
+      context.fillStyle = tone;
       context.lineWidth = 1;
-      // A runner out of service is dashed, and an offline one in service red
-      // and crossed out.
-      const offline = !slot.online && !slot.outOfService;
-      context.strokeStyle = offline ? OUTCOME_COLORS.failed : color("text-faint");
-      context.setLineDash(slot.outOfService ? [2, 2] : []);
+      context.beginPath();
+      context.arc(x, y, r, 0, 2 * Math.PI);
+      // A dotted ring's dots and gaps are about two pixels long each, and as
+      // it becomes solid, its dots grow to close the gaps.
+      if (look.dotted > 0) {
+        const period = 2 * Math.PI * r / Math.max(4, 2 * Math.round(Math.PI * r / 4));
+        context.setLineDash([period * (1 - look.dotted / 2), period * look.dotted / 2]);
+      }
       context.stroke();
       context.setLineDash([]);
-      if (offline) {
+      if (look.dot > 0) {
         context.beginPath();
-        context.moveTo(rect.x + 4, rect.y + 4);
-        context.lineTo(rect.x + rect.width - 4, rect.y + rect.height - 4);
+        context.arc(x, y, Math.max(1, rect.width / 8) * look.dot, 0, 2 * Math.PI);
+        context.fill();
+      }
+      const inset = rect.width / 3;
+      const left = rect.x + inset;
+      const right = rect.x + rect.width - inset;
+      const top = rect.y + inset;
+      const bottom = rect.y + rect.height - inset;
+      const lines = (weight: number, segments: readonly (readonly number[])[]) => {
+        if (weight <= 0) return;
+        context.globalAlpha = weight;
+        context.beginPath();
+        for (const [x0, y0, x1, y1] of segments) {
+          context.moveTo(x0, y0);
+          context.lineTo(x1, y1);
+        }
         context.stroke();
-      } else if (slot.job === null && layout.size >= 12) {
+        context.globalAlpha = 1;
+      };
+      lines(look.slash, [[rect.x + 4, rect.y + 4, rect.x + rect.width - 4, rect.y + rect.height - 4]]);
+      lines(look.cross, [[left, top, right, bottom], [right, top, left, bottom]]);
+      if (look.question > 0) {
+        context.globalAlpha = look.question;
+        context.font = `700 ${rect.width * 0.6}px -apple-system,Segoe UI,Roboto,sans-serif`;
+        context.textAlign = "center";
+        context.textBaseline = "middle";
+        context.fillText("?", x, y);
+        context.globalAlpha = 1;
+      }
+      if (look.label > 0 && slot.label !== "" && layout.size >= 12) {
+        context.globalAlpha = look.label;
         context.font = RunnersView.#font("slot");
         const fits = context.measureText(slot.label).width <= layout.size;
         context.fillStyle = color("text-faint");
         context.textAlign = "center";
         context.textBaseline = "middle";
-        context.fillText(fits ? slot.label : slot.label.slice(0, 1), rect.x + rect.width / 2, rect.y + rect.height / 2);
+        context.fillText(fits ? slot.label : slot.label.slice(0, 1), x, y);
+        context.globalAlpha = 1;
       }
     }
     context.textAlign = "left";
@@ -847,7 +1006,13 @@ export class RunnersView {
 
   /** Helper for `#name()`, which returns what is at `point`, where `token`'s ball is if any, in words. */
   #words(point: { x: number; y: number }, token: Token | undefined): string | undefined {
-    if (token) return RunnersView.describe(token, Date.now());
+    if (token) {
+      // A job's ball covers its slot, so it says too what is wrong with the
+      // slot's runner, if anything.
+      const slot = this.#layout?.slots.find((entry) => entry.slot.job?.id === token.id)?.slot;
+      const wrong = slot !== undefined && (slot.outOfService || !slot.online);
+      return RunnersView.describe(token, Date.now()) + (wrong ? `\n${slot.name}: ${RunnersView.#doing(slot)}` : "");
+    }
     const slot = this.#layout?.slots.find(({ rect }) =>
       point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y &&
       point.y <= rect.y + rect.height
@@ -899,6 +1064,61 @@ export class RunnersView {
       : `${Math.floor(seconds / 86400)}d`;
   }
 
+  /**
+   * Helper for `show()` and `#drawChrome()`, which returns how `slot` looks.
+   * A ring is solid while a machine is there, and dotted otherwise, as for a
+   * free place, a VM requested, or a runner out of service. A dot in the
+   * middle is a VM that is not yet a runner: one requested, or one booting.
+   * A runner is outlined most strongly, idle or running a job, which its ball
+   * covers; a VM booting, finishing, or unknown less so, the last two around
+   * a cross or a question mark; and an empty place, a VM requested, or a runner
+   * out of service least. An idle runner of a machine and one out of service
+   * show their labels, and an offline runner in service is red and crossed
+   * out.
+   */
+  static #look(slot: Slot): Look {
+    if (!slot.online && !slot.outOfService) return { ...BLANK, failed: 1, slash: 1 };
+    if (slot.outOfService) return { ...FREE.look, label: slot.job === null ? 1 : 0 };
+    if (slot.job !== null) return { ...BLANK, text: 1 };
+    switch (slot.occupant) {
+      case "runner":
+        return { ...BLANK, text: 1 };
+      case "vm":
+        return { ...BLANK, "text-muted": 1, dot: 1 };
+      case "finishing":
+        return { ...BLANK, "text-muted": 1, cross: 1 };
+      case "unknown":
+        return { ...BLANK, "text-muted": 1, question: 1 };
+      case "requested":
+        return { ...FREE.look, dot: 1 };
+      case null:
+        return slot.place ? FREE.look : { ...BLANK, text: 1, label: 1 };
+    }
+  }
+
+  /**
+   * Helper for `show()` and `#drawChrome()`, which returns how a slot changing
+   * as `change` says looks `now`, eased in and out along each leg, and the
+   * machine it shows while it does: that of either end of the leg it is on.
+   */
+  static #shownAt({ path, at }: SlotChange, now: number): Shown {
+    const legs = path.length - 1;
+    const part = Math.min(legs, Math.max(0, (now - at) / SLOT_CHANGE_S));
+    const leg = Math.min(legs - 1, Math.floor(part));
+    if (leg < 0) return path[0];
+    const [a, b] = [path[leg], path[leg + 1]];
+    const t = part - leg;
+    const eased = t * t * (3 - 2 * t);
+    const look = { ...a.look };
+    for (const name of LOOK_PARTS) look[name] = a.look[name] + (b.look[name] - a.look[name]) * eased;
+    return { look, machine: t === 1 ? b.machine : a.machine ?? b.machine };
+  }
+
+  /** Helper for `show()`, which returns whether `a` and `b` look the same. */
+  static #same(a: Look, b: Look): boolean {
+    return LOOK_PARTS.every((name) => a[name] === b[name]);
+  }
+
   /** Helper for `#words()`, which returns what a slot's runner is doing. */
   static #doing(slot: Slot): string {
     if (slot.outOfService) {
@@ -907,7 +1127,11 @@ export class RunnersView {
     }
     if (!slot.online) return "offline";
     if (slot.job !== null) return "running a job";
-    return slot.place ? "free" : "idle";
+    if (slot.occupant === "vm") return "VM starting up";
+    if (slot.occupant === "finishing") return "VM finishing";
+    if (slot.occupant === "unknown") return "job status unknown";
+    if (slot.occupant === "requested") return "VM requested";
+    return slot.place && slot.occupant === null ? "free" : "idle";
   }
 
   /** Helper for the drawing methods, which returns the font of `style`. */
@@ -928,7 +1152,7 @@ export class RunnersView {
 
 /**
  * Shows `trouble` on the status line of `elements`: whether the relay is
- * heard, and, when any requests to GitHub's API failed recently, how many,
+ * connected, and, when any requests to GitHub's API failed recently, how many,
  * with what the latest was when pointed at.
  */
 export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
@@ -937,7 +1161,7 @@ export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
   elements.relay.textContent = trouble.silent ? "relay silent" : "relay";
   elements.relay.title = trouble.silent
     ? "The GitHub webhook relay has fallen silent, so jobs may have started or ended unseen."
-    : "The GitHub webhook relay is heard. Each bar is a recent delivery, as tall as it was late after GitHub " +
+    : "Connected to the GitHub webhook relay. Each bar is a recent delivery, as tall as it was late after GitHub " +
       "made it, and the time beside them is how late the latest was. GitHub or the relay may be delivering " +
       "slowly, or the dashboard's clock may be wrong.";
   elements.failures.hidden = trouble.failures === 0;
@@ -945,6 +1169,82 @@ export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
     FAILURE_WINDOW_MS / 60_000
   } minutes`;
   elements.failures.title = trouble.latest === null ? "" : `The latest: ${trouble.latest}`;
+}
+
+/**
+ * Shows on the status line of `elements` how the controller of
+ * `CONTROLLED_POOL` is, as `state` says: nothing when the dashboard follows
+ * none, its name behind a green dot while all is well, and otherwise what is
+ * wrong, behind a red dot, marked `bad`, when the dashboard is not connected to
+ * the controller, its latest pass failed, or runners it did not register take
+ * the fleet's jobs, and behind an orange one, marked `warn`, when it is not
+ * connected to the relay, only observes, or has fewer than
+ * `CONTROLLER_REQUESTS_LOW` GitHub requests left. Pointed at, it says more.
+ */
+export function showController(elements: RunnersElements, state: ControllerState | null): void {
+  const shown = elements.controller;
+  shown.hidden = state === null;
+  if (state === null) return;
+  const { latest } = state;
+  const time = latest?.at ?? null;
+  const clock = time === null ? null : new Date(time).toLocaleTimeString();
+  const stamp = clock === null ? "" : `${clock}: `;
+  // A failure names the step the pass had reached, a colon and a space, and
+  // why it failed.
+  const failure = latest?.failure ?? null;
+  const step = failure?.match(/^(.*?): (.*)$/s) ?? null;
+  const failed = stamp + (step === null ? `${failure}` : `${step[1]} failed, ${step[2]}`);
+  const rogue = latest?.rogue ?? 0;
+  const left = latest?.requestsLeft ?? Infinity;
+  // Each thing that can be wrong, whether it is, whether it is serious, a
+  // few words for the line, and a sentence for when the line is pointed at.
+  const wrong = (state.connected
+    ? [
+      {
+        is: failure !== null,
+        serious: true,
+        words: "failed",
+        sentence: failed,
+      },
+      {
+        is: rogue > 0,
+        serious: true,
+        words: `${counted(rogue, "rogue runner")} detected`,
+        sentence: `${counted(rogue, "runner")} not registered by the controller can take the fleet's jobs.`,
+      },
+      {
+        is: latest?.relay === false,
+        serious: false,
+        words: "GitHub stream lost",
+        sentence: "The stream of GitHub's webhook deliveries is lost.",
+      },
+      {
+        is: latest?.observing === true,
+        serious: false,
+        words: "observe-only mode",
+        sentence: "Controller is in observe-only mode.",
+      },
+      {
+        is: left < CONTROLLER_REQUESTS_LOW,
+        serious: false,
+        words: `${counted(left, "GitHub request")} left`,
+        sentence: `${counted(left, "request")} ${left === 1 ? "is" : "are"} left of the GitHub allowance for this hour.`,
+      },
+    ]
+    : [{
+      is: true,
+      serious: true,
+      words: "not connected",
+      sentence: `Not connected.${clock === null ? "" : `\n${stamp}Last report`}`,
+    }]).filter((item) => item.is);
+  const bad = wrong.some((item) => item.serious);
+  const notes = latest === null ? "" : latest.notes.map((note) => `\n${note}`).join("");
+  shown.classList.toggle("bad", bad);
+  shown.classList.toggle("warn", wrong.length > 0 && !bad);
+  shown.textContent = wrong.length === 0
+    ? `${CONTROLLED_POOL} controller`
+    : `${CONTROLLED_POOL} controller: ${wrong.map((item) => item.words).join(", ")}`;
+  shown.title = (wrong.length === 0 ? `${stamp}Success` : wrong.map((item) => item.sentence).join("\n")) + notes;
 }
 
 /**
@@ -1015,19 +1315,22 @@ export function openedSocket(url: string): Promise<WebSocket> {
 export const SOCKET_CHECK_MS = 15_000;
 
 /**
- * Connects the runners page to the server's socket at `url`, each socket
- * opened by `openSocket`, which resolves once the socket is open, and shows the board in `elements` as what it hears
- * changes it, starting afresh with the first snapshot. A page served by
- * another version of the server than `version` reloads. While no socket is
- * open, the badge says OFFLINE, the status line is hidden, and the board
- * shows no jobs, as nothing says which are queued or running.
- * A socket that closes after carrying something is opened again at once.
- * Every `SOCKET_CHECK_MS`, as the main dashboard page checks its stream, the
- * page opens a socket if it has none, and gives up on one that has carried
- * nothing for three times that, as one left open after the computer slept or
- * the network moved does, or that has not finished opening in that time.
- * `every` runs those checks, and `now` tells the time in milliseconds.
- * Throws for a message it does not understand.
+ * Connects the runners page to the server's socket at `url`, each socket opened
+ * by `openSocket`, which resolves once the socket is open, and shows the board
+ * in `elements` as each message it receives changes it, starting afresh with
+ * the first snapshot. A page served by another version of the server than
+ * `version` reloads. While no socket is open, the badge says OFFLINE, the
+ * status line is hidden, and the board shows no jobs and no runners, as nothing
+ * says which jobs are queued or running or which runners are idle, and nothing
+ * of what the controller of `CONTROLLED_POOL` reported; the next socket's
+ * snapshot shows the board's pools, boxes and machines where they were before.
+ * A socket that closes after carrying something is opened again at once. Every
+ * `SOCKET_CHECK_MS`, as the main dashboard page checks its stream, the page
+ * opens a socket if it has none, and gives up on one that has carried nothing
+ * for three times that, as one left open after the computer slept or the
+ * network moved does, or that has not finished opening in that time. `every`
+ * runs those checks, and `now` tells the time in milliseconds. Throws for a
+ * message it does not understand.
  */
 export function followRunners(
   url: string,
@@ -1041,16 +1344,19 @@ export function followRunners(
   const tracker = new JobTracker(now);
   let runners: readonly Runner[] = [];
   let larger: readonly LargerRunner[] = [];
+  let controller: ControllerState | null = null;
   let shown = false;
   // How many kinds of job that ran lately the board last showed.
   let kinds = 0;
   let snapshotShown = false;
+  // Whether the page holds a snapshot from the socket open now.
+  let current = false;
   let pending = 0;
   // The socket open or opening, and when it last carried anything or started
   // opening; each attempt to open one is numbered, so that one given up on
   // that opens later is closed.
   let socket: PageSocket | "opening" | null = null;
-  let heardAt = 0;
+  let receivedAt = 0;
   let attempts = 0;
   // What a delivery changes is shown with the next frame, so that many
   // deliveries arriving together are laid out once.
@@ -1073,25 +1379,36 @@ export function followRunners(
       RUNNER_MAXIMUMS,
       (runId) => tracker.pullRequest(runId),
       recent,
+      // What the controller reported counts only while the dashboard is
+      // connected to it: the latest pass that succeeded, so that one that
+      // failed moves nothing.
+      controller?.connected && controller.pass !== null ? { [CONTROLLED_POOL]: controller.pass } : {},
     );
-    view.show(board, (id) => tracker.outcome(id), afresh, regrow);
+    view.show(board, (id) => tracker.outcome(id), afresh, regrow, current);
     shown = true;
   };
-  // The badge says LIVE while the page hears the server, as the page that
-  // arrived over a working connection does at first, and OFFLINE otherwise.
-  const live = (hearing: boolean) => {
-    elements.badge.textContent = hearing ? "● LIVE" : "● OFFLINE";
-    elements.badge.classList.toggle("offline", !hearing);
+  // The badge says LIVE while the page is connected to the server, as the page
+  // that arrived over a working connection does at first, and OFFLINE
+  // otherwise.
+  const live = (connected: boolean) => {
+    elements.badge.textContent = connected ? "● LIVE" : "● OFFLINE";
+    elements.badge.classList.toggle("offline", !connected);
   };
-  const lost = (heard: boolean) => {
+  // Without a socket the page knows nothing of the jobs, the runners or the
+  // controller, so it shows none of them.
+  const lost = (received: boolean) => {
     socket = null;
+    current = false;
     tracker.forget();
+    runners = [];
+    larger = [];
+    controller = null;
     elements.status.hidden = true;
     live(false);
     show(false);
-    if (heard) void connect();
+    if (received) void connect();
   };
-  const hear = (message: RunnersMessage) => {
+  const receive = (message: RunnersMessage) => {
     if (message.type === "snapshot") {
       if (message.version !== version) {
         location.reload();
@@ -1100,7 +1417,10 @@ export function followRunners(
       tracker.restore(message.tracker);
       runners = message.runners;
       larger = message.larger;
+      controller = message.controller;
+      current = true;
       showTrouble(elements, message.trouble);
+      showController(elements, controller);
       show(!snapshotShown, true);
       snapshotShown = true;
     } else if (message.type === "news") {
@@ -1111,6 +1431,10 @@ export function followRunners(
       showSoon();
     } else if (message.type === "trouble") {
       showTrouble(elements, message.trouble);
+    } else if (message.type === "controller") {
+      controller = message.controller;
+      showController(elements, controller);
+      showSoon();
     } else if (message.type === "delivery") {
       // A hidden page draws no frames, so its bars would not cross the chart.
       if (!document.hidden) showLatency(elements, message.latency);
@@ -1133,7 +1457,7 @@ export function followRunners(
   const connect = async () => {
     const attempt = ++attempts;
     socket = "opening";
-    heardAt = now();
+    receivedAt = now();
     let opened: PageSocket;
     try {
       opened = await openSocket(url);
@@ -1146,24 +1470,24 @@ export function followRunners(
       return;
     }
     socket = opened;
-    heardAt = now();
+    receivedAt = now();
     tellVisible(opened);
-    let heard = false;
+    let received = false;
     opened.addEventListener("message", (event) => {
       if (socket !== opened) return;
-      heard = true;
-      heardAt = now();
+      received = true;
+      receivedAt = now();
       live(true);
-      hear(JSON.parse(String(event.data)));
+      receive(JSON.parse(String(event.data)));
     });
     opened.addEventListener("close", () => {
-      if (socket === opened) lost(heard);
+      if (socket === opened) lost(received);
     });
   };
   every(() => {
     if (socket === null) {
       void connect();
-    } else if (now() - heardAt > 3 * SOCKET_CHECK_MS) {
+    } else if (now() - receivedAt > 3 * SOCKET_CHECK_MS) {
       const dead = socket;
       attempts++;
       lost(false);

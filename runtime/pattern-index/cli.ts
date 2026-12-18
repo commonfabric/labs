@@ -1,7 +1,7 @@
 /**
  * Loom's per-request pattern-index helper.
  *
- * Contract: `runtime/pattern-index/cli.ts --identity <PKCS#8 path>
+ * Contract: `runtime/pattern-index/cli.ts --identity <key file path>
  * --base-url <index URL>` reads one JSON request on stdin and writes one JSON
  * answer on stdout. Requests use `op: search`, `op: feedback` or `op:
  * source`; replies are `{ok: true, value}` or `{ok: false, status, error}`.
@@ -46,6 +46,14 @@
  * when it holds no live chain to hand over: the identity is the membership's
  * own root, which presents none, or the chain lapsed with its root elsewhere.
  *
+ * `op: listLineages` returns the patterns the member keeps private versions
+ * of, `op: listVersions {lineageId}` one pattern's versions, `op:
+ * deleteVersion {versionId}` deletes one version, and `op: deleteLineage
+ * {lineageId}` a pattern's whole history, each as the client's call of the
+ * same name returns it. A deletion is for good, and what was shared stays
+ * readable by id; 404 is for an id that names nothing of the member's, and
+ * 409 for `deleteVersion` on a history that changed meanwhile.
+ *
  * `--membership-store <dir>` names the directory `cf index join` keeps
  * memberships under (`~/.local/state/commonfabric/pattern-index` by default
  * for `cf`). With it, each call presents the chain the person's index root
@@ -76,10 +84,10 @@ import {
 } from "./src/join.ts";
 import {
   decodeDelegationChains,
-  type DIDKey,
   encodeDelegationChains,
   Identity,
-  isCanonicalEd25519DID,
+  isPrincipalDID,
+  type PrincipalDID,
 } from "@commonfabric/identity";
 import { feedbackEventType, recordPatternFeedback } from "./src/feedback.ts";
 import {
@@ -96,7 +104,7 @@ type CliAnswer =
 /** What one request is answered with. */
 interface HelperContext {
   client: PatternIndexClient;
-  signer: Identity<DIDKey>;
+  signer: Identity<PrincipalDID>;
   baseUrl: string;
 
   /** The membership store, when `--membership-store` named one. */
@@ -259,6 +267,21 @@ const answerSource = async (
   return { ok: true, value: { patterns } };
 };
 
+/**
+ * Helper for {@link answerRequest}, which returns what `call` returns for the
+ * id the request carries as `name`, or a refusal where it carries none.
+ */
+const withId = async (
+  body: Record<string, unknown>,
+  name: "lineageId" | "versionId",
+  call: (id: string) => Promise<unknown>,
+): Promise<CliAnswer> => {
+  const id = body[name];
+  return typeof id === "string" && id !== ""
+    ? { ok: true, value: await call(id) }
+    : { ok: false, status: 400, error: `${name} is required` };
+};
+
 /** Answers one operation, mapping index refusals and propagating failures. */
 const answerRequest = async (
   context: HelperContext,
@@ -309,8 +332,12 @@ const answerRequest = async (
         };
       case "admit": {
         const { did, role } = body;
-        if (typeof did !== "string" || !isCanonicalEd25519DID(did)) {
-          return { ok: false, status: 400, error: "did must be a did:key" };
+        if (typeof did !== "string" || !isPrincipalDID(did)) {
+          return {
+            ok: false,
+            status: 400,
+            error: "did must be a principal's DID",
+          };
         }
         if (role !== undefined && !isPatternIndexAdmitRole(role)) {
           return {
@@ -356,6 +383,26 @@ const answerRequest = async (
           error: "the index did not take the view",
         };
       }
+      case "listLineages":
+        return { ok: true, value: await client.listLineages() };
+      case "listVersions":
+        return await withId(
+          body,
+          "lineageId",
+          (lineageId) => client.listVersions({ lineageId }),
+        );
+      case "deleteVersion":
+        return await withId(
+          body,
+          "versionId",
+          (versionId) => client.deleteVersion({ versionId }),
+        );
+      case "deleteLineage":
+        return await withId(
+          body,
+          "lineageId",
+          (lineageId) => client.deleteLineage({ lineageId }),
+        );
       case "getSharing":
         return { ok: true, value: await client.getSharingSettings() };
       case "setSharing": {
@@ -388,7 +435,7 @@ const answerRequest = async (
           ok: false,
           status: 400,
           error:
-            "op must be search, feedback, source, whoami, admit, join, chain, view, getSharing or setSharing",
+            "op must be search, feedback, source, whoami, admit, join, chain, view, listLineages, listVersions, deleteVersion, deleteLineage, getSharing or setSharing",
         };
     }
   } catch (error) {
@@ -417,7 +464,7 @@ const main = async (): Promise<void> => {
     Deno.exitCode = 2;
     return;
   }
-  const signer = await Identity.fromPkcs8(await Deno.readFile(identity));
+  const signer = await Identity.fromKeyFile(await Deno.readFile(identity));
   const store = membershipStore
     ? new PatternIndexStore(joinPath(membershipStore, new URL(baseUrl).host))
     : undefined;

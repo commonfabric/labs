@@ -1451,10 +1451,10 @@ export const refs = test("instance arguments", t => {
     return [
         ada.sends(profile.publish, {name:"Ada Lovelace"}),
         sender.sends(loom.join, {displayName:"Sender", profile}).refused("not-found"),
-        ada.sends(loom.addPanel, {label:"Mismatch", piece:profile}).refused("not-found"),
+        ada.sends(loom.addPanel, {label:"Profile", piece:profile}),
         eve.sends(loom.addPanel, {label:"Denied", piece:note}).refused("not-found"),
         ben.sends(loom.addPanel, {label:"Book", piece:note}),
-        ada.sees(loom.panels, [{label:"Book", open:true}]),
+        ada.sees(loom.panels, [{label:"Profile", open:true}, {label:"Book", open:true}]),
         ben.sends(loom.join, {displayName:"Ben", profile}).refused("handler"),
         ada.sends(loom.join, {displayName:"A.", profile}),
         ben.sees(loom.roster, rows => rows.some(row => row.name === "Ada Lovelace")),

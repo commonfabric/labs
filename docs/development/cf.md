@@ -212,7 +212,9 @@ cf read "$app/count"
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An upgrade
   that fails compatibility checks or requires a migration returns class
-  `incompatible` (exit 4). In both cases the installed source and local
+  `incompatible` (exit 4). This includes a malformed stored binding or a
+  candidate that drops a bound row reference, changes its type, or requires
+  writes through a read-only link. In both cases the installed source and local
   lock stay unchanged. Use `--json` to omit the additional refusal summary
   on stderr.
 - When an update removes and adds names in the same section, `PLAN-11`

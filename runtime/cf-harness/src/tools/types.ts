@@ -2,6 +2,7 @@ import type { WebFetchPictureRecord } from "./web-fetch.ts";
 import type { PreviewService } from "../sandbox/preview-service.ts";
 import type { PatternIndexClient } from "@commonfabric/pattern-index/client";
 import type { JSONSchema } from "@commonfabric/api";
+import type { CfcAtom } from "@commonfabric/api/cfc";
 import type {
   CfcConfClause,
   CfcEnforcementMode,
@@ -209,6 +210,14 @@ export interface HarnessToolContext {
    * model-authored argument can carry. Absent when neither carries a label.
    */
   toolInputCfcLabel?: IFCLabel;
+
+  /**
+   * Whether the label of what the run's calls carry is known: the host
+   * declared the prompt's (`LoomRunManifestCfc.promptConfidentiality`) and
+   * nothing reached the model under an assumed label
+   * (`harnessCfcModelContextLabelAssumed`).
+   */
+  cfcLabelKnown?(): boolean;
 
   /** Pattern attachments resolved by the host before the first model turn. */
   patternRefs?: readonly HarnessPatternRef[];
@@ -502,7 +511,26 @@ export interface HarnessToolDefinition<Input = unknown, Output = unknown> {
     context: HarnessToolContext,
   ): HarnessToolEffectClass | Promise<HarnessToolEffectClass>;
 
+  /**
+   * The label of the place one call writes into, for a tool whose writes
+   * land where a host declares a label: its confidentiality is the most a
+   * written value may carry, its integrity what a value must carry. Policy
+   * admits a `write` the prompt slot alone would not when the run's label
+   * fits it. `undefined` when any part of the call writes somewhere that
+   * declares no label; a tool without it declares none for any call.
+   */
+  sinkOf?(
+    input: Record<string, unknown>,
+    context: HarnessToolContext,
+  ): Promise<HarnessToolSink | undefined>;
+
   invoke(context: HarnessToolContext, input: Input): Promise<Output>;
+}
+
+/** The label a call's writes land under (see `HarnessToolDefinition.sinkOf`). */
+export interface HarnessToolSink {
+  confidentiality: readonly CfcConfClause[];
+  integrity: readonly CfcAtom[];
 }
 
 export const createUnimplementedToolError = (toolId: string): Error =>

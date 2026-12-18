@@ -2843,6 +2843,8 @@ describe("WebSocketTransport failure signaling", () => {
     const failure = new Error("signing key unavailable");
     const signer: Signer = {
       did: () => identity.did(),
+      signatureKind: identity.signatureKind,
+      namedSecret: (label: string) => identity.namedSecret(label),
       verifier: identity.verifier,
       sign: () => ({ error: failure }),
     };
@@ -2901,6 +2903,8 @@ describe("WebSocketTransport failure signaling", () => {
     const releaseSigning = Promise.withResolvers<void>();
     const signer: Signer = {
       did: () => identity.did(),
+      signatureKind: identity.signatureKind,
+      namedSecret: (label: string) => identity.namedSecret(label),
       verifier: identity.verifier,
       async sign(payload) {
         signingStarted.resolve();
@@ -2952,6 +2956,8 @@ describe("WebSocketTransport failure signaling", () => {
     let signatures = 0;
     const signer: Signer = {
       did: () => identity.did(),
+      signatureKind: identity.signatureKind,
+      namedSecret: (label: string) => identity.namedSecret(label),
       verifier: identity.verifier,
       async sign(payload) {
         signatures++;

@@ -4132,6 +4132,21 @@ export const runCfHarnessCli = async (
             "recorded run's",
         );
       }
+      // The prompt's declared label is part of the label every write the run
+      // makes carries, so a resume under another one is refused as one under
+      // another ceiling is.
+      if (
+        runManifest !== undefined && recordedRunManifest !== undefined &&
+        !readCeilingsEqual(
+          runManifest.cfc?.promptConfidentiality,
+          recordedRunManifest.cfc?.promptConfidentiality,
+        )
+      ) {
+        throw refuse(
+          "prompt label mismatch: the requested manifest's " +
+            "cfc.promptConfidentiality does not match the recorded run's",
+        );
+      }
       const credentialOwnerKey = credentialOwner.ownerKey;
       const effectiveRunManifest = recordedRunManifest ?? runManifest;
       recordProvenanceRunManifest(effectiveRunManifest);

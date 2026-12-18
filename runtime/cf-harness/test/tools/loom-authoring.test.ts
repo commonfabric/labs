@@ -28,6 +28,7 @@ import { CfHarnessEngine } from "../../src/engine.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
 import type { ProcessRunRequest } from "../../src/sandbox/process-runner.ts";
 import { getBuiltinTool } from "../../src/tools/registry.ts";
+import { harnessCfcModelContextLabelAssumed } from "../../src/contracts/cfc-model-context.ts";
 
 /** Backing sufficient only for the Loom authoring tools. */
 const backing = {
@@ -449,6 +450,58 @@ describe("loom-authoring", () => {
             : {}),
         });
         expect(calls).toHaveLength(direct ? 1 : 0);
+      }
+    });
+  });
+
+  describe("the label of what it shows", () => {
+    it("marks the run's label assumed once the model has seen an inspection, which carries none, and not before", async () => {
+      const toolTurn = (name: string, args: unknown) => ({
+        choices: [{
+          index: 0,
+          message: {
+            role: "assistant",
+            content: "",
+            tool_calls: [{
+              id: `call-${name}`,
+              type: "function",
+              function: { name, arguments: JSON.stringify(args) },
+            }],
+          },
+        }],
+      });
+      const done = {
+        choices: [{
+          index: 0,
+          message: { role: "assistant", content: "Done" },
+        }],
+      };
+      for (const inspect of [true, false]) {
+        const { engine } = engineFixture();
+        const payloads = [
+          ...(inspect
+            ? [toolTurn("loom_inspect", { loom_id: receipt.loom_id })]
+            : []),
+          done,
+        ];
+        let index = 0;
+        const loop = new CfHarnessPromptLoop({
+          engine,
+          apiKey: "synthetic-test-key",
+          model: "gpt-5.4",
+          allowedToolIds: ["loom_inspect"],
+          fetchFn: () =>
+            Promise.resolve(Response.json(
+              responsesBodyFromChatFixture(payloads[index++]),
+            )),
+        });
+        const result = await loop.runPrompt({
+          prompt: "Look at the Loom",
+          promptSlotBinding: directPromptSlotBindingFor("loom-tools"),
+        });
+        expect(
+          harnessCfcModelContextLabelAssumed(result.runState.cfcModelContext),
+        ).toBe(inspect);
       }
     });
   });

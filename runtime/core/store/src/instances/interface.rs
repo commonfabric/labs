@@ -279,7 +279,7 @@ impl Writer<'_> {
         projection: Option<&[u8]>,
     ) -> Result<()> {
         let db = self.db();
-        let batch = self.interface_batch()?;
+        let batch = self.instance_batch()?;
         let ids = params![collection, occurrence];
         if batch > 0 && let Some(payload) = db.query(
             "SELECT payload FROM interface_rows WHERE collection=?1 AND occurrence=?2
@@ -305,13 +305,6 @@ impl Writer<'_> {
             params![collection, occurrence, batch, projection],
         )?;
         Ok(())
-    }
-
-    // Settlement runs before the sequencer advances the durable head.
-    fn interface_batch(&self) -> Result<u64> {
-        self.committing_batch
-            .get()
-            .map_or_else(|| crate::log::meta(self.db(), "batch"), Ok)
     }
 
     /// Removes one occurrence without affecting another link to its instance.

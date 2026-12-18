@@ -1,0 +1,172 @@
+{
+  "id": "band-setlist",
+  "title": "Thirty-five minutes on Saturday",
+  "axes": {
+    "span": "tailored",
+    "social": "group",
+    "origin": "person",
+    "data": "much"
+  },
+  "brief": {
+    "request": "We play the Lantern Hall on Saturday. We get exactly 35 minutes, including one five-minute changeover. Our song lengths are in decimal minutes. Four of us argue about the set. Make something to settle it and then to play from.",
+    "people": [
+      {
+        "name": "Roux",
+        "role": "vocals"
+      },
+      {
+        "name": "Ode",
+        "role": "drums"
+      },
+      {
+        "name": "Milo",
+        "role": "bass, changes tuning for two songs"
+      },
+      {
+        "name": "Cass",
+        "role": "guitar"
+      }
+    ],
+    "data": [
+      {
+        "name": "songs",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "title": "Copper Wire",
+            "min": 4.2,
+            "bpm": 128,
+            "key": "E",
+            "high": true,
+            "tuning": "standard"
+          },
+          {
+            "title": "Low Tide",
+            "min": 5.1,
+            "bpm": 84,
+            "key": "D",
+            "high": false,
+            "tuning": "drop D"
+          },
+          {
+            "title": "Parade",
+            "min": 3.4,
+            "bpm": 140,
+            "key": "A",
+            "high": true,
+            "tuning": "standard"
+          },
+          {
+            "title": "Second Cousin",
+            "min": 3.9,
+            "bpm": 112,
+            "key": "G",
+            "high": false,
+            "tuning": "standard"
+          },
+          {
+            "title": "Glasshouse",
+            "min": 6.0,
+            "bpm": 96,
+            "key": "D",
+            "high": false,
+            "tuning": "drop D"
+          },
+          {
+            "title": "Milk Teeth",
+            "min": 2.8,
+            "bpm": 152,
+            "key": "E",
+            "high": true,
+            "tuning": "standard"
+          },
+          {
+            "title": "Harbor Light",
+            "min": 4.6,
+            "bpm": 76,
+            "key": "C",
+            "high": false,
+            "tuning": "standard"
+          },
+          {
+            "title": "Ninety Nine",
+            "min": 3.7,
+            "bpm": 134,
+            "key": "A",
+            "high": false,
+            "tuning": "standard"
+          },
+          {
+            "title": "Slow Burner",
+            "min": 5.5,
+            "bpm": 70,
+            "key": "G",
+            "high": true,
+            "tuning": "standard"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "brings": [
+      "Tempo, key and length of each song where it is known, and how one runs into the next"
+    ],
+    "agent": "Finds the tempo and key of a song the band adds, and suggests where it fits",
+    "knows": {
+      "Roux": "Her voice is gone after two high songs in a row."
+    },
+    "goals": [
+      {
+        "who": "Cass",
+        "tries": "make a set from the first seven songs and put Low Tide and Glasshouse together",
+        "succeedsWhen": "all four see the new order and a total of 35 minutes, including the changeover"
+      },
+      {
+        "who": "Ode",
+        "tries": "hear the tempo of the next song before counting in",
+        "succeedsWhen": "a click plays at the right speed"
+      },
+      {
+        "who": "Roux",
+        "tries": "keep the high songs apart, whichever of the four make the set",
+        "succeedsWhen": "every adjacent pair of high songs stands out as she rearranges the set, and the warning clears when she separates them"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "event",
+        "text": "Doors are running late. You have 28 minutes including the same five-minute changeover.",
+        "expect": "state",
+        "keeps": "the 35-minute set in order, with the seven-minute overrun visible and no songs cut"
+      },
+      {
+        "from": "Milo",
+        "text": "Show me only my part: tuning and key.",
+        "expect": "source",
+        "keeps": "the shared order"
+      },
+      {
+        "from": "Cass",
+        "text": "Glasshouse is 5:20 now, we cut the outro.",
+        "expect": "state",
+        "keeps": "the order"
+      },
+      {
+        "from": "event",
+        "text": "A fan page mentions the gig.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Roux",
+        "text": "Save this set, we play again in March.",
+        "expect": "source",
+        "keeps": "Saturday’s set unchanged"
+      }
+    ],
+    "great": "Ordering is a direct move of a song, the total answers immediately, and on stage it becomes readable from two meters."
+  }
+}

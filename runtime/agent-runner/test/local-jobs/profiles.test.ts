@@ -694,7 +694,7 @@ describe("local-jobs/profiles", () => {
 
       /** The same piece's id in a space the profile does not open. */
       const ELSEWHERE =
-        `//did:key:z6MkfffOtherSpaceZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ/of:fid1:${
+        `//did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK/of:fid1:${
           "A".repeat(43)
         }`;
 
@@ -778,7 +778,9 @@ describe("local-jobs/profiles", () => {
           foreignSpaces: { [OTHER]: "ftp://estuary.example" },
         });
 
-        expect(narrowed).toEqual({ refusal: expect.any(String) });
+        expect((narrowed as { refusal: string }).refusal).toContain(
+          "Unsupported space host protocol",
+        );
       });
 
       it("refuses a malformed piece address rather than throwing", async () => {

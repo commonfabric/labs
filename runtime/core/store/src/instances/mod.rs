@@ -15,6 +15,8 @@ use crate::{
     schema::{RelationKey, Value},
 };
 
+mod upgrade;
+pub use upgrade::RetainedBinding;
 mod handles;
 pub use handles::*;
 mod interface;
@@ -49,25 +51,24 @@ CREATE TABLE IF NOT EXISTS space_root(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner BLOB NOT NULL, instance BLOB
 );
 CREATE TABLE IF NOT EXISTS instances(
-    id BLOB PRIMARY KEY, plan BLOB NOT NULL, owner BLOB, lineage BLOB NOT NULL
+    id BLOB PRIMARY KEY, plan BLOB NOT NULL, owner BLOB, lineage BLOB NOT NULL,
+    created_batch INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS instances_lineage ON instances(lineage);
 CREATE TABLE IF NOT EXISTS linked_instances(
     id BLOB PRIMARY KEY REFERENCES instances(id) ON DELETE CASCADE
 ) WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS upgrade_instances AFTER UPDATE OF bundle_hash ON plans
-BEGIN
-    UPDATE instances SET plan=NEW.hash
-    WHERE lineage IN (
-        SELECT h.lineage FROM plan_history h WHERE h.plan=NEW.hash
-        AND h.position=(SELECT max(position) FROM plan_history WHERE lineage=h.lineage)
-    ) AND plan<>NEW.hash AND id NOT IN (SELECT id FROM linked_instances);
-END;
 CREATE INDEX IF NOT EXISTS instances_owner ON instances(owner) WHERE owner IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bindings(
     instance BLOB NOT NULL, input INTEGER NOT NULL, payload BLOB NOT NULL,
     PRIMARY KEY(instance,input)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS retired_instances(
+    removed_batch INTEGER, id BLOB, created_batch INTEGER, plan BLOB NOT NULL,
+    owner BLOB NOT NULL, lineage BLOB NOT NULL, linked INTEGER NOT NULL, inputs BLOB NOT NULL,
+    PRIMARY KEY(removed_batch,id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS retired_by_id ON retired_instances(id,removed_batch);
 CREATE TABLE IF NOT EXISTS captured_verbs(
     handle BLOB PRIMARY KEY, child BLOB NOT NULL, payload BLOB NOT NULL, published INTEGER NOT NULL
 ) WITHOUT ROWID;
@@ -175,7 +176,13 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    rmp_serde::from_slice(bytes).map_err(|_| Error::Format("Invalid composition record"))
+    let mut decoder = rmp_serde::Deserializer::new(std::io::Cursor::new(bytes));
+    let value =
+        T::deserialize(&mut decoder).map_err(|_| Error::Format("Invalid composition record"))?;
+    if decoder.position() != bytes.len() as u64 {
+        return Err(Error::Format("Trailing bytes in composition record"));
+    }
+    Ok(value)
 }
 
 /// Mints an instance at a pattern application site (DATA-17).
@@ -224,17 +231,18 @@ impl Store {
                 'pattern_refs','pattern_gestures','pattern_installs',
                 'external_instances','instance_labels','pattern_versions',
                 'root_events','space_root','instances',
-                'instances_lineage','linked_instances','upgrade_instances',
-                'instances_owner','bindings','captured_verbs',
+                'instances_lineage','linked_instances',
+                'instances_owner','bindings','captured_verbs','retired_instances','retired_by_id',
                 'captured_children','owner_state','overrides',
                 'override_marks','interface_rows','interface_versions','interface_inputs',
                 'interface_keys','interface_asc','interface_desc',
                 'interface_classes','interface_add','interface_remove')
+             AND (name!='instances' OR instr(lower(sql),'created_batch')>0)
              AND (name!='root_events' OR instr(lower(sql),'actor blob')>0)
-             AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pattern_references')",
+             AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('pattern_references','upgrade_instances'))",
             [],
             |r| r.get::<_, usize>(0),
-        )? == [28]
+        )? == [29]
         {
             return Ok(());
         }
@@ -242,10 +250,17 @@ impl Store {
             if !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pattern_references'", [], |_| Ok(()))?.is_empty() {
                 db.batch("ALTER TABLE pattern_references RENAME TO pattern_refs")?;
             }
-            if db.query("SELECT 1 FROM sqlite_master WHERE name='linked_instances'",[],|_|Ok(()))?.is_empty(){
-                db.batch("DROP TRIGGER IF EXISTS upgrade_instances")?;
+            // Earlier deletions cannot be reconstructed from live instances.
+            if db.query("SELECT 1 FROM sqlite_schema WHERE name='retired_instances'", [], |_| Ok(()))?.is_empty() {
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('instance_history_floor', ?)",
+                    [crate::log::meta(db, "batch")?.to_le_bytes()])?;
             }
+            db.batch("DROP TRIGGER IF EXISTS upgrade_instances")?;
             db.batch(SCHEMA)?;
+            // A missing creation batch leaves fork membership unknown.
+            if db.query("SELECT 1 FROM pragma_table_info('instances') WHERE name='created_batch'", [], |_| Ok(()))?.is_empty() {
+                db.batch("ALTER TABLE instances ADD COLUMN created_batch INTEGER")?;
+            }
             // Unscoped retries belong to the founding principal.
             if db.query("SELECT 1 FROM pragma_table_info('root_events') WHERE name='actor'", [], |_| Ok(()))?.is_empty() {
                 db.batch("ALTER TABLE root_events RENAME TO founder_events")?;
@@ -363,6 +378,13 @@ impl Writer<'_> {
         })
     }
 
+    // Settlement runs before the sequencer advances the durable head.
+    fn instance_batch(&self) -> Result<u64> {
+        self.committing_batch
+            .get()
+            .map_or_else(|| crate::log::meta(self.db(), "batch"), Ok)
+    }
+
     /// Creates the instance and all its checked bindings in the enclosing batch.
     pub fn create_instance(
         &self,
@@ -380,12 +402,13 @@ impl Writer<'_> {
         });
         self.write_op(|db| {
             db.execute(
-                "INSERT INTO instances(id,plan,owner,lineage) VALUES(?,?,?,?)",
+                "INSERT INTO instances(id,plan,owner,lineage,created_batch) VALUES(?,?,?,?,?)",
                 params![
                     instance.id.as_bytes(),
                     instance.plan.0,
                     instance.owner.map(|id| *id.as_bytes()),
-                    instance.lineage.0
+                    instance.lineage.0,
+                    self.instance_batch()?
                 ],
             )?;
             for (input, binding) in bindings {
@@ -502,6 +525,7 @@ impl Writer<'_> {
                     [id.as_bytes()],
                     |row| row.get::<_, [u8; 32]>(0),
                 )? {
+                    upgrade::retire(db, Id::from_bytes(child), self.instance_batch()?)?;
                     db.execute("DELETE FROM captured_verbs WHERE child=?", [child])?;
                     db.execute("DELETE FROM bindings WHERE instance=?", [child])?;
                     db.execute("DELETE FROM instance_labels WHERE instance=?", [child])?;
@@ -652,6 +676,15 @@ impl Snapshot<'_> {
     /// Reads only materialized state for the supplied owners.
     pub fn owned_state(&self, key: StateKey<'_>, owners: &[Id]) -> Result<BTreeMap<Id, Labeled>> {
         state(self.db(), key, owners)
+    }
+
+    /// Lists the lineages with durable state in a reserved partition.
+    pub fn state_lineages(&self, partition: &[u8]) -> Result<Vec<LineageId>> {
+        self.db().query(
+            "SELECT DISTINCT lineage FROM owner_state WHERE partition=? ORDER BY lineage",
+            [partition],
+            |r| Ok(LineageId(r.get(0)?)),
+        )
     }
 
     /// Tests a mark at plan time.
@@ -956,5 +989,71 @@ fn current_pattern(db: &Database, reference: &PatternReference) -> Result<PlanHa
         Ok(hash)
     } else {
         Ok(PlanHash(reference.hash))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrating_an_owned_instance_leaves_its_creation_batch_unknown() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("space");
+        let mut store = Store::open(&path)?;
+        store.prepare_instances()?;
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(
+            "ALTER TABLE instances DROP COLUMN created_batch;
+             INSERT INTO instances(id,plan,owner,lineage)
+             VALUES(zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32))",
+        )?;
+        drop(db);
+        store.prepare_instances()?;
+        assert_eq!(
+            store.read(|s| s.row_owned_at(Id::from_bytes([0; 32]), 0))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stored_row_link_must_consume_the_whole_binding() {
+        let binding = Binding {
+            source: Source::Reference(Link {
+                instance: [1; 32],
+                relation: 2,
+                row: [3; 32],
+                field: 4,
+                label: 0,
+                supplier: 0,
+                writable: false,
+            }),
+            fields: [(5, 4)].into(),
+            allow_skip: false,
+        };
+        let mut bytes = encode(&binding).unwrap();
+        assert_eq!(decode::<Binding>(&bytes).unwrap(), binding);
+        assert!(decode::<Binding>(&bytes[..bytes.len() - 1]).is_err());
+        bytes.push(0);
+        assert!(decode::<Binding>(&bytes).is_err());
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("space");
+        let mut store = Store::open(&path).unwrap();
+        store.prepare_instances().unwrap();
+        let lineage = LineageId([6; 32]);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO instances(id,plan,owner,lineage) VALUES(zeroblob(32),zeroblob(32),NULL,?)",
+            [lineage.0],
+        )
+        .unwrap();
+        db.execute("INSERT INTO bindings VALUES(zeroblob(32),1,?)", [bytes])
+            .unwrap();
+        let fits = || store.read(|s| s.retained_bindings_fit(lineage, |_| Ok(true)));
+        assert!(!fits().unwrap());
+        db.execute("DROP TABLE bindings", []).unwrap();
+        assert!(matches!(fits(), Err(Error::Sqlite(_))));
     }
 }

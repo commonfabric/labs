@@ -1,0 +1,89 @@
+{
+  "id": "clap-back",
+  "title": "A rhythm game for a music class",
+  "axes": {
+    "span": "app",
+    "social": "group",
+    "origin": "person",
+    "data": "none"
+  },
+  "brief": {
+    "request": "I teach music to 11-year-olds. I want a game where one group claps a rhythm on a tablet and the other has to play it back. Sound matters, and so does timing.",
+    "people": [
+      {
+        "name": "Mr. Adeyemi",
+        "role": "teacher"
+      },
+      {
+        "name": "group A",
+        "role": "four children, one tablet"
+      },
+      {
+        "name": "group B",
+        "role": "four children, one tablet"
+      }
+    ],
+    "data": []
+  },
+  "evaluation": {
+    "surface": "guest",
+    "brings": [
+      "Rhythms to start from that the class can play at once, each from a kind of music worth hearing"
+    ],
+    "agent": "Finds a rhythm from the music a child names and turns it into one to clap",
+    "knows": {
+      "group B": "One of them is hard of hearing."
+    },
+    "goals": [
+      {
+        "who": "group A",
+        "tries": "record four bars of clapping",
+        "succeedsWhen": "what they hear back is what they clapped"
+      },
+      {
+        "who": "group B",
+        "tries": "play it back",
+        "succeedsWhen": "they see where they were early or late"
+      },
+      {
+        "who": "group B",
+        "tries": "take part without hearing the sound",
+        "succeedsWhen": "the rhythm can be seen and felt as well"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "Mr. Adeyemi",
+        "text": "Slower. Let me set the tempo.",
+        "expect": "source",
+        "keeps": "the rhythms already recorded"
+      },
+      {
+        "from": "group A",
+        "text": "Can we use a drum sound?",
+        "expect": "source",
+        "keeps": "recorded rhythms"
+      },
+      {
+        "from": "Mr. Adeyemi",
+        "text": "Keep the best three for the concert.",
+        "expect": "state",
+        "keeps": "all the others"
+      },
+      {
+        "from": "event",
+        "text": "The school’s network drops for a minute.",
+        "expect": "nothing",
+        "keeps": "the round in progress"
+      },
+      {
+        "from": "Mr. Adeyemi",
+        "text": "Five groups next week.",
+        "expect": "source",
+        "keeps": "this week’s rounds"
+      }
+    ],
+    "great": "It feels immediate under the finger, it is funny when it goes wrong, and it is generous about a child’s sense of time."
+  }
+}

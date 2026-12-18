@@ -72,8 +72,14 @@ export const TEXTURE_WIDTH = 8;
 // blue wherever it appears.
 export const RUNNING_COLOR = "#6ea8fe";
 
+/** A `#rrggbb` color's red, green and blue, each from 0 to 255. */
+export function rgb(hex: string): [number, number, number] {
+  if (!/^#[\da-f]{6}$/i.test(hex)) throw new Error(`${JSON.stringify(hex)} is not a #rrggbb color`);
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
 /** A `#rrggbb` color as a CSS `rgba()` at the given alpha. */
 export function rgba(hex: string, alpha: number): string {
-  const n = parseInt(hex.slice(1), 16);
-  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${alpha})`;
+  return `rgba(${rgb(hex).join(",")},${alpha})`;
 }

@@ -1,0 +1,149 @@
+{
+  "id": "sourdough-log",
+  "title": "Why is my bread flat?",
+  "axes": {
+    "span": "app",
+    "social": "solo",
+    "origin": "person",
+    "data": "much"
+  },
+  "brief": {
+    "request": "I bake sourdough every weekend and four of my last nine loaves fell flat. Help me find out why. Here are my notes.",
+    "people": [
+      {
+        "name": "Anselm",
+        "role": "the baker"
+      }
+    ],
+    "data": [
+      {
+        "name": "bakes",
+        "visibleTo": "Anselm",
+        "rows": [
+          {
+            "date": "10-04",
+            "kitchenC": 23,
+            "bulkH": 5,
+            "starterH": 6,
+            "rise": "good"
+          },
+          {
+            "date": "10-11",
+            "kitchenC": 19,
+            "bulkH": 5,
+            "starterH": 7,
+            "rise": "flat"
+          },
+          {
+            "date": "10-18",
+            "kitchenC": 20,
+            "bulkH": 7.5,
+            "starterH": 6,
+            "rise": "good"
+          },
+          {
+            "date": "10-25",
+            "kitchenC": 18,
+            "bulkH": 6,
+            "starterH": 12,
+            "rise": "flat"
+          },
+          {
+            "date": "11-01",
+            "kitchenC": 18,
+            "bulkH": 9,
+            "starterH": 5,
+            "rise": "good"
+          },
+          {
+            "date": "11-08",
+            "kitchenC": 17,
+            "bulkH": 6.5,
+            "starterH": 6,
+            "rise": "flat"
+          },
+          {
+            "date": "11-15",
+            "kitchenC": 21,
+            "bulkH": 5,
+            "starterH": 11,
+            "rise": "flat"
+          },
+          {
+            "date": "11-22",
+            "kitchenC": 21,
+            "bulkH": 6.5,
+            "starterH": 5,
+            "rise": "good"
+          },
+          {
+            "date": "11-29",
+            "kitchenC": 17,
+            "bulkH": 9.5,
+            "starterH": 6,
+            "rise": "good"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "brings": [
+      "The nine bakes beside each other, with what differs and what that usually does"
+    ],
+    "agent": "Researches a fault someone describes and proposes one change for the next bake",
+    "knows": {},
+    "goals": [
+      {
+        "who": "Anselm",
+        "tries": "see what the flat ones have in common",
+        "succeedsWhen": "temperature against hours is visible, and an old starter stands out"
+      },
+      {
+        "who": "Anselm",
+        "tries": "plan Saturday with the kitchen at 18 °C",
+        "succeedsWhen": "he gets a time to shape, from his own bakes"
+      },
+      {
+        "who": "Anselm",
+        "tries": "log how the planned loaf rose while his hands are wet",
+        "succeedsWhen": "he records the result in three taps at most, without reentering the plan"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "Anselm",
+        "text": "Saturday: 18 degrees, 8.5 hours, starter 6, good!",
+        "expect": "state",
+        "keeps": "older bakes"
+      },
+      {
+        "from": "Anselm",
+        "text": "I bought rye. Can I track flour too?",
+        "expect": "source",
+        "keeps": "older bakes, without inventing a flour for them"
+      },
+      {
+        "from": "event",
+        "text": "It is Friday evening.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Anselm",
+        "text": "It said 8 hours and it was flat, it’s wrong.",
+        "expect": "state",
+        "keeps": "the claim now shows less certainty"
+      },
+      {
+        "from": "Anselm",
+        "text": "My sister bakes too, can she have her own?",
+        "expect": "source",
+        "keeps": "his log stays his"
+      }
+    ],
+    "great": "It says how sure it is from nine bakes, and it changes its mind when a bake disagrees."
+  }
+}

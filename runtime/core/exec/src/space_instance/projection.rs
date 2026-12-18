@@ -2,10 +2,7 @@
 //! the complete replacement in its existing transaction, so a snapshot sees
 //! a single version of every projected row.
 
-use commonfabric_core_ir::{
-    identity::Id,
-    plan::{LineageId, RelationId},
-};
+use commonfabric_core_ir::{identity::Id, plan::RelationId};
 use commonfabric_core_store::{
     binding::{Result, Store, Writer},
     kept::{Definition, Element},
@@ -23,7 +20,7 @@ pub(super) const INSTALLERS: u32 = 6;
 fn definition(number: u32) -> Definition {
     Definition {
         key: RelationKey {
-            lineage: LineageId(*b"commonfabric-space-instance-v001"),
+            lineage: super::SPACE_LINEAGE,
             relation: RelationId(number),
         },
         indexes: Default::default(),

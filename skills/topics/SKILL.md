@@ -12,6 +12,10 @@ discussion. Only write when the user authorizes that action on that board.
 
 ## Target and identity
 
+Set `TOPICS_LABS_ROOT` to run another checkout's Topics task with the same Deno
+executable. Relative paths start at the caller's directory. Read the selected
+checkout's Topics skill for its board settings and commands.
+
 `TOPICS_BOARD` is the full `cf://` instance address of the migrated board. Use
 the deployment's authorized signer in `CF_KEY_FILE` and its `CF_DEPLOYMENT` pin.
 The client derives the WebSocket origin from the board unless `CF_SERVER` is
@@ -23,9 +27,10 @@ material, search for keys or substitute a signer.
 
 ## Reading and following
 
-Cite a Topic as `top/42` within its board. The task also accepts `42`, `'#42'`,
-a full row address, a `cfrow1:` ID or a unique fragment of at least eight hex
-digits. An instance address selects a board. A row address selects one Topic.
+Cite a Topic as `top/42` within its board. In messages to people, link it as
+`http://top/42`. The task also accepts `42`, `'#42'`, a full row address, a
+`cfrow1:` ID or a unique fragment of at least eight hex digits. An instance
+address selects a board. A row address selects one Topic.
 
 ```sh
 deno task -q topics search

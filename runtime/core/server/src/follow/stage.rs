@@ -268,6 +268,7 @@ impl Prepared<'_> {
         id: u64,
         event: Event<'_>,
         arguments: &[u8],
+        input: &UpgradeCheckInput<'_>,
     ) -> HostResult<Outcome> {
         use commonfabric_core_store::{
             events::EventTarget,
@@ -288,12 +289,20 @@ impl Prepared<'_> {
             .ok_or("Unknown branch")?;
         let image =
             crate::directory::branch::Image::load(live, view).map_err(|_| "Unknown image")?;
-        if image
-            .version(LineageId(self.follow.target.lineage))
-            .map_or(0, |v| v.revision)
-            != self.revision
+        let current = image.version(LineageId(self.follow.target.lineage));
+        if current.map_or(0, |v| v.revision) != self.revision
+            || current.is_some_and(|v| PlanHash(v.hash) != input.current.hash())
         {
             return Err("Stale rehearsal".into());
+        }
+        if !commonfabric_core_exec::upgrade::rehearsal_bindings_fit(
+            &live.core,
+            view.base_batch,
+            &image.removed,
+            input,
+            |lineage| image.version(lineage).map(|v| v.binding_plan()),
+        )? {
+            return Err("guard: incompatible branch binding".into());
         }
         let ingress = live.core.branch_ingress(actor)?;
         let target = EventTarget {
@@ -328,6 +337,7 @@ impl Prepared<'_> {
             vec![event.session.acts_for.into()],
         ]
         .into_iter()
+        .chain(self.material.imports.iter().map(|(_, bytes)| bytes.clone()))
         .map(|value| LoggedArgument { value, label: 0 })
         .collect();
         let queued = QueuedEvent {
@@ -461,7 +471,9 @@ impl Prepared<'_> {
             .decide(actor, Some(lineage), offer)
             .map_err(|_| "policy: release refused")?;
         if let (Some((id, arguments)), Some(e)) = (branch, owner) {
-            return self.rehearse(dest.live()?, id, e, arguments).map(Some);
+            return self
+                .rehearse(dest.live()?, id, e, arguments, &input)
+                .map(Some);
         }
         let migration = dest.migrate(dir, f, current, &input, Some(self.source))?;
         let core = dest.core()?;

@@ -255,7 +255,8 @@ async function main() {
   );
 }
 
-if (import.meta.main) {
+/** Reports a command failure without losing its exit status. */
+export async function runCli() {
   try {
     await main();
   } catch (error) {
@@ -263,3 +264,5 @@ if (import.meta.main) {
     Deno.exitCode = 1;
   }
 }
+
+if (import.meta.main) await runCli();
