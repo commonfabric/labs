@@ -646,11 +646,35 @@ describe("local-jobs/api", () => {
             idempotencyKey: "weaver-ask:unlabelled",
           })).json();
           expect("promptConfidentiality" in unlabelled.request).toBe(false);
-          // The label is part of the request its key names.
-          expect(
-            (await post("/jobs", { ...BODY, promptConfidentiality: [] }))
-              .status,
-          ).toBe(409);
+        } finally {
+          store.close();
+        }
+      });
+
+      it("refuses a retry of a job under another label as a conflict, and answers one under the same label with the first job", async () => {
+        const { post, store } = apiWith();
+        try {
+          const first = await post("/jobs", {
+            ...BODY,
+            promptConfidentiality: [OWNER],
+          });
+          const { job } = await first.json();
+          for (
+            const other of [{}, { promptConfidentiality: [] }, {
+              promptConfidentiality: [OWNER, HEALTH],
+            }]
+          ) {
+            const retried = await post("/jobs", { ...BODY, ...other });
+            expect(retried.status).toBe(409);
+            expect((await retried.json()).code).toBe("idempotency_conflict");
+          }
+          const same = await post("/jobs", {
+            ...BODY,
+            promptConfidentiality: [OWNER],
+          });
+          expect(same.status).toBe(200);
+          expect((await same.json()).job.id).toBe(job.id);
+          expect(store.list(10)).toHaveLength(1);
         } finally {
           store.close();
         }

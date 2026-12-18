@@ -4096,6 +4096,7 @@ export const runCfHarnessCli = async (
       // another ceiling is. A run recorded with no manifest declared none, so
       // a manifest declaring one is another label too: taken, it would vouch
       // for prompts the run was given before anyone declared what they held.
+      // SPEC-PENDING https://github.com/commonfabric/specs/pull/132
       if (
         runManifest !== undefined &&
         !readCeilingsEqual(

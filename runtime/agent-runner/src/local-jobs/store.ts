@@ -102,7 +102,8 @@ export interface LocalJobRequest extends HarnessModelLimits {
    * The confidentiality of what the caller put in the prompt
    * (`HarnessJobSpec.promptConfidentiality`); absent, the caller declared
    * none. It is the conversation's for good: every message to it declares
-   * the same.
+   * the same. It is the submitter's claim, which nothing checks
+   * (`HarnessJobSpec.promptConfidentiality`).
    */
   promptConfidentiality?: CfcConfClause[];
   resultSchema?: unknown;
@@ -1096,6 +1097,7 @@ export class LocalJobStore {
         // taken only under the label the conversation declared. One that
         // declares none where the conversation declared one would put words
         // no one labelled under that label.
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/132
         if (
           !readCeilingsEqual(
             request.promptConfidentiality,

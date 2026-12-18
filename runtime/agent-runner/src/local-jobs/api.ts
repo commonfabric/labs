@@ -20,6 +20,8 @@
  *   harness in a run manifest. A job that declares none runs with no prompt
  *   label, and a write its catalog gives a `sink` is refused unless its task
  *   is a direct command. `[]` declares the prompt holds nothing confidential.
+ *   The runner cannot check the claim; only a caller holding the socket's
+ *   token makes it, and nothing a job's run does changes it.
  *   `interactive` is a boolean: these jobs are ordered first and may use
  *   the slot held for them when the lane has at least two slots.
  *   `quotedContext` is a JSON object the model receives in a user message

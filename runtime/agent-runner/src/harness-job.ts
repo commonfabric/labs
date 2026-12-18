@@ -179,6 +179,13 @@ export interface HarnessJobSpec extends HarnessModelLimits {
    * harness then knows no label for the run and refuses those writes, which
    * no default would make safe. `[]` says the prompt holds nothing
    * confidential.
+   *
+   * It is a claim the harness cannot check: a caller that declares `[]` over
+   * a prompt holding a stranger's mail gets writes admitted that its true
+   * label would refuse. Only the caller that assembled the prompt makes it,
+   * the authenticated submitter of the job (for Loom, CFS), through the
+   * request; nothing the run controls (a tool's output, a child, a message)
+   * sets or lowers it.
    */
   promptConfidentiality?: readonly CfcConfClause[];
 
