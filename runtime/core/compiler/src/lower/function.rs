@@ -2443,7 +2443,7 @@ impl<'a> Lower<'a, '_> {
         // A state capture supplies every slot. Keep only the slots used
         // by the helper so callers inherit its actual input scopes.
         if inner.pure && !inner.slots.is_empty() {
-            view::compact_helper(&mut inner.block, &mut arguments)?;
+            view::compact_helper(&self.plan.functions, &mut inner.block, &mut arguments)?;
         }
         f.branch.extend(inner.branch.clone());
         let ty = result
