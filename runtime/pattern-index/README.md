@@ -21,9 +21,9 @@ console owns its three-read allowlist and dispatcher, including metadata-only
 
 `@commonfabric/pattern-index/deploy` is the one place a published pattern is
 deployed from. cf-harness's `run_pattern` uses it when a model names a
-`patternId`, and `cf piece new --from-index <patternId>` uses it to create a
-piece. `compileIndexedPattern()` fetches the program with its source, draws
-every published pattern it imports through `cf:pattern:` into the space so those
+`patternId`. The compiled row CLI has no pattern index commands.
+`compileIndexedPattern()` fetches the program with its source, draws every
+published pattern it imports through `cf:pattern:` into the space so those
 imports resolve, and compiles it there; it answers the index's display `name`
 for the pattern beside the program, when the index has one.
 `prepareIndexedProgram()` stops before the compile, and `composeProgram()` does
@@ -77,9 +77,11 @@ and FFI grants are not required; the subprocess tests run without them. Loom
 resolves its generated `deno.json` or the checkout's `deno.jsonc` through its
 vendor-config helper.
 
-The identity file contains PKCS#8 bytes. The helper reads one JSON value until
-stdin closes, writes one JSON answer followed by a newline on stdout, and exits.
-Its operations are:
+The identity file is a key file: an Ed25519 PKCS#8 block, optionally followed by
+the ML-DSA-65 seed block it binds, or an ML-DSA-65 seed block alone
+(`docs/specs/hybrid-identity.md`, "Key files and stored keys"). The helper reads
+one JSON value until stdin closes, writes one JSON answer followed by a newline
+on stdout, and exits. Its operations are:
 
 - Search: `{"op":"search","text":"calendar","limit":10,"tags":["time"]}`. Search
   fields are optional and use the read frontend's shaping: string text, numeric
@@ -117,6 +119,17 @@ Its operations are:
   `{"ok":true,"value":{"enabled":true,"selfBuilt":true,
   "receivesAnonymous":true,"updatedAt":null}}`,
   as the index answered it.
+
+- Kept versions: `{"op":"listLineages"}` lists the patterns the index keeps
+  private versions of for the signer's member (`{"lineages":[...]}`), and
+  `{"op":"listVersions","lineageId":"..."}` one pattern's versions
+  (`{"lineageId":"...","versions":[...]}`), both newest first.
+  `{"op":"deleteVersion","versionId":"..."}` deletes one version, and
+  `{"op":"deleteLineage","lineageId":"..."}` a pattern's whole history. Each
+  result is the index's answer to the client method of the same name. A deletion
+  is for good, and what was shared stays readable by id. Status 404 is for an id
+  that names nothing of the member's, and 409 for `deleteVersion` on a history
+  that changed meanwhile.
 
 Membership operations (`whoami`, `admit`, `join`, `chain`) are described under
 "Membership" below.

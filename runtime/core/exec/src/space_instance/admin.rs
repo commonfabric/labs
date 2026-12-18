@@ -33,6 +33,7 @@ use commonfabric_core_store::{
     space::Provenance,
 };
 use commonfabric_core_verify::{
+    InstalledPlan, PlanSchema,
     upgrade::{
         ConsumerContract, LockSnapshot, LockUpgradeInput, RowWork, SchemaChange, UpgradeCheckInput,
         UpgradeRejection, verify_upgrade,
@@ -108,6 +109,8 @@ pub struct CompiledSave<'a> {
     pub compiler_version: &'a str,
     pub lock: &'a LockSnapshot<'a>,
     pub previous_lock: Option<(Option<Hash>, &'a LockSnapshot<'a>)>,
+    /// Additional contracts supplied by the host. The writer derives local
+    /// contracts directly from the durable bindings in its snapshot.
     pub consumers: &'a [ConsumerContract<'a>],
     pub diagnostics: Vec<String>,
 }
@@ -230,6 +233,12 @@ struct Pending {
 impl Administration {
     pub(super) fn current(&self, lineage: LineageId) -> Option<Saved> {
         self.versions.get(&lineage)?.last()?.1
+    }
+
+    fn version_at(&self, lineage: LineageId, base: u64) -> Option<Saved> {
+        let versions = self.versions.get(&lineage)?;
+        let visible = versions.partition_point(|(position, _)| *position <= base);
+        versions[..visible].last()?.1
     }
 
     fn next_revision(&self, lineage: LineageId) -> binding::Result<u64> {
@@ -921,14 +930,33 @@ impl SpaceInstance {
             }
         }
         let mut private = None;
+        let mut peers = BTreeMap::<LineageId, (Saved, PrivatePlan<'_>)>::new();
+        let mut removed = Vec::new();
         if let Some(branch) = &branch {
-            for (index, event) in branch
-                .events()
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.target == REHEARSAL)
-            {
-                let (saved, plan) = rehearsal(event, index)?;
+            let instance = reserved_instance(&self.store)?;
+            for (index, event) in branch.events().iter().enumerate() {
+                if event.target == b"cf-space/remove" {
+                    let [arg] = event.arguments.as_slice() else {
+                        return Err(INVALID.into());
+                    };
+                    removed.push(arg.value.as_slice().try_into().map_err(|_| INVALID)?);
+                }
+                let Some(BranchInstallation {
+                    saved,
+                    plan,
+                    executable,
+                    ..
+                }) = decode_branch_installation(instance, event, index, |peer| {
+                    peers
+                        .get(&peer)
+                        .map(|(saved, _)| *saved)
+                        .or_else(|| self.admin.version_at(peer, base))
+                        .map_or(0, |saved| saved.revision)
+                })?
+                else {
+                    continue;
+                };
+                peers.insert(saved.lineage, (saved, executable));
                 if saved.lineage == lineage {
                     previous = Some(saved);
                     revision = saved.revision;
@@ -946,10 +974,20 @@ impl SpaceInstance {
             .as_ref()
             .zip(previous)
             .map(|(plan, saved)| {
-                commonfabric_core_verify::PlanSchema::stored(plan, saved.plan_hash)
+                if let Some((_, private)) = peers.get(&lineage)
+                    && !private.imports.is_empty()
+                {
+                    let imports = private.checked_imports()?;
+                    return PlanSchema::stored_with_imports(
+                        plan,
+                        saved.plan_hash,
+                        &imports.iter().collect::<Vec<_>>(),
+                    )
+                    .map_err(|_| INVALID);
+                }
+                PlanSchema::stored(plan, saved.plan_hash).map_err(|_| INVALID)
             })
-            .transpose()
-            .map_err(|_| INVALID)?;
+            .transpose()?;
         let verified = prior.as_ref().unwrap_or(&candidate);
         let prior_lock = match previous {
             None => Some(compiled.lock),
@@ -972,6 +1010,26 @@ impl SpaceInstance {
                 input.consumers = compiled.consumers;
                 verify_upgrade(&input)
             });
+        let broken = if comparison.is_err() || prior.is_none() {
+            None
+        } else if branch.is_some() {
+            crate::upgrade::broken_branch_binding(
+                self,
+                base,
+                &removed,
+                verified,
+                &candidate,
+                |peer| {
+                    peers
+                        .get(&peer)
+                        .map(|(saved, bytes)| (saved.plan_hash, Some(*bytes)))
+                        .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
+                },
+            )?
+        } else {
+            crate::upgrade::broken_binding(&self.store, verified, &candidate)?
+        };
+        let comparison = broken.map_or(comparison, Err);
         let (changes, mut refusal) = match comparison {
             Ok(report) => (report.changes, None),
             Err(reason) => {
@@ -1191,6 +1249,108 @@ pub fn branch_installation_receipt(
         .transpose()
 }
 
+/// The genesis site for the fixed space interface.
+pub const SPACE_LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
+
+/// Mints the reserved space address used by directory events.
+pub fn reserved_instance(store: &Store) -> binding::Result<Id> {
+    Ok(mint_instance(
+        &store.space_identity()?,
+        0,
+        SiteId(SPACE_LINEAGE.0),
+        1,
+    ))
+}
+
+/// Executable bytes scoped to one branch installation. Followed imports
+/// are journaled in dependency order after the signed Apply arguments.
+#[derive(Clone, Copy)]
+pub struct PrivatePlan<'a> {
+    pub root: &'a [u8],
+    pub imports: &'a [LoggedArgument],
+}
+
+impl PrivatePlan<'_> {
+    /// Rebuilds the dependency closure without installing it on main.
+    pub(crate) fn checked_imports(&self) -> binding::Result<Vec<InstalledPlan>> {
+        let mut imports = Vec::with_capacity(self.imports.len());
+        for arg in self.imports {
+            let hash = PlanHash(content_hash(&arg.value));
+            let plan = InstalledPlan::install_with_imports(
+                &arg.value,
+                hash,
+                &imports.iter().collect::<Vec<_>>(),
+            )
+            .map_err(|_| INVALID)?;
+            imports.push(plan);
+        }
+        Ok(imports)
+    }
+}
+
+/// The executable and lock installed by a private source save or release.
+pub struct BranchInstallation<'a> {
+    pub executable: PrivatePlan<'a>,
+    pub saved: Saved,
+    pub plan: ExecutablePlan,
+    pub lock: Vec<u8>,
+}
+
+/// Decodes one installation in journal order. Release events advance the
+/// revision visible immediately before the event.
+pub fn decode_branch_installation(
+    instance: Id,
+    event: &BranchEvent,
+    index: usize,
+    revision: impl FnOnce(LineageId) -> u64,
+) -> binding::Result<Option<BranchInstallation<'_>>> {
+    if event.target == REHEARSAL {
+        let (receipt, plan) = rehearsal_details(event, index)?;
+        return Ok(Some(BranchInstallation {
+            saved: receipt.saved,
+            executable: PrivatePlan {
+                root: &event.arguments[0].value,
+                imports: &[],
+            },
+            plan,
+            lock: receipt.lock,
+        }));
+    }
+    let apply = EventTarget {
+        instance: *instance.as_bytes(),
+        handler: super::following::Verb::Apply as u32,
+        owning_row: None,
+    };
+    if !event.outcome.applied() || event.target != apply.encode() {
+        return Ok(None);
+    }
+    let [code, lock, _, _, _, _, imports @ ..] = event.arguments.as_slice() else {
+        return Err(INVALID);
+    };
+    let (plan, hash) =
+        commonfabric_core_ir::plan::decode_hashed_executable(&code.value).map_err(|_| INVALID)?;
+    if hash.0 != event.plan_hash {
+        return Err(INVALID);
+    }
+    let lineage = plan.header.lineage;
+    let saved = Saved {
+        lineage,
+        revision: revision(lineage).checked_add(1).ok_or(INVALID)?,
+        plan_hash: hash,
+        bundle_id: None,
+        position: index as u64 + 1,
+    };
+    Ok(Some(BranchInstallation {
+        saved,
+        plan,
+        lock: lock.value.clone(),
+        executable: PrivatePlan {
+            root: &code.value,
+            imports,
+        },
+    }))
+}
+
 pub fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, ExecutablePlan)> {
     let (installation, plan) = rehearsal_details(event, index)?;
     Ok((installation.saved, plan))
@@ -1300,7 +1460,7 @@ fn compatible_value(
 
 /// Bindings supplied by the executor have passed the source's type, label
 /// and capability checks. This entry point verifies the destination slot.
-fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
+pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
     match (&slot.kind, &binding.source) {
         (InputKind::Value, Source::Value(value)) => {
             compatible_value(&plan.types, slot.ty, &value.value)
@@ -1312,7 +1472,13 @@ fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool
                     .chain(writes)
                     .all(|f| binding.fields.contains_key(&f.0))
         }
-        (InputKind::Query { .. }, Source::Query { .. }) => true,
+        (
+            InputKind::Query { parameters },
+            Source::Query {
+                parameters: captured,
+                ..
+            },
+        ) => parameters.iter().all(|p| !captured.contains_key(&p.id.0)),
         _ => false,
     }
 }
@@ -1676,6 +1842,26 @@ impl SpaceInstance {
             update(writer)?;
             projection::publish(writer, projection::BINDINGS, rows)
         })
+    }
+
+    /// Identifies the last write visible at the fork for an input subsequently
+    /// rebound on main. The creation batch holds the initial binding.
+    pub(crate) fn prior_binding_batch(&self, id: Id, input: InputId, base: u64) -> Option<u64> {
+        let versions = self.admin.binders.get(&(id, input))?;
+        let visible = versions.partition_point(|(batch, _)| *batch <= base);
+        if visible == versions.len() {
+            return None;
+        }
+        versions[..visible]
+            .last()
+            .map(|&(batch, _)| batch)
+            .or_else(|| {
+                self.admin
+                    .instances
+                    .get(&id)
+                    .map(|instance| instance.created_at_position)
+            })
+            .or_else(|| self.admin.removed.get(&id).map(|life| life.start))
     }
 
     /// Restores the scalar bindings visible at a retained branch base.

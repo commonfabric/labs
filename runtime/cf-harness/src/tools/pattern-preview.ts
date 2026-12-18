@@ -2,8 +2,15 @@
  * Drives a job's private pattern preview. Requests leave the author workspace
  * through an enforcing shell read. Only certified, requested artifacts return.
  */
+import type { IFCLabel } from "@commonfabric/runner/cfc";
+
+import { PAGE_CAVEAT_KINDS } from "../cfc-browsing.ts";
+import {
+  cfcObservationFitsBound,
+  disposeCfcSandboxResult,
+} from "../cfc-observation-policy.ts";
+import { mergeConfidentialityOnlyLabels } from "../contracts/cfc-model-context.ts";
 import type { ToolOutputId } from "../contracts/tool-result.ts";
-import { disposeCfcSandboxResult } from "../cfc-observation-policy.ts";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
 
 export interface PatternPreviewInput {
@@ -12,6 +19,9 @@ export interface PatternPreviewInput {
 export interface PatternPreviewOutput {
   outputId: string;
   text: string;
+
+  /** What shaped the reply, retained on the artifact and model observation. */
+  cfc?: { observedLabel: IFCLabel };
 }
 
 /** Only the enforcing author sandbox may supply a request or receive certified artifacts. */
@@ -20,6 +30,7 @@ async function transfer(
   outputId: ToolOutputId,
   phase: "request" | "publish",
   data: unknown,
+  artifactLabel?: IFCLabel,
 ) {
   const cwd = context.sandbox.defaultWorkingDirectory();
   const command = "exec python3 -I /tools/preview-transfer.py " + phase;
@@ -36,20 +47,46 @@ async function transfer(
       command,
       stdin: stdinText,
       cfcModelContextInputLabelPaths: [["stdin"]],
+      ...(artifactLabel === undefined ? {} : {
+        cfcInputLabels: {
+          version: 1,
+          entries: [{ path: ["stdin"], label: artifactLabel }],
+        },
+      }),
     }),
   });
   if (!result.cfcResult) throw new Error("withheld");
-  // The empty ceiling: only what nothing confidential covers comes back.
   const { stdout, stderr, exitCode } = disposeCfcSandboxResult(
     result.cfcResult,
     [],
+    { cfcReadCaveatKinds: PAGE_CAVEAT_KINDS },
   );
   if (
     exitCode.policy !== "observed" || exitCode.value !== 0 ||
     stderr.policy !== "observed" || stderr.truncated ||
     stdout.policy !== "observed" || stdout.truncated
   ) throw new Error("withheld");
-  return stdout.segments.map((s) => s.text).join("").trimEnd();
+  // Both the transfer and the run have to admit the observation. Even the
+  // status and the decision to return a frame depend on what the command
+  // read (CFC §18.2.4, §18.3).
+  const label = mergeConfidentialityOnlyLabels([
+    context.toolInputCfcLabel,
+    artifactLabel,
+    exitCode.label,
+    stdout.label,
+    ...stdout.segments.map((segment) => segment.label),
+    stderr.label,
+    ...stderr.segments.map((segment) => segment.label),
+  ]);
+  const clauses = label?.confidentiality ?? [];
+  if (
+    !cfcObservationFitsBound(
+      clauses,
+      context.cfcReadMaxConfidentiality,
+      context,
+    )
+  ) throw new Error("withheld");
+  return { text: stdout.segments.map((s) => s.text).join("").trimEnd(), label };
 }
 
 export const patternPreviewTool: HarnessToolDefinition<
@@ -116,7 +153,8 @@ export const patternPreviewTool: HarnessToolDefinition<
             "request",
             input.steps,
           );
-          const { text, artifacts } = JSON.parse(await exchange(request));
+          const reply = await exchange(request);
+          const { text, artifacts } = JSON.parse(reply.text);
           if (
             typeof text !== "string" || !artifacts ||
             typeof artifacts !== "object" || Array.isArray(artifacts)
@@ -134,12 +172,19 @@ export const patternPreviewTool: HarnessToolDefinition<
             }
           }
           context.signal?.throwIfAborted();
-          if (Object.keys(artifacts).length) {
-            await transfer(context, outputId, "publish", artifacts);
-          }
           const paths = Object.keys(artifacts);
+          const observedLabel = paths.length
+            ? (await transfer(
+              context,
+              outputId,
+              "publish",
+              artifacts,
+              reply.label,
+            )).label
+            : reply.label;
           return {
             outputId,
+            ...(observedLabel === undefined ? {} : { cfc: { observedLabel } }),
             text: paths.length
               ? text.trimEnd() + "\nSaved " + paths.join(", ")
               : text,

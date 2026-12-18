@@ -11,11 +11,13 @@ use commonfabric_core_store::{
 
 use super::*;
 
+const HEAD_PARTITION: &[u8] = b"CF/upgrade/head/1";
+
 fn head(lineage: LineageId) -> StateKey<'static> {
     StateKey {
         site: SiteId(lineage.0),
         lineage,
-        partition: b"CF/upgrade/head/1",
+        partition: HEAD_PARTITION,
     }
 }
 
@@ -179,29 +181,20 @@ impl Version {
     }
 }
 
-/// Exclusive lineage view. The host keeps the generation directories with
-/// the home database and routes plan, relation and site reads through here.
-pub struct UpgradeSpace<'s> {
-    pub(super) home: &'s mut Store,
-    pub(super) space_id: [u8; 32],
+/// Only the published head and its predecessors can supply live rows.
+struct GenerationChain {
     anchor: Instance,
-    pub(super) generation: u64,
+    generation: u64,
     generations: BTreeMap<u64, Store>,
     locations: BTreeMap<RelationId, u64>,
     layers: BTreeMap<RelationId, Vec<u64>>,
     maintenance: Vec<Target>,
     sites: BTreeSet<SiteId>,
     history: Vec<Succession>,
-    plan: ExecutablePlan,
-    executable: bool,
-    pub(super) classes: labels::Classes,
-    live: BTreeMap<u64, SequencerState>,
 }
 
-impl<'s> UpgradeSpace<'s> {
-    /// Opens the configured instance or the designated root of a lineage.
-    /// The anchor is a witness to the current hash, never a cutover selector.
-    pub fn open(home: &'s mut Store, space_id: [u8; 32], lineage: LineageId) -> Result<Self> {
+impl GenerationChain {
+    fn open(home: &Store, lineage: LineageId) -> Result<Self> {
         let id = home.configured_instance(lineage)?;
         let (anchor, pointer) = home.reader()?.read(|s| {
             let anchor = s
@@ -272,7 +265,48 @@ impl<'s> UpgradeSpace<'s> {
             })
             .collect();
         links.extend(history);
-        let current = generations.get(&generation).unwrap_or(home);
+        Ok(Self {
+            anchor,
+            generation,
+            generations,
+            locations,
+            layers,
+            maintenance,
+            sites,
+            history: links,
+        })
+    }
+
+    // A writer hook commits beside its rows. Inherited relations can
+    // still have live bindings in both the base and the overlay.
+    fn active(&self) -> BTreeSet<u64> {
+        self.locations
+            .values()
+            .chain(self.layers.values().flatten())
+            .copied()
+            .collect()
+    }
+}
+
+/// Exclusive lineage view. The host keeps the generation directories with
+/// the home database and routes plan, relation and site reads through here.
+pub struct UpgradeSpace<'s> {
+    pub(super) home: &'s mut Store,
+    pub(super) space_id: [u8; 32],
+    chain: GenerationChain,
+    plan: ExecutablePlan,
+    executable: bool,
+    pub(super) classes: labels::Classes,
+    live: BTreeMap<u64, SequencerState>,
+}
+
+impl<'s> UpgradeSpace<'s> {
+    /// Opens the configured instance or the designated root of a lineage.
+    /// The anchor is a witness to the current hash, never a cutover selector.
+    pub fn open(home: &'s mut Store, space_id: [u8; 32], lineage: LineageId) -> Result<Self> {
+        let chain = GenerationChain::open(home, lineage)?;
+        let anchor = chain.anchor;
+        let current = chain.generations.get(&chain.generation).unwrap_or(home);
         let bytes = current
             .reader()?
             .read(|s| s.plan_bytes(anchor.plan))?
@@ -295,14 +329,7 @@ impl<'s> UpgradeSpace<'s> {
         Ok(Self {
             home,
             space_id,
-            anchor,
-            generation,
-            generations,
-            locations,
-            layers,
-            maintenance,
-            sites,
-            history: links,
+            chain,
             executable,
             plan,
             classes,
@@ -314,22 +341,25 @@ impl<'s> UpgradeSpace<'s> {
         &self.plan
     }
     pub fn hash(&self) -> PlanHash {
-        self.anchor.plan
+        self.chain.anchor.plan
     }
     pub fn history(&self) -> &[Succession] {
-        &self.history
+        &self.chain.history
     }
     pub fn home(&self) -> &Store {
         self.home
     }
 
     pub fn installed(&self) -> &Store {
-        self.generations.get(&self.generation).unwrap_or(self.home)
+        self.chain
+            .generations
+            .get(&self.chain.generation)
+            .unwrap_or(self.home)
     }
 
     pub(super) fn key(&self, relation: RelationId) -> RelationKey {
         RelationKey {
-            lineage: self.anchor.lineage,
+            lineage: self.chain.anchor.lineage,
             relation,
         }
     }
@@ -341,21 +371,55 @@ impl<'s> UpgradeSpace<'s> {
             return Err(Error::Evaluation(Refusal::Missing));
         }
         Ok(self
+            .chain
             .locations
             .get(&relation)
-            .map_or(&*self.home, |id| &self.generations[id]))
+            .map_or(&*self.home, |id| &self.chain.generations[id]))
+    }
+
+    pub(super) fn require_bindings(&self, input: &UpgradeCheckInput<'_>) -> Result<()> {
+        let lineage = self.chain.anchor.lineage;
+        let mut peers = Vec::new();
+        let mut heads = BTreeMap::new();
+        for other in self.home.read(|s| s.state_lineages(HEAD_PARTITION))? {
+            if other != lineage {
+                let mut chain = GenerationChain::open(self.home, other)?;
+                heads.insert(other, chain.anchor.plan);
+                for id in chain.active() {
+                    peers.push(
+                        chain
+                            .generations
+                            .remove(&id)
+                            .ok_or(Error::InvalidGeneration)?,
+                    );
+                }
+            }
+        }
+        let stores: Vec<_> = self
+            .chain
+            .active()
+            .iter()
+            .map(|id| &self.chain.generations[id])
+            .chain(&peers)
+            .collect();
+        bindings::require_generation_bindings(self.home, &stores, &heads, input)
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.chain.generation
     }
 
     pub fn maintenance(&self) -> &[Target] {
-        &self.maintenance
+        &self.chain.maintenance
     }
 
     pub(super) fn layers(&self, relation: RelationId) -> impl Iterator<Item = &Store> {
-        self.layers
+        self.chain
+            .layers
             .get(&relation)
             .into_iter()
             .flatten()
-            .map(|id| &self.generations[id])
+            .map(|id| &self.chain.generations[id])
     }
 
     pub fn row(&self, relation: RelationId, id: RowId) -> Result<Option<Row>> {
@@ -398,11 +462,11 @@ impl<'s> UpgradeSpace<'s> {
         owner: Id,
         default: Labeled,
     ) -> Result<Option<Labeled>> {
-        if !self.sites.contains(&site) {
+        if !self.chain.sites.contains(&site) {
             return Ok(None);
         }
         let key = StateKey {
-            lineage: self.anchor.lineage,
+            lineage: self.chain.anchor.lineage,
             site,
             partition,
         };
@@ -430,17 +494,23 @@ impl<'s> UpgradeSpace<'s> {
             return Err(Error::StalePlan);
         }
         let location_for = |r: &RelationId| {
-            self.layers
+            self.chain
+                .layers
                 .get(r)
                 .and_then(|ids| ids.first())
-                .or_else(|| self.locations.get(r))
+                .or_else(|| self.chain.locations.get(r))
                 .copied()
                 .unwrap_or(0)
         };
         let location = location_for(&relation);
-        let store = self.generations.get_mut(&location).unwrap_or(self.home);
+        let store = self
+            .chain
+            .generations
+            .get_mut(&location)
+            .unwrap_or(self.home);
         let state = match self.live.entry(location) {
             std::collections::btree_map::Entry::Vacant(e) => {
+                store.prepare_instances()?;
                 e.insert(SequencerState::open(store, BatchLimits::default())?)
             }
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
@@ -453,7 +523,7 @@ impl<'s> UpgradeSpace<'s> {
                 .map(|(k, _)| k)
                 .chain(overlay.deletes.iter().map(|(k, _)| k))
             {
-                if key.lineage != self.anchor.lineage
+                if key.lineage != self.chain.anchor.lineage
                     || !self.plan.relations.contains_key(&key.relation)
                     || location_for(&key.relation) != location
                 {
@@ -464,6 +534,7 @@ impl<'s> UpgradeSpace<'s> {
         };
         let mut sequencer = Sequencer::resume(store, state);
         if !self
+            .chain
             .layers
             .values()
             .any(|ids| ids.first() == Some(&location))
@@ -525,7 +596,7 @@ impl<'s> UpgradeSpace<'s> {
         candidate: &VerifiedPlan<'_>,
         classes: labels::Classes,
     ) -> Result<u64> {
-        let lineage = self.anchor.lineage;
+        let lineage = self.chain.anchor.lineage;
         let descriptor = version.encode();
         stage.store.record_installation(lineage, &descriptor)?;
         let dir = stage.cleanup.0.as_ref().ok_or(Error::Aborted)?;
@@ -543,7 +614,7 @@ impl<'s> UpgradeSpace<'s> {
         classes.persist(self.home)?;
         let anchor = Instance {
             plan: candidate.hash(),
-            ..self.anchor
+            ..self.chain.anchor
         };
         let owner = self.home.configured_instance(lineage)?;
         let pointer = Labeled {
@@ -556,6 +627,8 @@ impl<'s> UpgradeSpace<'s> {
         let options = BatchOptions {
             coarse_time_ms: now,
             write_plane: Some(Box::new(move |writer, _| {
+                let hash = writer.retain_executable(candidate)?;
+                writer.advance_instances(candidate, hash)?;
                 writer.install_root_candidate(anchor)?;
                 writer.handle_state(head(lineage), owner, &pointer, |_, _| Ok(pointer.clone()))
             })),
@@ -566,7 +639,7 @@ impl<'s> UpgradeSpace<'s> {
             principal: event.actor.0,
             target: b"CF/upgrade/1".to_vec(),
             retry_key: None,
-            plan_hash: self.anchor.plan.0,
+            plan_hash: self.chain.anchor.plan.0,
             arguments: vec![],
             evidence: Some(descriptor),
             admitted_at_ms: now,
@@ -583,21 +656,27 @@ impl<'s> UpgradeSpace<'s> {
             },
             options,
         )?;
-        self.anchor = anchor;
-        self.generation = event.ingress;
-        self.generations.insert(self.generation, stage.store);
-        self.sites = version.sites;
-        self.history.push(version.link);
+        self.chain.anchor = anchor;
+        self.chain.generation = event.ingress;
+        self.chain
+            .generations
+            .insert(self.chain.generation, stage.store);
+        self.chain.sites = version.sites;
+        self.chain.history.push(version.link);
         self.classes = classes;
         self.plan = candidate.executable().clone();
         self.executable = true;
-        self.maintenance.extend(version.maintenance);
+        self.chain.maintenance.extend(version.maintenance);
         for r in version.inherited {
-            self.layers.entry(r).or_default().insert(0, self.generation);
+            self.chain
+                .layers
+                .entry(r)
+                .or_default()
+                .insert(0, self.chain.generation);
         }
         for r in version.relations {
-            self.layers.remove(&r);
-            self.locations.insert(r, self.generation);
+            self.chain.layers.remove(&r);
+            self.chain.locations.insert(r, self.chain.generation);
         }
         Ok(report.durable.batch)
     }

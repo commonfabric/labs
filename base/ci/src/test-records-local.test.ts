@@ -45,10 +45,10 @@ import {
 /** Where the personal keys of the repository here live. */
 const NAMES: KeyNames = {
   dir: "bakery",
-  legacy: { dir: "old-bakery", identityFile: "oven-identity.json" },
+  legacy: { dir: "old-bakery", deliveryFiles: ["oven-identity.json"] },
   file: "oven-key.json",
-  identityFile: "oven-pending-identity.json",
   accountPrefix: "bakery-gh-",
+  accountProject: "bakery-keys",
 };
 
 /**

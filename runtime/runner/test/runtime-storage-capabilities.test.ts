@@ -64,7 +64,7 @@ describe("runtime storage capabilities", () => {
     it("throws for an owner that is not a `did:key`, and not for one that is", async () => {
       await expect(
         runtime.createSelfOwnedSpace({ owner: "did:web:example.test" }),
-      ).rejects.toThrow("A delegation names a did:key");
+      ).rejects.toThrow("A delegation names a principal's DID");
 
       const { space } = await runtime.createSelfOwnedSpace({
         owner: signer.did(),

@@ -66,14 +66,13 @@ describe("test-records-config", () => {
 
   describe("LABS_KEY_BROKER", () => {
     it("names a minting workflow of this checkout's", async () => {
-      // The key tool dispatches it with a recipient and collects the
-      // delivery it seals to that recipient.
+      // The key tool dispatches it with a certificate to register.
       expect(LABS_KEY_BROKER.repository).toBe(REPO);
       const text = await Deno.readTextFile(
         join(ROOT, ".github/workflows", LABS_KEY_BROKER.mintWorkflow),
       );
       expect(text).toContain("workflow_dispatch");
-      expect(text).toContain("test-records-key-${{");
+      expect(text).toContain("${{ inputs.certificate }}");
     });
 
     it("dispatches the minting workflow at this repository's default branch", () => {

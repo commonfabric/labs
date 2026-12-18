@@ -8,7 +8,7 @@
  * left; a person who joined here never sees a chain lapse.
  */
 
-import type { DIDKey, Identity } from "@commonfabric/identity";
+import type { Identity, PrincipalDID } from "@commonfabric/identity";
 import { PatternIndexClient } from "./client.ts";
 import type { PatternIndexFetch } from "./http-fetch.ts";
 import { checkIndexChain, indexProofs, issueIndexChain } from "./membership.ts";
@@ -49,7 +49,7 @@ export interface PatternIndexAccessOptions {
   baseUrl: string;
 
   /** The `cf` identity: the key every call is signed with. */
-  signer: Identity<DIDKey>;
+  signer: Identity<PrincipalDID>;
 
   /** Defaults to the store for `baseUrl` in the user's state directory. */
   store?: PatternIndexStore;
@@ -68,7 +68,7 @@ export interface PatternIndexAccessOptions {
  */
 export async function chainForSigner(
   store: PatternIndexStore,
-  signer: Identity<DIDKey>,
+  signer: Identity<PrincipalDID>,
   nowSeconds: number,
 ): Promise<Uint8Array[] | undefined> {
   const membership = await store.membership();
@@ -134,5 +134,8 @@ export async function openPatternIndexClient(
     signer: options.signer,
     ...(options.fetchFn === undefined ? {} : { fetchFn: options.fetchFn }),
     ...(chain === undefined ? {} : { proofs: indexProofs(chain) }),
+    // The store this machine keeps the index's state in keeps a private
+    // version's data files too (`data-files.ts`).
+    dataFileStore: store,
   });
 }

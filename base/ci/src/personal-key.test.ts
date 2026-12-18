@@ -2,28 +2,29 @@ import { expect } from "@std/expect";
 import { join } from "@std/path";
 
 import {
+  accountEmailFor,
   configDir,
+  isRevocation,
   keyFilePath,
   type KeyNames,
   legacyConfigDir,
   movedKeyPath,
   parsePersonalKeyFile,
-  parseRevocation,
-  revocationInput,
 } from "./personal-key.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const NAMES: KeyNames = {
   dir: "bakery",
-  legacy: { dir: "old-bakery", identityFile: "oven-identity.json" },
+  legacy: { dir: "old-bakery", deliveryFiles: ["oven-identity.json"] },
   file: "oven-key.json",
-  identityFile: "oven-pending-identity.json",
   accountPrefix: "bakery-gh-",
+  accountProject: "bakery-keys",
 };
 
 const KEY = {
   client_email: "bakery-gh-octocat@proj.iam.gserviceaccount.com",
   private_key: "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n",
+  cf_username: "octocat",
   token_uri: "https://oauth2.googleapis.com/token",
 };
 
@@ -33,6 +34,28 @@ function envOf(values: Record<string, string>) {
 }
 
 describe("personal-key", () => {
+  describe("accountEmailFor()", () => {
+    const DOMAIN = "@bakery-keys.iam.gserviceaccount.com";
+
+    it("returns the lowercased username's address when its id fits", async () => {
+      expect(await accountEmailFor(NAMES, "Octocat")).toBe(
+        `bakery-gh-octocat${DOMAIN}`,
+      );
+    });
+
+    it("gives long usernames distinct ids of at most thirty characters", async () => {
+      const one = await accountEmailFor(NAMES, "a-very-long-github-username-1");
+      const two = await accountEmailFor(NAMES, "a-very-long-github-username-2");
+      const [id, domain] = one.split("@");
+      expect(id).toMatch(/^bakery-gh-[a-z-]+-[0-9a-f]{6}$/);
+      expect(id!.length).toBeLessThanOrEqual(30);
+      expect(`@${domain}`).toBe(DOMAIN);
+      expect(two).not.toBe(one);
+      expect(await accountEmailFor(NAMES, "A-very-long-github-username-1"))
+        .toBe(one);
+    });
+  });
+
   describe("configDir()", () => {
     it("returns the directory under XDG_CONFIG_HOME when that is set", () => {
       expect(configDir(NAMES, envOf({ XDG_CONFIG_HOME: "/x", HOME: "/h" })))
@@ -115,101 +138,79 @@ describe("personal-key", () => {
   describe("parsePersonalKeyFile()", () => {
     it("returns the key with the username field it carries", () => {
       const parsed = parsePersonalKeyFile(
-        NAMES,
         JSON.stringify({ ...KEY, cf_username: "long-name-with-hash" }),
       );
       expect(parsed).toEqual({ ...KEY, cf_username: "long-name-with-hash" });
     });
 
-    it("returns the username parsed from the account email otherwise", () => {
-      expect(parsePersonalKeyFile(NAMES, JSON.stringify(KEY))?.cf_username)
-        .toBe("octocat");
-      expect(
-        parsePersonalKeyFile(
-          NAMES,
-          JSON.stringify({ ...KEY, cf_username: "" }),
-        )?.cf_username,
-      ).toBe("octocat");
+    it("returns undefined for a key that names no username", () => {
+      for (const named of [{}, { cf_username: "" }, { cf_username: 1 }]) {
+        const text = JSON.stringify({
+          ...KEY,
+          cf_username: undefined,
+          ...named,
+        });
+        expect(parsePersonalKeyFile(text)).toBeUndefined();
+      }
     });
 
     it("returns the key's id when the file carries one", () => {
       const ID = "0123456789abcdef0123456789abcdef01234567";
       const idOf = (private_key_id: unknown) =>
-        parsePersonalKeyFile(NAMES, JSON.stringify({ ...KEY, private_key_id }));
+        parsePersonalKeyFile(JSON.stringify({ ...KEY, private_key_id }));
       expect(idOf(ID)?.private_key_id).toBe(ID);
       // An id that is not one could only make every mint refuse it.
       expect(idOf("ab")).not.toHaveProperty("private_key_id");
       expect(idOf(7)).not.toHaveProperty("private_key_id");
-      expect(parsePersonalKeyFile(NAMES, JSON.stringify(KEY)))
+      expect(parsePersonalKeyFile(JSON.stringify(KEY)))
         .not.toHaveProperty("private_key_id");
     });
 
-    it("returns undefined for a key with no derivable username", () => {
-      // The prefix is the names' own, and a username has a character.
-      for (
-        const client_email of [
-          "other@proj.example",
-          "test-records-gh-octocat@proj.example",
-          "bakery-gh-@proj.example",
-          "bakery-gh-octocat",
-        ]
-      ) {
-        expect(
-          parsePersonalKeyFile(NAMES, JSON.stringify({ ...KEY, client_email })),
-        ).toBeUndefined();
-      }
+    it("returns the certificate when the file carries one", () => {
+      const parse = (extra: Record<string, unknown>) =>
+        parsePersonalKeyFile(JSON.stringify({ ...KEY, ...extra }));
+      expect(parse({ certificate: "MII=" })?.certificate).toBe("MII=");
+      expect(parse({})?.certificate).toBeUndefined();
+      expect(parse({ certificate: 1 })?.certificate).toBeUndefined();
     });
 
     it("returns undefined for malformed JSON", () => {
-      expect(parsePersonalKeyFile(NAMES, "{nope")).toBeUndefined();
+      expect(parsePersonalKeyFile("{nope")).toBeUndefined();
     });
 
     it("returns undefined for JSON that is not an object", () => {
-      expect(parsePersonalKeyFile(NAMES, '"octocat"')).toBeUndefined();
-      expect(parsePersonalKeyFile(NAMES, "null")).toBeUndefined();
+      expect(parsePersonalKeyFile('"octocat"')).toBeUndefined();
+      expect(parsePersonalKeyFile("null")).toBeUndefined();
     });
 
     it("returns undefined for a key missing its email or private key", () => {
       const { client_email: _, ...noEmail } = KEY;
       const { private_key: __, ...noPrivate } = KEY;
-      expect(parsePersonalKeyFile(NAMES, JSON.stringify(noEmail)))
+      expect(parsePersonalKeyFile(JSON.stringify(noEmail)))
         .toBeUndefined();
-      expect(parsePersonalKeyFile(NAMES, JSON.stringify(noPrivate)))
+      expect(parsePersonalKeyFile(JSON.stringify(noPrivate)))
         .toBeUndefined();
     });
 
     it("returns undefined for any token endpoint but Google's", () => {
-      expect(parsePersonalKeyFile(
-        NAMES,
-        JSON.stringify({
-          ...KEY,
-          token_uri: "http://oauth2.googleapis.com/token",
-        }),
-      )).toBeUndefined();
-      expect(parsePersonalKeyFile(
-        NAMES,
-        JSON.stringify({
-          ...KEY,
-          token_uri: "https://oauth2.example/token",
-        }),
-      )).toBeUndefined();
+      expect(parsePersonalKeyFile(JSON.stringify({
+        ...KEY,
+        token_uri: "http://oauth2.googleapis.com/token",
+      }))).toBeUndefined();
+      expect(parsePersonalKeyFile(JSON.stringify({
+        ...KEY,
+        token_uri: "https://oauth2.example/token",
+      }))).toBeUndefined();
     });
   });
 
-  describe("parseRevocation()", () => {
-    it("reads back what revocationInput() spells", () => {
-      const keyId = "0123456789abcdef0123456789abcdef01234567";
-      for (const revocation of ["all", "none", { keyId }] as const) {
-        expect(parseRevocation(revocationInput(revocation))).toEqual(
-          revocation,
-        );
+  describe("isRevocation()", () => {
+    it("returns true for all, none and a key id, and for nothing else", () => {
+      for (const text of ["all", "none", "0123456789".repeat(4)]) {
+        expect(isRevocation(text)).toBe(true);
       }
-      expect(revocationInput({ keyId })).toBe(keyId);
-    });
-
-    it("returns undefined for anything else", () => {
-      for (const text of ["", "All", "0123", "some"]) {
-        expect(parseRevocation(text)).toBeUndefined();
+      for (const text of ["", "All", "0123", "../keys/x", undefined, 1]) {
+        expect(isRevocation(text)).toBe(false);
       }
     });
   });

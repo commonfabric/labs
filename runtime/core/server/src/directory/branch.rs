@@ -3,9 +3,14 @@
 //! position must never be served as the current branch.
 
 use super::create::Live;
-use commonfabric_core_exec::space_instance::{AdminError, BranchView, PrincipalId, Saved};
-use commonfabric_core_ir::plan::{LineageId, PlanHash};
-use commonfabric_core_store::binding::Error;
+use commonfabric_core_exec::space_instance::{
+    AdminError, BranchView, PrincipalId, PrivatePlan, Saved, decode_branch_installation,
+};
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{LineageId, PlanHash},
+};
+use commonfabric_core_store::{binding::Error, log::LoggedArgument};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -21,6 +26,21 @@ pub(super) struct Version {
     pub succession: Vec<u8>,
     pub lock: Option<Vec<u8>>,
     pub executable: Option<Vec<u8>>,
+    // The fork image precedes all private installs. Replay restores their imports.
+    #[serde(skip)]
+    imports: Vec<LoggedArgument>,
+}
+
+impl Version {
+    pub fn binding_plan(&self) -> (PlanHash, Option<PrivatePlan<'_>>) {
+        (
+            PlanHash(self.hash),
+            self.executable.as_deref().map(|root| PrivatePlan {
+                root,
+                imports: &self.imports,
+            }),
+        )
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,6 +90,7 @@ impl Image {
                 succession,
                 lock,
                 executable: None,
+                imports: vec![],
             });
         }
         Ok(Self {
@@ -91,44 +112,20 @@ impl Image {
             .branch_image(branch.created_by, branch.branch_id)?;
         let mut image: Self = crate::persistence::decode(&bytes).map_err(|_| INVALID)?;
         for (index, event) in events.iter().enumerate() {
+            if let Some(installation) = decode_branch_installation(
+                Id::from_bytes(live.instance),
+                event,
+                index,
+                |lineage| image.version(lineage).map_or(0, |v| v.revision),
+            )? {
+                image.install(
+                    installation.saved,
+                    installation.lock,
+                    installation.executable,
+                );
+                continue;
+            }
             match event.target.as_slice() {
-                target
-                    if target
-                        == (commonfabric_core_store::events::EventTarget {
-                            instance: live.instance,
-                            handler: commonfabric_core_exec::space_instance::following::Verb::Apply
-                                as u32,
-                            owning_row: None,
-                        })
-                        .encode() =>
-                {
-                    if !event.outcome.applied() {
-                        image.position += 1;
-                        continue;
-                    }
-                    let [code, lock, _, ..] = event.arguments.as_slice() else {
-                        return Err(INVALID.into());
-                    };
-                    let (plan, hash) =
-                        commonfabric_core_ir::plan::decode_hashed_executable(&code.value)
-                            .map_err(|_| INVALID)?;
-                    if hash.0 != event.plan_hash {
-                        return Err(INVALID.into());
-                    }
-                    let lineage = plan.header.lineage;
-                    let revision = image.version(lineage).map_or(0, |v| v.revision) + 1;
-                    image.install(
-                        Saved {
-                            lineage,
-                            revision,
-                            plan_hash: hash,
-                            bundle_id: None,
-                            position: index as u64 + 1,
-                        },
-                        lock.value.clone(),
-                        code.value.clone(),
-                    );
-                }
                 b"cf-space/remove" => image.remove(
                     event
                         .arguments
@@ -139,18 +136,6 @@ impl Image {
                         .try_into()
                         .map_err(|_| INVALID)?,
                 ),
-                b"CF/branch/save/1" => {
-                    let saved = commonfabric_core_exec::space_instance::rehearsal(event, index)?.0;
-                    let bundle = commonfabric_core_ir::bundle::SourceBundle::decode(
-                        &event.arguments[1].value,
-                    )
-                    .map_err(|_| INVALID)?;
-                    image.install(
-                        saved,
-                        bundle.lock.ok_or(INVALID)?,
-                        event.arguments[0].value.clone(),
-                    );
-                }
                 _ => {
                     if event.outcome.applied()
                         && let [_, .., arg] = event.arguments.as_slice()
@@ -182,7 +167,7 @@ impl Image {
         self.position += 1;
     }
 
-    pub fn install(&mut self, saved: Saved, lock: Vec<u8>, executable: Vec<u8>) {
+    pub fn install(&mut self, saved: Saved, lock: Vec<u8>, executable: PrivatePlan<'_>) {
         let mut succession = vec![];
         if let Some(i) = self
             .versions
@@ -205,7 +190,8 @@ impl Image {
             bundle: saved.bundle_id,
             succession,
             lock: Some(lock),
-            executable: Some(executable),
+            executable: Some(executable.root.to_vec()),
+            imports: executable.imports.to_vec(),
         });
         self.position += 1;
     }
@@ -241,6 +227,7 @@ mod storage_tests {
                 succession: vec![1, 2, 3],
                 lock: Some(vec![]),
                 executable: Some(plan.clone()),
+                imports: vec![],
             }],
             removed: vec![[224; 32]],
             edits: vec![],

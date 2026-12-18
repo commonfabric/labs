@@ -19,6 +19,7 @@ import {
 import {
   BOTTOM_CHART_RULES,
   DASHBOARD_GRID_RULE,
+  EVENT_ROW_RULES,
   TILE_BOX_RULE,
   tileContentRules,
 } from "./chart-layout.ts";
@@ -123,14 +124,7 @@ ${TILE_RULES}
   a.cell{display:block}
   a.cell:hover{outline:1px solid var(--accent);outline-offset:-1px}
   a.tile.link:hover,.tile.link:has(>.tile-head:hover){border-color:var(--border-hover)}
-  .ev{display:flex;align-items:center;gap:11px;padding:6px 0;font-size:13px}.ev+.ev{border-top:1px solid var(--divider)}
-  .ev .t{color:var(--text-muted);min-width:54px;flex:none}
-  .evtxt{flex:1;min-width:0;overflow:clip;overflow-clip-margin:3px;text-overflow:ellipsis;white-space:nowrap}
-  .evtxt a{color:inherit;text-decoration:none;transition:color .1s}.evtxt:has(:focus-visible){white-space:normal}.evtxt a:hover{color:var(--text-strong)}.evtxt a.pr{color:var(--accent)}.evtxt a.pr:hover{text-decoration:underline}
-  .evdur{color:var(--text-muted);text-decoration:none;text-align:right;min-width:64px;flex:none;font-variant-numeric:tabular-nums}
-  a.evdur:hover{color:var(--accent)}
-  .evarrow{color:var(--icon-subtle);text-decoration:none;flex:none;font-size:11px;transition:color .1s}
-  .evarrow:hover{color:var(--text-subtle)}`;
+  ${EVENT_ROW_RULES}`;
 
 /** The link at the foot of the dashboard that opens `page`. */
 const pageLink = (page: TilePage): string =>

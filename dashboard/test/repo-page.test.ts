@@ -405,7 +405,7 @@ describe("repo-page", () => {
       expect(prs).toBeGreaterThan(main);
       expect(html).toContain("The newest finished run on main passed 30 min ago.");
       // A bar for each run, linked to it.
-      expect(html).toContain(`href="https://github.com/commonfabric/labs/actions/runs/11" target="_blank" rel="noopener" tabindex="-1" title="fix(runner): keep labels (#8248) — green · 30m 00s · 1h ago"`);
+      expect(html).toContain(`href="https://github.com/commonfabric/labs/actions/runs/11" target="_blank" rel="noopener" tabindex="-1" title="fix(runner): keep labels (#8248) — passed · 30m 00s · 1h ago"`);
       // A run on main is listed by its commit, linked to the run, with its
       // pull request number linked to the pull request.
       expect(html).toContain(`<span class="what"><a href="https://github.com/commonfabric/labs/actions/runs/11" target="_blank" rel="noopener">fix(runner): keep labels </a><a class="pr" href="https://github.com/commonfabric/labs/pull/8248" target="_blank" rel="noopener">(#8248)</a></span>`);
@@ -517,6 +517,24 @@ describe("repo-page", () => {
       );
       // The unmarked run's bar is empty, and says nothing of the branch.
       expect(html).toMatch(/<a class="bar green"[^>]* title="[^"]* ago"><\/a>/);
+    });
+
+    it("draws a run that passed only on a retry apart from one that passed or was cancelled, and keys it", async () => {
+      const runs = [
+        run({ id: 1, head_sha: "1".repeat(40), run_attempt: 2 }),
+        run({ id: 2, head_sha: "2".repeat(40), conclusion: "cancelled" }),
+        run({ id: 3, head_sha: "3".repeat(40) }),
+      ];
+      const { html } = await page(
+        board([TRUST], {}, new Map([[runSourceKey(LABS_MAIN), { runs }]])),
+        collection(),
+        "?name=labs",
+      );
+      expect(occurrences(html, `<a class="bar amber"`)).toBe(1);
+      expect(occurrences(html, `<a class="bar gray"`)).toBe(1);
+      expect(occurrences(html, `<a class="bar green"`)).toBe(1);
+      expect(html).toContain(`<i class="key amber"></i>passed on a later attempt`);
+      expect(html).toContain(`<i class="key gray"></i>canceled, or ended without passing or failing`);
     });
 
     it("links a workflow's run in progress, named for a screen reader", async () => {

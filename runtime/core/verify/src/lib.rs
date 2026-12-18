@@ -11,7 +11,6 @@ pub mod ref_writes;
 // RULING-PENDING(LABEL-97).
 pub mod succession;
 
-#[cfg(not(target_arch = "wasm32"))]
 pub mod upgrade;
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -123,16 +123,16 @@ export function outcomeOf(conclusion: string | null): Outcome {
 /**
  * Holds the jobs queued and running, and how the latest jobs to end ended.
  *
- * Deliveries can arrive out of order, and GitHub's API can answer with an
- * older state of a job than a delivery gave, so news that a job is queued
- * after news that it runs, or any news of a job after news that it ended, is
- * out of date and changes nothing, and news that a job runs that names no
- * runner leaves it on the runner it was heard to run on. A run attempted again
- * drops the jobs of its earlier attempt, and news of an earlier attempt
- * changes nothing. A run that ends ends every job of it still held: as passed
- * if it passed, and otherwise as neither, since nothing says how they would
- * have ended. Each kind of job whose last job left within `recently` is
- * remembered, so that the board can keep a place for it.
+ * Deliveries can arrive out of order, and GitHub's API can answer with an older
+ * state of a job than a delivery gave, so news that a job is queued after news
+ * that it runs, or any news of a job after news that it ended, is out of date
+ * and changes nothing, and news that a job runs that names no runner leaves it
+ * on the runner it was last said to run on. A run attempted again drops the
+ * jobs of its earlier attempt, and news of an earlier attempt changes nothing.
+ * A run that ends ends every job of it still held: as passed if it passed, and
+ * otherwise as neither, since nothing says how they would have ended. Each kind
+ * of job whose last job left within `recently` is remembered, so that the board
+ * can keep a place for it.
  */
 export class JobTracker {
   #jobs = new Map<number, ActiveJob>();

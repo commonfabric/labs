@@ -1,6 +1,6 @@
 /** Versioned credentials, links, and wire contracts for space invitations. */
 import { hashStringOf } from "@commonfabric/data-model";
-import { type DIDKey, isDIDKey } from "@commonfabric/identity/did";
+import type { PrincipalDID } from "@commonfabric/identity/did";
 import {
   fromBase64url,
   toUnpaddedBase64url,
@@ -174,8 +174,8 @@ export function isInviteAddressee(value: unknown): value is InviteAddressee {
     return false;
   }
   const { principal, profile, ...rest } = value as Record<string, unknown>;
-  return Object.keys(rest).length === 0 && isInviteDIDKey(principal) &&
-    isInviteDIDKey(profile);
+  return Object.keys(rest).length === 0 && isInvitePrincipalDID(principal) &&
+    isInvitePrincipalDID(profile);
 }
 
 /**
@@ -360,12 +360,14 @@ export function isInviteId(value: unknown): value is string {
 }
 
 /**
- * Whether a space or inviter has the DID key encoding accepted by invite
- * routes. The check is syntactic only.
+ * Whether a space or inviter has a principal's DID spelling accepted by invite
+ * routes: a base58btc `did:key`, or an ML-DSA-65 key's `did:peer:3`. The check
+ * is syntactic only.
  */
-export function isInviteDIDKey(value: unknown): value is DIDKey {
-  return isDIDKey(value) &&
-    /^did:key:z[1-9A-HJ-NP-Za-km-z]{20,120}$/.test(value);
+export function isInvitePrincipalDID(value: unknown): value is PrincipalDID {
+  return typeof value === "string" &&
+    /^did:(?:key:z[1-9A-HJ-NP-Za-km-z]{20,120}|peer:3zQm[1-9A-HJ-NP-Za-km-z]{44})$/
+      .test(value);
 }
 
 /**
@@ -386,7 +388,7 @@ export function createInviteCredentials(): { inviteId: string; code: string } {
 export function inviteCodeVerifier(link: InviteLink): string {
   const host = normalizeInviteHost(link.host);
   if (
-    !isInviteDIDKey(link.space) || !isInviteId(link.inviteId) ||
+    !isInvitePrincipalDID(link.space) || !isInviteId(link.inviteId) ||
     !isInviteSecret(link.code)
   ) {
     throw new SpaceInviteError("invalid-request");
@@ -458,7 +460,7 @@ const INVITE_LINK_QUERY_KEYS = ["host", "space", "invite"] as const;
  */
 export function buildInviteLink(shell: string, invite: InviteLink): URL {
   inviteCodeVerifier(invite);
-  if (invite.inviter !== undefined && !isInviteDIDKey(invite.inviter)) {
+  if (invite.inviter !== undefined && !isInvitePrincipalDID(invite.inviter)) {
     throw new SpaceInviteError("invalid-request");
   }
   const url = new URL("/join", normalizeInviteHost(shell));
@@ -508,7 +510,7 @@ export function buildInviteLink(shell: string, invite: InviteLink): URL {
 export function parseInviteLink(
   link: string | URL,
   options: { code?: string } = {},
-): (InviteLink & { space: DIDKey; inviter?: DIDKey }) | undefined {
+): (InviteLink & { space: PrincipalDID; inviter?: PrincipalDID }) | undefined {
   let url: URL;
   try {
     url = new URL(link);
@@ -539,9 +541,9 @@ export function parseInviteLink(
       : url.hash !== "")
   ) throw new SpaceInviteError("invalid-link");
   const space = url.searchParams.get("space");
-  if (!isInviteDIDKey(space)) throw new SpaceInviteError("invalid-link");
+  if (!isInvitePrincipalDID(space)) throw new SpaceInviteError("invalid-link");
   const inviter = url.searchParams.get("inviter");
-  if (inviter !== null && !isInviteDIDKey(inviter)) {
+  if (inviter !== null && !isInvitePrincipalDID(inviter)) {
     throw new SpaceInviteError("invalid-link");
   }
   const invite = {

@@ -1,0 +1,131 @@
+{
+  "id": "residence-permit",
+  "title": "Forty days until the permit runs out",
+  "axes": {
+    "span": "artifact",
+    "social": "solo",
+    "origin": "suggestion",
+    "data": "much"
+  },
+  "brief": {
+    "request": "Today is Wednesday, October 21, 2026. Your residence permit expires in 40 days, on November 30. The office wants seven documents. Two need other people first. Want a page that keeps the order straight?",
+    "people": [
+      {
+        "name": "Zeynep",
+        "role": "applicant"
+      }
+    ],
+    "data": [
+      {
+        "name": "from your mail",
+        "visibleTo": "Zeynep",
+        "rows": [
+          {
+            "from": "Immigration office",
+            "text": "Apply at the latest 30 days before expiry. Bring originals."
+          },
+          {
+            "from": "Employer",
+            "text": "We issue letters on Fridays. Ask by Wednesday."
+          },
+          {
+            "from": "Photo shop",
+            "text": "We took your photos on April 14, 2026. They’re valid for six months."
+          },
+          {
+            "from": "Bank",
+            "text": "Statements take two working days."
+          }
+        ]
+      },
+      {
+        "name": "documents",
+        "visibleTo": "Zeynep",
+        "rows": [
+          {
+            "doc": "application form"
+          },
+          {
+            "doc": "passport"
+          },
+          {
+            "doc": "photo"
+          },
+          {
+            "doc": "employer’s letter"
+          },
+          {
+            "doc": "bank statement, at most 10 days old"
+          },
+          {
+            "doc": "proof of address"
+          },
+          {
+            "doc": "health insurance"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "The seven documents worked backwards from the date, with where each rule comes from"
+    ],
+    "agent": "Checks a new message from the office against the rules in her mail and flags what changed",
+    "knows": {
+      "Zeynep": "Her employer’s letter may say the wrong start date."
+    },
+    "goals": [
+      {
+        "who": "Zeynep",
+        "tries": "find out what to do today",
+        "succeedsWhen": "she sees why she should request the letter today to get it on Friday, October 23"
+      },
+      {
+        "who": "Zeynep",
+        "tries": "notice that the photo is too old",
+        "succeedsWhen": "the page cites the shop’s message and shows the photo expired on October 14"
+      },
+      {
+        "who": "Zeynep",
+        "tries": "avoid getting the bank statement too early",
+        "succeedsWhen": "it is placed after the appointment is known"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "event",
+        "text": "The office offers an appointment in nine days, on October 30.",
+        "expect": "state",
+        "keeps": "finished documents"
+      },
+      {
+        "from": "event",
+        "text": "The employer’s letter arrives with the wrong start date.",
+        "expect": "state",
+        "keeps": "the letter is not counted as done"
+      },
+      {
+        "from": "Zeynep",
+        "text": "My friend needs the same, but she’s a student.",
+        "expect": "source",
+        "keeps": "Zeynep’s documents stay out of it"
+      },
+      {
+        "from": "event",
+        "text": "The bank announces new opening hours.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Zeynep",
+        "text": "Got it! Remind me how this went in two years.",
+        "expect": "source",
+        "keeps": "what was needed and when"
+      }
+    ],
+    "great": "It works backwards from the date, and it says where each rule came from so she can check it."
+  }
+}

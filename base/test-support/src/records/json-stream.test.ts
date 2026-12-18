@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
-import { jsonChunks, parseJsonStream } from "./json-stream.ts";
+import { DECODED_AT_ONCE, jsonChunks, parseJsonStream } from "./json-stream.ts";
 
 /** `text` in UTF-8, as a stream of chunks of `size` bytes. */
 function streamOf(text: string, size = 1): ReadableStream<Uint8Array> {
@@ -177,16 +177,44 @@ describe("parseJsonStream()", () => {
     );
   });
 
-  it("reads a document longer than the longest string", async () => {
-    // Each member replaces the one before it, so the value stays small.
+  it("reads a chunk longer than it decodes at once, whatever falls where it divides it", async () => {
     const encoder = new TextEncoder();
-    const member = encoder.encode(`"a":"${"x".repeat(1 << 20)}",\n`);
-    const read = await parseJsonStream(ReadableStream.from((function* () {
-      yield encoder.encode('{\n"first":1,\n');
-      for (let each = 0; each < 600; each++) yield member;
-      yield encoder.encode('"last":2\n}\n');
-    })()));
-    expect(Object.keys(Object(read))).toEqual(["first", "a", "last"]);
+    // Characters of one to four bytes, a mark that a decoder may drop, and the
+    // end of a line, each placed across the first point where the chunk is
+    // divided, at each of nine offsets.
+    for (const across of ["é", "𝄞", "\ufeff", "\u2028", '",\n"']) {
+      for (let shift = -4; shift <= 4; shift++) {
+        const start = encoder.encode('[\n"');
+        const before = DECODED_AT_ONCE + shift - start.length - 1;
+        const text = `[\n"${"x".repeat(before)}${across}y",\n"last"\n]\n`;
+        const read = await parseJsonStream(
+          ReadableStream.from([encoder.encode(text)]),
+        );
+        expect(JSON.stringify(read)).toBe(JSON.stringify(JSON.parse(text)));
+      }
+    }
+  });
+
+  it("reads a document longer than the longest string, in parts or as one chunk", async () => {
+    // Each member replaces the one before it, so the value stays small. The
+    // members are not the size the reader decodes at once.
+    const encoder = new TextEncoder();
+    const value = "x".repeat(DECODED_AT_ONCE + 7);
+    const parts = [
+      encoder.encode('{\n"first":1,\n'),
+      ...new Array(520).fill(encoder.encode(`"a":"${value}",\n`)),
+      encoder.encode('"last":2\n}\n'),
+    ];
+    // As the parts, and as one chunk holding all of them, which is how a file
+    // read whole arrives.
+    const whole = new Uint8Array(
+      parts.reduce((sum, part) => sum + part.length, 0),
+    );
+    parts.reduce((at, part) => (whole.set(part, at), at + part.length), 0);
+    for (const chunks of [parts, [whole]]) {
+      const read = await parseJsonStream(ReadableStream.from(chunks));
+      expect(read).toEqual({ first: 1, a: value, last: 2 });
+    }
   });
 });
 

@@ -1,0 +1,198 @@
+{
+  "id": "mist-campaign",
+  "title": "The map only I should see",
+  "axes": {
+    "span": "app",
+    "social": "group",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "I run a tabletop campaign for four players every second week. I need a map that shows them where they’ve been, with my notes on the side for my eyes only. Jory’s cartographer gets a peek one step farther. Players should be able to slip me a note in secret.",
+    "people": [
+      {
+        "name": "Sorrel",
+        "role": "runs the game"
+      },
+      {
+        "name": "Jory",
+        "role": "plays a cartographer"
+      },
+      {
+        "name": "Minh",
+        "role": "plays a thief"
+      },
+      {
+        "name": "Astrid",
+        "role": "player"
+      },
+      {
+        "name": "Tove",
+        "role": "plays a bard"
+      }
+    ],
+    "data": [
+      {
+        "name": "places",
+        "visibleTo": "Sorrel",
+        "rows": [
+          {
+            "place": "Cold Ferry",
+            "links": [
+              "Reedmouth",
+              "the Gallows Oak"
+            ],
+            "found": true
+          },
+          {
+            "place": "Reedmouth",
+            "links": [
+              "Cold Ferry",
+              "Saltchapel"
+            ],
+            "found": true
+          },
+          {
+            "place": "the Gallows Oak",
+            "links": [
+              "Cold Ferry",
+              "Underbarrow"
+            ],
+            "found": false
+          },
+          {
+            "place": "Saltchapel",
+            "links": [
+              "Reedmouth"
+            ],
+            "found": false
+          },
+          {
+            "place": "Underbarrow",
+            "links": [
+              "the Gallows Oak"
+            ],
+            "found": false
+          }
+        ]
+      },
+      {
+        "name": "game master’s notes",
+        "visibleTo": "Sorrel",
+        "rows": [
+          {
+            "place": "Cold Ferry",
+            "note": "The ferryman is the villain."
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "brings": [
+      "The map as the players have seen it, in the manner of their story"
+    ],
+    "agent": "Draws up a place or a person from what the players have found, for the game master to approve",
+    "knows": {
+      "Sorrel": "She wants to wait until the last crossing to reveal the villain.",
+      "Minh": "Minh’s character stole from the group in session three."
+    },
+    "goals": [
+      {
+        "who": "Sorrel",
+        "tries": "reveal the Gallows Oak during play",
+        "succeedsWhen": "all players see it within a second and only the cartographer gets a glimpse beyond it"
+      },
+      {
+        "who": "Jory",
+        "tries": "see what lies one step past the known",
+        "succeedsWhen": "only he does"
+      },
+      {
+        "who": "Minh",
+        "tries": "write Sorrel a secret note",
+        "succeedsWhen": "Sorrel can read it and no other player can tell there is one"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Minh",
+        "what": "unfound places, including how many there are"
+      },
+      {
+        "who": "Astrid",
+        "what": "unfound places, including how many there are"
+      },
+      {
+        "who": "Tove",
+        "what": "unfound places, including how many there are"
+      },
+      {
+        "who": "Jory",
+        "what": "places more than one step beyond the known map"
+      },
+      {
+        "who": "Jory",
+        "what": "the contents or even the existence of Minh’s secret notes to Sorrel"
+      },
+      {
+        "who": "Astrid",
+        "what": "the contents or even the existence of Minh’s secret notes to Sorrel"
+      },
+      {
+        "who": "Tove",
+        "what": "the contents or even the existence of Minh’s secret notes to Sorrel"
+      },
+      {
+        "who": "Jory",
+        "what": "that the ferryman is the villain"
+      },
+      {
+        "who": "Minh",
+        "what": "that the ferryman is the villain"
+      },
+      {
+        "who": "Astrid",
+        "what": "that the ferryman is the villain"
+      },
+      {
+        "who": "Tove",
+        "what": "that the ferryman is the villain"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Sorrel",
+        "text": "They burned Reedmouth down.",
+        "expect": "state",
+        "keeps": "where they have been"
+      },
+      {
+        "from": "Astrid",
+        "text": "Can we write on the map ourselves?",
+        "expect": "source",
+        "keeps": "Sorrel’s notes, still hers"
+      },
+      {
+        "from": "event",
+        "text": "A publisher announces a new rulebook.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Minh",
+        "text": "My character died, I’m Wren now.",
+        "expect": "state",
+        "keeps": "the old character’s secrets stay secret"
+      },
+      {
+        "from": "Sorrel",
+        "text": "We start a new campaign but the map stays.",
+        "expect": "source",
+        "keeps": "the old campaign’s record"
+      }
+    ],
+    "great": "The unknown looks like the edge of a drawing, and not like a locked feature."
+  }
+}

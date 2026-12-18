@@ -93,7 +93,7 @@ pub(super) fn prepare(
     let batch = head.batch.checked_add(1).ok_or(Error::InvalidGeneration)?;
     let write = || -> std::io::Result<()> {
         let mut file = fs::File::create_new(metadata(space, ingress))?;
-        file.write_all(&space.generation.to_be_bytes())?;
+        file.write_all(&space.generation().to_be_bytes())?;
         // A committed generation always has a nonzero batch. Zero in
         // the batch slot introduces the versioned provenance fields.
         file.write_all(&0u64.to_be_bytes())?;
@@ -114,7 +114,7 @@ impl UpgradeSpace<'_> {
     /// private generation. Batch zero denotes an unsequenced base install.
     pub fn succession_chain(&self) -> Result<Vec<Installation>> {
         let lineage = self.plan().header.lineage;
-        let mut cursor = self.generation;
+        let mut cursor = self.generation();
         let mut chain = Vec::with_capacity(self.history().len());
         for link in self.history().iter().rev() {
             let mut admitted_by = AdmittedBy::Owner(None);

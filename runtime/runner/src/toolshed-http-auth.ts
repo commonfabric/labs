@@ -1,9 +1,11 @@
 import {
   type AsBytes,
-  type DIDKey,
+  isPrincipalDID,
+  type PrincipalDID,
+  type SignatureKind,
+  signatureKindOf,
   VerifierIdentity,
 } from "@commonfabric/identity";
-import { isDIDKey } from "@commonfabric/identity/did";
 import { sha256 } from "@commonfabric/content-hash";
 import {
   fromBase64url,
@@ -14,6 +16,8 @@ const textEncoder = new TextEncoder();
 
 export type FirstPartyHttpSigner = {
   did(): string;
+  /** The kind of signature `sign()` makes, which the proof names. */
+  readonly signatureKind: SignatureKind;
   sign<T>(
     payload: AsBytes<T>,
   ):
@@ -73,7 +77,6 @@ const PROTECTED_TOOLSHED_FIRST_PARTY_ROUTES: readonly FirstPartyRoute[] = [
 const DEFAULT_VALID_FOR_SECONDS = 60;
 const DEFAULT_MAX_PROOF_AGE_SECONDS = 300;
 const DEFAULT_FUTURE_SKEW_SECONDS = 60;
-const PROOF_ALGORITHM = "ed25519";
 const AUTH_FIELD_ISSUED_AT = "issued-at";
 const AUTH_FIELD_VALID_UNTIL = "valid-until";
 const AUTH_FIELD_PROOF_DID = "proof-did";
@@ -188,10 +191,11 @@ function authHeaderValue(params: {
   issuedAt: number;
   validUntil: number;
   did: string;
+  proofKind: SignatureKind;
 }): string {
   return `${FIRST_PARTY_HTTP_AUTH_VERSION} ${AUTH_FIELD_ISSUED_AT}=${params.issuedAt}; ${AUTH_FIELD_VALID_UNTIL}=${params.validUntil}; ${AUTH_FIELD_PROOF_DID}=${
     encodeHeaderParam(params.did)
-  }; ${AUTH_FIELD_PROOF_KIND}=${PROOF_ALGORITHM}`;
+  }; ${AUTH_FIELD_PROOF_KIND}=${params.proofKind}`;
 }
 
 function parseAuthHeader(headerValue: string): {
@@ -345,8 +349,10 @@ export async function signFirstPartyHttpRequest(params: {
   removeAuthHeaders(headers);
 
   const userDid = params.signer.did();
-  if (!isDIDKey(userDid)) {
-    throw authError("first-party HTTP authentication requires did:key signers");
+  if (!isPrincipalDID(userDid)) {
+    throw authError(
+      "first-party HTTP authentication requires a principal's DID as signer",
+    );
   }
 
   headers.set(FIRST_PARTY_HTTP_AUTH_HEADERS.userDid, userDid);
@@ -362,9 +368,10 @@ export async function signFirstPartyHttpRequest(params: {
   const issuedAt = params.nowSeconds ?? Math.floor(Date.now() / 1000);
   const validUntil = issuedAt +
     (params.validForSeconds ?? DEFAULT_VALID_FOR_SECONDS);
+  const proofKind = params.signer.signatureKind;
   headers.set(
     FIRST_PARTY_HTTP_AUTH_HEADERS.auth,
-    authHeaderValue({ issuedAt, validUntil, did: userDid }),
+    authHeaderValue({ issuedAt, validUntil, did: userDid, proofKind }),
   );
 
   const base = requestProofBase({
@@ -375,7 +382,7 @@ export async function signFirstPartyHttpRequest(params: {
     userDid,
     issuedAt,
     validUntil,
-    proofKind: PROOF_ALGORITHM,
+    proofKind,
   });
   const payload = textEncoder.encode(base) as unknown as AsBytes<string>;
   const signed = await params.signer.sign(payload);
@@ -412,7 +419,7 @@ export async function verifyFirstPartyHttpRequest(params: {
   nowSeconds?: number;
   maxProofAgeSeconds?: number;
   futureSkewSeconds?: number;
-}): Promise<{ userDid: DIDKey }> {
+}): Promise<{ userDid: PrincipalDID }> {
   const { request, servedOrigins } = params;
   const url = new URL(request.url);
   if (
@@ -429,11 +436,8 @@ export async function verifyFirstPartyHttpRequest(params: {
   }
 
   const parsedAuth = parseAuthHeader(authHeader);
-  if (parsedAuth.proofKind !== PROOF_ALGORITHM) {
-    throw authError("unsupported first-party proof algorithm");
-  }
-  if (!isDIDKey(parsedAuth.did)) {
-    throw authError("first-party auth DID must be a did:key");
+  if (!isPrincipalDID(parsedAuth.did)) {
+    throw authError("first-party auth DID must be a principal's DID");
   }
 
   const userDid = request.headers.get(FIRST_PARTY_USER_DID_HEADER);
@@ -455,8 +459,11 @@ export async function verifyFirstPartyHttpRequest(params: {
   const bodyBytes = await bodyBytesFromRequest(request);
   assertBodySha256(request.headers, bodyBytes);
 
-  const verifier = await VerifierIdentity.fromDid(parsedAuth.did as DIDKey);
+  const verifier = await VerifierIdentity.fromDid(parsedAuth.did);
   const proof = parseProofHeader(proofHeader);
+  if (parsedAuth.proofKind !== signatureKindOf(proof)) {
+    throw authError("request proof is not of the kind it names");
+  }
   const verify = (origin: URL) =>
     verifier.verify({
       payload: textEncoder.encode(requestProofBase({
@@ -479,5 +486,5 @@ export async function verifyFirstPartyHttpRequest(params: {
   }
   if (verified.error) throw verified.error;
 
-  return { userDid: userDid as DIDKey };
+  return { userDid: userDid as PrincipalDID };
 }

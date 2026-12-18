@@ -113,6 +113,7 @@ export type {
   ResultsDeclaration,
 } from "./results.ts";
 export {
+  der,
   importRsaSigningKey,
   METADATA_TOKEN_URL,
   rs256Jwt,

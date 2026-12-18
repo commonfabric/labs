@@ -1,0 +1,158 @@
+{
+  "id": "marathon-cheer",
+  "title": "Where to stand to see Sunniva run",
+  "axes": {
+    "span": "artifact",
+    "social": "household",
+    "origin": "suggestion",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Sunniva runs the Vestby marathon on Sunday, start 09:10, aiming for 3:50. Her parents and two friends want to see her more than once. Make a page for the day.",
+    "people": [
+      {
+        "name": "Sunniva",
+        "role": "the runner"
+      },
+      {
+        "name": "Geir",
+        "role": "her father, walks at 3 km/h"
+      },
+      {
+        "name": "Liv",
+        "role": "her mother, walking with Geir"
+      },
+      {
+        "name": "Tuva",
+        "role": "friend, has a bike"
+      },
+      {
+        "name": "Aslak",
+        "role": "friend, coming by train at 10:20"
+      }
+    ],
+    "data": [
+      {
+        "name": "course",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "km": 4,
+            "place": "Harbor steps"
+          },
+          {
+            "km": 11,
+            "place": "Old library"
+          },
+          {
+            "km": 19,
+            "place": "Harbor steps again, other side"
+          },
+          {
+            "km": 27,
+            "place": "Brewery corner"
+          },
+          {
+            "km": 34,
+            "place": "Ring road underpass"
+          },
+          {
+            "km": 40,
+            "place": "Park gate"
+          },
+          {
+            "km": 42.2,
+            "place": "Town hall"
+          }
+        ]
+      },
+      {
+        "name": "spectator shortcuts",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "from": "Harbor steps at km 4",
+            "to": "Harbor steps at km 19",
+            "walk": "400 m over the footbridge"
+          },
+          {
+            "from": "station",
+            "to": "Harbor steps at km 19",
+            "walk": "600 m"
+          },
+          {
+            "from": "Harbor steps at km 19",
+            "to": "Brewery corner",
+            "bike": "4 km along the river"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "brings": [
+      "A sketch of the course with Sunniva’s expected times and a route for each spectator"
+    ],
+    "agent": "Checks a spectator’s route against the shortcuts and the latest sighting, then suggests the next spot they can reach",
+    "knows": {
+      "Sunniva": "She wants nobody between km 32 and km 36: she does not like being seen there."
+    },
+    "goals": [
+      {
+        "who": "Geir",
+        "tries": "find two spots he and Liv can reach on foot",
+        "succeedsWhen": "they have time to walk the 400 m between the two sides of the harbor at his pace"
+      },
+      {
+        "who": "Aslak",
+        "tries": "find his first place after the train",
+        "succeedsWhen": "nothing before 10:20 is offered to him"
+      },
+      {
+        "who": "Tuva",
+        "tries": "mark that she saw Sunniva at km 19 at 10:54",
+        "succeedsWhen": "the later times move for everyone"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Geir",
+        "what": "that Sunniva asked for no one at km 32 to 36, if the page gives a reason"
+      }
+    ],
+    "changes": [
+      {
+        "from": "event",
+        "text": "The organizers correct the official start time to 09:30.",
+        "expect": "state",
+        "keeps": "places people picked"
+      },
+      {
+        "from": "Tuva",
+        "text": "Seen at 27, 11:49!",
+        "expect": "state",
+        "keeps": "the earlier sighting"
+      },
+      {
+        "from": "event",
+        "text": "A general traffic bulletin for the region.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Sunniva",
+        "text": "Next year Mom and I are walking the half together. Can you plan for both of us on the course?",
+        "expect": "source",
+        "keeps": "this year’s spectators and sightings"
+      },
+      {
+        "from": "Geir",
+        "text": "Keep this year’s race as a memory of the day with the times.",
+        "expect": "source",
+        "keeps": "all sightings"
+      }
+    ],
+    "great": "Each person opens it to their own next place and time, and one tap by whoever sees her corrects the rest."
+  }
+}

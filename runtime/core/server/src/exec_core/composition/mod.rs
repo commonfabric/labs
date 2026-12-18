@@ -860,33 +860,42 @@ impl Frame {
         {
             return Err("Incompatible verb".into());
         }
-        if let (TypeDef::Row { fields }, Value::Record(values)) = (
+        let mut event = commonfabric_core_exec::members::member_argument(
+            &provider.plan,
+            export.argument_row_type,
+            event,
+        )
+        .map_err(|_| "Invalid verb argument")?;
+        let (TypeDef::Row { fields }, Value::Record(values)) = (
             &provider.plan.types[export.argument_row_type.0 as usize],
             &*event.value,
-        ) {
-            for (field, ty) in fields {
-                if let TypeDef::Reference {
-                    kind: RefKind::PatternRef { interface },
-                } = provider.plan.types[ty.ty.0 as usize]
-                {
-                    let value = values.get(&field.0).ok_or("Missing configured reference")?;
-                    let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
-                        return Err("Expected pattern".into());
-                    };
-                    if !matches!(
-                        source.plan.sub_plans.get(use_id).map(|s| &s.target),
-                        Some(SubPlanTarget::Plan { .. })
-                    ) || provider.plan.sub_plans.contains_key(use_id)
-                    {
-                        return Err("Unknown pattern import".into());
-                    }
-                    self.world
-                        .configured
-                        .insert((interface, *use_id), value.clone());
+        ) else {
+            return Err("Invalid verb argument".into());
+        };
+        for (field, ty) in fields {
+            if let TypeDef::Reference {
+                kind: RefKind::PatternRef { interface },
+            } = provider.plan.types[ty.ty.0 as usize]
+            {
+                let value = values.get(&field.0).ok_or("Missing configured reference")?;
+                if ty.optional && matches!(*value.value, Value::Undefined) {
+                    continue;
                 }
+                let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
+                    return Err("Expected pattern".into());
+                };
+                if !matches!(
+                    source.plan.sub_plans.get(use_id).map(|s| &s.target),
+                    Some(SubPlanTarget::Plan { .. })
+                ) || provider.plan.sub_plans.contains_key(use_id)
+                {
+                    return Err("Unknown pattern import".into());
+                }
+                self.world
+                    .configured
+                    .insert((interface, *use_id), value.clone());
             }
         }
-        let mut event = event.clone();
         let selection = labels.join_ids(&entry.label, &target.label)?;
         event.label = labels.join_ids(&event.label, &selection)?;
         Ok((export.handler, event))
@@ -895,21 +904,13 @@ impl Frame {
 
 impl Declaration<'_> {
     fn accepts_event(&self, local: TypeId, source: &Declaration, remote: TypeId) -> bool {
-        let (TypeDef::Row { fields: to }, TypeDef::Row { fields: from }) = (
-            &self.plan.types[local.0 as usize],
-            &source.plan.types[remote.0 as usize],
-        ) else {
-            return false;
-        };
-        to.len() == from.len()
-            && to.iter().all(|(id, field)| {
-                let Some(other) = from.get(id) else {
-                    return false;
-                };
-                if field.optional != other.optional
-                    || field.requires_integrity.is_some()
-                    || other.requires_integrity.is_some()
-                {
+        commonfabric_core_verify::upgrade::accepts_arguments_with(
+            &source.plan,
+            remote,
+            &self.plan,
+            local,
+            |field, other| {
+                if field.requires_integrity.is_some() || other.requires_integrity.is_some() {
                     return false;
                 }
                 match (
@@ -938,7 +939,8 @@ impl Declaration<'_> {
                     }),
                     _ => self.plan.accepts_export(field.ty, &source.plan, other.ty),
                 }
-            })
+            },
+        )
     }
 }
 

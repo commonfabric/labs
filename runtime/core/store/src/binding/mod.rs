@@ -1778,6 +1778,12 @@ pub struct Writer<'a> {
 type Visibility<'a> = dyn FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId> + 'a;
 
 impl Writer<'_> {
+    /// Keeps a generation's executable addressable by its peers without
+    /// installing the generation's physical layout in this store.
+    pub fn retain_executable(&self, plan: &ExecutablePlan) -> Result<PlanHash> {
+        self.write_op(|db| Catalog::retain(db, plan))
+    }
+
     /// Adds storage for a verified linked plan on first instantiation. A linked
     /// declaration cannot migrate an existing relation or become the lineage root.
     pub fn install_child(&self, plan: &ExecutablePlan) -> Result<()> {
@@ -1831,7 +1837,8 @@ impl Writer<'_> {
             migration,
             false,
             None,
-        )
+        )?;
+        self.advance_instances(plan, commonfabric_core_ir::plan::executable_hash(plan)?)
     }
 
     /// Stages one complete schema change for publication after sync.
@@ -1902,6 +1909,7 @@ impl Writer<'_> {
                     params![active_plan_key(item.plan.header.lineage), hash.0],
                 )?;
                 if let Some(source) = source {
+                    self.advance_instances(item.plan, hash)?;
                     source::record_install(
                         db,
                         item.plan.header.lineage,

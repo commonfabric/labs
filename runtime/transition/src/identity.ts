@@ -1,17 +1,17 @@
 /** Validates the deciding service's frozen binding records before use. */
 
 import { join } from "@std/path";
-// deno-lint-ignore no-import-prefix no-external-import -- Uses the Ed25519 implementation pinned by identity.
-import { Point } from "npm:@noble/ed25519@^3.1.0";
 
 import { sha256 } from "@commonfabric/content-hash";
 import {
+  bindingStatement,
   decodeDelegation,
   isCanonicalEd25519DID,
+  isMldsa65Did,
   verifyDelegation,
+  verifySignatureSync,
 } from "@commonfabric/identity";
 
-import { didToBytes } from "../../../base/identity/src/ed25519/utils.ts";
 import {
   createProfile,
   decodeDelegation as decodeControl,
@@ -47,33 +47,19 @@ export type TransitionIdentity =
       | "invalid-profile";
   };
 
-/** Requires canonical non-small-order points before native Ed25519 verification. */
-async function verifyBinding(record: Binding) {
+/** Verifies the frozen Ed25519 statement for the supplied ML-DSA-65 key. */
+function verifyBinding(record: Binding) {
   const { legacy, publicKey, mldsa65Did, signature } = record;
   if (
     !isCanonicalEd25519DID(legacy) || signature.length !== 128 ||
     publicKey.length !== 3904
   ) return;
   const did = didFromPublicKey(Uint8Array.fromHex(publicKey));
-  if (did !== mldsa65Did) return;
-  const message = new TextEncoder().encode(
-    "commonfabric/identity/binding\n" + legacy + "\n" + did,
-  );
+  if (did !== mldsa65Did || !isMldsa65Did(did)) return;
+  const message = bindingStatement(legacy, did);
   if (record.bytes !== undefined && record.bytes !== message.toHex()) return;
   const proof = Uint8Array.fromHex(signature);
-  const commitment = Point.fromBytes(proof.subarray(0, 32));
-  if (
-    commitment.isSmallOrder() ||
-    commitment.toBytes().toHex() !== signature.slice(0, 64)
-  ) return;
-  const key = await crypto.subtle.importKey(
-    "raw",
-    didToBytes(legacy).slice(),
-    "Ed25519",
-    false,
-    ["verify"],
-  );
-  if (await crypto.subtle.verify("Ed25519", key, proof, message)) return did;
+  if (verifySignatureSync(legacy, message, proof)) return did;
 }
 
 /**
@@ -133,7 +119,7 @@ export async function transitionIdentities(
     if (result.has(legacy)) continue;
     let did;
     try {
-      did = await verifyBinding(binding);
+      did = verifyBinding(binding);
     } catch { /* Malformed key or point. */ }
     result.set(
       legacy,

@@ -3,72 +3,69 @@
  * split it.
  *
  *   <command> setup
- *     Generates a delivery identity, dispatches the minting workflow —
- *     or prints the page to run it in a browser, which is the supported
- *     minimum of a read-only token — then watches until the run delivers
- *     and installs the key where test runs look for it.
- *     It waits as long as the run takes and stops on Ctrl-C; running it
- *     again resumes from wherever it got to. Pass --rotate to mint a
- *     replacement for the key installed here, or --everywhere to revoke
- *     the keys of every machine of the same person as well.
+ *     Makes a key pair on this machine, dispatches the minting workflow
+ *     with the public half — or prints the page to run it in a browser,
+ *     which is the supported minimum of a read-only token — then watches
+ *     until Google accepts the key and installs it where test runs look
+ *     for it. It waits as long as that takes and stops on Ctrl-C; running
+ *     it again resumes from wherever it got to. Pass --rotate to replace
+ *     the key installed here, or --everywhere to revoke the keys of every
+ *     machine of the same person as well.
  *
  *   <command> request
- *     The first half alone: store the identity and dispatch the workflow.
+ *     The first half alone: make the key pair and dispatch the workflow.
  *
  *   <command> collect
- *     The second half alone: install the delivery of a finished run.
+ *     The second half alone: install the key once Google accepts it.
  *
  *   <command> uninstall
- *     Takes back everything setup put on the workstation: the key, the
- *     delivery identity, and any export of the key an earlier version of
- *     this tool added to the shell profiles and agent harnesses.
+ *     Takes back everything setup put on the workstation: the key, one
+ *     still waiting to be accepted, and any export of the key an earlier
+ *     version of this tool added to the shell profiles and agent harnesses.
  *
- * With commit access every part is self-service. Without it, a team member
- * dispatches the minting workflow with the requester's recipient and login,
- * and the requester's own command collects the delivery as usual. The
- * minting workflow is the broker's (`KeyBroker`), which the repository
- * running this names along with the `<command>` its people type; one key
- * serves every repository that reports.
+ * The private half never leaves the machine, so no step sends a secret
+ * anywhere. With commit access every part is self-service. Without it, a
+ * team member dispatches the minting workflow with the requester's
+ * certificate and login. The minting workflow is the broker's
+ * (`KeyBroker`), which the repository running this names along with the
+ * `<command>` its people type; one key serves every repository that
+ * reports.
  */
 
 import { delay } from "@std/async/delay";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
+// deno-lint-ignore no-external-import
+import { X509Certificate } from "node:crypto";
 import { exists } from "@std/fs";
 import { dirname, join } from "@std/path";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import {
   defaultSpoolRoot,
   type Environment,
+  importRsaSigningKey,
   readEnv,
   RECORDS_KEY_FILE_VARIABLE,
   saAssertion,
   STORE_WRITE_SCOPE,
 } from "@commonfabric/test-support/records";
 import {
-  generateIdentity,
-  type KeyDeliveryIdentity,
-  open as openSealed,
-  recipientFingerprint,
-  type SealedBox,
-} from "./test-records-crypto.ts";
-import {
+  accountEmailFor,
   configDir,
+  KEY_TOKEN_URI,
   type KeyBroker,
   legacyConfigDir,
   movedKeyPath,
   parsePersonalKeyFile,
-  parseRevocation,
   type PersonalKeyFile,
-  type Revocation,
-  revocationInput,
 } from "./personal-key.ts";
-import { type Json, objectOf } from "./json.ts";
-import { readZip } from "./test-records-zip.ts";
 import {
   type AgentConfigRemoval,
   type AgentConfigUpdate,
   reexportFromAgentConfigs,
   unexportFromAgentConfigs,
 } from "./test-records-agent-config.ts";
+import { replaceFile } from "./test-records-atomic-write.ts";
+import { keyIdOf, makeMachineKey } from "./test-records-certificate.ts";
 import {
   reexportFromProfiles,
   unexportFromProfiles,
@@ -76,25 +73,14 @@ import {
 
 const API = "https://api.github.com";
 
-/** How often the watch asks GitHub what the minting run is doing. */
+/** How often the watch asks whether the key is accepted yet. */
 const POLL_INTERVAL_MS = 5_000;
-
-/** Runs per listing page; a hundred is what the API will serve. */
-const RUNS_PER_PAGE = 100;
-
-/**
- * How far back a search looks when nothing narrower bounds it. A
- * delivery artifact is kept for seven days, and the extra day covers the
- * two clocks disagreeing.
- */
-const DELIVERY_WINDOW_MS = 8 * 24 * 60 * 60 * 1_000;
 
 /**
  * A failure whose message is the whole report. Everything a person can
- * hit — no token, a refused dispatch, a run that failed, a delivery that
- * expired — is raised as one of these and printed as a message; anything
- * else keeps its stack, because a stack is the report for a bug in this
- * tool.
+ * hit — no token, a refused dispatch, a run that failed — is raised as one
+ * of these and printed as a message; anything else keeps its stack,
+ * because a stack is the report for a bug in this tool.
  */
 export class KeyToolError extends Error {
   override name = "KeyToolError";
@@ -110,7 +96,7 @@ export interface GithubToken {
 /** What the two commands reach outside the process through, injectable so
  * tests run them against stubs. */
 export interface KeyToolDeps {
-  /** Whose minting workflow mints the key. */
+  /** Whose minting workflow registers the key. */
   broker: KeyBroker;
 
   env: Environment;
@@ -180,7 +166,7 @@ export async function defaultGithubTokens(
 }
 
 /**
- * The wiring the command line runs against, minting through `broker` and
+ * The wiring the command line runs against, registering through `broker` and
  * waiting out each polling interval through `wait`.
  */
 export function defaultDeps(
@@ -205,17 +191,13 @@ function keyDir(deps: KeyToolDeps): string {
   return dir;
 }
 
-function identityPath(deps: KeyToolDeps): string {
-  return join(keyDir(deps), deps.broker.names.identityFile);
-}
-
 function keyPath(deps: KeyToolDeps): string {
   return join(keyDir(deps), deps.broker.names.file);
 }
 
-/** Where a delivered key is written before it is put in place. */
-function stagedKeyPath(deps: KeyToolDeps): string {
-  return `${keyPath(deps)}.new`;
+/** Where a key waits until Google accepts it and it is put in place. */
+function pendingPath(deps: KeyToolDeps): string {
+  return `${keyPath(deps)}.pending`;
 }
 
 /**
@@ -240,6 +222,7 @@ async function github(
   body?: unknown,
 ): Promise<Response> {
   for (let index = 0;; index += 1) {
+    const asked = Date.now();
     let response: Response;
     try {
       response = await deps.fetchImpl(`${API}${path}`, {
@@ -256,6 +239,7 @@ async function github(
         `Cannot reach ${API}: ${describeFailure(error)}`,
       );
     }
+    requireClock(response, asked);
     if (index === tokens.length - 1 || !REFUSALS.includes(response.status)) {
       return response;
     }
@@ -264,76 +248,187 @@ async function github(
 }
 
 /**
- * A mint this machine asked for whose key is not installed yet: the
- * identity the key is sealed to, and what the mint revokes first.
+ * Stops where a response says this machine's clock is wrong. Google refuses
+ * a good key asked about at the wrong time just as it refuses a revoked one,
+ * and the date in a key's certificate says which keys are older than it.
+ * `asked` is when the request was made.
  *
- * Its file lasts until the key is installed, so any command run before
- * then takes up the same mint, asking for the same revocation. The next
- * mint gets an identity of its own. The one before it sat beside the key
- * being replaced, and whatever exposed the one may have exposed the
- * other.
+ * @throws KeyToolError when the clock is off by more than five minutes.
  */
-interface PendingMint {
-  identity: KeyDeliveryIdentity;
-  revocation: Revocation;
+function requireClock(response: Response, asked: number): void {
+  const date = response.headers.get("date");
+  if (date === null) return;
+  // Reading the answer can come long after it was sent, where the machine
+  // slept in between, so only a clock ahead when it asked is fast.
+  const sent = Date.parse(date);
+  const fast = Math.round((asked - sent) / 60_000);
+  const slow = Math.round((sent - Date.now()) / 60_000);
+  if (Math.max(fast, slow) <= 5) return;
+  throw new KeyToolError(
+    `This machine's clock is ${Math.max(fast, slow)} minutes ` +
+      `${fast > slow ? "fast" : "slow"}. Set it, then run this command again.`,
+  );
 }
 
-/** The stored mint; a file holding none is reported, never replaced. */
-async function pendingMint(
-  deps: KeyToolDeps,
-): Promise<PendingMint | undefined> {
-  const path = identityPath(deps);
-  let stored: Json;
+/**
+ * A key made on this machine that is not installed yet, and what is to be
+ * revoked when its public half is registered.
+ *
+ * Its file is a whole key file with the revocation beside the key, written
+ * before anything is asked for, so any command run before the key is
+ * installed takes up the same key. Asking again for a key already
+ * registered changes nothing.
+ */
+type PendingKey = PersonalKeyFile & { certificate: string; revoke: string };
+
+/**
+ * The key waiting to be installed, or undefined when there is none.
+ *
+ * @throws KeyToolError when its file cannot be read or holds no such key.
+ */
+async function pendingKey(deps: KeyToolDeps): Promise<PendingKey | undefined> {
+  const path = pendingPath(deps);
+  const text = await readIfThere(path);
+  if (text === undefined) return undefined;
+  const key = parsePersonalKeyFile(text);
+  // A key that cannot sign is never accepted, so waiting for it would never
+  // end. The id is the certificate's, whatever the file says.
+  const signs = key === undefined ||
+    await importRsaSigningKey(key.private_key).then(() => true, () => false);
+  const certificate = key?.certificate;
+  const keyId = idOfCertificate(certificate);
+  if (
+    certificate === undefined || keyId === undefined ||
+    key?.revoke === undefined || !signs
+  ) {
+    throw new KeyToolError(
+      `${path} holds no key made here; remove it and run ` +
+        `\`${deps.broker.command} setup\` again`,
+    );
+  }
+  return {
+    ...key,
+    private_key_id: keyId,
+    certificate,
+    revoke: key.revoke,
+  };
+}
+
+/** The id of the key a base64 certificate certifies, if it is one. */
+function idOfCertificate(certificate: string | undefined): string | undefined {
+  if (certificate === undefined) return undefined;
   try {
-    stored = JSON.parse(await Deno.readTextFile(path));
+    const der = decodeBase64(certificate);
+    return new X509Certificate(der).raw.length > 0 ? keyIdOf(der) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** A file's text, or undefined when there is no file. */
+async function readIfThere(path: string): Promise<string | undefined> {
+  try {
+    return await Deno.readTextFile(path);
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return undefined;
     throw new KeyToolError(`Cannot read ${path}: ${describeFailure(error)}`);
   }
-  const { recipient, privateKey, revoke } = objectOf(stored) ?? {};
-  if (typeof recipient !== "string" || typeof privateKey !== "string") {
-    throw new KeyToolError(`${path} holds no delivery identity`);
-  }
-  // A file an earlier version wrote does not say what to revoke, and is
-  // only taken up where there is no key to replace.
-  const revocation = typeof revoke === "string"
-    ? parseRevocation(revoke)
-    : undefined;
-  return {
-    identity: { recipient, privateKey },
-    revocation: revocation ?? "none",
-  };
-}
-
-/** Starts a mint revoking `revocation`, for an identity of its own. */
-async function newMint(
-  deps: KeyToolDeps,
-  revocation: Revocation,
-): Promise<PendingMint> {
-  const identity = await generateIdentity();
-  const path = identityPath(deps);
-  await Deno.mkdir(keyDir(deps), { recursive: true });
-  await Deno.writeTextFile(
-    path,
-    JSON.stringify(
-      { ...identity, revoke: revocationInput(revocation) },
-      null,
-      2,
-    ) + "\n",
-    { mode: 0o600 },
-  );
-  console.log(`Delivery identity stored: ${path}`);
-  return { identity, revocation };
 }
 
 /**
- * The GitHub login of the first token GitHub accepts, and every token
- * here that belongs to that login, in the order found; or, when there is
- * none, what to tell the person.
+ * Makes a key for `login` whose registration is to revoke `revoke`.
+ * Only a revocation of every key replaces one already waiting, since it
+ * covers whatever that one was to revoke.
  */
-type SignIn =
-  | { signedIn: true; login: string; tokens: [string, ...string[]] }
-  | { signedIn: false; problem: string };
+async function newKey(
+  deps: KeyToolDeps,
+  login: string,
+  revoke: string,
+): Promise<PendingKey> {
+  const username = login.toLowerCase();
+  const { privateKeyPem, certificate } = makeMachineKey(username);
+  const key = {
+    client_email: await accountEmailFor(deps.broker.names, username),
+    private_key: privateKeyPem,
+    private_key_id: keyIdOf(certificate),
+    token_uri: KEY_TOKEN_URI,
+    cf_username: username,
+    certificate: encodeBase64(certificate),
+    revoke,
+  };
+  const path = pendingPath(deps);
+  await Deno.mkdir(keyDir(deps), { recursive: true });
+  const text = JSON.stringify(key, null, 2) + "\n";
+  if (revoke === "all") {
+    await replaceFile(path, text, { secret: true });
+  } else {
+    try {
+      await Deno.writeTextFile(path, text, { mode: 0o600, createNew: true });
+    } catch (error) {
+      if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+      throw new KeyToolError(
+        `Another command just made a key at ${path}; run this one again to ` +
+          "take that key up",
+      );
+    }
+  }
+  console.log(`Key made on this machine: ${path}`);
+  return key;
+}
+
+/** Refuses a key here that is for a login other than the one signed in. */
+function requireHolder(path: string, key: PersonalKeyFile, login: string) {
+  if (key.cf_username.toLowerCase() === login.toLowerCase()) return;
+  throw new KeyToolError(
+    `The key at ${path} is for ${key.cf_username}, but this token belongs ` +
+      `to ${login}. Sign in as ${key.cf_username}, or take the key off this ` +
+      "machine with uninstall first.",
+  );
+}
+
+/**
+ * The key to have registered for `login`: the one waiting here, or else
+ * one made now to replace the one installed. With `everywhere` it is
+ * always made now, to replace every key of theirs, even where a file here
+ * holds no key.
+ */
+async function keyToRegister(
+  deps: KeyToolDeps,
+  login: string,
+  everywhere = false,
+): Promise<PendingKey> {
+  if (everywhere) {
+    for (const path of [pendingPath(deps), keyPath(deps)]) {
+      const text = await readIfThere(path) ?? "";
+      const key = parsePersonalKeyFile(text);
+      if (key !== undefined) requireHolder(path, key, login);
+    }
+    return await newKey(deps, login, "all");
+  }
+  const pending = await pendingKey(deps);
+  if (pending !== undefined) {
+    requireHolder(pendingPath(deps), pending, login);
+    return pending;
+  }
+  const existing = await installedKey(deps);
+  if (existing !== undefined) requireHolder(keyPath(deps), existing, login);
+  // No key here means none to revoke, so the keys of the person's other
+  // machines go on working. A key file that does not say which key it holds
+  // could be any of them, so all of them go.
+  const revoke = existing === undefined
+    ? "none"
+    : existing.private_key_id ?? "all";
+  return await newKey(deps, login, revoke);
+}
+
+/**
+ * The GitHub login of the first token GitHub accepts, and every token here
+ * that belongs to that login, in the order found.
+ */
+interface SignIn {
+  login: string;
+  tokens: [string, ...string[]];
+}
 
 /**
  * Who this person is on GitHub. A token GitHub refuses, answering 401 or
@@ -342,10 +437,12 @@ type SignIn =
  * search while no login is known, since the next token could belong to
  * someone else; a token of another login is left out, so every token
  * kept acts for the same person.
+ *
+ * @throws KeyToolError when no token says.
  */
 async function signIn(deps: KeyToolDeps): Promise<SignIn> {
   const refusals: string[] = [];
-  let signedIn: { login: string; tokens: [string, ...string[]] } | undefined;
+  let signedIn: SignIn | undefined;
   for (const { source, token } of await deps.githubTokens()) {
     const who = await github(deps, [token], "GET", "/user");
     if (!who.ok) {
@@ -355,11 +452,10 @@ async function signIn(deps: KeyToolDeps): Promise<SignIn> {
       if (who.status === 401 || (who.status === 403 && !limited)) {
         refusals.push(`${source}: HTTP ${who.status}`);
       } else if (signedIn === undefined) {
-        return {
-          signedIn: false,
-          problem: `Asking GitHub whose ${source} is failed: HTTP ` +
+        throw new KeyToolError(
+          `Asking GitHub whose ${source} is failed: HTTP ` +
             `${who.status}${limited ? " (rate limited)" : ""}`,
-        };
+        );
       }
       continue;
     }
@@ -374,29 +470,21 @@ async function signIn(deps: KeyToolDeps): Promise<SignIn> {
       signedIn.tokens.push(token);
     }
   }
-  if (signedIn !== undefined) return { signedIn: true, ...signedIn };
+  if (signedIn !== undefined) return signedIn;
   if (refusals.length === 0) {
-    return {
-      signedIn: false,
-      problem: "No GitHub token was found. Sign in with `gh auth login`, " +
-        "or set GH_TOKEN.",
-    };
+    throw new KeyToolError(
+      "No GitHub token was found. Sign in with `gh auth login`, or set GH_TOKEN.",
+    );
   }
-  return {
-    signedIn: false,
-    problem: `GitHub would not say who you are with any token found here:
+  throw new KeyToolError(
+    `GitHub would not say who you are with any token found here:
 
 ${refusals.map((refusal) => `    ${refusal}`).join("\n")}
 
 HTTP 401 means the token has expired or been revoked; HTTP 403 means it
 may not read your profile. Sign in again with \`gh auth login\`, and
 unset GH_TOKEN or GITHUB_TOKEN if it holds such a token.`,
-  };
-}
-
-/** The name the workflow gives this recipient's sealed delivery. */
-async function deliveryName(recipient: string): Promise<string> {
-  return `test-records-key-${await recipientFingerprint(recipient)}`;
+  );
 }
 
 /** Where a browser runs the minting workflow by hand. */
@@ -405,32 +493,30 @@ function mintWorkflowUrl(broker: KeyBroker): string {
     broker.mintWorkflow;
 }
 
-interface DispatchResult {
-  /** The run GitHub started, when a token could dispatch. */
-  runId?: number;
-
-  /**
-   * GitHub's clock at a refused dispatch. A run started by hand after the
-   * refusal cannot have been created before it.
-   */
-  refusedAt?: number;
+/** Where a browser shows a minting run. */
+function mintRunUrl(broker: KeyBroker, run: number): string {
+  return `https://github.com/${broker.repository}/actions/runs/${run}`;
 }
 
 /**
- * Asks GitHub to run the minting workflow, with each of the person's
- * tokens until one may, asking it to revoke what `revocation` names
- * first.
+ * What the minting workflow names each run, followed by the login it
+ * registers a key for. A run started in a browser is found by it.
+ */
+export const MINT_RUN_TITLE = "Register reporting key for ";
+
+/**
+ * Asks GitHub to run the minting workflow for a key, with each of the
+ * person's tokens until one may, and returns the run it started.
  * Dispatching takes repository write access — that call is the
- * authorization check — so when every token can only read, the caller
- * falls back to the browser.
+ * authorization check — so when every token can only read, this prints how
+ * to run the workflow in a browser and returns undefined.
  */
 async function dispatchMint(
   deps: KeyToolDeps,
   tokens: readonly [string, ...string[]],
-  recipient: string,
-  username: string,
-  revocation: Revocation,
-): Promise<DispatchResult> {
+  { certificate, cf_username: username, revoke }: PendingKey,
+): Promise<number | undefined> {
+  console.log(`Revokes: ${revoke}`);
   const dispatched = await github(
     deps,
     tokens,
@@ -439,7 +525,7 @@ async function dispatchMint(
       `${deps.broker.mintWorkflow}/dispatches`,
     {
       ref: deps.broker.ref,
-      inputs: { recipient, username, revoke: revocationInput(revocation) },
+      inputs: { certificate, username, revoke },
       return_run_details: true,
     },
   );
@@ -452,7 +538,11 @@ async function dispatchMint(
         "Dispatching the minting workflow did not say which run it started",
       );
     }
-    return { runId: workflow_run_id };
+    console.log(
+      `Minting workflow dispatched for ${username}: ` +
+        mintRunUrl(deps.broker, workflow_run_id),
+    );
+    return workflow_run_id;
   }
   const body = await dispatched.text();
   // Anything but a refusal is the workflow or GitHub failing, which no
@@ -464,303 +554,94 @@ async function dispatchMint(
     );
   }
   console.log(
-    `No token here can dispatch the workflow (HTTP ${dispatched.status}).`,
-  );
-  const at = Date.parse(dispatched.headers.get("date") ?? "");
-  return Number.isNaN(at) ? {} : { refusedAt: at };
-}
+    `No token here can dispatch the workflow (HTTP ${dispatched.status}).
 
-/** What to print when the dispatch has to happen in a browser. */
-function browserInstructions(
-  broker: KeyBroker,
-  recipient: string,
-  revocation: Revocation,
-): string {
-  return `
-Open the minting workflow and run it with your recipient, and with what
-to revoke:
+Open the minting workflow and run it with these three values:
 
-    ${mintWorkflowUrl(broker)}
+    ${mintWorkflowUrl(deps.broker)}
 
-    Recipient: ${recipient}
-    Revoke: ${revocationInput(revocation)}
+    Certificate: ${certificate}
+    Username: ${username}
+    Revoke: ${revoke}
 
 Dispatching the workflow takes repository write access — that click is
-the authorization step. If you do not have commit access, send the
-recipient, what to revoke, and your GitHub login to a team member, who
-will run the workflow with all three filled in.`;
+the authorization step. If you do not have commit access, send the three
+values to a team member, who will run the workflow with them once sure
+that ${username} is your own GitHub login. None of them is secret.
+`,
+  );
+  return undefined;
 }
 
 interface MintRun {
-  id: number;
   status: string;
   conclusion?: string;
-  html_url?: string;
-  created_at?: string;
-  actor?: { login?: string };
-  display_title?: string;
-  name?: string;
 }
 
-/** A minting run this requester's, and the delivery it published. */
-interface RunMatch {
-  run: MintRun;
-
-  /** The delivery artifact, when one identified the run. */
-  artifact?: number;
-}
-
-/** What a search for the requester's own minting run works from. */
-interface RunSearch {
-  tokens: readonly [string, ...string[]];
-  recipient: string;
-  artifactName: string;
-  login: string;
-
-  /**
-   * GitHub's clock at the moment this attempt began, bounding how far
-   * back a run can be and still be this attempt's. Unset examines every
-   * run listed, which is what one collection wants and a repeating watch
-   * does not.
-   */
-  notBefore?: number;
-
-  /** The one run to examine, when this attempt knows which it is. */
-  runId?: number;
-}
-
-interface RunSearchResult {
-  match?: RunMatch;
-
-  /** GitHub's clock at the listing, for bounding later searches. */
-  serverDate?: number;
+/** The newest run a search for runs found, or why there is no answer. */
+interface Found {
+  run?: number | undefined;
+  problem?: string;
 }
 
 /**
- * The runs worth examining, newest first, over as many pages as the
- * window holds.
+ * The newest minting run for `username` started since `since`: the one
+ * somebody started in a browser for the key waiting here, or the last of
+ * several when a run failed and was started again. A run another machine
+ * of the same person asked for at the same time is found as readily.
  */
-async function listCandidateRuns(
+async function findRun(
   deps: KeyToolDeps,
-  search: RunSearch,
-): Promise<{ candidates: MintRun[]; serverDate?: number }> {
-  if (search.runId !== undefined) {
-    const res = await github(
-      deps,
-      search.tokens,
-      "GET",
-      `/repos/${deps.broker.repository}/actions/runs/${search.runId}`,
-    );
-    if (!res.ok) {
-      await res.text();
-      throw new KeyToolError(
-        `Reading minting run ${search.runId} failed: HTTP ${res.status}`,
-      );
-    }
-    return { candidates: [await res.json() as MintRun] };
-  }
-  // A delivery is kept for seven days, so a run older than that has
-  // nothing left to collect; asking GitHub for that window keeps the
-  // search to the runs that could still be answered, however many the
-  // workflow has accumulated.
-  const since = new Date(
-    search.notBefore ?? Date.now() - DELIVERY_WINDOW_MS,
-  ).toISOString();
-  const candidates: MintRun[] = [];
-  let serverDate: number | undefined;
+  tokens: readonly [string, ...string[]],
+  username: string,
+  since: string,
+): Promise<Found> {
+  const title = `${MINT_RUN_TITLE}${username}`.toLowerCase();
+  // Newest first, a page at a time, until one is this login's.
   for (let page = 1;; page += 1) {
     const res = await github(
       deps,
-      search.tokens,
+      tokens,
       "GET",
       `/repos/${deps.broker.repository}/actions/workflows/` +
-        `${deps.broker.mintWorkflow}/runs` +
-        `?per_page=${RUNS_PER_PAGE}&page=${page}` +
-        `&created=${encodeURIComponent(`>=${since}`)}`,
+        `${deps.broker.mintWorkflow}/runs?event=workflow_dispatch&created=` +
+        encodeURIComponent(`>=${since}`) + `&per_page=100&page=${page}`,
     );
     if (!res.ok) {
       await res.text();
-      throw new KeyToolError(`Listing minting runs failed: HTTP ${res.status}`);
+      return { problem: `Listing minting runs failed: HTTP ${res.status}` };
     }
-    const listed = Date.parse(res.headers.get("date") ?? "");
-    if (serverDate === undefined && !Number.isNaN(listed)) serverDate = listed;
-    const runs = (await res.json() as { workflow_runs?: MintRun[] })
-      .workflow_runs ?? [];
-    for (const run of runs) {
-      if (isCandidate(run, search)) candidates.push(run);
+    const { workflow_runs = [] } = await res.json() as {
+      workflow_runs?: { id: number; display_title: string }[];
+    };
+    const run = workflow_runs.find((found) =>
+      found.display_title.toLowerCase() === title
+    );
+    if (run !== undefined || workflow_runs.length < 100) {
+      return { run: run?.id };
     }
-    if (runs.length < RUNS_PER_PAGE) break;
   }
-  return serverDate === undefined ? { candidates } : { candidates, serverDate };
 }
 
-/** Whether a run could be the one this search is for. */
-function isCandidate(run: MintRun, search: RunSearch): boolean {
-  const mine = namesRecipient(run, search.recipient) ||
-    run.actor?.login?.toLowerCase() === search.login.toLowerCase();
-  if (!mine) return false;
-  if (search.notBefore === undefined) return true;
-  const created = Date.parse(run.created_at ?? "");
-  return !Number.isNaN(created) && created >= search.notBefore;
-}
-
-/** Whether a run says which recipient it is minting for. */
-function namesRecipient(run: MintRun, recipient: string): boolean {
-  return `${run.display_title ?? ""}\n${run.name ?? ""}`.includes(recipient);
-}
-
-/**
- * The requester's own minting run, newest first, by three tests in
- * descending order of certainty. A run this attempt knows by its id, or
- * whose name carries the recipient, is minting for it. A completed run
- * that published this recipient's delivery minted for it, whatever its
- * name says — which is what a run from a workflow version that does not
- * name its recipient is found by.
- * Failing both, the newest run this person dispatched within this
- * attempt is the one they are waiting on, which is all that can be said
- * of a run that is still going and does not name what it is minting.
- * That last test needs the bound this attempt sets, so a search without
- * one answers only when it can identify the run outright.
- */
-async function findMintRun(
-  deps: KeyToolDeps,
-  search: RunSearch,
-): Promise<RunSearchResult> {
-  const { candidates, serverDate } = await listCandidateRuns(deps, search);
-  const result: RunSearchResult = {};
-  if (serverDate !== undefined) result.serverDate = serverDate;
-
-  for (const run of candidates) {
-    const known = run.id === search.runId ||
-      namesRecipient(run, search.recipient);
-    if (run.status === "completed" && run.conclusion === "success") {
-      const artifact = await deliveryArtifact(
-        deps,
-        search.tokens,
-        run.id,
-        search.artifactName,
-      );
-      if (artifact !== undefined) {
-        return { ...result, match: { run, artifact } };
-      }
-      // A run known to be this recipient's that delivered nothing is
-      // still the run to report on; any other is unidentifiable.
-      if (known) return { ...result, match: { run } };
-      continue;
-    }
-    if (known) return { ...result, match: { run } };
-  }
-
-  // Attributing a run by who started it and when takes a bound to be
-  // safe: without one, a run this person started for some other
-  // recipient, under a name that says nothing about what it is minting,
-  // cannot be told from theirs.
-  if (search.notBefore === undefined) return result;
-  const attributed = candidates[0];
-  return attributed === undefined
-    ? result
-    : { ...result, match: { run: attributed } };
-}
-
-/** The id of a run's sealed delivery, when it published an unexpired one. */
-async function deliveryArtifact(
+/** What GitHub says a minting run is doing. */
+async function readRun(
   deps: KeyToolDeps,
   tokens: readonly [string, ...string[]],
-  runId: number,
-  artifactName: string,
-): Promise<number | undefined> {
+  id: number,
+): Promise<MintRun> {
   const res = await github(
     deps,
     tokens,
     "GET",
-    `/repos/${deps.broker.repository}/actions/runs/${runId}/artifacts` +
-      "?per_page=100",
+    `/repos/${deps.broker.repository}/actions/runs/${id}`,
   );
   if (!res.ok) {
     await res.text();
     throw new KeyToolError(
-      `Listing the artifacts of run ${runId} failed: HTTP ${res.status}`,
+      `Reading minting run ${id} failed: HTTP ${res.status}`,
     );
   }
-  const artifacts = (await res.json() as {
-    artifacts?: { id: number; name: string; expired?: boolean }[];
-  }).artifacts ?? [];
-  return artifacts.find((artifact) =>
-    artifact.name === artifactName && artifact.expired !== true
-  )?.id;
-}
-
-/**
- * Downloads one sealed delivery, opens it with the stored identity, and
- * installs the key file. Decrypting proves the delivery was sealed to
- * this identity, not that its content is a key worth installing:
- * validate the shape — which requires exactly Google's HTTPS token
- * endpoint, since the uploader authenticates wherever that URL points —
- * and require the key to be for whoever collects it.
- */
-async function installDelivery(
-  deps: KeyToolDeps,
-  tokens: readonly [string, ...string[]],
-  identity: KeyDeliveryIdentity,
-  login: string,
-  artifactId: number,
-): Promise<string> {
-  const download = await github(
-    deps,
-    tokens,
-    "GET",
-    `/repos/${deps.broker.repository}/actions/artifacts/${artifactId}/zip`,
-  );
-  if (!download.ok) {
-    await download.text();
-    throw new KeyToolError(
-      `Downloading the delivery failed: HTTP ${download.status}`,
-    );
-  }
-  const zip = new Uint8Array(await download.arrayBuffer());
-  const members = await readZip(zip);
-  const sealedMember = members.find((member) =>
-    member.name.endsWith(".sealed")
-  );
-  if (sealedMember === undefined) {
-    throw new KeyToolError("The delivery artifact holds no sealed key.");
-  }
-  const box = JSON.parse(
-    new TextDecoder().decode(sealedMember.data),
-  ) as SealedBox;
-  let keyFile: Uint8Array;
-  try {
-    keyFile = await openSealed(identity, box);
-  } catch (error) {
-    throw new KeyToolError(
-      `The delivery does not open with the identity at ` +
-        `${identityPath(deps)}: ${describeFailure(error)}`,
-    );
-  }
-  const keyText = new TextDecoder().decode(keyFile);
-  const parsedKey = parsePersonalKeyFile(deps.broker.names, keyText);
-  if (parsedKey === undefined) {
-    throw new KeyToolError(
-      "The delivery is not a personal test-records key file.",
-    );
-  }
-  if (parsedKey.cf_username.toLowerCase() !== login.toLowerCase()) {
-    throw new KeyToolError(
-      `The delivered key was minted for ${parsedKey.cf_username}, but ` +
-        `this token belongs to ${login}; refusing to install it`,
-    );
-  }
-  await Deno.mkdir(keyDir(deps), { recursive: true });
-  const path = keyPath(deps);
-  // The key is written in full before the identity goes, so a failed
-  // write can be collected again, and put in place only after, so the
-  // identity is never left beside the key it delivered, to be taken for
-  // that of the next mint.
-  const staged = stagedKeyPath(deps);
-  await Deno.writeTextFile(staged, keyText, { mode: 0o600 });
-  await removeFile(identityPath(deps));
-  await Deno.rename(staged, path);
-  return path;
+  return await res.json() as MintRun;
 }
 
 /**
@@ -836,64 +717,69 @@ alone. Take ${RECORDS_KEY_FILE_VARIABLE} out of its "env" by hand.`;
 }
 
 /**
- * What a mint started from this machine revokes: every key of the
- * person's with `everywhere`, none on a machine with no key, so the keys
- * of the person's other machines go on working, and otherwise the key
- * installed here, which the new one replaces. A key file that does not
- * say which key it holds could be any of them, so all of them go.
+ * The key already installed on this workstation, or undefined when there
+ * is none.
+ *
+ * @throws KeyToolError when its file cannot be read or holds no key.
  */
-function revocationFrom(
-  existing: PersonalKeyFile | undefined,
-  everywhere: boolean,
-): Revocation {
-  if (everywhere) return "all";
-  if (existing === undefined) return "none";
-  const keyId = existing.private_key_id;
-  return keyId === undefined ? "all" : { keyId };
-}
-
-/** The key already installed on this workstation, when there is one. */
 async function installedKey(
   deps: KeyToolDeps,
-): Promise<{ path: string; key: PersonalKeyFile } | undefined> {
+): Promise<PersonalKeyFile | undefined> {
   const path = keyPath(deps);
-  let text: string;
-  try {
-    text = await Deno.readTextFile(path);
-  } catch {
-    return undefined;
+  const text = await readIfThere(path);
+  if (text === undefined) return undefined;
+  const key = parsePersonalKeyFile(text);
+  if (key === undefined) {
+    throw new KeyToolError(
+      `${path} holds no reporting key, so there is no telling which key to ` +
+        `revoke. If the key that was here may have leaked, run ` +
+        `\`${deps.broker.command} setup --everywhere\`, which revokes the ` +
+        "keys of your other machines as well. If not, remove the file and " +
+        `run \`${deps.broker.command} setup\`.`,
+    );
   }
-  const parsed = parsePersonalKeyFile(deps.broker.names, text);
-  return parsed === undefined ? undefined : { path, key: parsed };
+  return key;
+}
+
+/** What Google says about a key. */
+interface Standing {
+  /**
+   * Whether it accepts the key, as far as asking can tell: true where it
+   * does, false where it refuses, and undefined where the question could
+   * not be put.
+   */
+  works: boolean | undefined;
+
+  /** Why not, where it does not. */
+  reason: string;
 }
 
 /**
- * Whether Google still accepts the installed key, as far as asking can
- * tell: true where it does, false where it is refused, and undefined
- * where the question could not be put.
+ * Asks Google whether it accepts a key.
  *
- * A key file on disk is not the same thing as a key that works. A mint
- * revokes the key it replaces before it creates the new one, so a mint
- * that fails in between leaves this workstation holding a file that
- * names a key nothing will accept, and so does a mint from elsewhere
- * that revoked every key; every later test run would then ship nothing
- * while saying so only in a warning nobody reads.
+ * A key file on disk is not the same thing as a key that works. A key just
+ * made here works only once its public half is registered, and a key that
+ * worked can have been revoked from another machine; every later test run
+ * would then ship nothing while saying so only in a warning nobody reads.
+ * Google accepting a key shows that it was added, not that what it replaces
+ * was revoked, which only the run succeeding shows.
  */
-async function keyStillWorks(
+async function keyStanding(
   deps: KeyToolDeps,
   key: PersonalKeyFile,
-): Promise<boolean | undefined> {
+): Promise<Standing> {
+  const asked = Date.now();
   let assertion: string;
   try {
     assertion = await saAssertion(
       key,
-      Math.floor(Date.now() / 1000),
+      Math.floor(asked / 1000),
       STORE_WRITE_SCOPE,
     );
-  } catch {
+  } catch (error) {
     // A key that cannot sign is a key nothing will accept, whatever the
     // endpoint would have said about it.
-    return false;
+    return { works: false, reason: describeFailure(error) };
   }
   let response: Response;
   try {
@@ -905,295 +791,343 @@ async function keyStillWorks(
         assertion,
       }),
     });
-  } catch {
-    // The endpoint could not be reached, which says nothing about the
-    // key; a workstation offline enough for this cannot mint either.
-    return undefined;
+  } catch (error) {
+    // The endpoint could not be reached, which says nothing about the key.
+    return { works: undefined, reason: describeFailure(error) };
   }
-  await response.text();
-  if (response.ok) return true;
+  const answer = await response.text();
+  requireClock(response, asked);
+  if (response.ok) return { works: true, reason: "" };
   // A key that has been revoked, or an account that has been disabled,
   // is refused; anything else is the endpoint having a bad day.
-  return response.status === 400 || response.status === 401 ? false : undefined;
-}
-
-export async function requestCommand(
-  deps: KeyToolDeps,
-): Promise<void> {
-  await migrateLegacyInstall(deps);
-  const installed = (await installedKey(deps))?.key;
-  const pending = await pendingMint(deps);
-  const { identity, revocation } = pending ??
-    await newMint(deps, revocationFrom(installed, false));
-  console.log(`Recipient: ${identity.recipient}`);
-  console.log(`Revokes first: ${revocationInput(revocation)}`);
-
-  const auth = await signIn(deps);
-  if (!auth.signedIn) {
-    console.log(auth.problem);
-  } else {
-    const found = pending === undefined ? undefined : (await findMintRun(deps, {
-      tokens: auth.tokens,
-      recipient: identity.recipient,
-      artifactName: await deliveryName(identity.recipient),
-      login: auth.login,
-    })).match;
-    if (
-      found !== undefined &&
-      (found.artifact !== undefined || found.run.status !== "completed")
-    ) {
-      console.log(
-        `This mint already has a run: ${runUrl(deps.broker, found.run)}\n` +
-          `Run \`${deps.broker.command} collect\` once it finishes.`,
-      );
-      return;
-    }
-    const dispatch = await dispatchMint(
-      deps,
-      auth.tokens,
-      identity.recipient,
-      auth.login,
-      revocation,
-    );
-    if (dispatch.runId !== undefined) {
-      console.log(
-        `Minting workflow dispatched for ${auth.login}; ` +
-          `run \`${deps.broker.command} collect\` once it finishes.`,
-      );
-      return;
-    }
-  }
-  console.log(
-    `${browserInstructions(deps.broker, identity.recipient, revocation)}
-
-Once the run finishes:
-
-    ${deps.broker.command} collect
-`,
-  );
+  return {
+    works: response.status === 400 || response.status === 401
+      ? false
+      : undefined,
+    reason: `HTTP ${response.status} ${answer.slice(0, 200)}`.trim(),
+  };
 }
 
 /**
- * Watches until the minting run delivers, printing what it is doing as
- * that changes. There is no bound on the wait: a run takes as long as it
- * takes, and Ctrl-C is how a person stops watching.
+ * Puts a key Google accepts where test runs look for it. The key waiting
+ * may by now be another, which a second command made and goes on waiting
+ * for.
  */
-async function awaitDelivery(
+async function install(deps: KeyToolDeps, pending: PendingKey): Promise<void> {
+  const { revoke: _, ...key } = pending;
+  const path = keyPath(deps);
+  await replaceFile(path, JSON.stringify(key, null, 2) + "\n", {
+    secret: true,
+  });
+  const waiting = await pendingKey(deps);
+  if (waiting?.private_key_id === key.private_key_id) {
+    await removeFile(pendingPath(deps));
+  }
+  console.log(`Key installed: ${path}`);
+  reportKeyInUse(deps, path);
+}
+
+/**
+ * Whether the keys here leave nothing to ask for: one waiting that is
+ * registered by now, which this installs, or, with none waiting, one
+ * installed that is to stay.
+ *
+ * A key not installed yet is this person's own earlier attempt: a watch they
+ * stopped, or a dispatch from a browser. Taking it up is what running a
+ * command again is for, and the key installed here settles nothing while it
+ * is being replaced.
+ */
+async function settled(deps: KeyToolDeps, rotate = false): Promise<boolean> {
+  const pending = await pendingKey(deps);
+  if (pending !== undefined) {
+    if ((await registered(deps, pending)).works !== true) return false;
+    await install(deps, pending);
+    return true;
+  }
+  if (rotate) return false;
+  const existing = await installedKey(deps);
+  return existing !== undefined && await keepsKey(deps, existing);
+}
+
+export async function requestCommand(deps: KeyToolDeps): Promise<void> {
+  await migrateLegacyInstall(deps);
+  if (await settled(deps)) return;
+  const { login, tokens } = await signIn(deps);
+  await dispatchMint(deps, tokens, await keyToRegister(deps, login));
+  console.log(`
+Once the run finishes:
+
+    ${deps.broker.command} collect
+`);
+}
+
+/** Where the run registering a key has got to, and how to say so. */
+interface RunState {
+  outcome: "none" | "going" | "succeeded" | "failed";
+  line: string;
+}
+
+/**
+ * Where the run registering `key` has got to: `started`, where this command
+ * started one, and otherwise the newest run for the login since the key was
+ * made, which a person starts in a browser and starts again when it fails.
+ * Clocks can differ by up to five minutes, which the tool checks.
+ */
+async function runState(
   deps: KeyToolDeps,
-  search: RunSearch,
-): Promise<number> {
-  let said: string | undefined;
-  const say = (line: string): void => {
-    if (line === said) return;
-    said = line;
-    console.log(line);
+  tokens: readonly [string, ...string[]],
+  key: PendingKey,
+  started: number | undefined,
+): Promise<RunState> {
+  const made = Date.parse(
+    new X509Certificate(decodeBase64(key.certificate)).validFrom,
+  );
+  const since = new Date(made - 5 * 60_000).toISOString().slice(0, 19) + "Z";
+  const { run, problem } = started === undefined
+    ? await findRun(deps, tokens, key.cf_username, since)
+    : { run: started };
+  if (problem !== undefined) {
+    return {
+      outcome: "none",
+      line: `Waiting for the minting run to start. ${problem}`,
+    };
+  }
+  if (run === undefined) {
+    return { outcome: "none", line: "Waiting for the minting run to start." };
+  }
+  const { status, conclusion } = await readRun(deps, tokens, run);
+  const url = mintRunUrl(deps.broker, run);
+  if (status !== "completed") {
+    return {
+      outcome: "going",
+      line: `Minting run ${status.replace("_", " ")}: ${url}`,
+    };
+  }
+  if (conclusion === "success") {
+    return {
+      outcome: "succeeded",
+      line: `Minting run succeeded: ${url}\nWaiting for Google to accept ` +
+        "the key, which can take a few minutes. If another machine has " +
+        "revoked it meanwhile, it never will; " +
+        `\`${deps.broker.command} setup\` then asks for it again.`,
+    };
+  }
+  return {
+    outcome: "failed",
+    line: `The minting run finished as ${conclusion}: ${url}\n` +
+      "Open it to see which step failed. " +
+      (started === undefined
+        ? "Then start it again with the same three values."
+        : `Run \`${deps.broker.command} setup\` to ask again.`),
   };
+}
+
+/**
+ * Whether `key` is registered: Google accepts it, and refuses the key it
+ * replaces. A key replacing every other, after a leak, is added only once
+ * they are revoked, and a key replacing none has nothing to wait for. A key
+ * replacing this machine's own is added first, so the machine, which holds
+ * the old one, asks after both.
+ */
+async function registered(
+  deps: KeyToolDeps,
+  key: PendingKey,
+): Promise<Standing> {
+  const { works, reason } = await keyStanding(deps, key);
+  // Until a key is registered, and for a while after, Google refuses it as
+  // it would any key it does not know, which says nothing new.
+  if (works !== true) {
+    return {
+      works,
+      reason: works === false
+        ? NOT_YET
+        : `Google could not be asked: ${reason}`,
+    };
+  }
+  if (["all", "none"].includes(key.revoke)) return { works, reason };
+  const replaced = await installedKey(deps);
+  if (replaced?.private_key_id !== key.revoke) return { works, reason };
+  const old = await keyStanding(deps, replaced);
+  if (old.works === false) return { works, reason };
+  return old.works === undefined
+    ? {
+      works: undefined,
+      reason: "Google could not be asked about the key it replaces, " +
+        `${key.revoke}: ${old.reason}`,
+    }
+    : {
+      works: false,
+      reason: "Google accepts the key, and still accepts the one it " +
+        `replaces, ${key.revoke}, which the minting run revokes next.`,
+    };
+}
+
+/** What `registered` says of a key Google refuses. */
+const NOT_YET = "Google does not accept the key yet.";
+
+/**
+ * Watches until `key` is registered, printing what is happening as that
+ * changes. There is no bound on the
+ * wait: a run takes as long as it takes, Google can take a minute or more
+ * to start accepting a key, and Ctrl-C is how a person stops watching.
+ *
+ * A run this command started that fails ends the wait. A run started in a
+ * browser that fails is reported, and the wait goes on for the person to
+ * start it again.
+ */
+async function awaitAcceptance(
+  deps: KeyToolDeps,
+  tokens: readonly [string, ...string[]],
+  key: PendingKey,
+  started: number | undefined,
+): Promise<void> {
+  let said: string | undefined;
+  const say = (text: string): void => {
+    if (text === said) return;
+    said = text;
+    console.log(wrap(text));
+  };
+  // A run this command started is not read again once it has succeeded.
+  let succeeded: RunState | undefined;
   for (;;) {
-    const { match, serverDate } = await findMintRun(deps, search);
-    // Once the first listing has said what time GitHub thinks it is,
-    // every later one is bounded by it, so a watch left running does not
-    // re-examine runs from before it started.
-    if (search.notBefore === undefined && serverDate !== undefined) {
-      search.notBefore = serverDate;
-    }
-    if (match === undefined) {
-      say("Waiting for the minting run to appear...");
-    } else if (match.artifact !== undefined) {
-      say(`Minting run succeeded: ${runUrl(deps.broker, match.run)}`);
-      return match.artifact;
-    } else if (match.run.status !== "completed") {
-      say(
-        `Minting run ${match.run.status.replace("_", " ")}: ${
-          runUrl(deps.broker, match.run)
-        }`,
+    const { works, reason } = await registered(deps, key);
+    if (works === true) return;
+    const state = succeeded ?? await runState(deps, tokens, key, started);
+    const waiting = await pendingKey(deps);
+    if (waiting?.private_key_id !== key.private_key_id) {
+      throw new KeyToolError(
+        "Another command replaced or removed the key this one was waiting " +
+          `for. Run \`${deps.broker.command} setup\` to see what is here now.`,
       );
-    } else {
-      throw new KeyToolError(emptyRunReport(deps.broker, match.run));
     }
+    if (state.outcome === "succeeded" && started !== undefined) {
+      succeeded = state;
+    }
+    if (state.outcome === "failed" && started !== undefined) {
+      throw new KeyToolError(state.line);
+    }
+    say(reason === NOT_YET ? state.line : `${state.line}\n${reason}`);
     await deps.pause();
   }
 }
 
-/** What to say about a minting run that ended with nothing to collect. */
-function emptyRunReport(broker: KeyBroker, run: MintRun): string {
-  const what = run.conclusion === "success"
-    ? `published no delivery for this recipient, or it has expired: ${
-      runUrl(broker, run)
-    }\nDeliveries are kept for seven days.`
-    : run.conclusion === "cancelled"
-    ? `was cancelled: ${runUrl(broker, run)}\nIt may have stopped part way.`
-    : `finished as ${run.conclusion ?? "unfinished"}: ${
-      runUrl(broker, run)
-    }\n` +
-      "Open it to see which step failed.";
-  return `The minting run ${what} Run ` +
-    `\`${broker.command} setup\` to ask for the same mint again.`;
-}
-
-function runUrl(broker: KeyBroker, run: MintRun): string {
-  return run.html_url ??
-    `https://github.com/${broker.repository}/actions/runs/${run.id}`;
+/**
+ * Text as a terminal shows it best: each line longer than 72 columns broken
+ * between words, apart from an indented line, which is a value to copy.
+ */
+export function wrap(text: string): string {
+  return text.split("\n").map((line) => {
+    if (line.length <= 72 || line.startsWith(" ")) return line;
+    const lines: string[] = [];
+    let current = "";
+    for (const word of line.split(" ")) {
+      if (current !== "" && current.length + 1 + word.length > 72) {
+        lines.push(current);
+        current = word;
+      } else {
+        current = current === "" ? word : `${current} ${word}`;
+      }
+    }
+    lines.push(current);
+    return lines.join("\n");
+  }).join("\n");
 }
 
 /**
- * The whole opt-in: identity, dispatch, watch, install. Rerunning it
- * takes up the mint not installed yet, whatever became of its run.
+ * The whole opt-in: make a key, have it registered, watch, install.
+ * Rerunning it takes up the key not installed yet, whatever became of its
+ * run.
  */
 export async function setupCommand(
   deps: KeyToolDeps,
-  options: { rotate?: "here" | "everywhere" } = {},
-): Promise<number> {
-  const { rotate } = options;
+  { rotate = false, everywhere = false } = {},
+): Promise<void> {
   await migrateLegacyInstall(deps);
-  const existing = await installedKey(deps);
 
-  // A mint not installed yet is this person's own earlier attempt: a
-  // watch they stopped, or a dispatch from a browser. Taking it up is
-  // what rerunning the command is for, and the key installed here settles
-  // nothing while it is being replaced. A rotation everywhere is the
-  // response to a leak, so it always starts a mint of its own: one asked
-  // for earlier cannot have revoked a key made since.
-  const pending = rotate === "everywhere" ? undefined : await pendingMint(deps);
-  if (existing !== undefined && rotate === undefined && pending === undefined) {
-    const works = await keyStillWorks(deps, existing.key);
-    if (works === false) {
-      console.log(`
-The key installed at ${existing.path} is no longer accepted: a mint
-from somewhere else revoked it, or one from here failed after revoking
-it. Minting a replacement for this machine.`);
-    } else {
-      console.log(
-        `A reporting key for ${existing.key.cf_username} is installed at ` +
-          `${existing.path}`,
-      );
-      if (works === undefined) {
-        console.log(
-          "Whether the token endpoint still accepts it could not be asked " +
-            "just now.",
-        );
-      }
-      reportKeyInUse(deps, existing.path);
-      console.log(`
+  // A rotation everywhere is the response to a leak, so it always makes a
+  // key of its own and revokes every other, whatever is stored here.
+  if (!everywhere && await settled(deps, rotate)) return;
+
+  const { login, tokens } = await signIn(deps);
+  const wanted = await keyToRegister(deps, login, everywhere);
+  const run = await dispatchMint(deps, tokens, wanted);
+  if (run === undefined) {
+    console.log(
+      `Waiting for that run — this command installs the key on its own once it
+finishes. Ctrl-C stops watching; \`${deps.broker.command} setup\`
+picks up where it left off.
+`,
+    );
+  }
+  await awaitAcceptance(deps, tokens, wanted, run);
+  await install(deps, wanted);
+}
+
+/**
+ * Whether the key installed here is to stay, saying why or why not. One
+ * that could not be asked about stays.
+ */
+async function keepsKey(
+  deps: KeyToolDeps,
+  existing: PersonalKeyFile,
+): Promise<boolean> {
+  const path = keyPath(deps);
+  const { works, reason } = await keyStanding(deps, existing);
+  if (works === false) {
+    console.log(`
+The key installed at ${path} is no longer accepted: ${reason}
+Making a replacement for this machine.`);
+    return false;
+  }
+  if (works === true && existing.certificate === undefined) {
+    console.log(`
+The key installed at ${path} was made elsewhere and delivered here. Making
+one on this machine to replace it.`);
+    return false;
+  }
+  console.log(
+    `A reporting key for ${existing.cf_username} is installed at ${path}`,
+  );
+  if (works === undefined) {
+    console.log(
+      `Whether it is still accepted could not be asked just now: ${reason}`,
+    );
+  }
+  reportKeyInUse(deps, path);
+  console.log(`
 To replace this machine's key, or every machine's after a leak:
 
     ${deps.broker.command} setup --rotate
     ${deps.broker.command} setup --everywhere
 `);
-      return 0;
-    }
-  }
-
-  const auth = await signIn(deps);
-  if (!auth.signedIn) throw new KeyToolError(auth.problem);
-  const { tokens, login } = auth;
-
-  const { identity, revocation } = pending ??
-    await newMint(deps, revocationFrom(existing?.key, rotate === "everywhere"));
-  console.log(`Recipient: ${identity.recipient}`);
-  console.log(`Revokes first: ${revocationInput(revocation)}`);
-  const watching: RunSearch = {
-    tokens,
-    recipient: identity.recipient,
-    artifactName: await deliveryName(identity.recipient),
-    login,
-  };
-  const found = pending === undefined
-    ? undefined
-    : (await findMintRun(deps, watching)).match;
-  let artifact: number;
-  if (found?.artifact !== undefined) {
-    console.log(
-      `An earlier run has the key waiting: ${runUrl(deps.broker, found.run)}`,
-    );
-    artifact = found.artifact;
-  } else {
-    if (found !== undefined && found.run.status !== "completed") {
-      console.log(
-        `A minting run for this recipient is already going: ${
-          runUrl(deps.broker, found.run)
-        }`,
-      );
-      watching.runId = found.run.id;
-    } else {
-      const dispatch = await dispatchMint(
-        deps,
-        tokens,
-        identity.recipient,
-        login,
-        revocation,
-      );
-      if (dispatch.runId !== undefined) {
-        console.log(`Minting workflow dispatched for ${login}`);
-        watching.runId = dispatch.runId;
-      } else {
-        console.log(
-          `${browserInstructions(deps.broker, identity.recipient, revocation)}
-
-Waiting for that run — this command collects the key on its own once it
-finishes. Ctrl-C stops watching; \`${deps.broker.command} setup\`
-picks up where it left off.
-`,
-        );
-        if (dispatch.refusedAt !== undefined) {
-          watching.notBefore = dispatch.refusedAt;
-        }
-      }
-    }
-    artifact = await awaitDelivery(deps, watching);
-  }
-  const path = await installDelivery(deps, tokens, identity, login, artifact);
-  console.log(`Key installed: ${path}`);
-  reportKeyInUse(deps, path);
-  return 0;
+  return true;
 }
 
-export async function collectCommand(
-  deps: KeyToolDeps,
-): Promise<number> {
+/**
+ * Installs the key `request` left waiting, once it is registered: Google
+ * accepts it and refuses the key it replaces, as `registered` asks. It does
+ * not wait, and needs no GitHub sign-in.
+ */
+export async function collectCommand(deps: KeyToolDeps): Promise<void> {
   await migrateLegacyInstall(deps);
-  const pending = await pendingMint(deps);
+  const pending = await pendingKey(deps);
   if (pending === undefined) {
     throw new KeyToolError(
-      `No delivery identity at ${identityPath(deps)}, so no mint is ` +
-        `waiting to be collected; \`${deps.broker.command} setup\` ` +
-        "says whether a key is installed, and mints one if not",
+      `No key is waiting at ${pendingPath(deps)}; ` +
+        `\`${deps.broker.command} setup\` says whether one is installed, and ` +
+        "makes one if not",
     );
   }
-  const { identity } = pending;
-  // The collector's login is read first: the delivered key must be for
-  // whoever collects it.
-  const auth = await signIn(deps);
-  if (!auth.signedIn) throw new KeyToolError(auth.problem);
-  const { tokens, login } = auth;
-  const { match } = await findMintRun(deps, {
-    tokens,
-    recipient: identity.recipient,
-    artifactName: await deliveryName(identity.recipient),
-    login,
-  });
-  if (match === undefined) {
+  const { works, reason } = await registered(deps, pending);
+  if (works !== true) {
     throw new KeyToolError(
-      "No minting run for this recipient; dispatch one with " +
-        `\`${deps.broker.command} setup\`.`,
+      reason +
+        "\nRun this command again once the minting run has finished. If the " +
+        "run failed, or another machine has revoked the key since, " +
+        `\`${deps.broker.command} setup\` asks for it again and waits for it.`,
     );
   }
-  if (match.artifact === undefined) {
-    if (match.run.status !== "completed") {
-      console.log(
-        `The minting run is ${match.run.status.replace("_", " ")}: ${
-          runUrl(deps.broker, match.run)
-        }\nRun this command again once it has finished, or wait for it ` +
-          `with \`${deps.broker.command} setup\`.`,
-      );
-      return 1;
-    }
-    throw new KeyToolError(emptyRunReport(deps.broker, match.run));
-  }
-  const artifact = match.artifact;
-  const path = await installDelivery(deps, tokens, identity, login, artifact);
-  console.log(`Key installed: ${path}`);
-  reportKeyInUse(deps, path);
-  return 0;
+  await install(deps, pending);
 }
 
 /** Deletes a file, saying whether there was one. */
@@ -1273,14 +1207,13 @@ async function migrateLegacyInstall(deps: KeyToolDeps): Promise<void> {
   const legacyKey = join(legacy, names.file);
   const key = keyPath(deps);
   await moveFile(legacyKey, key);
-  // An identity an earlier version kept beside an installed key is that
-  // key's, and serves nothing; without one, it is that of a mint whose
-  // key is not installed yet.
-  const installed = await exists(key);
   for (const dir of [keyDir(deps), legacy]) {
-    const kept = join(dir, names.legacy.identityFile);
-    if (!installed) await moveFile(kept, identityPath(deps));
-    else if (await removeFile(kept)) console.log(`Removed ${kept}`);
+    for (const name of names.legacy.deliveryFiles) {
+      const path = join(dir, name);
+      if (await removeFile(path)) {
+        console.log(`Removed ${path}, which no key is delivered to`);
+      }
+    }
   }
   // The directory goes only when the move leaves it empty.
   await Deno.remove(legacy).catch(() => {});
@@ -1311,16 +1244,13 @@ async function migrateLegacyInstall(deps: KeyToolDeps): Promise<void> {
 }
 
 /**
- * Takes this workstation back to where it was before `setup`: the key,
- * the delivery identity, and the export are removed, and the recording
- * every task entry point does turns itself off with them.
+ * Takes this workstation back to where it was before `setup`: the key, one
+ * still waiting to be accepted, and the export are removed, and the
+ * recording every task entry point does turns itself off with them.
  */
-export async function uninstallCommand(
-  deps: KeyToolDeps,
-): Promise<number> {
+export async function uninstallCommand(deps: KeyToolDeps): Promise<void> {
   await migrateLegacyInstall(deps);
   const key = keyPath(deps);
-  const identity = identityPath(deps);
   const { names } = deps.broker;
 
   // What names the key comes apart before the key itself. A removal
@@ -1366,18 +1296,8 @@ Left alone. Recording continues from whatever key that names.`);
 
   // What the legacy directory still holds is what could not move
   // beside a file already in the shared one.
-  const files = [
-    key,
-    identity,
-    stagedKeyPath(deps),
-  ];
-  if (names.legacy !== undefined && legacy !== undefined) {
-    files.push(
-      join(keyDir(deps), names.legacy.identityFile),
-      join(legacy, names.file),
-      join(legacy, names.legacy.identityFile),
-    );
-  }
+  const files = [key, pendingPath(deps)];
+  if (legacy !== undefined) files.push(join(legacy, names.file));
   let removedFile = false;
   for (const file of files) {
     if (!await removeFile(file)) continue;
@@ -1394,7 +1314,7 @@ Left alone. Recording continues from whatever key that names.`);
     configs.some((config) => config.outcome === "removed");
   if (!removed) {
     console.log("Nothing to remove; this workstation was not recording.");
-    return 0;
+    return;
   }
   // What somebody else set stays, and so does whatever it points at, so
   // saying recording has stopped would be saying something untrue.
@@ -1429,7 +1349,6 @@ working only when a mint revokes it, which any machine can do with
 Records already shipped stay in the store. They carry no personal
 material, and nothing there can be changed or removed by any key this
 tool installs.`);
-  return 0;
 }
 
 function usage(deps: KeyToolDeps): number {
@@ -1459,7 +1378,8 @@ export function watchForInterrupt(
 ): () => void {
   const stop = () => {
     console.log(`
-Stopped watching. The minting run carries on; pick the key up with
+Stopped watching. A minting run already started carries on; pick the key
+up with
 
     ${command} setup
 `);
@@ -1484,47 +1404,38 @@ export async function main(
   args: readonly string[],
   deps: KeyToolDeps,
 ): Promise<number> {
-  const [command, ...rest] = args;
+  const [command, ...flags] = args;
+  const known = command === "setup" ? ["--rotate", "--everywhere"] : [];
+  if (flags.some((flag) => !known.includes(flag))) return usage(deps);
   try {
-    if (command === "setup") {
-      if (
-        rest.some((argument) =>
-          !["--rotate", "--everywhere"].includes(argument)
-        )
-      ) {
+    switch (command) {
+      case "setup": {
+        const stopWatching = watchForInterrupt(deps.broker.command);
+        try {
+          await setupCommand(deps, {
+            rotate: flags.includes("--rotate"),
+            everywhere: flags.includes("--everywhere"),
+          });
+        } finally {
+          stopWatching();
+        }
+        return 0;
+      }
+      case "request":
+        await requestCommand(deps);
+        return 0;
+      case "collect":
+        await collectCommand(deps);
+        return 0;
+      case "uninstall":
+        await uninstallCommand(deps);
+        return 0;
+      default:
         return usage(deps);
-      }
-      // Revoking every machine's key is a kind of rotation, so
-      // --everywhere implies --rotate.
-      const rotate = rest.includes("--everywhere")
-        ? "everywhere"
-        : rest.includes("--rotate")
-        ? "here"
-        : undefined;
-      const stopWatching = watchForInterrupt(deps.broker.command);
-      try {
-        return await setupCommand(deps, rotate === undefined ? {} : { rotate });
-      } finally {
-        stopWatching();
-      }
     }
-    if (command === "request") {
-      if (rest.length > 0) return usage(deps);
-      await requestCommand(deps);
-      return 0;
-    }
-    if (command === "collect") {
-      if (rest.length > 0) return usage(deps);
-      return await collectCommand(deps);
-    }
-    if (command === "uninstall") {
-      if (rest.length > 0) return usage(deps);
-      return await uninstallCommand(deps);
-    }
-    return usage(deps);
   } catch (error) {
     if (!(error instanceof KeyToolError)) throw error;
-    console.error(`\n${error.message}\n`);
+    console.error(`\n${wrap(error.message)}\n`);
     return 1;
   }
 }

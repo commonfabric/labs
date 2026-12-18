@@ -22,7 +22,11 @@ import {
   cfcLabelAtomTypes,
   type DisclosedCfcLabel,
 } from "../cfc-label-disclosure.ts";
-import { isCfcAtomShape, isCfcClauseShape } from "../cfc-label-shape.ts";
+import {
+  parseCfcAtom,
+  parseCfcClause,
+  parseCfcList,
+} from "../cfc-label-shape.ts";
 import {
   type CfcObservationPolicy,
   clausesOutsideObservationBound,
@@ -154,7 +158,11 @@ export interface LoomRetrievalToolSuccessOutput {
    * The join of the admitted rows' labels, kept for the run's artifact and
    * the model-context observation; absent when nothing was admitted.
    */
-  cfc: { version: 1; observedLabel?: IFCLabel };
+  /**
+   * The join of the admitted rows' labels, and `labelAssumed` where one was
+   * labeled by its query alone.
+   */
+  cfc: { version: 1; observedLabel?: IFCLabel; labelAssumed?: true };
 }
 
 /** A retrieval that produced no rows. */
@@ -226,18 +234,15 @@ export const readLoomRowLabel = (
 ): LoomRowLabel | "absent" | undefined => {
   if (!Object.hasOwn(row, "ifc")) return "absent";
   const ifc = row.ifc;
-  if (!isRecord(ifc) || !Array.isArray(ifc.confidentiality)) return undefined;
-  if (!ifc.confidentiality.every(isCfcClauseShape)) return undefined;
-  if (ifc.integrity !== undefined && !Array.isArray(ifc.integrity)) {
+  if (!isRecord(ifc)) return undefined;
+  const confidentiality = parseCfcList(ifc.confidentiality, parseCfcClause);
+  const integrity = ifc.integrity === undefined
+    ? []
+    : parseCfcList(ifc.integrity, parseCfcAtom);
+  if (confidentiality === undefined || integrity === undefined) {
     return undefined;
   }
-  if (ifc.integrity !== undefined && !ifc.integrity.every(isCfcAtomShape)) {
-    return undefined;
-  }
-  return {
-    confidentiality: ifc.confidentiality as CfcConfClause[],
-    integrity: ifc.integrity ?? [],
-  };
+  return { confidentiality, integrity };
 };
 
 /**
@@ -354,11 +359,19 @@ export const measureLoomRows = async (
   omitted: number;
   truncated: boolean;
   labels: IFCLabel[];
+  /**
+   * Whether an admitted row's label is assumed: it carries no `ifc` and the
+   * host declared no reads for it, so it is labeled by its query alone
+   * (`labelForUnlabeledLoomRow`). A row whose host declared its reads, even
+   * none, has a known label.
+   */
+  assumed: boolean;
 }> => {
   const entries: LoomRetrievalEntry[] = [];
   const labels: IFCLabel[] = [];
   let size = reserved;
   let truncated = false;
+  let assumed = false;
   for (const row of rows) {
     const read = isRecord(row) ? readLoomRowLabel(row) : undefined;
     const label = declared === undefined
@@ -421,13 +434,21 @@ export const measureLoomRows = async (
       });
     }
     entries.push(entry);
+    assumed ||= entry.status === "admitted" && declared === undefined &&
+      read === "absent";
     truncated ||= entry.status === "admitted" && entry.truncated === true;
     if (entry.status === "admitted" && label !== undefined) {
       labels.push({ confidentiality: label.confidentiality });
     }
   }
   const omitted = rows.length - entries.length;
-  return { entries, omitted, truncated: truncated || omitted > 0, labels };
+  return {
+    entries,
+    omitted,
+    truncated: truncated || omitted > 0,
+    labels,
+    assumed,
+  };
 };
 
 /**
@@ -552,6 +573,7 @@ const invoke = async <C extends LoomRetrievalCommand>(
     cfc: {
       version: 1,
       ...(observedLabel !== undefined ? { observedLabel } : {}),
+      ...(measured.assumed ? { labelAssumed: true as const } : {}),
     },
   };
 };
@@ -568,9 +590,11 @@ export const isLoomRetrievalToolSuccessOutput = (
 /**
  * The model-context observation a retrieval result contributes: the join of
  * its admitted rows' labels over the output channel, marked truncated when
- * the result bounded a string or left rows out, or nothing when no row was
- * admitted. Withheld rows contribute nothing, since nothing of them reached
- * the model.
+ * the result bounded a string or left rows out, and an empty label when no
+ * row was admitted or every admitted row was public: the rows were measured,
+ * so the result is not unlabelled. Withheld rows contribute nothing, since
+ * nothing of them reached the model. An error is not observed: its message
+ * may be the host's.
  */
 export const loomRetrievalModelContextObservation = (
   output: unknown,
@@ -579,13 +603,15 @@ export const loomRetrievalModelContextObservation = (
 ): HarnessCfcModelContextObservationInput | undefined => {
   if (!isLoomRetrievalToolSuccessOutput(output)) return undefined;
   const label = output.cfc.observedLabel;
-  return label === undefined ? undefined : {
+  const assumed = output.cfc.labelAssumed === true;
+  return {
     toolCallId,
     toolId: resultRef.toolId,
     outputId: resultRef.outputId,
     channels: ["output"],
-    label,
+    label: label ?? { confidentiality: [] },
     ...(output.truncated ? { truncated: true } : {}),
+    ...(assumed ? { labelAssumed: true as const } : {}),
   };
 };
 

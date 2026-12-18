@@ -117,6 +117,12 @@ export async function parseJsonStream(
     : document[0];
 }
 
+/**
+ * How many bytes are decoded at once. A chunk can be any length, and the text
+ * of a long one can be longer than the longest string.
+ */
+export const DECODED_AT_ONCE = 1 << 20;
+
 /** The lines of the UTF-8 text `stream` holds, without their ends. */
 async function* readLines(
   stream: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
@@ -125,13 +131,16 @@ async function* readLines(
   // in the middle of the text, where it is part of a name.
   const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
   let line = "";
-  for await (const bytes of stream) {
-    const [first, ...rest] = decoder.decode(bytes, { stream: true })
-      .split("\n");
-    line += first;
-    for (const next of rest) {
-      yield line;
-      line = next;
+  for await (const chunk of stream) {
+    for (let at = 0; at < chunk.length; at += DECODED_AT_ONCE) {
+      const bytes = chunk.subarray(at, at + DECODED_AT_ONCE);
+      const [first, ...rest] = decoder.decode(bytes, { stream: true })
+        .split("\n");
+      line += first;
+      for (const next of rest) {
+        yield line;
+        line = next;
+      }
     }
   }
   line += decoder.decode();

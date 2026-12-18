@@ -1043,7 +1043,7 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   changes when the role does, and it is evaluated for each viewer as a
   field of the user scope is. For a viewer whose role is `reader` or
   higher, the result carries that space's confidentiality label, as
-  `members()` does (LANG-129). A `sender` result and the `refused` result
+  `members()` does (SPACE-21, LANG-129). A `sender` result and the `refused` result
   for a viewer with no role (XSPACE-56) are confidential to the viewer.
   With a reference, the role and the space label come from the space
   the reference names. If its label is unavailable, the result stays
@@ -1053,9 +1053,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)),
   and what a handler decides about a person it decides from `issuer` and
   the pattern's own rows (LANG-30). The list of members is read with
-  `members()` (LANG-129). No expression reads whether a space was
-  deleted (SPACE-23), and none makes a space or changes its members
-  (CLIENT-93). The spelling is a placeholder.
+  `members()` (LANG-129). No expression reads whether a space was deleted
+  (SPACE-23), and none makes a space or changes its members (CLIENT-93).
+  The spelling is a placeholder.
 - **LANG-129.** `members()` gives the list of members of the space the
   instance is in, and `members(ref)` gives that of the space that holds
   the instance or the row `ref` names. It is a collection that a pattern
@@ -1799,11 +1799,17 @@ implementation plan sets out.
   where `myRole() === "owner"`. An owner and a writer who read one
   instance are sent different values for it, and the writer's frame holds
   nothing of the owner's. A grant that raises the writer to `owner` shows
-  the control on the connection that is open. A list of ten rooms in ten
-  spaces shows `myRole(room)` for each, and a room in a space where the
-  viewer has no role reads as `refused`, in equal bytes with a room whose
-  space was deleted. A writer uses a role-dependent button to update
-  shared and session state, and a guest receives the same condition.
+  the control on the connection that is open. A conditional control, a
+  disabled control, and a guest frame input that depend on `myRole()` each
+  carry the space's label for a `reader` or higher, so clicking the
+  control commits a space-scope write (including a reviewed write with
+  captured arguments) and the guest renders and sends space-scope events.
+  A list of ten rooms in ten spaces shows `myRole(room)` for each, labeled
+  with each room's space for a `reader` or higher (and refused if written
+  into another space that cannot read it) and confidential to the viewer
+  alone for a `sender`; a room in a space where the viewer has no role
+  reads as `refused`, in equal bytes with a room whose space was deleted.
+  A writer can also update session state from a role-dependent button.
   A sender's role, a refusal, and a role read from a space with a narrower
   audience cannot flow into an ordinary shared field of the room.
   A call in a handler and one in a rule fail to compile. In plain

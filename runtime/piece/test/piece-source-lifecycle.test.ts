@@ -17,6 +17,7 @@ import {
   setPieceReconciliation,
 } from "@commonfabric/runner";
 import { StorageManager } from "@commonfabric/runner/storage/cache.deno";
+import { ExtendedStorageTransaction } from "../../runner/src/storage/extended-storage-transaction.ts";
 import { patchableCell } from "../../runner/test/support/patchable-cell.ts";
 import { watchMetaReads } from "../../runner/test/support/watch-meta-reads.ts";
 import {
@@ -25,6 +26,7 @@ import {
   reconcilePieceSource,
 } from "../src/ops/piece-origin.ts";
 import {
+  isPieceSourceCompatibilityRefusal,
   PieceController,
   PieceSourceChangedError,
 } from "../src/ops/piece-controller.ts";
@@ -212,6 +214,21 @@ function unionValueProgram(): RuntimeProgram {
       contents: [
         "import { pattern } from 'commonfabric';",
         "interface Output { value: number | string; }",
+        "export default pattern<{}, Output>(() => ({ value: 1 }));",
+        "",
+      ].join("\n"),
+    }],
+  };
+}
+
+function numberValueProgram(): RuntimeProgram {
+  return {
+    main: "/main.tsx",
+    files: [{
+      name: "/main.tsx",
+      contents: [
+        "import { pattern } from 'commonfabric';",
+        "interface Output { value: number; }",
         "export default pattern<{}, Output>(() => ({ value: 1 }));",
         "",
       ].join("\n"),
@@ -2898,6 +2915,281 @@ describe("piece source lifecycle", () => {
       }),
     ).toEqual({ status: "applied" });
     expect(await piece.result.get(["value"])).toBe(4);
+  });
+
+  it("refuses a `setPattern` whose candidate does not fit a retained link with the compatibility refusal the check reports, writing nothing", async () => {
+    // `setsrc` codes its failure from `isPieceSourceCompatibilityRefusal`:
+    // a refusal without the retained-input prefix would end it as
+    // `outcome-unknown`, not `incompatible`.
+
+    const source = await pieces.create(unionValueProgram(), { input: {} });
+    const piece = await pieces.create(optionalModeProgram(1), {
+      input: { value: 4 },
+    });
+    await seedLegacyModeLink(
+      piece,
+      (await source.result.getCell()).key("value"),
+    );
+    const before = getPieceSourceSnapshot(piece.getCell());
+    const revisionsBefore = getPieceSourceRevisions(piece.getCell());
+    const report = await piece.checkPattern(optionalModeProgram(2));
+
+    const failure = await piece.setPattern(optionalModeProgram(2)).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+    expect(isPieceSourceCompatibilityRefusal(failure)).toBe(true);
+    expect(failure).toBeInstanceOf(Error);
+    expect(report.issues.retainedLinks).toBeDefined();
+    expect(failure instanceof Error ? failure.message : undefined).toBe(
+      report.issues.retainedLinks,
+    );
+    expect(getPieceSourceSnapshot(piece.getCell())).toEqual(before);
+    expect(getPieceSourceRevisions(piece.getCell())).toEqual(revisionsBefore);
+  });
+
+  it("throws a read the retained-link check fails on as raised, not as a compatibility refusal, and applies the same candidate once the read succeeds", async () => {
+    // A read failure says nothing about whether the candidate fits: coded
+    // `incompatible`, `setsrc`'s caller would treat a retry as refused.
+
+    const source = await pieces.create(numberValueProgram(), { input: {} });
+    const piece = await pieces.create(optionalModeProgram(1), {
+      input: { value: 4 },
+    });
+    const producer = await source.result.getCell();
+    const producerId = producer.getAsNormalizedFullLink().id;
+    await seedLegacyModeLink(piece, producer.key("value"));
+    const before = getPieceSourceSnapshot(piece.getCell());
+    const revisionsBefore = getPieceSourceRevisions(piece.getCell());
+    const readFailure = "the producer's result schema could not be read";
+    const unwatch = watchMetaReads("schema", (address) => {
+      if (address.id === producerId) throw new Error(readFailure);
+    });
+
+    let failure: unknown;
+    try {
+      failure = await piece.setPattern(optionalModeProgram(2)).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+    } finally {
+      unwatch();
+    }
+
+    expect(failure).toBeInstanceOf(Error);
+    expect(isPieceSourceCompatibilityRefusal(failure)).toBe(false);
+    expect(failure instanceof Error ? failure.message : undefined).toContain(
+      readFailure,
+    );
+    expect(getPieceSourceSnapshot(piece.getCell())).toEqual(before);
+    expect(getPieceSourceRevisions(piece.getCell())).toEqual(revisionsBefore);
+    const receipt = await piece.setPattern(optionalModeProgram(2));
+    expect(getPieceSourceRevisions(piece.getCell()).at(-1)?.revisionId).toBe(
+      receipt.revisionId,
+    );
+  });
+
+  it("throws from `checkPattern` a read the retained-link check fails on, rather than reporting the candidate incompatible", async () => {
+    const source = await pieces.create(numberValueProgram(), { input: {} });
+    const piece = await pieces.create(optionalModeProgram(1), {
+      input: { value: 4 },
+    });
+    const producer = await source.result.getCell();
+    const producerId = producer.getAsNormalizedFullLink().id;
+    await seedLegacyModeLink(piece, producer.key("value"));
+    const readFailure = "the producer's result schema could not be read";
+    const unwatch = watchMetaReads("schema", (address) => {
+      if (address.id === producerId) throw new Error(readFailure);
+    });
+
+    try {
+      await expect(piece.checkPattern(optionalModeProgram(2))).rejects
+        .toThrow(readFailure);
+    } finally {
+      unwatch();
+    }
+    expect((await piece.checkPattern(optionalModeProgram(2))).compatible)
+      .toBe(true);
+  });
+
+  it("throws from `changeSource` a read the retained-link check fails on, rather than answering `incompatible`, and follows once the read succeeds", async () => {
+    const source = await pieces.create(numberValueProgram(), { input: {} });
+    const piece = await pieces.create(optionalModeProgram(1), {
+      input: { value: 4 },
+    });
+    const producer = await source.result.getCell();
+    const producerId = producer.getAsNormalizedFullLink().id;
+    await seedLegacyModeLink(piece, producer.key("value"));
+    const origin = "system:read-failure-link.tsx";
+    await stampOrigin(piece, origin);
+    await piece.changeSource({ kind: "detach" });
+    const baseline = (await readPieceSourceState(runtime, piece.getCell()))
+      .history.find((revision) =>
+        (revision.origin?.recorded ?? revision.origin?.url) === origin
+      )!;
+    webSources["/api/patterns/read-failure-link.tsx"] = optionalModeProgram(2);
+    const action = {
+      kind: "follow" as const,
+      revisionId: baseline.revisionId,
+    };
+    const readFailure = "the producer's result schema could not be read";
+    const unwatch = watchMetaReads("schema", (address) => {
+      if (address.id === producerId) throw new Error(readFailure);
+    });
+
+    try {
+      await expect(piece.changeSource(action)).rejects.toThrow(readFailure);
+    } finally {
+      unwatch();
+    }
+    expect(await piece.changeSource(action)).toEqual({ status: "applied" });
+  });
+
+  it("throws from `checkPattern` and `changeSource` when loading retained-link metadata fails on a read, rather than reporting the candidate incompatible", async () => {
+    // `syncRetainedLinkMetadata` reads the linked producer's `result` backlink
+    // before the link check runs; a failure there says nothing about whether
+    // the candidate fits either.
+    const source = await pieces.create(numberValueProgram(), { input: {} });
+    const piece = await pieces.create(optionalModeProgram(1), {
+      input: { value: 4 },
+    });
+    const producer = await source.result.getCell();
+    const producerId = producer.getAsNormalizedFullLink().id;
+    await seedLegacyModeLink(piece, producer.key("value"));
+    const origin = "system:sync-read-failure-link.tsx";
+    await stampOrigin(piece, origin);
+    await piece.changeSource({ kind: "detach" });
+    const baseline = (await readPieceSourceState(runtime, piece.getCell()))
+      .history.find((revision) =>
+        (revision.origin?.recorded ?? revision.origin?.url) === origin
+      )!;
+    webSources["/api/patterns/sync-read-failure-link.tsx"] =
+      optionalModeProgram(2);
+    const action = {
+      kind: "follow" as const,
+      revisionId: baseline.revisionId,
+    };
+    const readFailure = "the producer's result backlink could not be read";
+    const unwatch = watchMetaReads("result", (address) => {
+      if (address.id === producerId) throw new Error(readFailure);
+    });
+
+    try {
+      await expect(piece.checkPattern(optionalModeProgram(2))).rejects
+        .toThrow(readFailure);
+      await expect(piece.changeSource(action)).rejects.toThrow(readFailure);
+    } finally {
+      unwatch();
+    }
+    expect((await piece.checkPattern(optionalModeProgram(2))).compatible)
+      .toBe(true);
+    expect(await piece.changeSource(action)).toEqual({ status: "applied" });
+  });
+
+  it("reports a malformed stored row link as a retained-link incompatibility rather than falling back to the prior argument schema", async () => {
+    const modeHandleProgram = (tag: string): RuntimeProgram => ({
+      main: "/main.tsx",
+      files: [{
+        name: "/main.tsx",
+        contents: [
+          "import { type Cell, pattern } from 'commonfabric';",
+          "interface Input { value: number; mode?: Cell<number>; }",
+          `export default pattern<Input>(({ value }) => ({ value, tag: ${
+            JSON.stringify(tag)
+          } }));`,
+          "",
+        ].join("\n"),
+      }],
+    });
+    const piece = await pieces.create(modeHandleProgram("v1"), {
+      input: { value: 4 },
+    });
+    const row = runtime.getCell(
+      pieces.getSpace(),
+      `malformed-row-${crypto.randomUUID()}`,
+    );
+    await runtime.editWithRetry((tx) => {
+      row.withTx(tx).setRawUntyped(3);
+    });
+    await seedLegacyModeLink(piece, row);
+    const { id: rowId } = row.getAsNormalizedFullLink();
+
+    const prototype = ExtendedStorageTransaction.prototype;
+    const readOrThrow = prototype.readOrThrow;
+    prototype.readOrThrow = function (address, options) {
+      if (
+        address.id === rowId && address.path.length === 1 &&
+        address.path[0] === "value"
+      ) {
+        return linkRefFrom({ path: "not an array" } as never) as never;
+      }
+      return readOrThrow.call(this, address, options);
+    };
+
+    try {
+      const report = await piece.checkPattern(modeHandleProgram("v2"));
+      expect(report.compatible).toBe(false);
+      expect(report.issues.retainedLinks).toBeDefined();
+      expect(
+        isPieceSourceCompatibilityRefusal(
+          new Error(report.issues.retainedLinks),
+        ),
+      ).toBe(true);
+      expect(report.issues.retainedLinks).toContain(
+        "input link at mode schema is not compatible:",
+      );
+    } finally {
+      prototype.readOrThrow = readOrThrow;
+    }
+  });
+
+  it("throws as raised a storage read failure while following a retained row, rather than treating it as incompatible", async () => {
+    const source = await pieces.create(numberValueProgram(), { input: {} });
+    const piece = await pieces.create(optionalModeProgram(1), {
+      input: { value: 4 },
+    });
+    const row = runtime.getCell(
+      pieces.getSpace(),
+      `failing-row-${crypto.randomUUID()}`,
+    );
+    const producer = (await source.result.getCell()).key("value");
+    await runtime.editWithRetry((tx) => {
+      row.withTx(tx).set(producer);
+    });
+    await seedLegacyModeLink(piece, row);
+    const { id: rowId } = row.getAsNormalizedFullLink();
+    const readFailure = "the retained row value could not be read";
+
+    const prototype = ExtendedStorageTransaction.prototype;
+    const readOrThrow = prototype.readOrThrow;
+    prototype.readOrThrow = function (address, options) {
+      if (
+        address.id === rowId && address.path.length === 1 &&
+        address.path[0] === "value"
+      ) {
+        throw new Error(readFailure);
+      }
+      return readOrThrow.call(this, address, options);
+    };
+
+    try {
+      await expect(piece.checkPattern(optionalModeProgram(2))).rejects
+        .toThrow(readFailure);
+      const failure = await piece.setPattern(optionalModeProgram(2)).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(failure).toBeInstanceOf(Error);
+      expect(isPieceSourceCompatibilityRefusal(failure)).toBe(false);
+      expect(failure instanceof Error ? failure.message : undefined).toContain(
+        readFailure,
+      );
+    } finally {
+      prototype.readOrThrow = readOrThrow;
+    }
+    expect((await piece.checkPattern(optionalModeProgram(2))).compatible)
+      .toBe(true);
   });
 
   it("records evidence for a retained link without a durable contract", async () => {

@@ -655,8 +655,11 @@ export const seedDepsFrom = (
         path,
         join(options.repoRoot, "patterns"),
       ),
+    // The team's building blocks are public by design, data files included.
     publish: async (request) =>
-      await (await options.getClient()).publishPattern(request),
+      await (await options.getClient()).publishPattern(request, {
+        dataFiles: "send",
+      }),
     recordCreated: async (patternId) => {
       await (await options.getClient()).recordEvent({
         patternId,

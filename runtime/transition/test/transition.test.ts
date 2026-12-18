@@ -9,6 +9,7 @@ import { sha256 } from "@commonfabric/content-hash";
 import { type FabricValue, taggedHashStringOf } from "@commonfabric/data-model";
 import { jsonFromFabricValue } from "@commonfabric/data-model/codecs";
 import {
+  ED25519_SIGNATURE_LENGTH,
   Identity,
   isCanonicalEd25519DID,
   issueDelegation,
@@ -274,19 +275,19 @@ async function setup(
     const person = vectors.seeds[1];
     const signer = await Identity.fromRaw(
       Uint8Array.fromHex(person.ed25519Seed),
+      {
+        mldsa65Seed: Uint8Array.fromHex(person.seed),
+        ed25519Signing: "mldsa65",
+      },
     );
-    const proof = await signer.sign(
-      new TextEncoder().encode(
-        "commonfabric/identity/binding\n" + person.ed25519Did + "\n" +
-          member.did,
-      ),
-    );
+    // The bound proof ends with the identity's own binding signature.
+    const proof = await signer.sign(new Uint8Array());
     if (proof.error) throw proof.error;
     const second = {
       legacy: person.ed25519Did,
       publicKey: person.publicKey,
       mldsa65Did: member.did,
-      signature: proof.ok.toHex(),
+      signature: proof.ok.slice(-ED25519_SIGNATURE_LENGTH).toHex(),
     };
     database(join(source, "first.sqlite"), "decision", {
       ...binding,

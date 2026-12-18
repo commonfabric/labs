@@ -66,10 +66,26 @@ function mount(look: "" | "bordered" | "double" = ""): { elements: RunnersElemen
   const chart = element("span", "chart", "chart");
   const latency = element("span", "latency", "latency");
   const failures = element("span", "failures", "failures");
-  status.append(relay, chart, latency, failures);
+  const controller = element("span", "controller", "controller");
+  controller.hidden = true;
+  status.append(controller, relay, chart, latency, failures);
   document.body.append(badge, status, board, legend);
   return {
-    elements: { board, chrome, balls, effects, legend, tooltip, badge, status, relay, chart, latency, failures },
+    elements: {
+      board,
+      chrome,
+      balls,
+      effects,
+      legend,
+      tooltip,
+      badge,
+      status,
+      relay,
+      chart,
+      latency,
+      failures,
+      controller,
+    },
     remove: () => {
       badge.remove();
       status.remove();
@@ -445,6 +461,7 @@ function snapshot(
     runners,
     larger: [],
     trouble: { silent: false, failures: 0, latest: null },
+    controller: null,
   };
 }
 
@@ -1217,7 +1234,7 @@ test("followRunners() shows the first snapshot afresh, and animates later ones, 
     const { view, opened } = await follow(elements);
     const socket = opened[0][1];
     // The board is shown afresh when its size is first observed, which
-    // happens by the time an observer made after the page's own hears of it.
+    // happens by the time an observer made after the page's own is told of it.
     await new Promise<void>((resolve) => {
       const observer = new ResizeObserver(() => {
         observer.disconnect();
@@ -1326,7 +1343,7 @@ test("followRunners() waits for a socket that opens later, and shows it is not c
   }
 });
 
-test("followRunners() takes a ping as hearing from the server, and opens another socket at once only after a socket it heard from closes", async () => {
+test("followRunners() takes a ping as a message from the server, and opens another socket at once only after a socket that carried a message closes", async () => {
   const { elements, remove } = mount();
   try {
     const { opened } = await follow(elements);
@@ -1349,7 +1366,7 @@ test("followRunners() takes a ping as hearing from the server, and opens another
   }
 });
 
-test("followRunners() gives up on an open socket silent for more than three checks' time, closing it and opening another at once, and hears nothing more from it", async () => {
+test("followRunners() gives up on an open socket silent for more than three checks' time, closing it and opening another at once, and takes nothing more from it", async () => {
   const { elements, remove } = mount();
   try {
     const clock = checkedClock();
@@ -1369,7 +1386,7 @@ test("followRunners() gives up on an open socket silent for more than three chec
     expect(badgeOf(elements)).toEqual(OFFLINE);
     expect(opened).toHaveLength(2);
 
-    // What the socket given up on says after is not heard, and its closing
+    // What the socket given up on says after is ignored, and its closing
     // opens no other.
     silent.deliver(snapshot([job(2, 4, { runner: "ci-mac-01-1" })]));
     silent.drop();
@@ -1476,11 +1493,11 @@ test("followRunners() gives up on a socket that never finishes opening, trying a
   }
 });
 
-test("followRunners() sets the badge to LIVE when a socket carries a message, to OFFLINE when it loses the socket, and to LIVE again when a new one is heard", async () => {
+test("followRunners() sets the badge to LIVE when a socket carries a message, to OFFLINE when it loses the socket, and to LIVE again when a new one carries a message", async () => {
   const { elements, remove } = mount();
   try {
     const clock = checkedClock();
-    // The page's markup says LIVE before anything is heard; marked offline, a
+    // The page's markup says LIVE before any message arrives; marked offline, a
     // first message must say LIVE for itself.
     elements.badge.textContent = "● OFFLINE";
     elements.badge.classList.add("offline");
@@ -1489,8 +1506,8 @@ test("followRunners() sets the badge to LIVE when a socket carries a message, to
     opened[0][1].deliver({ type: "ping" });
     expect(badgeOf(elements)).toEqual(LIVE);
 
-    // Heard from, the socket is opened again at once when it closes, and the
-    // badge stays OFFLINE until the new one carries something.
+    // Once it carries a message, the socket is opened again at once when it
+    // closes, and the badge stays OFFLINE until the new one carries something.
     opened[0][1].drop();
     expect(badgeOf(elements)).toEqual(OFFLINE);
     expect(opened).toHaveLength(2);
@@ -1499,8 +1516,8 @@ test("followRunners() sets the badge to LIVE when a socket carries a message, to
     opened[1][1].deliver(snapshot([]));
     expect(badgeOf(elements)).toEqual(LIVE);
 
-    // One that closes unheard leaves it OFFLINE through the check that opens
-    // the next, until that one is heard.
+    // One that closes without a message leaves it OFFLINE through the check
+    // that opens the next, until that one carries one.
     opened[1][1].drop();
     await opened[2][1].listening;
     opened[2][1].drop();
@@ -1523,8 +1540,8 @@ test("followRunners() first tells each socket it opens that the page is visible"
     const { opened } = await follow(elements, clock.every, clock.now);
     expect(opened[0][1].sent).toEqual([VISIBLE]);
 
-    // One opened at once after a socket heard from closes, and one opened by
-    // a check.
+    // One opened at once after a socket that carried a message closes, and
+    // one opened by a check.
     opened[0][1].deliver({ type: "ping" });
     opened[0][1].drop();
     await opened[1][1].listening;
@@ -1629,7 +1646,7 @@ test("followRunners() draws the board again at its new size when it is resized, 
     await nextFrame();
     expect(view.counts).toEqual({ shown: 1, leaving: 1 });
 
-    // An observer made after the page's own hears of a change after it.
+    // An observer made after the page's own is told of a change after it.
     const resized = new Promise<void>((resolve) => {
       const observer = new ResizeObserver((entries) => {
         if (entries.some((entry) => entry.contentRect.width === 2 * BOARD_WIDTH)) {

@@ -3,6 +3,7 @@
 //! All entry points take trusted executor inputs, including the locks,
 //! binding contracts and reserved ingress from the admission queue.
 
+mod bindings;
 mod cutover;
 pub mod follow;
 mod function;
@@ -18,7 +19,7 @@ use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::PrincipalId,
-    instances::{Instance, Labeled, StateKey},
+    instances::{Instance, Labeled, Source, StateKey},
     labels::LabelStore,
     members::{Members, Role},
     schema::{Index, RelationKey, Value as Stored, outcome::Disposition},
@@ -32,6 +33,16 @@ use commonfabric_core_verify::{VerifiedPlan, upgrade::*, verify_plan};
 use crate::{Datum, Refusal, space_instance::role};
 pub use cutover::UpgradeSpace;
 pub use succession::{UpgradeEngine, can_upgrade_plan};
+
+pub use bindings::rehearsal_bindings_fit;
+pub(crate) use bindings::{broken_binding, broken_branch_binding};
+
+fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
+    if let Some(reason) = broken_binding(store, input.current, input.candidate)? {
+        return Err(Error::Rejected(reason));
+    }
+    Ok(())
+}
 
 /// Trusted diagnostics. A host applies its disclosure policy before release.
 #[derive(Debug)]

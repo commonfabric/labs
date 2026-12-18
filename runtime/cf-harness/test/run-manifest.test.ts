@@ -433,3 +433,30 @@ describe("run-manifest", () => {
     });
   });
 });
+
+test("parseLoomRunManifestJson keeps the prompt's declared confidentiality and refuses one it cannot read", () => {
+  const manifest = (promptConfidentiality: unknown) =>
+    JSON.stringify({
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+      source: "loom",
+      cfc: { promptConfidentiality },
+    });
+  const owner = "https://cfc.test/atom/owner";
+  assertEquals(
+    parseLoomRunManifestJson(manifest([owner, { anyOf: [owner, "x"] }])).cfc
+      ?.promptConfidentiality,
+    [owner, { anyOf: [owner, "x"] }],
+  );
+  assertEquals(
+    parseLoomRunManifestJson(manifest([])).cfc?.promptConfidentiality,
+    [],
+  );
+  for (const bad of ["owner", {}, [7], [{ anyOf: [] }]]) {
+    assertThrows(
+      () => parseLoomRunManifestJson(manifest(bad)),
+      Error,
+      "run manifest cfc.promptConfidentiality must be a list of confidentiality clauses",
+    );
+  }
+});

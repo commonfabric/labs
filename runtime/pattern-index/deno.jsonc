@@ -3,6 +3,7 @@
   "exports": {
     ".": "./mod.ts",
     "./client": "./src/client.ts",
+    "./data-files": "./src/data-files.ts",
     "./deploy": "./src/deploy.ts",
     "./feedback": "./src/feedback.ts",
     "./front": "./src/front.ts",

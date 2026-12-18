@@ -150,8 +150,8 @@ describe("local-jobs/lane attachments", () => {
     script: ReturnType<typeof scriptedJob>,
     foreign = false,
   ) => {
-    const pkcs8 = await Identity.generatePkcs8();
-    const signer = await Identity.fromPkcs8(pkcs8);
+    const pkcs8 = await Identity.generateKeyFile();
+    const signer = await Identity.fromKeyFile(pkcs8);
     const identityKeyPath = join(dir, "identity.key");
     await Deno.writeFile(identityKeyPath, pkcs8);
     storage = StorageManager.emulate({ as: signer });

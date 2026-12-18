@@ -24,6 +24,7 @@ import {
 
 import { namesInstancesByDefault } from "../src/builder/instance-name.ts";
 import { Runtime } from "../src/runtime.ts";
+import type { Action } from "../src/scheduler/types.ts";
 import { EmulatedStorageManager } from "../src/storage/v2-emulate.ts";
 import {
   newSharedServer,
@@ -203,6 +204,57 @@ describe("storage-view-owner", () => {
     expect(server.viewInterestsForSpace(space).map((entry) => entry.view))
       .toEqual(views);
     replacement.release();
+  });
+
+  it("loads again a document that left with the view that brought it", async () => {
+    const { id } = runtime.getCell(space, "brought by a view")
+      .getAsNormalizedFullLink();
+    await write(id, "stored");
+    const replica = manager.open(space).replica;
+    const owner = replica.acquireViewInterests!(() => {});
+
+    // While the view covers the document, a link to it has nothing to load.
+    expect(await owner.set([interest("read", owner.nextRevision(), id)]))
+      .toBe(true);
+    expect(replica.getDocument(id)).toEqual({ value: "stored" });
+    expect(manager.shouldPullDoc(space, id)).toBe(false);
+
+    // Once the view is gone so is the document, and a link to it loads it.
+    expect(await owner.set([])).toBe(true);
+    expect(replica.getDocument(id)).toBeUndefined();
+    expect(manager.shouldPullDoc(space, id)).toBe(true);
+    owner.release();
+  });
+
+  it("keeps current a document an action reads past the view that brought it", async () => {
+    const { id } = runtime.getCell(space, "read past its view")
+      .getAsNormalizedFullLink();
+    await write(id, "before");
+    const owner = manager.open(space).replica.acquireViewInterests!(() => {});
+    expect(await owner.set([interest("read", owner.nextRevision(), id)]))
+      .toBe(true);
+    // A raw transaction read, so only the view loads the document.
+    const seen: unknown[] = [];
+    const changed = Promise.withResolvers<void>();
+    const action: Action = (tx) => {
+      seen.push(tx.readValueOrThrow({ space, scope: "space", id, path: [] }));
+      if (seen.length > 1) changed.resolve();
+    };
+    cleanup.push(runtime.scheduler.subscribe(action, {
+      reads: [],
+      shallowReads: [],
+      writes: [],
+    }, { isEffect: true }));
+    await runtime.scheduler.idle();
+
+    expect(await owner.set([])).toBe(true);
+    await manager.synced();
+    await write(id, "after");
+    await server.flushSessions([space]);
+    await changed.promise;
+
+    expect(seen).toEqual(["before", "after"]);
+    owner.release();
   });
 
   it("refuses nonempty view demand when the server does not advertise support", async () => {

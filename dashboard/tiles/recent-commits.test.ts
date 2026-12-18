@@ -12,7 +12,9 @@ import {
   commitRows,
   createRecentCommits,
   OrganizationCommits,
+  ageMark,
   runOutcome,
+  sizeBars,
 } from "./recent-commits.ts";
 import { afterEach, beforeEach, describe, it } from "@commonfabric/test-support/test";
 
@@ -37,8 +39,14 @@ function run(over: Partial<Run> = {}): Run {
   };
 }
 
-function commit(repo: string, sha: string, at: string, title = sha): Commit {
-  return { repo, sha, title, at };
+function commit(
+  repo: string,
+  sha: string,
+  at: string,
+  title = sha,
+  pull: Commit["pull"] = { openedAt: at, additions: 0, deletions: 0 },
+): Commit {
+  return { repo, sha, title, at, pull };
 }
 
 function ctx(
@@ -120,7 +128,10 @@ function standIn(repos: () => RepoSpec[], calls: string[]): () => void {
             number: index + 1,
             title: held.title,
             baseRefName: "main",
+            createdAt: held.pull?.openedAt,
             mergedAt: held.at,
+            additions: held.pull?.additions,
+            deletions: held.pull?.deletions,
             mergeCommit: { oid: held.sha },
             author: { __typename: "User" },
           }],
@@ -175,21 +186,28 @@ describe("recent-commits", () => {
   });
 
   describe("runOutcome()", () => {
-    it("returns a green dot and `green` for a run that passed on its first attempt", () => {
-      expect(runOutcome(run())).toEqual({ dot: "green", text: "green" });
+    it("returns a green dot and `passed` for a run that passed on its first attempt", () => {
+      expect(runOutcome(run())).toEqual({ dot: "green", text: "passed" });
     });
 
-    it("returns a gray dot and names the attempt for a run that passed only on a retry", () => {
+    it("returns an amber dot and names the attempt for a run that passed only on a retry", () => {
       expect(runOutcome(run({ run_attempt: 3 }))).toEqual({
-        dot: "gray",
-        text: "green on retry #3",
+        dot: "amber",
+        text: "passed on attempt 3",
       });
     });
 
-    it("returns a red dot and the conclusion for a run that failed", () => {
+    it("returns a gray dot and the conclusion for a cancelled run, retried or not", () => {
+      for (const run_attempt of [1, 2]) {
+        expect(runOutcome(run({ conclusion: "cancelled", run_attempt })))
+          .toEqual({ dot: "gray", text: "cancelled" });
+      }
+    });
+
+    it("returns a red dot and the conclusion, in words, for a run that failed", () => {
       expect(runOutcome(run({ conclusion: "timed_out" }))).toEqual({
         dot: "red",
-        text: "timed_out",
+        text: "timed out",
       });
     });
 
@@ -207,6 +225,51 @@ describe("recent-commits", () => {
         dot: "run",
         text: "running · attempt 2",
       });
+    });
+  });
+
+  describe("sizeBars()", () => {
+    it("reaches left as far as the lines removed and right as far as the lines added, on a logarithmic scale from ten to a million, signing a bar wide enough, and draws no bar for no lines", () => {
+      const bars = sizeBars(1_204, 318);
+      expect(bars).toContain(
+        `role="img" aria-label="318 lines removed and 1,204 lines added" title="−318 +1,204">`,
+      );
+      expect(bars).toContain(
+        `<span class="evhalf"><span class="evbar del" style="width:30.0%">−</span></span><span class="evhalf"><span class="evbar add" style="width:41.6%">+</span></span>`,
+      );
+      expect(sizeBars(1, 0)).toContain(
+        `aria-label="0 lines removed and 1 line added" title="−0 +1"><span class="evhalf"></span><span class="evhalf"><span class="evbar add" style="width:0.0%"></span></span>`,
+      );
+      expect(sizeBars(1_000, 15)).toContain(
+        `<span class="evbar del" style="width:3.5%"></span></span><span class="evhalf"><span class="evbar add" style="width:40.0%">+</span>`,
+      );
+      expect(sizeBars(5_000_000, 1_000_000)).toContain(
+        `<span class="evbar del" style="width:100.0%">−</span></span><span class="evhalf"><span class="evbar add" style="width:100.0%">+</span>`,
+      );
+    });
+  });
+
+  describe("ageMark()", () => {
+    it("reaches on a logarithmic scale from 2¹¹ to 2²¹ seconds, and no further than either end for a time past it", () => {
+      const at = (ms: number) => ageMark(ms).match(/width:([\d.]+)%/)?.[1];
+      expect(at(2 ** 16 * 1_000)).toBe("50.0");
+      expect(at(3 * 3_600_000)).toBe("24.0");
+      expect(at(2 ** 11 * 1_000)).toBe("0.0");
+      expect(at(10 * 60_000)).toBe("0.0");
+      expect(at(2 ** 21 * 1_000)).toBe("100.0");
+      expect(at(60 * 86_400_000)).toBe("100.0");
+    });
+  });
+
+  describe("the tile's page", () => {
+    it("has a legend that draws each column at the end of its scale and names the scale", () => {
+      const note = createRecentCommits().page?.note ?? "";
+      expect(note).toContain(
+        `<span aria-hidden="true">${sizeBars(1_000_000, 1_000_000)}</span>the lines the pull request removed and added, on a logarithmic scale from 10 to 1,000,000`,
+      );
+      expect(note).toContain(
+        `<span aria-hidden="true">${ageMark(2 ** 21 * 1_000)}</span>how long it was open before it landed, on a logarithmic scale from 34 min to 24 days`,
+      );
     });
   });
 
@@ -255,7 +318,12 @@ describe("recent-commits", () => {
         }),
       ]);
       expect(rows.map((row) => row.commit)).toEqual([
-        commit(WEAVER_REPO, "w", "2026-09-30T11:00:00Z", "weaver change (#5)"),
+        {
+          repo: WEAVER_REPO,
+          sha: "w",
+          title: "weaver change (#5)",
+          at: "2026-09-30T11:00:00Z",
+        },
         commit(REPO, "a", "2026-09-30T10:00:00Z"),
       ]);
       expect(rows[0].run?.id).toBe(1);
@@ -705,7 +773,10 @@ describe("recent-commits", () => {
             number: 9,
             title: "A change",
             baseRefName: "main",
+            createdAt: "2026-09-29T09:00:00Z",
             mergedAt: "2026-09-30T09:00:00Z",
+            additions: 40,
+            deletions: 4,
             mergeCommit: { oid: "branch-tip" },
             author: { __typename: "User" },
             ...over,
@@ -759,7 +830,11 @@ describe("recent-commits", () => {
           expect(organization.commits).toEqual([
             commit(`${ORG}/infra`, "newer", "2026-09-30T11:00:00Z", "newer (#1)"),
             commit(`${ORG}/infra`, "older", "2026-09-30T10:00:00Z", "older (#2)"),
-            commit(`${ORG}/infra`, "ghost", "2026-09-30T09:00:00Z", "A change (#9)"),
+            commit(`${ORG}/infra`, "ghost", "2026-09-30T09:00:00Z", "A change (#9)", {
+              openedAt: "2026-09-29T09:00:00Z",
+              additions: 40,
+              deletions: 4,
+            }),
           ]);
         });
 
@@ -787,7 +862,7 @@ describe("recent-commits", () => {
           expect(calls).toContain(`graphql ${ORG}/garbled`);
         });
 
-        it("logs and throws away a repository's read when a pull request in its history, or the history itself, has the wrong shape", async () => {
+        it("logs and throws away a repository's read when a pull request in its history, such as one with no time it was opened or no count of lines, or the history itself, has the wrong shape", async () => {
           restore = standIn(() => [
             {
               name: "pulled",
@@ -797,6 +872,28 @@ describe("recent-commits", () => {
                 associatedPullRequests: { nodes: [{ number: "9" }] },
               }],
             },
+            ...[
+              { name: "unopened", additions: 0 },
+              { name: "unsized", createdAt: "2026-09-30T11:00:00Z" },
+            ].map(({ name, ...pull }) => ({
+              name,
+              pushedAt: "2026-09-30T12:00:00Z",
+              others: [{
+                oid: "o",
+                associatedPullRequests: {
+                  nodes: [{
+                    number: 1,
+                    title: "A change",
+                    baseRefName: "main",
+                    mergedAt: null,
+                    deletions: 0,
+                    mergeCommit: null,
+                    author: null,
+                    ...pull,
+                  }],
+                },
+              }],
+            })),
             {
               name: "nodeless",
               pushedAt: "2026-09-30T12:00:00Z",
@@ -814,7 +911,7 @@ describe("recent-commits", () => {
           expect(await organization.refresh(CREDENTIAL)).toBe(false);
 
           expect(organization.commits).toEqual([]);
-          for (const name of ["pulled", "nodeless"]) {
+          for (const name of ["pulled", "unopened", "unsized", "nodeless"]) {
             expect(logged).toContain(
               `recent commits: could not read ${ORG}/${name}'s commits: GitHub commit history returned invalid data`,
             );
@@ -908,13 +1005,17 @@ describe("recent-commits", () => {
               mk(REPO, "2026-09-30T12:00:00Z", 3, "labs c (#3)"),
               mk(REPO, "2026-09-30T09:00:00Z", 2, "labs a (#2)"),
             ];
+        using _time = new FakeTime(Date.parse("2026-09-30T13:00:00Z"));
         const view = await createRecentCommits().collect(ctx(byRepo));
         const order = [
           ...(view.extra ?? "").matchAll(/<a class="pr"[^>]*\/pull\/(\d+)"/g),
         ].map((match) => match[1]);
         expect(order).toEqual(["3", "7", "6", "2"]);
+        // The rows are one list, which shows more of each row when it is wide.
+        expect(view.extra).toMatch(/^<div class="evlist">.*<\/div>$/s);
         expect(view.status).toBe("good");
-        expect(view.aside).toContain(">4 in window</span>");
+        // The header counts the rows and says how far back the oldest reaches.
+        expect(view.aside).toBe(`<span class="hfacet">4 in 4 hours</span>`);
 
         // The text links to the run, the pull request number to the pull
         // request, and the arrow to the pull request that landed the commit.
@@ -926,15 +1027,20 @@ describe("recent-commits", () => {
           `<a class="evarrow" data-focus-key="pr-arrow-${key}" href="https://github.com/${REPO}/pull/3" target="_blank" rel="noopener" aria-label="Open landed change on GitHub">↗</a>`,
         );
         expect(rowsOf(view.extra)[2]).toContain("weaver · weaver b ");
-        // The dot alone says how the run went, in its shape and color and,
-        // for a pointer or a screen reader, in words; the text does not.
+        // The dot says how the run went, in its shape and color and, for a
+        // pointer or a screen reader, in words; the title does not. A commit
+        // listed only for its run has no pull request to count lines of or
+        // to have been open.
         expect(rowsOf(view.extra)[0]).toContain(
-          `<span class="dot green" role="img" aria-label="green" title="green"></span>`,
+          `<span class="dot green" role="img" aria-label="passed" title="passed"></span>`,
         );
-        expect(view.extra).not.toContain("· green ·");
+        expect(view.extra).not.toContain("· passed ·");
+        expect(rowsOf(view.extra)[0]).toContain(
+          `</span><span class="evwide evsize"></span><span class="evwide evopen"></span><a class="evdur"`,
+        );
       });
 
-      it("names a failed run and a running one in their dots, and in no row's text", async () => {
+      it("names a failed run and a running one in their dots, and in no row's title", async () => {
         const view = await createRecentCommits().collect(
           ctx((repo) =>
             repo === REPO
@@ -957,10 +1063,10 @@ describe("recent-commits", () => {
           `<span class="dot run" role="img" aria-label="running · attempt 2" title="running · attempt 2"></span>`,
         );
         expect(failed).toContain(
-          `<span class="dot red" role="img" aria-label="timed_out" title="timed_out"></span>`,
+          `<span class="dot red" role="img" aria-label="timed out" title="timed out"></span>`,
         );
         expect(view.extra).not.toContain("· running");
-        expect(view.extra).not.toContain("· timed_out");
+        expect(view.extra).not.toContain("· timed out");
       });
 
       it("dates a row, with a UTC fallback and a viewer-local marker", async () => {
@@ -998,10 +1104,22 @@ describe("recent-commits", () => {
         expect(await status(["failure", "success"])).toBe("bad");
         expect(await status(failingAt(RECENT_WINDOW - 1))).toBe("warn");
         expect(await status(failingAt(RECENT_WINDOW))).toBe("good");
+        // A cancelled run, or one that passed only on a retry, is no failure.
+        expect(await status(["cancelled", "failure"])).toBe("warn");
+        const retried = await createRecentCommits().collect(ctx((repo) =>
+          repo === REPO ? [run({ repo, run_attempt: 2 })] : []
+        ));
+        expect(retried.status).toBe("good");
         expect(await status([])).toBe("unknown");
       });
 
-      it("shows a run's duration as a link to the commit's Gantt when there is one, and the run's state when it has no duration", async () => {
+      it("counts no rows in its header when it has none", async () => {
+        const view = await createRecentCommits().collect(ctx(() => []));
+        expect(view.aside).toBeUndefined();
+        expect(view.extra).toContain("waiting for first poll");
+      });
+
+      it("shows a run's duration as a link to the commit's Gantt when there is one, the run's state when it has no duration, and says in a tooltip what each is, and whether the run stopped before it finished", async () => {
         const start = Date.parse("2026-07-21T18:00:00Z");
         const timed = run({
           id: 41,
@@ -1034,23 +1152,58 @@ describe("recent-commits", () => {
           run_started_at: new Date(start - 240_000).toISOString(),
           updated_at: new Date(start - 198_000).toISOString(),
         });
+        const stopped = (id: number, conclusion: string) =>
+          run({
+            id,
+            repo: WEAVER_REPO,
+            conclusion,
+            head_sha: `${id}`.padEnd(40, "0"),
+            created_at: new Date(start - id * 10_000).toISOString(),
+            run_started_at: new Date(start - id * 10_000).toISOString(),
+            updated_at: new Date(start - id * 10_000 + 30_000).toISOString(),
+          });
         const view = await createRecentCommits().collect(ctx((repo) =>
           repo === REPO
             ? [timed, running, untimed]
             : repo === WEAVER_REPO
-            ? [weaver]
+            ? [
+              weaver,
+              stopped(50, "cancelled"),
+              stopped(51, "timed_out"),
+              stopped(52, "startup_failure"),
+            ]
             : []
         ));
-        const [first, second, third, fourth] = rowsOf(view.extra);
+        const [first, second, third, fourth, cancelled, timedOut, unstarted] =
+          rowsOf(view.extra);
         expect(first).toContain(
           `class="evdur" data-focus-key="gantt-labs-${"a".repeat(40)}" href="${
             commitGanttHref(timed, [timed])?.replaceAll("&", "&amp;")
           }"`,
         );
-        expect(first).toContain(">3m 05s</a>");
-        expect(second).toContain('<span class="evdur">running</span>');
-        expect(third).toContain('<span class="evdur">—</span>');
-        expect(fourth).toContain('<span class="evdur">42s</span>');
+        // Each says what it is when pointed at.
+        expect(first).toContain(
+          `title="CI run time · click for job timeline">3m 05s</a>`,
+        );
+        expect(second).toContain(
+          '<span class="evdur" title="CI is still running">running</span>',
+        );
+        expect(third).toContain(
+          '<span class="evdur" title="CI run time unavailable">—</span>',
+        );
+        expect(fourth).toContain(
+          '<span class="evdur" title="CI run time">42s</span>',
+        );
+        // A run that stopped before it finished says so.
+        expect(cancelled).toContain(
+          '<span class="evdur" title="CI run time before it was canceled">30s</span>',
+        );
+        expect(timedOut).toContain(
+          '<span class="evdur" title="CI run time before it timed out">30s</span>',
+        );
+        expect(unstarted).toContain(
+          '<span class="evdur" title="CI run time before it failed to start">30s</span>',
+        );
       });
 
       it("opens the text of a row whose commit the green branch is or was at with a star, solid only for the commit it is at now", async () => {
@@ -1096,7 +1249,11 @@ describe("recent-commits", () => {
             name: "specs",
             pushedAt: "2026-09-30T13:00:00Z",
             commits: [
-              commit(`${ORG}/specs`, "s", "2026-09-30T13:00:00Z", "spec"),
+              commit(`${ORG}/specs`, "s", "2026-09-30T13:00:00Z", "spec", {
+                openedAt: "2026-09-30T10:00:00Z",
+                additions: 1204,
+                deletions: 318,
+              }),
             ],
           },
         ], calls);
@@ -1121,7 +1278,11 @@ describe("recent-commits", () => {
         const after = await tile.collect(collecting);
         const [specs, labs] = rowsOf(after.extra);
         expect(specs).toContain(
-          `<span class="dot"></span><span class="evtxt"><a data-focus-key="title-specs-s-0" href="https://github.com/${ORG}/specs/commit/s" target="_blank" rel="noopener">specs · spec </a><a class="pr" data-focus-key="title-specs-s-1" href="https://github.com/${ORG}/specs/pull/1" target="_blank" rel="noopener">(#1)</a></span><span class="evdur"></span>`,
+          `<span class="dot"></span><span class="evtxt"><a data-focus-key="title-specs-s-0" href="https://github.com/${ORG}/specs/commit/s" target="_blank" rel="noopener">specs · spec </a><a class="pr" data-focus-key="title-specs-s-1" href="https://github.com/${ORG}/specs/pull/1" target="_blank" rel="noopener">(#1)</a></span><span class="evwide evsize">${
+            sizeBars(1_204, 318)
+          }</span><span class="evwide evopen" title="Time the pull request was open before merging"><span class="evagetext">3h</span>${
+            ageMark(3 * 3_600_000)
+          }</span><span class="evdur"></span>`,
         );
         expect(labs).toContain(
           `<time class="t" datetime="2026-09-30T12:00:00Z"`,

@@ -1,9 +1,14 @@
 import { expect } from "@std/expect";
 import { Database } from "@db/sqlite";
 
+import {
+  CFC_ATOM_TYPE,
+  CFC_CONCEPT_KIND,
+  cfcAtom,
+} from "@commonfabric/api/cfc";
 import type { BrowsingReceipt } from "@commonfabric/cf-harness/contracts/browsing-receipt";
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
-import { CFC_ATOM_TYPE, CFC_CONCEPT_KIND } from "@commonfabric/api/cfc";
+import { createHarnessHandleTable } from "@commonfabric/cf-harness/handle-table";
 import { Identity, legacySpaceDid } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -24,7 +29,11 @@ import {
   PROFILE_UNAVAILABLE,
 } from "../../src/local-jobs/lane.ts";
 import { createLocalJobApi } from "../../src/local-jobs/api.ts";
-import { answerReply, scriptedJob } from "../fixtures/scripted-job.ts";
+import {
+  answerReply,
+  scriptedJob,
+  toolReply,
+} from "../fixtures/scripted-job.ts";
 import { browserChild, delegatedBrowse } from "./fixtures/delegated-browse.ts";
 
 import type { LocalJobProfile } from "../../src/local-jobs/profiles.ts";
@@ -1250,6 +1259,72 @@ describe("local-jobs/lane", () => {
       });
     });
 
+    it("keeps a non-browsing build's web caveats with or without a run report", async () => {
+      const profiles = new Map<string, LocalJobProfile>([["pattern-build", {
+        ...ASK,
+        tools: ["web_fetch"],
+      }]]);
+      const { store, lane, nextRun, enqueue } = laneWith({ profiles });
+      const page = cfcAtom.resource("WebPage", "https://example.org");
+      const label = {
+        confidentiality: [
+          cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInjectionRiskUnscreened, page),
+          cfcAtom.caveat(CFC_CONCEPT_KIND.PromptInfluence, page),
+        ],
+      };
+      await lane.start();
+      try {
+        for (
+          const [index, report] of [undefined, { modelTurns: 3 }].entries()
+        ) {
+          const id = enqueue(String(index), REQUEST, "pattern-build");
+          const run = await nextRun(index);
+          run.settle({
+            outcome: "completed",
+            structuredResult: { built: true },
+            handleTable: createHarnessHandleTable(id),
+            label,
+            report,
+          });
+          const job = await reached(store, id, "completed");
+          expect(job.browses).toBeUndefined();
+          expect(job.report).toEqual({ ...report, resultLabel: label });
+        }
+      } finally {
+        await lane.stop();
+      }
+    });
+
+    it("keeps a supplied empty label and leaves a failed run's report unlabeled", async () => {
+      const { store, lane, nextRun, enqueue } = laneWith();
+      await lane.start();
+      try {
+        const id = enqueue("a");
+        const report = { modelTurns: 1 };
+        (await nextRun(0)).settle({
+          outcome: "completed",
+          structuredResult: {},
+          handleTable: createHarnessHandleTable(id),
+          label: { confidentiality: [] },
+          report,
+        });
+        expect((await reached(store, id, "completed")).report).toEqual({
+          ...report,
+          resultLabel: { confidentiality: [] },
+        });
+
+        const failed = enqueue("b");
+        (await nextRun(1)).settle({
+          outcome: "failed",
+          errorCode: "LIMIT_REACHED",
+          report,
+        });
+        expect((await reached(store, failed, "failed")).report).toEqual(report);
+      } finally {
+        await lane.stop();
+      }
+    });
+
     it("runs a job on its profile's model provider, whatever provider its request names", async () => {
       const profiles = new Map([
         ["pinned", { ...ASK, modelProvider: "openai-codex" as const }],
@@ -1668,9 +1743,9 @@ describe("local-jobs/lane", () => {
       const identityKey = async () => {
         const dir = await Deno.makeTempDir({ prefix: "local-job-lane-" });
         const path = join(dir, "identity.key");
-        const pkcs8 = await Identity.generatePkcs8();
+        const pkcs8 = await Identity.generateKeyFile();
         await Deno.writeFile(path, pkcs8);
-        const did = (await Identity.fromPkcs8(pkcs8)).did();
+        const did = (await Identity.fromKeyFile(pkcs8)).did();
         return { dir, path, did };
       };
 
@@ -2109,6 +2184,108 @@ describe("local-jobs/lane", () => {
           store.close();
           await Deno.remove(workRoot, { recursive: true });
         }
+      });
+
+      /**
+       * Runs a job through the real runner, harness and prompt loop, with
+       * scripted replies: its agent starts a browsing run on the person's
+       * words, then answers with what the run told it. A result schema is
+       * more than the person's words, so the consent checker judges the
+       * start, and answers with `verdict`. Returns the job, what its agent
+       * was told, how often the checker was asked, and whether a browsing
+       * run's model was called.
+       */
+      const browseThrough = async (verdict: string) => {
+        const store = LocalJobStore.open(":memory:");
+        const workRoot = await Deno.makeTempDir();
+        const told: string[] = [];
+        let judged = 0;
+        let ran = false;
+        const script = scriptedJob((request) => {
+          const offered = request.tools.map((tool) => tool.toolId);
+          if (offered.includes("browser_sessions")) {
+            ran = true;
+            return { role: "assistant", content: "Wool socks cost $9." };
+          }
+          if (offered.includes("start_browsing")) {
+            const last = request.transcript.at(-1);
+            if (last?.role !== "tool") {
+              return toolReply("start_browsing", { request: true });
+            }
+            told.push(String(last.content));
+            return answerReply("done");
+          }
+          if (offered.join() === "answer") {
+            judged += 1;
+            return toolReply("answer", { value: verdict });
+          }
+          throw new Error(`unexpected model call offering ${offered}`);
+        });
+        const lane = new LocalJobLane({
+          store,
+          workRoot,
+          profiles: new Map([["ask", {
+            ...ASK,
+            tools: ["read_file"],
+            browserHost: true,
+            model: "scripted",
+          }]]),
+          maxConcurrent: 1,
+          harnessDeps: script.deps,
+        });
+        try {
+          await lane.start();
+          const id = idOf(
+            store.enqueue("cfs:weaver", "ask", "a", {
+              ...DECLARED,
+              task: "Find wool socks.",
+              resultSchema: {
+                type: "object",
+                properties: { answer: { type: "string" } },
+                required: ["answer"],
+              },
+            }),
+          );
+          lane.kick();
+          const job = await reached(store, id, "completed", "failed");
+          return { job, told, judged, ran };
+        } finally {
+          await lane.stop();
+          store.close();
+          await Deno.remove(workRoot, { recursive: true });
+        }
+      };
+
+      it("runs a browsing run its agent starts once the consent checker allows it, and gives the job the run's answer", async () => {
+        const { job, told, judged, ran } = await browseThrough("request 1");
+
+        expect(job.errorDetail).toBeUndefined();
+        expect(job.state).toBe("completed");
+        expect(judged).toBe(1);
+        expect(ran).toBe(true);
+        expect(job.browses).toBe(true);
+        expect(job.receipts?.filter((receipt) => receipt.type === "start"))
+          .toEqual([expect.objectContaining({ outcome: "started" })]);
+        expect(told.map((content) => JSON.parse(content))).toEqual([
+          expect.objectContaining({
+            status: "answered",
+            answer: "Wool socks cost $9.",
+          }),
+        ]);
+      });
+
+      it("starts no browsing run where the consent checker allows nothing, and tells the job's agent the start was refused", async () => {
+        const { job, told, judged, ran } = await browseThrough("none");
+
+        expect(job.state).toBe("completed");
+        expect(judged).toBe(1);
+        expect(ran).toBe(false);
+        expect(job.browses).toBeUndefined();
+        expect(job.receipts?.filter((receipt) => receipt.type === "start"))
+          .toEqual([expect.objectContaining({ outcome: "refused" })]);
+        expect(told.map((content) => JSON.parse(content))).toEqual([
+          expect.objectContaining({ status: "error", code: "refused" }),
+        ]);
       });
 
       const done = {
