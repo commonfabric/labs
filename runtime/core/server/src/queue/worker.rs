@@ -403,18 +403,49 @@ impl Paused {
     /// A connector can advance both ingress and the writer epoch without
     /// changing rows. Refresh the drained queue before it admits another
     /// event from an older block (STORE-13).
-    pub(crate) fn refresh_admission(&mut self, store: &mut Store, queue: &Queue) -> HostResult<()> {
+    pub(crate) fn refresh_admission(
+        &mut self,
+        store: &mut Store,
+        queue: &Queue,
+        take: impl FnOnce(u64) -> Option<commonfabric_core_store::events::IngressBlock>,
+    ) -> HostResult<()> {
         let mut state = queue.state.lock().expect("queue lock");
         let admission = state.admission.as_mut().expect("active admission");
-        if admission.events.ingress_bound() != reserved_bound(store)? {
-            (self.sequencing, self.ingress, admission.events) =
-                open_queue_writer(store, &queue.limits)?;
+        let bound = reserved_bound(store)?;
+        if admission.events.ingress_bound() != bound {
+            if admission.events.ingress_bound() == 0
+                && self.sequencing.holds(store)?
+                && let Some(block) = take(bound)
+            {
+                // The directory may have replenished the suffix. Start the
+                // queue's next reservation at the current durable bound.
+                self.ingress = open_ingress(store, AdmissionConfig::default())?;
+                admission.events.forget_retries();
+                admission.events.supply_ingress(block);
+            } else {
+                (self.sequencing, self.ingress, admission.events) =
+                    open_queue_writer(store, &queue.limits)?;
+            }
             admission.last_time = Sequencer::resume(store, &mut self.sequencing).coarse_time_ms();
             admission.lookups = 0;
             drop(state);
             self.labels = LabelStore::open(store)?;
         }
         Ok(())
+    }
+
+    /// Hands the remaining reservation to the directory while the queue is
+    /// paused. A subsequent queue write must refresh its admission first.
+    pub(crate) fn take_ingress(
+        &self,
+        queue: &Queue,
+        bound: u64,
+        count: u64,
+    ) -> Option<commonfabric_core_store::events::IngressBlock> {
+        let mut state = queue.state.lock().expect("queue lock");
+        let events = &mut state.admission.as_mut()?.events;
+        (events.ingress_bound() == bound && events.remaining_ingress() >= count)
+            .then(|| events.take_ingress())
     }
 
     /// The dictionary the writer resumes with after the directory turn.

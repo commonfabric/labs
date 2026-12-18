@@ -1338,6 +1338,14 @@ export class RowClientHost {
       : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
       ? "replacement"
       : "live";
+    // Receipts can survive a replacement baseline. Their discarded deltas
+    // may refer to child windows that no longer exist in this core.
+    if (
+      delivery.kind === "frame" && !delivery.deltas.length &&
+      delivery.identifiers.length
+    ) {
+      input = encodeMessage({ ...delivery, identifiers: new Uint8Array() });
+    }
     const fragment = codec.encodeDelivery(input, ordinal, mode);
     if (ordinal === 1n && delivery.kind === "first" && delivery.changes) {
       this.#apply(codec.decodeChanges(delivery.changes));

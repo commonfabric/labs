@@ -230,6 +230,16 @@ pub(super) struct Engine {
 }
 
 impl Engine {
+    pub(super) fn take_ingress(
+        &self,
+        bound: u64,
+        count: u64,
+    ) -> Option<commonfabric_core_store::events::IngressBlock> {
+        self.paused
+            .as_ref()?
+            .take_ingress(&self.queue, bound, count)
+    }
+
     pub(super) fn writer(&mut self) -> &mut ExecSpaceCore {
         self.core.get_mut()
     }
@@ -821,8 +831,11 @@ impl Live {
         let engine = self.engine.as_mut().unwrap();
 
         let paused = engine.paused.as_mut().expect("paused engine");
-        if writing {
-            paused.refresh_admission(&mut store, &engine.queue)?;
+        // A draft refresh is admitted through the same queue as a write.
+        if matches!(message, ClientMessage::Event(_)) {
+            paused.refresh_admission(&mut store, &engine.queue, |bound| {
+                self.application.return_ingress(bound)
+            })?;
         }
         if writing || !engine.clients.contains_key(&peer.id) {
             engine
@@ -1464,7 +1477,7 @@ impl Engine {
                 }
                 while let Ok(wake) = client.output.try_recv() {
                     if let Some(packet) = client.session.next_write(Some(wake)) {
-                        let bytes = packet.bytes;
+                        let mut bytes = packet.bytes;
                         let mut message = ServerMessage::decode(&bytes);
                         // Join the author's checked roster delta to the
                         // directory receipt before advancing its visible IDs.
@@ -1491,7 +1504,7 @@ impl Engine {
                             pending.deltas.append(&mut frame.deltas);
                             continue;
                         }
-                        if let Ok(message) = &message {
+                        if let Ok(message) = &mut message {
                             // A catch-up delta ends at the checked head. Its starting
                             // image belongs to the previous connection.
                             let mut ids = peer.ids.lock().unwrap();
@@ -1500,7 +1513,13 @@ impl Engine {
                                 ids.mount(self.id, *head);
                                 Some(sub)
                             } else {
-                                ids.delivery(self.id, message);
+                                if let Some(compact) = ids.batch(self.id, message, &[])
+                                    && peer.verified.mount_reuse
+                                    && let ServerMessage::Frame(frame) = message
+                                {
+                                    frame.dictionaries = compact;
+                                    bytes = message.encode()?;
+                                }
                                 if let ServerMessage::First(first) = message {
                                     Some(first.sub_id)
                                 } else {

@@ -198,6 +198,7 @@ fn authenticate(
             (lease.signed, "d52"),
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
+            (lease.mount_reuse, "mount-reuse"),
         ] {
             if enabled && !offers.iter().any(|s| s == name) {
                 offers.push(name.into());
@@ -756,6 +757,7 @@ fn register(
 ) -> Option<Routing> {
     verified.live_edits = lease.live_edits;
     verified.restore_gap = lease.restore_gap;
+    verified.mount_reuse = lease.mount_reuse;
     verified.validity = lease.interaction.welcome.as_ref()?.render_validity_ms;
     verified.interaction = Some((
         lease.interaction.session_slot,

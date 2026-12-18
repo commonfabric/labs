@@ -16,7 +16,8 @@ pub struct Clearance {
     derivations: Arc<[IntegrityDerivation]>,
 }
 
-#[derive(Debug, Eq, Hash, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", derive(Hash))]
 #[cfg_attr(
     all(target_arch = "wasm32", not(feature = "serde")),
     derive(Ord, PartialOrd)
@@ -24,6 +25,17 @@ pub struct Clearance {
 pub(crate) struct AccessRequirements {
     pub(crate) facts: Vec<Atom>,
     required_integrity: Vec<IntegrityPattern>,
+    #[cfg(not(target_arch = "wasm32"))]
+    hash: u64,
+}
+
+// One clearance can serve thousands of reads. Hash the immutable requirements
+// once. The memo still compares every fact and floor on a hash collision.
+#[cfg(not(target_arch = "wasm32"))]
+impl std::hash::Hash for AccessRequirements {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 impl Clearance {
@@ -43,6 +55,13 @@ impl Clearance {
             derivations: Arc::default(),
             position,
             requirements: Arc::new(AccessRequirements {
+                #[cfg(not(target_arch = "wasm32"))]
+                hash: {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut state = DefaultHasher::new();
+                    (&facts, &required_integrity).hash(&mut state);
+                    state.finish()
+                },
                 facts,
                 required_integrity,
             }),

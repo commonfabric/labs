@@ -106,6 +106,13 @@ named features.
   `d52-compact` in `welcome`. A client listing only `d52` for signed
   interactions receives `update-required` naming `d52-compact`. A server
   without the required feature refuses the open with `features` (CONN-7).
+  With `mount-reuse`, a single-subscription browser delta can omit an
+  unchanged policy or reference unchanged child windows in the preceding
+  confirmed policy on that socket. A parent ordinal of `0xffffffff` followed
+  by a zero-based index copies that complete window, including its parent
+  and labels. Indices increase strictly. A first delivery establishes a new
+  baseline and carries no references. A receipt replay without its delta
+  discards the policy table.
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,

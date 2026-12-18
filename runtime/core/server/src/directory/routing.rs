@@ -4068,7 +4068,7 @@ impl Live {
         let rebased: Vec<_> = changes
             .extract_if(.., |c| c.kind != LiveKind::Sealed)
             .collect();
-        let bytes = if !changes.is_empty() {
+        let mut bytes = if !changes.is_empty() {
             let ServerMessage::Frame(mut confirmed) = message.clone() else {
                 unreachable!()
             };
@@ -4084,12 +4084,22 @@ impl Live {
             };
             batch.clone().encode_batch(self.generation, ended)?
         };
-        if let ServerMessage::Frame(frame) = &mut message {
+        let mut registered = message.clone();
+        if let ServerMessage::Frame(frame) = &mut registered {
             frame.normalize_replies();
         }
         {
             let mut ids = peer.ids.lock().unwrap();
-            ids.batch(self.core.space_id(), &message, policies);
+            if let Some(compact) = ids.batch(self.core.space_id(), &registered, policies)
+                && changes.is_empty()
+                && ended.is_empty()
+                && peer.verified.mount_reuse
+                && let ServerMessage::Frame(frame) = &mut message
+            {
+                frame.dictionaries = compact;
+                bytes = with_generation(message.encode()?, self.generation)?;
+            }
+            message = registered;
             if let (Some(subscriber), ServerMessage::Frame(frame)) = (subscriber, &message) {
                 for delta in &frame.deltas {
                     if let Some(inputs) = subscriber

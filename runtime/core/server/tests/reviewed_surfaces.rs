@@ -421,16 +421,18 @@ async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_positi
     use commonfabric_core_ir::plan::{FieldId, PlanHash, RelationId};
 
     let dir = tempfile::tempdir().unwrap();
+    // A remote view makes the draft a server-side input to REFRESH.
     let source = SOURCE
-        .replace("type Default,", "type Default, type PerSession,")
+        .replace("type Default,", "type Default, type PerSession, type Wish,")
         .replace(
             "type State = {",
-            r#"type State = { draft: PerSession<Default<string, "">>;"#,
+            r#"type State = { alias?: Wish<string,"home","alias">; draft: PerSession<Default<string, "">>;"#,
         )
         .replace(
             "s.saved = detail.value;",
             "s.saved = detail.value + s.draft;",
-        );
+        )
+        .replace("{s.saved}</div>", r#"{s.saved}{s.draft}{s.alias??"Guest"}</div>"#);
     let (server, _owner, browser, action) =
         mount_source(dir.path(), true, endorse_plan, &source).await;
     let mut event = socket::browser_event(&browser, 10, PlanHash(action.hash), &[10; 32]);
@@ -466,11 +468,22 @@ async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_positi
     };
     let proof = sign(&action.payload(&mut reconnect).await, 1);
     let mut message = action.message(10, Some(proof));
-    message.session_values = draft.session_values;
+    message.session_values = draft.session_values.clone();
     let frame = invoke(&mut reconnect, message).await;
     assert!(
         matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
         "{frame:?}"
+    );
+    // The next draft uses the browser queue again. It must be able to
+    // allocate an ingress ID immediately after the directory's commit.
+    let mut refresh = action.message(11, None);
+    refresh.handler = commonfabric_core_exec::client::views::REFRESH.0;
+    refresh.arguments.clear();
+    refresh.session_values = draft.session_values;
+    let next = invoke(&mut reconnect, refresh).await;
+    assert!(
+        matches!(next.outcomes[0].kind, Outcome::Committed { .. }),
+        "{next:?}"
     );
     action.assert_saved(&server, "committed draft").await;
     server.stop().await;
@@ -499,6 +512,46 @@ async fn reconnect_after_review_receives_the_committed_value() {
     );
     let encoded = arguments(&[(1, Value::text(&"committed".into()))].into()).unwrap();
     assert!(rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..]));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn first_reviewed_write_reuses_the_browser_writer_reservation() {
+    // The work recorder fixes its path for the lifetime of the process.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("work.jsonl");
+    if std::env::var_os("CF_REVIEW_WORK_CHILD").is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env("CF_REVIEW_WORK_CHILD", "1")
+                .env("CF_WORK_LOG", &log)
+                .args([
+                    "--exact",
+                    "first_reviewed_write_reuses_the_browser_writer_reservation"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let events = fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|r| r["request"] == "event")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["writer"]["transactions"], 1, "{events:?}");
+        assert_eq!(events[0]["writer"]["syncs"], 1, "{events:?}");
+        return;
+    }
+    let (server, _owner, mut browser, action) = mount(dir.path(), true, endorse_plan).await;
+    let proof = sign(&action.payload(&mut browser).await, 1);
+    fs::write(std::env::var_os("CF_WORK_LOG").unwrap(), []).unwrap();
+    let committed = invoke(&mut browser, action.message(10, Some(proof))).await;
+    assert!(matches!(
+        committed.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
     server.stop().await;
 }
 

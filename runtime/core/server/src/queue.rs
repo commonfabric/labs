@@ -630,13 +630,10 @@ impl Queue {
     }
 
     fn take(&self, state: &mut State) -> Option<(Turn, bool)> {
-        let reserve = !state.stopping
-            && state
-                .admission
-                .as_ref()
-                .expect("active admission")
-                .events
-                .needs_ingress();
+        // A zero bound marks a block transferred to the directory. Reads
+        // can drain the queue before the next writer refreshes admission.
+        let events = &state.admission.as_ref().expect("active admission").events;
+        let reserve = !state.stopping && events.ingress_bound() != 0 && events.needs_ingress();
         let turn = match state.pending.front() {
             _ if !state.closed.is_empty() => Turn::Closed(std::mem::take(&mut state.closed)),
             Some(Pending::Event(_)) => self.next_batch(state),

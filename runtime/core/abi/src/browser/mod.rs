@@ -197,7 +197,7 @@ impl Core {
                 let params = list(&mut metadata, |read| literal(read, 0))?;
                 let after = optional(&mut metadata, |read| read.fixed::<32>())?;
                 let count = optional(&mut metadata, |read| read.u32())?;
-                let mut policy = read_policy(&mut metadata)?;
+                let mut policy = read_policy(&mut metadata, None, &mut |_| {})?;
                 let extension = metadata.rest();
                 if !extension.is_empty() {
                     let mut extra = Reader::payload(extension);
@@ -269,7 +269,7 @@ impl Core {
                 } else {
                     PlanTable::new()
                 };
-                let mut policies = frame_policies(identifiers.rest())?;
+                let mut policies = frame_policies(identifiers.rest(), Some(&self.browser))?;
                 if bindings.keys().any(|id| policies.contains_key(id)) {
                     return Err(Error::Encoding);
                 }
@@ -482,16 +482,28 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
 
 use evidence::decode as decode_binary;
 
-fn frame_policies(table: &[u8]) -> Result<PlanTable<u32, Option<BrowserPolicy>>> {
+fn frame_policies(
+    table: &[u8],
+    browser: Option<&commonfabric_core_exec::client::BrowserCore>,
+) -> Result<PlanTable<u32, Option<BrowserPolicy>>> {
     if table.is_empty() {
         return Ok(PlanTable::new());
     }
-    unique(policy_entries(table)?)
+    unique(policy_entries(table, browser)?)
 }
 
-fn policy_entries(table: &[u8]) -> Result<Vec<(u32, Option<BrowserPolicy>)>> {
+fn policy_entries(
+    table: &[u8],
+    browser: Option<&commonfabric_core_exec::client::BrowserCore>,
+) -> Result<Vec<(u32, Option<BrowserPolicy>)>> {
     let mut read = Reader::payload(table);
-    let mut entries = list(&mut read, |r| Ok((r.u32()?, Some(read_policy(r)?))))?;
+    let mut entries = list(&mut read, |r| {
+        let id = r.u32()?;
+        let prior = browser
+            .filter(|_| table.starts_with(&1u32.to_le_bytes()))
+            .and_then(|core| core.confirmed_mounts(id));
+        Ok((id, Some(read_policy(r, prior, &mut |_| {})?)))
+    })?;
     // Extension tables follow the subscription order on the wire. Attach
     // them before indexing the policies by subscription ID.
     if !read.remaining().is_empty() {
@@ -539,7 +551,11 @@ fn policy_inputs(read: &mut Reader) -> Result<PlanTable<InputId, FieldUse>> {
     })
 }
 
-fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
+fn read_policy(
+    read: &mut Reader,
+    prior: Option<&[commonfabric_core_exec::client::views::Mount]>,
+    record: &mut impl FnMut(usize),
+) -> Result<BrowserPolicy> {
     let position = commonfabric_core_kernel::MemoPosition {
         policy: read.u64()?,
         grants: read.u64()?,
@@ -583,9 +599,23 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
+        record(read.remaining().len());
+        // A retained ordinal consumes its prefix. This bounds expansion by
+        // one copy of the preceding window even for a malformed frame.
+        let mut next = 0;
         Some(list(read, |r| {
-            Ok(commonfabric_core_exec::client::views::Mount {
-                parent: r.u32()?,
+            let parent = r.u32()?;
+            if parent == u32::MAX {
+                let index = r.u32()? as usize;
+                if index < next {
+                    return Err(Error::Encoding);
+                }
+                let mount = prior.and_then(|p| p.get(index)).ok_or(Error::Encoding)?;
+                next = index + 1;
+                return Ok(mount.clone());
+            }
+            let mount = commonfabric_core_exec::client::views::Mount {
+                parent,
                 template: TemplateId(r.u32()?),
                 row: id_from_bytes(&r.fixed()?),
                 slot: r.u32()?,
@@ -593,7 +623,9 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
                 plan: PlanHash(r.fixed()?),
                 view: ViewId(r.u32()?),
                 changes: views::read(r)?,
-            })
+            };
+            record(r.remaining().len());
+            Ok(mount)
         })?)
     } else {
         None
@@ -1276,6 +1308,21 @@ impl Core {
 /// selected delivery, after backpressure and subscription cancellation.
 #[cfg(feature = "tooling")]
 pub fn released_mounts(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
+    mount_delivery(bytes, delta).map(|delivery| delivery.ids)
+}
+
+/// Returns identifier provenance and the exact redacted byte ranges of
+/// complete child windows for a single policy selected for transmission.
+#[cfg(feature = "tooling")]
+#[derive(Default)]
+pub struct MountDelivery {
+    pub ids: Vec<[u8; 32]>,
+    pub windows: Vec<std::ops::Range<usize>>,
+    pub policy: Option<std::ops::Range<usize>>,
+}
+
+#[cfg(feature = "tooling")]
+pub fn mount_delivery(bytes: &[u8], delta: bool) -> Option<MountDelivery> {
     use commonfabric_core_exec::client::views::Edit;
     let mut input = Reader::payload(bytes);
     let count = if delta {
@@ -1292,11 +1339,20 @@ pub fn released_mounts(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
         1
     };
     let mut ids = vec![];
+    let mut offsets = vec![];
+    let policy = (count == 1)
+        .then(|| (bytes.len() - input.remaining().len() + if delta { 4 } else { 0 })..bytes.len());
     for _ in 0..count {
         if delta {
             input.u32().ok()?;
         }
-        for m in read_policy(&mut input).ok()?.mounts.unwrap_or_default() {
+        let policy = read_policy(&mut input, None, &mut |remaining| {
+            if count == 1 {
+                offsets.push(bytes.len() - remaining);
+            }
+        })
+        .ok()?;
+        for m in policy.mounts.unwrap_or_default() {
             ids.push(*m.instance.as_bytes());
             for edit in m.changes.values().flatten() {
                 if let Edit::Update { id, fields, .. } = edit {
@@ -1313,7 +1369,15 @@ pub fn released_mounts(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
             }
         }
     }
-    Some(ids)
+    if let Some(start) = offsets.first_mut() {
+        *start += 4; // Skip the list count before the first mount.
+    }
+    let ranges = offsets.windows(2).map(|w| w[0]..w[1]).collect();
+    Some(MountDelivery {
+        ids,
+        windows: ranges,
+        policy,
+    })
 }
 
 #[cfg(test)]

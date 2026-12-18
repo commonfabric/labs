@@ -255,6 +255,9 @@ fn apply_session(
 
 struct Snapshot {
     views: views::Image,
+    // Decoded rows share this core's label dictionary. Each paint still
+    // applies overlays and checks the current session and display clearance.
+    delivered: views::Delivered,
     policy: BrowserPolicy,
     session: BrowserSession,
     // A refused window consumes its ID but leaves the confirmed window in place.
@@ -271,7 +274,7 @@ struct Snapshot {
 /// A validated replacement waiting for all subscriptions to stage successfully.
 struct Replacement {
     delta: ConfirmedDelta,
-    views: Option<views::Image>,
+    views: Option<(views::Image, views::Delivered)>,
     support: PlanSet<Id>,
     deadlines: Deadlines,
 }
@@ -316,6 +319,8 @@ pub struct BrowserCore {
     session: Option<BrowserSession>,
     last_sequence: u64,
     last_event: u64,
+    // A remote submission can reuse only a fully published paint at this cut.
+    painted: Option<(u64, i64)>,
     counters: EvalCounters,
 }
 
@@ -339,6 +344,11 @@ impl BrowserCore {
         }
         self.classes.insert(id, label);
         Ok(())
+    }
+
+    /// The last confirmed child windows for this subscription, in wire order.
+    pub fn confirmed_mounts(&self, id: u32) -> Option<&[views::Mount]> {
+        self.snapshots.get(&id)?.policy.mounts.as_deref()
     }
 
     /// Returns the digests of the plans admitted to this core.
@@ -499,11 +509,12 @@ impl BrowserCore {
         }
         let mut views = views::Image::new();
         views::apply(&mut views, &changes)?;
-        views::restore(plan.executable(), &views, &mut self.labels)?;
+        let delivered = views::restore(plan.executable(), &views, &mut self.labels)?;
         let deadlines = self.deadlines(&first.rows, &first.policy, &views)?;
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let snapshot = Snapshot {
             views,
+            delivered,
             policy: first.policy,
             session: first.session.clone(),
             confirmed_request_id: first.request_id,
@@ -560,8 +571,8 @@ impl BrowserCore {
             let views = if let Some(edits) = changes.remove(&delta.subscription) {
                 let mut next = snapshot.views.clone();
                 views::apply(&mut next, &edits)?;
-                views::restore(plan.executable(), &next, &mut self.labels)?;
-                Some(next)
+                let delivered = views::restore(plan.executable(), &next, &mut self.labels)?;
+                Some((next, delivered))
             } else {
                 None
             };
@@ -582,8 +593,11 @@ impl BrowserCore {
             if !policy.succeeds(&snapshot.policy) {
                 return Err(Refusal::Refused);
             }
-            let deadlines =
-                self.deadlines(&rows, policy, views.as_ref().unwrap_or(&snapshot.views))?;
+            let deadlines = self.deadlines(
+                &rows,
+                policy,
+                views.as_ref().map_or(&snapshot.views, |(next, _)| next),
+            )?;
             let mut support = snapshot.support.clone();
             for edit in &delta.edits {
                 match edit {
@@ -814,8 +828,9 @@ impl BrowserCore {
             } = delta;
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
             snapshot.confirmed.finish(true);
-            if let Some(next) = views {
+            if let Some((next, delivered)) = views {
                 snapshot.views = next;
+                snapshot.delivered = delivered;
             }
             snapshot.support = support;
             snapshot.deadlines = deadlines;
@@ -1375,13 +1390,24 @@ impl BrowserCore {
                 session_values,
             })
         };
-        let result = self.tick_with(now_ms, |render| {
+        // A remote handler has no predicted edits. Keep its dependencies and
+        // session captures pending, and publish only the invocation when every
+        // subscription already reflects the same delivery and clock tick.
+        let unchanged = remote.is_some()
+            && self.painted == Some((self.last_sequence, time))
+            && self.staged.is_empty();
+        let submit = |render: BrowserBatch| {
             publish(Submission {
                 render: render.roots,
                 children: render.children,
                 event,
             })
-        });
+        };
+        let result = if unchanged {
+            submit(BrowserBatch::default())
+        } else {
+            self.tick_with(now_ms, submit)
+        };
         if session_local {
             let overlay = self.session_local.pop().expect("staged overlay");
             if result.is_ok() {
@@ -1451,6 +1477,7 @@ impl BrowserCore {
         for snapshot in self.snapshots.values_mut() {
             snapshot.deadlines.painted_at = Some(time);
         }
+        self.painted = Some((self.last_sequence, time));
         self.trees = trees;
         self.subscriptions = subscriptions;
         self.staged.clear();
@@ -1487,6 +1514,7 @@ impl BrowserCore {
     }
 
     fn remove_subscription(&mut self, id: u32) {
+        self.painted = None;
         self.trees.remove(id);
         self.snapshots.remove(&id);
         self.presence.retain(|(sub, _), _| *sub != id);
@@ -1750,7 +1778,7 @@ impl BrowserCore {
             }
             let mut world = self.world(&request, &policy)?;
             let views = &self.snapshots[&request.id].views;
-            let mut delivered = views::restore(verified.executable(), views, &mut self.labels)?;
+            let mut delivered = self.snapshots[&request.id].delivered.clone();
             views::overlay(
                 &Evaluator::new(
                     &verified, &world, &session, &identity, &bindings, &authority,

@@ -406,6 +406,19 @@ pub(crate) fn check_positions(db: &crate::binding::Database) -> Result<SpacePosi
 }
 
 impl SequencerState {
+    /// A destination for a writer handoff. It cannot submit until it acquires
+    /// a live epoch, and returns to the paused writer after publication.
+    pub fn unclaimed(limits: BatchLimits) -> Self {
+        Self {
+            limits,
+            epoch: 0,
+            sequenced: SpacePositions::default(),
+            durable: SpacePositions::default(),
+            coarse_time_ms: 0,
+            needs_reopen: true,
+        }
+    }
+
     /// Claims a writer epoch and loads the last durable positions.
     pub fn open(store: &mut Store, limits: BatchLimits) -> Result<Self> {
         let (epoch, durable, coarse_time_ms) = claim_epoch(store)?;

@@ -274,6 +274,22 @@ impl BrowserMounts {
         }
     }
 
+    /// Index one root once for a pass that resolves many child slots.
+    pub(crate) fn nodes(&self, id: u32) -> BTreeMap<&render::InstanceRef, &Mounted> {
+        let mut nodes = BTreeMap::new();
+        if let Some(root) = self.entries.get(&id).and_then(|e| e.mounted.as_ref()) {
+            root.index(&mut nodes);
+        }
+        nodes
+    }
+
+    pub(crate) fn contains(&self, id: u32, instance: &render::InstanceRef) -> bool {
+        self.entries
+            .get(&id)
+            .and_then(|entry| entry.mounted.as_ref())
+            .is_some_and(|tree| tree.find(instance).is_some())
+    }
+
     pub(crate) fn mounted(&self, instance: &render::InstanceRef) -> Option<(u32, &Mounted)> {
         self.entries.iter().find_map(|(&id, entry)| {
             entry

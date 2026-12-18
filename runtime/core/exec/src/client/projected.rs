@@ -108,8 +108,9 @@ pub fn owners(
     let mut tree = BrowserMounts::default();
     let batch = tree.browser_scene(1, Some(scene))?;
     let mut result = vec![];
+    let nodes = tree.nodes(1);
     for id in batch.changes.iter().filter_map(address) {
-        if let Some((_, owner)) = tree.mounted(&id)
+        if let Some(owner) = nodes.get(&id)
             && (!sites(&eval.plan().templates[&owner.template].root).is_empty()
                 || !eval.plan().interface.reviewed_writers.is_empty())
             && let Some(row) = &owner.row
@@ -299,8 +300,9 @@ impl Windows {
         let mut output = vec![];
         let old_texts = std::mem::take(&mut self.texts);
         let mut old = std::mem::take(&mut self.entries);
+        let nodes = subscriptions.nodes(id);
         self.addresses
-            .retain(|(p, a)| *p != 0 || subscriptions.mounted(a).is_some_and(|(i, _)| i == id));
+            .retain(|(p, a)| *p != 0 || nodes.contains_key(a));
         for addr in roots.changes.iter().filter_map(address) {
             let mut local = addr.clone();
             let n = slots::explicit(&mut local);
@@ -381,7 +383,11 @@ impl Windows {
                 if *p != parent {
                     return None;
                 }
-                let (k, node) = tree.mounted(addr)?;
+                let (k, node) = if parent == 0 {
+                    (id, *nodes.get(addr)?)
+                } else {
+                    tree.mounted(addr)?
+                };
                 let row = node.row.as_ref()?;
                 (k == owner_id).then_some((addr, node, row))
             });
@@ -586,7 +592,7 @@ impl Windows {
         }
         removals.append(&mut output);
         self.addresses
-            .retain(|(p, a)| *p == 0 || self.renderer.mounted(a).is_some_and(|(i, _)| i == *p));
+            .retain(|(p, a)| *p == 0 || self.renderer.contains(*p, a));
         Ok(removals)
     }
 }

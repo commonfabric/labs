@@ -418,6 +418,12 @@ impl ReadAdmission {
         self.ingress.is_empty()
     }
 
+    /// Transfers the unallocated suffix to another admission under the same
+    /// exclusive writer turn. This reader needs a fresh block before admitting.
+    pub fn take_ingress(&mut self) -> IngressBlock {
+        std::mem::take(&mut self.ingress)
+    }
+
     /// Installs the next block after the previous one has been exhausted.
     pub fn supply_ingress(&mut self, ingress: IngressBlock) {
         assert!(self.needs_ingress());

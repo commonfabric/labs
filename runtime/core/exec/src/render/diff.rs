@@ -69,6 +69,16 @@ impl Mounted {
             .chain(self.lists.iter().flatten().map(|(_, child)| child))
     }
 
+    pub(crate) fn index<'a>(
+        &'a self,
+        nodes: &mut std::collections::BTreeMap<&'a InstanceRef, &'a Self>,
+    ) {
+        nodes.insert(&self.instance, self);
+        for child in self.children() {
+            child.index(nodes);
+        }
+    }
+
     pub fn find(&self, instance: &InstanceRef) -> Option<&Self> {
         if &self.instance == instance {
             return Some(self);

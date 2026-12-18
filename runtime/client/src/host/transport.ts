@@ -605,7 +605,10 @@ export function authenticateSocket(
           signingKey: key.did,
           signature,
           ...interactionFeatures(
-            options.understands ?? ["base", "presence"],
+            [
+              ...(options.understands ?? ["base", "presence"]),
+              ...(options.core ? ["mount-reuse"] : []),
+            ],
             options.requires,
           ),
           scope: options.scope,

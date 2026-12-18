@@ -8,12 +8,13 @@ use commonfabric_core_abi::{
     resolve::{Kind, Resolved},
 };
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value};
+use commonfabric_core_identity::sha256;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::binding::Store;
 
 use super::{Identifier, Resolver, Target};
-use crate::protocol::{EventMessage, ReasonClass};
+use crate::protocol::{Dictionaries, EventMessage, ReasonClass};
 
 #[derive(Default)]
 pub struct SessionIds {
@@ -33,17 +34,25 @@ pub(crate) struct MountIdentity {
 
 impl MountIdentity {
     pub(crate) fn new(m: &crate::protocol::FirstMessage) -> Self {
-        use commonfabric_core_abi::resolve::{first_target, released_mounts};
+        use commonfabric_core_abi::resolve::{first_target, mount_delivery};
         let table = &m.dictionaries.identifiers;
         let mut delivered = Vec::new();
+        let mounts = mount_delivery(table, false).unwrap_or_default();
         let mut view = Visible {
-            mounts: released_mounts(table, false)
-                .unwrap_or_default()
+            mounts: mounts.ids.into_iter().collect(),
+            policy: mounts.policy.map(|range| sha256(&table[range])),
+            windows: mounts
+                .windows
                 .into_iter()
+                .map(|range| sha256(&table[range]))
                 .collect(),
             ..Default::default()
         };
 
+        if view.policy.is_some() {
+            view.plans.update(&m.dictionaries.plans);
+            view.labels.update(&m.dictionaries.labels);
+        }
         delivered.extend(view.mounts.iter().copied());
         for rows in [&m.rows, &m.support_rows] {
             if view.apply(rows, false, &mut delivered).is_err() {
@@ -68,6 +77,8 @@ impl MountIdentity {
         use std::mem::size_of;
         size_of::<Self>()
             + self.delivered.capacity() * size_of::<Identifier>()
+            + (self.view.windows.capacity() + self.view.plans.0.len() + self.view.labels.0.len())
+                * size_of::<[u8; 32]>()
             + self.view.mounts.len() * size_of::<Identifier>()
             + self.view.counts.len() * size_of::<(Identifier, usize)>()
             + self.view.rows.len() * size_of::<((Source, Identifier), References)>()
@@ -377,6 +388,10 @@ type References = BTreeMap<u32, BTreeSet<Identifier>>;
 struct Visible {
     instance: Option<Identifier>,
     mounts: BTreeSet<Identifier>,
+    windows: Vec<[u8; 32]>,
+    plans: Published<32>,
+    labels: Published<4>,
+    policy: Option<[u8; 32]>,
     inputs: BTreeSet<Identifier>,
     rows: BTreeMap<(Source, Identifier), References>,
     counts: BTreeMap<Identifier, usize>,
@@ -395,7 +410,99 @@ fn references(value: &commonfabric_core_store::schema::Value, ids: &mut BTreeSet
     }
 }
 
+/// Keep one nonempty table per subscription. Match the complete exposed
+/// entry, including its identifier, so a change of label cannot be hidden.
+#[derive(Default)]
+struct Published<const KEY: usize>(BTreeSet<[u8; 32]>);
+
+impl<const KEY: usize> Published<KEY> {
+    fn update(&mut self, table: &[u8]) -> Option<Vec<u8>> {
+        use commonfabric_core_protocol::wire::Reader;
+        if table.len() <= 4 {
+            return None;
+        }
+        let mut input = Reader::payload(table);
+        let count = input.count(65_536, KEY + 4).ok()?;
+        let mut latest = BTreeSet::new();
+        let mut unseen = Vec::new();
+        for _ in 0..count {
+            let start = table.len() - input.remaining().len();
+            input.take(KEY).ok()?;
+            let size = input.u32().ok()?;
+            input.take(size as usize).ok()?;
+            let entry = &table[start..table.len() - input.remaining().len()];
+            let digest = sha256(entry);
+            if !latest.insert(digest) {
+                return None;
+            }
+            if !self.0.contains(&digest) {
+                unseen.push(entry);
+            }
+        }
+        input.finish().ok()?;
+        self.0 = latest;
+        if unseen.len() == count {
+            return None;
+        }
+        let mut bytes = (unseen.len() as u32).to_le_bytes().to_vec();
+        for entry in unseen {
+            bytes.extend_from_slice(entry);
+        }
+        Some(bytes)
+    }
+}
+
 impl Visible {
+    fn dictionaries(
+        &mut self,
+        tables: &Dictionaries,
+        windows: &[std::ops::Range<usize>],
+    ) -> Option<Dictionaries> {
+        let identifiers = self.compact(&tables.identifiers, windows);
+        let plans = self.plans.update(&tables.plans);
+        let labels = self.labels.update(&tables.labels);
+        (identifiers.is_some() || plans.is_some() || labels.is_some()).then(|| Dictionaries {
+            identifiers: identifiers.unwrap_or_else(|| tables.identifiers.clone()),
+            plans: plans.unwrap_or_else(|| tables.plans.clone()),
+            labels: labels.unwrap_or_else(|| tables.labels.clone()),
+        })
+    }
+
+    /// Compare complete, already redacted child windows on this connection.
+    /// A reference consumes its prefix so the decoder never duplicates a window.
+    fn compact(&mut self, table: &[u8], ranges: &[std::ops::Range<usize>]) -> Option<Vec<u8>> {
+        let policy = sha256(&table[8..]);
+        if self.policy.replace(policy) == Some(policy) {
+            return Some(Vec::new());
+        }
+        let previous: BTreeMap<_, _> = self
+            .windows
+            .drain(..)
+            .enumerate()
+            .map(|(i, hash)| (hash, i))
+            .collect();
+        let mut encoded = Vec::new();
+        let (mut cursor, mut next) = (0, 0);
+        for range in ranges {
+            let hash = sha256(&table[range.clone()]);
+            self.windows.push(hash);
+            if let Some(&index) = previous.get(&hash)
+                && index >= next
+            {
+                encoded.extend_from_slice(&table[cursor..range.start]);
+                encoded.extend_from_slice(&u32::MAX.to_le_bytes());
+                encoded.extend_from_slice(&(index as u32).to_le_bytes());
+                cursor = range.end;
+                next = index + 1;
+            }
+        }
+        if cursor == 0 {
+            return None;
+        }
+        encoded.extend_from_slice(&table[cursor..]);
+        Some(encoded)
+    }
+
     fn contains(&self, id: Identifier) -> bool {
         self.instance == Some(id)
             || self.inputs.contains(&id)
@@ -586,7 +693,8 @@ impl SessionIds {
         space: Identifier,
         message: &crate::protocol::ServerMessage,
         policies: &[std::ops::Range<usize>],
-    ) {
+    ) -> Option<Dictionaries> {
+        let mut compact = None;
         use crate::protocol::{Disposition, Outcome, ServerMessage, Shown, call};
         use commonfabric_core_abi::resolve::released_mounts;
         match message {
@@ -597,11 +705,22 @@ impl SessionIds {
                 let table = &m.dictionaries.identifiers;
                 let mounts = policies
                     .is_empty()
-                    .then(|| released_mounts(table, true))
+                    .then(|| commonfabric_core_abi::resolve::mount_delivery(table, true))
                     .flatten();
                 let mut delivered = Vec::new();
                 for (index, delta) in m.deltas.iter().enumerate() {
                     if let Some(view) = self.live.get_mut(&(space, delta.sub_id)) {
+                        if m.deltas.len() == 1
+                            && delta.request_id.is_none()
+                            && let Some(mounts) = &mounts
+                            && mounts.policy.is_some()
+                            && table.get(4..8) == Some(delta.sub_id.to_le_bytes().as_slice())
+                        {
+                            compact = view.dictionaries(&m.dictionaries, &mounts.windows);
+                        } else if !table.is_empty() {
+                            view.policy = None;
+                            view.windows.clear();
+                        }
                         if let Some(range) = policies.get(index) {
                             let start = range.start.max(4);
                             if let Some(policy) = table.get(start..range.end)
@@ -614,7 +733,8 @@ impl SessionIds {
                                     view.mounts = ids.into_iter().collect();
                                 }
                             }
-                        } else if let Some(ids) = &mounts {
+                        } else if let Some(mounts) = &mounts {
+                            let ids = &mounts.ids;
                             delivered.extend(ids.iter().copied());
                             view.mounts = ids.iter().copied().collect();
                         }
@@ -647,6 +767,7 @@ impl SessionIds {
             }
             _ => {}
         }
+        compact
     }
 }
 
@@ -656,6 +777,51 @@ mod visibility_tests {
     use crate::protocol::{
         FirstMessage, FrameMessage, Positions, ServerMessage, SubscriptionDelta,
     };
+
+    #[test]
+    fn a_known_class_is_omitted_only_for_the_same_exposed_bytes() {
+        fn table(entries: &[(u32, u8)]) -> Vec<u8> {
+            let mut bytes = (entries.len() as u32).to_le_bytes().to_vec();
+            for (id, value) in entries {
+                bytes.extend(id.to_le_bytes());
+                bytes.extend(1u32.to_le_bytes());
+                bytes.push(*value);
+            }
+            bytes
+        }
+        let mut published = Published::<4>::default();
+        let first = table(&[(1, 7), (2, 8)]);
+        assert_eq!(published.update(&first), None);
+        assert_eq!(published.update(&first), Some(table(&[])));
+        assert_eq!(
+            published.update(&table(&[(1, 7), (2, 9), (3, 8)])),
+            Some(table(&[(2, 9), (3, 8)]))
+        );
+    }
+
+    #[test]
+    fn only_identical_released_policies_are_omitted() {
+        let mut visible = Visible::default();
+        let mut table = vec![0; 46];
+        let ranges = [10..26, 26..42];
+        table[26] = 1;
+        assert!(visible.compact(&table, &ranges).is_none());
+        assert_eq!(visible.compact(&table, &ranges), Some(vec![]));
+        // Change the role prefix and slot extension while keeping the windows.
+        for offset in [9, 44] {
+            table[offset] += 1;
+            let patch = visible.compact(&table, &ranges).unwrap();
+            assert_eq!(&patch[..10], &table[..10]);
+            assert_eq!(&patch[26..], &table[42..]);
+        }
+        table[10] = 2;
+        table[26] = 0;
+        let patch = visible.compact(&table, &ranges).unwrap();
+        assert_eq!(&patch[..26], &table[..26]);
+        assert_eq!(&patch[26..30], &u32::MAX.to_le_bytes());
+        assert_eq!(&patch[30..34], &0u32.to_le_bytes());
+        assert!(Visible::default().compact(&table, &ranges).is_none());
+    }
 
     #[test]
     fn session_draft_survives_history_pressure_only_while_its_binding_is_live() {

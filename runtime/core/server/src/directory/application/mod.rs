@@ -253,6 +253,19 @@ impl Worker {
         Ok(None)
     }
 
+    /// Return the unused suffix to the drained browser queue. The directory
+    /// needs a new admission before it can assign another ingress ID.
+    pub(super) fn return_ingress(
+        &mut self,
+        bound: u64,
+    ) -> Option<commonfabric_core_store::events::IngressBlock> {
+        let held = self.admission.as_ref()?;
+        if held.ingress_bound() != bound || held.needs_ingress() {
+            return None;
+        }
+        Some(self.admission.take()?.take_ingress())
+    }
+
     fn reserved(&mut self) -> HostResult<&mut ReadAdmission> {
         self.admission
             .as_mut()

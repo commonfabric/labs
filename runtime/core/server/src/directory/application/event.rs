@@ -890,6 +890,21 @@ impl Live {
         {
             self.application.admission = None;
         }
+        if native
+            && let Some(queue) = &self.engine
+            && self.application.needs_ingress(self.core.store())?
+            && let Some(block) = queue.take_ingress(
+                commonfabric_core_store::events::reserved_bound(self.core.store())?,
+                if edit.is_some() { 2 } else { 1 },
+            )
+        {
+            self.application.admission =
+                Some(commonfabric_core_store::events::ReadAdmission::open(
+                    self.core.store(),
+                    super::admission_config(),
+                    block,
+                )?);
+        }
         self = self.with_ingress()?;
         let mut prefix = Prefix::new();
         let mut paired = None;
@@ -1336,8 +1351,14 @@ impl Live {
                         // Reuse that claim for one atomic edit and review.
                         if native
                             && let Some(queue) = &mut self.engine
-                            && let Some(state) = &mut self.application.sequencing.state
-                            && state.take_newer_epoch(queue.paused().sequencing())
+                            && self
+                                .application
+                                .sequencing
+                                .state
+                                .get_or_insert_with(|| {
+                                    SequencerState::unclaimed(BatchLimits::default())
+                                })
+                                .take_newer_epoch(queue.paused().sequencing())
                         {
                             self.application.sequencing.positions.clear();
                         }

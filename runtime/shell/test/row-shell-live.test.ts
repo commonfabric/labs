@@ -40,7 +40,6 @@ import {
   committed,
   receive,
 } from "../../client/conformance/matrix.ts";
-import { readValue } from "../../client/src/protocol/outcome.ts";
 import { provision } from "../../client/demo/serve.ts";
 import { run, withServer } from "../../client/integration/browser.ts";
 import {
