@@ -4,7 +4,7 @@
 use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
 use commonfabric_core_abi::space::{Nonce, Review, TemplateReview};
-use commonfabric_core_exec::{cfc::ReviewTarget, client};
+use commonfabric_core_exec::{cfc::ReviewTarget, client, space_instance::SpaceVerbId};
 use commonfabric_core_ir::plan::{HandlerId, PlanHash, Scope, VerbId, atom_kind};
 use commonfabric_core_kernel::trusted::{
     self, Action, Binding, NonceRecord, Refusal, ReviewState, SignedGesture, Transaction, Values,
@@ -602,7 +602,7 @@ impl Live {
         &mut self,
         peer: &'a Peer,
         message: &EventMessage,
-        verb: commonfabric_core_exec::space_instance::SpaceVerbId,
+        verb: SpaceVerbId,
         args_digest: [u8; 32],
         time: i64,
     ) -> Result<SpaceProof<'a>, commonfabric_core_exec::space_instance::AdminError> {
@@ -715,7 +715,11 @@ impl SpaceProof<'_> {
 
 impl super::Directory {
     pub(crate) fn invite_target(&self, peer: &Peer, id: [u8; 32], instance: [u8; 32]) -> bool {
-        peer.direct() && self.reserved_target(id, instance, self.reserved_plan())
+        peer.authenticated()
+            && peer.verified.covers(&id)
+            && peer.permits(SpaceVerbId::Redeem)
+            && peer.verified.live(now()).is_ok()
+            && self.reserved_target(id, instance, self.reserved_plan())
     }
 
     // SPACE-25 signs the verb and space. The omitted plan and instance must

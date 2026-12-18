@@ -14,7 +14,9 @@ use commonfabric_core_exec::space_instance::{
     self as core, PrincipalId, ReviewSurface, Role, SpaceVerb, SpaceVerbId, Subject,
     space_review_signing_bytes,
 };
-use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
+use commonfabric_core_identity::{
+    Covered, Delegation, DelegationId, Kind, MlDsa65Did, Scope, Target,
+};
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::{
@@ -553,7 +555,7 @@ export const Counter = pattern((s: PatternState<State>) => ({increment: incremen
         panic!("{receipt:?}")
     };
     let branch = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
-    let mut private = connect_client(&server, temp.path(), 1, Some(branch)).await;
+    let mut private = connect_client(&server, temp.path(), 1, Some(branch), vec![]).await;
     let installed = private
         .send_save(
             &address,
@@ -691,12 +693,9 @@ export const Counter = pattern((s: PatternState<State>) => ({increment: incremen
     server.stop().await;
 }
 
-#[tokio::test]
-async fn nonmember_redeems_from_a_canonical_address_without_interface_access() {
+async fn invite_nonmember(server: &Server) -> (commonfabric_core_client::Address, [u8; 16]) {
     use commonfabric_core_client::{Entity, at, parse_lenient};
-    let temp = tempfile::tempdir().unwrap();
-    let server = Server::start(temp.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
+    let (mut owner, target) = setup(server).await;
     let invitation = [7; 16];
     let gift = SpaceVerb::Invite(core::Invite {
         id: invitation,
@@ -717,18 +716,85 @@ async fn nonmember_redeems_from_a_canonical_address_without_interface_access() {
     ));
     let base = parse_lenient(&format!("cf://{}/{}", server.addr, did(&target.0)), None).unwrap();
     let address = at(&base, Entity::Row(target.1), vec![]).unwrap();
-    let mut guest = connect_client(&server, temp.path(), 3, None).await;
+    (address, invitation)
+}
+
+#[tokio::test]
+async fn nonmember_redeems_from_a_canonical_address_without_interface_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (address, invitation) = invite_nonmember(&server).await;
+    let mut guest = connect_client(&server, temp.path(), 3, None, vec![]).await;
     let receipt = guest
         .redeem(&address, invitation, None, [2; 32])
         .await
         .unwrap();
     assert_eq!(receipt["status"], "committed", "{receipt}");
-    drop((guest, owner));
+    drop(guest);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn delegated_device_redeems_only_with_personal_authority_and_scope() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (address, invitation) = invite_nonmember(&server).await;
+    let start = now() / 1000 * 1000;
+    let link = |kind, scope| {
+        Delegation::issue(
+            &key(3),
+            key(4).did().clone(),
+            kind,
+            scope,
+            start,
+            Some(start + 55000),
+        )
+        .unwrap()
+    };
+    for denied in [
+        link(Kind::ActsFor, Scope::ALL),
+        link(
+            Kind::Represents,
+            Scope {
+                reads: Some(vec![]),
+                ..Scope::ALL
+            },
+        ),
+        link(
+            Kind::Represents,
+            Scope {
+                verbs: Covered::Only(vec![]),
+                ..Scope::ALL
+            },
+        ),
+        link(
+            Kind::Represents,
+            Scope {
+                spaces: Covered::Only(vec![key(11).did().clone()]),
+                ..Scope::ALL
+            },
+        ),
+    ] {
+        let mut client = connect_client(&server, temp.path(), 4, None, vec![denied]).await;
+        let error = client
+            .redeem_labeled(&address, invitation, None, [2; 32])
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Unavailable space key");
+    }
+    let device = link(Kind::Represents, Scope::ALL);
+    let mut guest = connect_client(&server, temp.path(), 4, None, vec![device]).await;
+    let receipt = guest
+        .redeem_labeled(&address, invitation, None, [2; 32])
+        .await
+        .unwrap();
+    assert_eq!(receipt.json["status"], "committed", "{receipt:?}");
+    drop(guest);
     server.stop().await;
 }
 
 async fn signed_client(server: &Server, path: &Path) -> commonfabric_core_client::Client {
-    connect_client(server, path, 1, None).await
+    connect_client(server, path, 1, None, vec![]).await
 }
 
 async fn connect_client(
@@ -736,13 +802,14 @@ async fn connect_client(
     path: &Path,
     signer: u8,
     branch: Option<u64>,
+    chain: Vec<Delegation>,
 ) -> commonfabric_core_client::Client {
     use commonfabric_core_client::{Client, Credentials, Journal};
     Client::connect(
         &format!("ws://{}", server.addr),
         Arc::new(Credentials {
             signer: key(signer),
-            chain: vec![],
+            chain,
             scope: None,
             deployment: Some(key(99).did().clone()),
         }),
