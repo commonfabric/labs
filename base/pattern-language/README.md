@@ -56,11 +56,14 @@ labels unchanged.
 
 In a view or derived value, `myRole()` reads the viewer's role in this space.
 Pass a row or instance reference to `myRole(ref)` to read the role in its space.
-Only the viewer receives the result. A missing role is `refused`. Show ordinary
-editing controls when `myRole() === "owner" || myRole() === "writer"`. Use
-`myRole() === "owner"` only for controls whose handlers enforce access with
-`RequiresOwner`. Handlers and rules cannot read `myRole`. A plain evaluation
-supplies a `role` function in its fixture.
+For a reader, writer, or owner the result carries that space's label, so a local
+role can control a button that updates shared state or a guest input. A sender's
+role and a missing role (`refused`) are confidential to the viewer. The
+reference's own label also applies. Show ordinary editing controls when
+`myRole() === "owner" || myRole() === "writer"`. Use `myRole() === "owner"` only
+for controls whose handlers enforce access with `RequiresOwner`. Handlers and
+rules cannot read `myRole`. A plain evaluation supplies a `role` function in its
+fixture.
 
 Use `<cf-space-act act="grant" subject={person} role="writer" verb="record" />`
 to propose a membership change. The shell shows its own confirmation. The

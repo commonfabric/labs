@@ -300,8 +300,9 @@ struct MembershipChange {
   policy tests the acting principal's own role. A verb declares the
   least role that may send it an event
   ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)).
-  A view reads the viewer's own role
-  ([LANG-125](02-pattern-language.md)). A pattern reads the list of
+  A view reads the viewer's own role, labeled with the space for
+  `reader` and higher. A `sender` result or a refusal is confidential
+  to the viewer ([LANG-125](02-pattern-language.md)). A pattern reads the list of
   members, the rows of the `members` view, as the reader of each use
   ([LANG-129](02-pattern-language.md)). A principal whose role is below
   `reader` is refused the list, and in a space whose `everyone` entry is

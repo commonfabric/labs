@@ -330,8 +330,8 @@ pub struct World {
     pub presence: PlanTable<FieldUse, PlanTable<u64, (Text, Datum)>>,
     /// Foreign instance projections authenticated for a single reader.
     pub instance_members: PlanTable<Id, (Text, super::MemberSnapshot)>,
-    /// Instance handles resolved by the host in this viewer's snapshot.
-    pub instance_roles: PlanTable<Id, (Text, commonfabric_core_store::schema::Role)>,
+    /// Authenticated viewer, effective role and source space audience for each handle.
+    pub instance_roles: PlanTable<Id, (Text, commonfabric_core_store::schema::Role, TimedLabel)>,
     pub references: RowTable<ReferenceRead>,
     /// Exact deferred leaves in a strict, query-local member projection.
     /// Projecting such a leaf refuses the read. Nothing is stored at this address.

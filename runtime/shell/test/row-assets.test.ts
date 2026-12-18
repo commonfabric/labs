@@ -965,6 +965,29 @@ for (const restart of [false, true]) {
   );
 }
 
+it("T-LANG-26 lets a writer use role-dependent buttons and guest inputs", () =>
+  withPatterns(async ({ page, install, open, writer }) => {
+    const room = await install(
+      "runtime/core/cf/tests/fixtures/my-role/main.tsx",
+      "root",
+    );
+    await writer(room);
+    await open(room);
+    const guest = page.frameLocator("cf-iframe iframe");
+    await guest.getByText("true", { exact: true }).waitFor();
+    const press = async (name: string) => {
+      await page.getByRole("button", { name, exact: true }).click();
+      await settled(page);
+    };
+    await press("Add");
+    await press("Choose");
+    await page.getByText("Draft pear", { exact: true }).waitFor();
+    await press("Remove");
+    await page.reload();
+    await page.getByText("Selected pear", { exact: true }).waitFor();
+    await page.getByText("Items 0", { exact: true }).waitFor();
+  }));
+
 it("T-LANG-26 and T-CLIENT-27 promote a writer on an open Chrome connection", () =>
   withPatterns(async ({ page, install, open, writer }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });

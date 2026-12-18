@@ -392,6 +392,7 @@ impl Runner<'_> {
             handle: id,
             interface,
             role,
+            audience: self.labels.public(),
             label,
         };
         frame

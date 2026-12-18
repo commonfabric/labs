@@ -622,35 +622,13 @@ impl Machine<'_, '_, '_> {
                     return Err(Failure::invalid_plan());
                 }
                 let _ = self.arg(frame, *viewer)?;
-                let session = self.environment.session;
-                let label = session.viewer_label(self.labels)?;
+                let reference = reference.map(|id| self.arg(frame, id)).transpose()?;
+                let (role, label) = self.environment.world.my_role(
+                    self.environment.session,
+                    reference.as_ref().map(|d| d.value.as_ref()),
+                    self.labels,
+                )?;
                 self.operand(&label)?;
-                let role = if let Some(id) = reference {
-                    let datum = self.arg(frame, *id)?;
-                    let world = self.environment.world;
-                    match &*datum.value {
-                        Value::Reference(Reference::Row(key)) => match world.references.get(key) {
-                            Some(read) => read.viewer_role(session).ok(),
-                            None => session.viewer_role,
-                        },
-                        Value::Reference(Reference::Handle(id)) => world
-                            .instance_roles
-                            .get(id)
-                            .and_then(|(reader, role)| session.is_reader(reader).then_some(*role))
-                            .or_else(|| {
-                                world
-                                    .member_values
-                                    .keys()
-                                    .any(|(member, _, _)| member == id)
-                                    .then_some(session.viewer_role)
-                                    .flatten()
-                            }),
-                        Value::Record(_) => session.viewer_role,
-                        _ => None,
-                    }
-                } else {
-                    session.viewer_role
-                };
                 match role {
                     Some(role) => crate::runtime::membership::role_value(role),
                     None => Value::Reason(UnavailableReason::Refused),
