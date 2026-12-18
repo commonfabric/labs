@@ -39,7 +39,7 @@ struct Allocation {
     contents: Map<Projection, Allocations>,
     writes: Trace,
     // A write of a constant can have an empty trace.
-    mutated: bool,
+    last_write: usize,
 }
 
 #[derive(Clone)]
@@ -101,7 +101,11 @@ pub(super) struct Frame {
     pub(super) return_allocations: Allocations,
     pub inline_callback: bool,
     pub in_loop: bool,
-    unknown_collection_write: bool,
+    // Helpers and branches advance the caller's write order. A helper's
+    // declaration can appear on either side of the call that writes.
+    write_count: usize,
+    pub(super) last_unknown_write: usize,
+    initializer_writes: Map<u32, usize>,
     // Snapshot-backed mappers must leave their source collections unchanged.
     pub(super) array_from_sources: Set<usize>,
     // Sibling blocks reuse value slots, so collection identities span the function.
@@ -142,7 +146,9 @@ impl Frame {
             return_allocations: Allocations::empty(),
             inline_callback: false,
             in_loop: false,
-            unknown_collection_write: false,
+            write_count: 0,
+            last_unknown_write: 0,
+            initializer_writes: Map::new(),
             array_from_sources: Set::new(),
             ready: Set::new(),
             next_allocation: Rc::default(),
@@ -175,13 +181,15 @@ impl Frame {
     // Helpers and comparators use separate value slots but share allocation
     // identities, including the contents of records and nested collections.
     pub(super) fn take_call_heap(&mut self, caller: &mut Frame) {
+        self.write_count = caller.write_count;
         self.next_allocation = caller.next_allocation.clone();
         self.array_from_sources = caller.array_from_sources.clone();
         self.heap = std::mem::take(&mut caller.heap);
     }
 
     pub(super) fn restore_call_heap(&mut self, caller: &mut Frame) {
-        caller.unknown_collection_write |= self.unknown_collection_write;
+        caller.write_count = self.write_count;
+        caller.last_unknown_write = caller.last_unknown_write.max(self.last_unknown_write);
         for binding in caller.env.values_mut() {
             if let Binding::Local(value) | Binding::Mutable(_, value) = binding {
                 self.refresh(value);
@@ -275,26 +283,56 @@ impl Frame {
     /// Includes authored writes to fresh locals. Internal pushes that build
     /// the result of a map or filter leave the allocation unmarked.
     pub(super) fn mutates_collection(&self) -> bool {
-        self.unknown_collection_write || self.heap.values().any(|site| site.mutated)
+        self.write_count != 0
     }
 
-    pub(super) fn may_have_mutated(&self, key: &Key) -> bool {
-        self.unknown_collection_write
-            || match self.env.get(key) {
-                Some(Binding::Local(value) | Binding::Mutable(_, value)) => value
-                    .allocations
-                    .ids
-                    .iter()
-                    .any(|id| self.heap.get(id).is_some_and(|site| site.mutated)),
-                _ => false,
+    /// Checks the result and captures against the heap at initializer entry.
+    /// Writes during evaluation also prevent replay of a stateful callback.
+    pub(super) fn replay_safe(&self, graph: &mut Graph, key: &Key, source: Span) -> Result<bool> {
+        let before = self
+            .initializer_writes
+            .get(&source.start)
+            .copied()
+            .unwrap_or_default();
+        if self.write_count == before {
+            return Ok(true);
+        }
+        let changed = |key: &Key| match self.env.get(key) {
+            Some(Binding::Local(value) | Binding::Mutable(_, value)) => {
+                value.allocations.ids.iter().any(|id| {
+                    self.heap
+                        .get(id)
+                        .is_some_and(|site| site.last_write > before)
+                })
             }
+            _ => false,
+        };
+        Ok(self.last_unknown_write <= before
+            && !changed(key)
+            && !graph.captures(key, source)?.iter().any(changed))
+    }
+
+    /// Marks the boundary between captured allocations and callback locals.
+    pub(super) fn callback_start(&self) -> (usize, usize) {
+        (self.next_allocation.get(), self.write_count)
+    }
+
+    pub(super) fn wrote_capture(&self, (first_local, before): (usize, usize)) -> bool {
+        self.write_count > before
+            && (self.last_unknown_write > before
+                || self
+                    .heap
+                    .range(..first_local)
+                    .any(|(_, site)| site.last_write > before))
     }
 
     // Only the receiver and its transitive containers observe the write.
     // Following incoming edges keeps sibling fields independent.
     pub(super) fn collection_write(&mut self, collection: &mut Value) {
-        self.unknown_collection_write |=
-            !collection.allocations.all_local || collection.allocations.ids.is_empty();
+        self.write_count += 1;
+        if !collection.allocations.all_local || collection.allocations.ids.is_empty() {
+            self.last_unknown_write = self.write_count;
+        }
         collection.trace.extend(self.branch.iter().cloned());
         let local = match self.definition(collection.id) {
             Some(Operation::LocalGet { local }) => Some(*local),
@@ -315,7 +353,7 @@ impl Frame {
         }
         for &id in &affected {
             let site = self.heap.entry(id).or_default();
-            site.mutated = true;
+            site.last_write = self.write_count;
             site.writes.extend(collection.trace.iter().cloned());
         }
         for binding in self.env.values_mut() {
@@ -337,11 +375,12 @@ impl Frame {
     // Join captured bindings without exporting child-local value slots.
     // Loops repeat the transfer while the entry facts grow.
     pub(super) fn merge_bindings(&mut self, inner: &Frame) -> bool {
-        self.unknown_collection_write |= inner.unknown_collection_write;
+        self.write_count = self.write_count.max(inner.write_count);
+        self.last_unknown_write = self.last_unknown_write.max(inner.last_unknown_write);
         let mut changed = self.return_allocations.merge(&inner.return_allocations);
         for (&id, site) in &inner.heap {
             let target = self.heap.entry(id).or_default();
-            target.mutated |= site.mutated;
+            target.last_write = target.last_write.max(site.last_write);
             let before = target.writes.len();
             target.writes.extend(site.writes.iter().cloned());
             changed |= before != target.writes.len();
@@ -1718,7 +1757,9 @@ impl<'a> Lower<'a, '_> {
             return_allocations: Allocations::empty(),
             inline_callback: f.inline_callback,
             in_loop: f.in_loop,
-            unknown_collection_write: f.unknown_collection_write,
+            write_count: f.write_count,
+            last_unknown_write: f.last_unknown_write,
+            initializer_writes: Map::new(),
             array_from_sources: f.array_from_sources.clone(),
             ready: f.ready.clone(),
             next_allocation: f.next_allocation.clone(),
@@ -2502,6 +2543,9 @@ impl<'a> Lower<'a, '_> {
                             self.bind_value(f, &decl.id, value)?;
                         }
                         continue;
+                    }
+                    if f.pure && f.path.is_empty() && f.mutates_collection() {
+                        f.initializer_writes.insert(e.span().start, f.write_count);
                     }
                     let binding = if v.kind == VariableDeclarationKind::Let {
                         let k = decl

@@ -4999,6 +4999,76 @@ fn projection_keeps_an_unused_call_that_writes_to_a_set() {
 }
 
 #[test]
+fn collection_replay_preserves_row_exports_across_unrelated_writes() {
+    use commonfabric_core_ir::plan::Operator;
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{ items: { title: string }[] }>) => {
+        const unrelated = new Set<string>();
+        BODY
+    });"#;
+    for body in [
+        r#"unrelated.add("other");
+        return { page: s.items.filter(r => r.title === "x") };"#,
+        r#"const seen = new Set<string>();
+        const alias = seen;
+        const mark = () => alias.add("x").size;
+        const count = mark();
+        const page = s.items.filter(r => seen.has(r.title));
+        unrelated.add("other");
+        return { page };"#,
+        r#"const box = { values: unrelated };
+        box.values.add("other");
+        return { page: s.items.filter(r => r.title === "x") };"#,
+        r#"return { page: s.items.filter(r => {
+          const local = new Set<string>();
+          return local.add(r.title).size === 1;
+        }) };"#,
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("BODY", body)));
+        let (view, page) = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, o)| o.name.current == "page".into())
+            .unwrap();
+        let query = &plan.queries[&plan.views[view].query];
+        let Operator::Scan { relation } = query.nodes[0].operator else {
+            panic!("expected a collection scan for {body}");
+        };
+        assert_eq!(page.row_type, plan.relations[&relation].row_type, "{body}");
+        assert!(
+            query
+                .nodes
+                .iter()
+                .any(|n| matches!(n.operator, Operator::Project { filter: true, .. })),
+            "{body}"
+        );
+        assert_eq!(
+            page.fields.values().next().unwrap().name.current,
+            "title".into()
+        );
+    }
+}
+
+#[test]
+fn collection_replay_rejects_stateful_keyed_callbacks() {
+    let source = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{ items: { title: string }[] }>) => {
+        const seen = new Set<string>();
+        const mark = (title: string) => seen.add(title).size;
+        return { [UI]: <ul>{LIST}</ul> };
+    });"#;
+    for list in [
+        "s.items.filter(r => seen.add(r.title).size === 1).map(r => <li>{r.title}</li>)",
+        "s.items.filter(r => mark(r.title) === 1).map(r => <li>{r.title}</li>)",
+        "s.items.map(r => <li>{mark(r.title)}</li>)",
+    ] {
+        let error = refused(&request(&source.replace("LIST", list)), "PLAN-61");
+        assert!(error.message.contains("collection mutation"), "{error:?}");
+    }
+}
+
+#[test]
 fn keyed_lists_reject_replaying_a_filter_after_a_captured_set_changes() {
     let source = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
     export default pattern((s: PatternState<{ items: { title: string }[] }>) => {

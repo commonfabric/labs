@@ -10,6 +10,7 @@ pub(super) struct CollectionRows {
 
 #[derive(Default)]
 struct Pipeline {
+    unsafe_replay: Option<Span>,
     skip: Option<NodeId>,
     nodes: Vec<QueryNode>,
     inputs: Set<ViewInput>,
@@ -316,14 +317,7 @@ impl<'a> Lower<'a, '_> {
         let Some((base, _)) = self.projection.as_ref() else {
             return Ok(None);
         };
-        let window = match e.get_inner_expression() {
-            Expression::Identifier(id) => self
-                .graph
-                .symbol(&base.file, id)
-                .and_then(|key| self.graph.initializer(&key)),
-            expr => Some(expr),
-        };
-        let Some(Expression::CallExpression(slice)) = window else {
+        let Expression::CallExpression(slice) = e.get_inner_expression() else {
             return Ok(None);
         };
         if !matches!(self.graph.operation(&base.file,slice)?, Ty::Method(_,n) if n=="slice")
@@ -641,16 +635,18 @@ impl<'a> Lower<'a, '_> {
         Ok((sources, arguments))
     }
 
+    fn list_alias(&self, file: &str, e: &'a Expression<'a>) -> Option<(Key, &'a Expression<'a>)> {
+        let Expression::Identifier(id) = e.get_inner_expression() else {
+            return None;
+        };
+        let key = self.graph.symbol(file, id)?;
+        let init = self.graph.initializer(&key)?;
+        Some((key, init))
+    }
+
     fn list_initializer(&self, file: &str, mut e: &'a Expression<'a>) -> &'a Expression<'a> {
         for _ in 0..64 {
-            let Expression::Identifier(id) = e.get_inner_expression() else {
-                break;
-            };
-            let Some(init) = self
-                .graph
-                .symbol(file, id)
-                .and_then(|key| self.graph.initializer(&key))
-            else {
+            let Some((_, init)) = self.list_alias(file, e) else {
                 break;
             };
             e = init;
@@ -729,13 +725,13 @@ impl<'a> Lower<'a, '_> {
         e: &'a Expression<'a>,
         path: &str,
     ) -> Result<Option<(QueryEdge, Window)>> {
-        let mut expr = self.list_initializer(&f.file, e);
+        let mut expr = e.get_inner_expression();
         let mut guard = None;
         if let Expression::ConditionalExpression(c) = expr
             && matches!(c.alternate.get_inner_expression(),Expression::ArrayExpression(a) if a.elements.is_empty())
         {
             guard = Some(&c.test);
-            expr = self.list_initializer(&f.file, &c.consequent);
+            expr = self.replay_initializer(pipe, &c.consequent)?;
         }
         let Expression::CallExpression(slice) = expr else {
             return Ok(None);
@@ -763,6 +759,7 @@ impl<'a> Lower<'a, '_> {
             let Some(arg) = arg.as_expression() else {
                 return Ok(None);
             };
+            self.replay_initializer(pipe, source)?;
             compare = Some(arg);
             let Some(member) = sort.callee.as_member_expression() else {
                 return Ok(None);
@@ -1258,16 +1255,11 @@ impl<'a> Lower<'a, '_> {
         if self.projection.is_none() {
             return Ok(None);
         }
-        // Rebuilding callbacks from the final frame can expose a later
-        // write even when the captured collection is private to the frame.
-        if f.mutates_collection()
-            || ProjectionEffects::new(&self.plan.functions)
-                .block(&f.block, Set::new())
-                .is_break()
-        {
+        if !ProjectionEffects::new(&self.plan.functions).can_replace_frame(f) {
             return Ok(None);
         }
         let mut pipe = Pipeline::default();
+        let e = self.replay_initializer(&mut pipe, e)?;
         let (window, map, count) = match e.get_inner_expression() {
             Expression::StaticMemberExpression(m) if m.property.name == "length" => {
                 (&m.object, None, true)
@@ -1281,6 +1273,10 @@ impl<'a> Lower<'a, '_> {
             }
             _ => (e, None, false),
         };
+        let window = self.replay_initializer(&mut pipe, window)?;
+        if pipe.unsafe_replay.is_some() {
+            return Ok(None);
+        }
         let grouped = self.grouped_source(&mut pipe, f, e, path)?;
         let (grouped, map) = if grouped.is_none() && map.is_some() {
             (self.grouped_source(&mut pipe, f, window, path)?, map)
@@ -1350,6 +1346,9 @@ impl<'a> Lower<'a, '_> {
         let hit = edge.row_type;
         if let Some(map) = map {
             edge = self.project(&mut pipe, edge, map, None)?;
+        }
+        if pipe.unsafe_replay.is_some() {
+            return Ok(None);
         }
         // Returning the materialized row exposes its columns in addition to
         // the key used to rank it. Scalar projections track their own reads.
@@ -1695,21 +1694,32 @@ impl<'a> Lower<'a, '_> {
         Ok(pipe.add(ty, Operator::Union { sources }))
     }
 
-    // Keyed lists need row identity, so an array snapshot cannot replace
-    // a source whose callbacks would replay across a collection write.
-    fn check_list_replay(&mut self, key: &Key, source: Span) -> Result<()> {
+    /// Checks each alias at its own evaluation point, including aliases
+    /// that window recognition unwraps before constructing the list source.
+    fn replay_initializer(
+        &mut self,
+        pipe: &mut Pipeline,
+        mut e: &'a Expression<'a>,
+    ) -> Result<&'a Expression<'a>> {
         let (base, _) = self.projection.as_ref().unwrap();
-        if base.mutates_collection()
-            && (base.may_have_mutated(key)
-                || self
-                    .graph
-                    .captures(key, source)?
-                    .iter()
-                    .any(|capture| base.may_have_mutated(capture)))
-        {
+        for _ in 0..64 {
+            let Some((key, init)) = self.list_alias(&base.file, e) else {
+                break;
+            };
+            self.graph.budget.charge(&base.file, 64)?;
+            if !base.replay_safe(&mut self.graph, &key, init.span())? {
+                pipe.unsafe_replay = Some(init.span());
+            }
+            e = init;
+        }
+        Ok(e.get_inner_expression())
+    }
+
+    fn check_list_replay(&self, file: &str, pipe: &Pipeline) -> Result<()> {
+        if let Some(span) = pipe.unsafe_replay {
             return Err(self.plan_error(
-                &key.0,
-                source,
+                file,
+                span,
                 "A keyed JSX list cannot replay a source across a collection mutation.",
             ));
         }
@@ -1728,10 +1738,8 @@ impl<'a> Lower<'a, '_> {
         self.graph
             .budget
             .charge(&self.projection.as_ref().unwrap().0.file, 64)?;
-        // Follow aliases through the replay check before recognizing a window.
-        if matches!(e.get_inner_expression(), Expression::CallExpression(_))
-            && let Some(edge) = self.vector_window(pipe, e)?
-        {
+        let e = self.replay_initializer(pipe, e)?;
+        if let Some(edge) = self.vector_window(pipe, e)? {
             return Ok(edge);
         }
         let (base, _) = self.projection.as_ref().unwrap();
@@ -1784,13 +1792,6 @@ impl<'a> Lower<'a, '_> {
                 ));
             }
             return Ok(pipe.scan(slot.relation, element));
-        }
-        if let Expression::Identifier(id) = e.get_inner_expression()
-            && let Some(key) = self.graph.symbol(&file, id)
-            && let Some(init) = self.graph.initializer(&key)
-        {
-            self.check_list_replay(&key, init.span())?;
-            return self.list_source(pipe, init, site, depth + 1);
         }
         if let Expression::ArrayExpression(a) = e.get_inner_expression() {
             let mut sources = Vec::new();
@@ -2076,6 +2077,7 @@ impl<'a> Lower<'a, '_> {
                 guards.insert(wrapper);
             }
         }
+        let start = f.callback_start();
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
@@ -2111,6 +2113,9 @@ impl<'a> Lower<'a, '_> {
         } else {
             self.callback_value(&mut f, arg, row.clone())?
         };
+        if f.wrote_capture(start) {
+            pipe.unsafe_replay = Some(arg.span());
+        }
         pipe.trace.extend(value.trace);
         f.block.exit = Exit::Return {
             value: Some(value.id),
@@ -2154,13 +2159,13 @@ impl<'a> Lower<'a, '_> {
             .as_member_expression()
             .ok_or_else(|| f.fail("expected a mapped list"))?
             .object();
-        let choice = self.list_initializer(&f.file, source);
-        if matches!(choice, Expression::ConditionalExpression(_)) {
-            if let Expression::Identifier(id) = source.get_inner_expression()
-                && let Some(key) = self.graph.symbol(&f.file, id)
-            {
-                self.check_list_replay(&key, choice.span())?;
-            }
+        if matches!(
+            self.list_initializer(&f.file, source),
+            Expression::ConditionalExpression(_)
+        ) {
+            let mut pipe = Pipeline::default();
+            let choice = self.replay_initializer(&mut pipe, source)?;
+            self.check_list_replay(&f.file, &pipe)?;
             return self.list_arm(f, p, c, choice, &path);
         }
         self.list_arm(f, p, c, source, &path)
@@ -2261,6 +2266,7 @@ impl<'a> Lower<'a, '_> {
         };
         let from = self.list_source(&mut pipe, source, c.span, 0)?;
         let output = self.project(&mut pipe, from, c, Some((view, template)))?;
+        self.check_list_replay(&f.file, &pipe)?;
         let query = QueryId(view.0);
         if let Some(source) = pipe.skip {
             self.plan.interface.listing_reads.insert(query, source);

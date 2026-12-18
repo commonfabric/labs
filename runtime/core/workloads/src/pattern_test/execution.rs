@@ -1886,6 +1886,54 @@ export const check = test("guard a page", t => {
 }
 
 #[test]
+fn collection_replay_shares_a_captured_set_across_filter_rows() {
+    let pattern = r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+interface State { items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  const seen = new Set<string>();
+  const mark = (xs: Set<string>, title: string) => xs.add(title).size;
+  return { page: s.items.filter(r => COUNT === 1) };
+});"#;
+    let scenario = r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("share the set across rows", t => {
+  const ada = t.owner("Ada");
+  const app = App({ items: [{ title: "x" }, { title: "y" }] });
+  return [ada.sees(app.page, [{ title: "x" }])];
+});"#;
+    for count in ["seen.add(r.title).size", "mark(seen, r.title)"] {
+        let plan = compile_scenario(&pattern.replace("COUNT", count), scenario);
+        let test = &plan.tests[0];
+        let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+        runner.step(&test.steps[0].action).unwrap();
+    }
+}
+
+#[test]
+fn collection_replay_renders_a_keyed_filter_after_an_earlier_add() {
+    let plan = compile_scenario(
+        r#"import { pattern, PatternState, UI } from "@commonfabric/pattern-language";
+interface State { items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  const seen = new Set<string>();
+  seen.add("x");
+  const page = s.items.filter(r => seen.has(r.title));
+  return { [UI]: <ul role="list" aria-label="Page">{page.map(r => <li>{r.title}</li>)}</ul> };
+});"#,
+        r#"import { test, control } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("filter after adding the title", t => {
+  const ada = t.owner("Ada");
+  const app = App({ items: [{ title: "y" }, { title: "x" }] });
+  return [ada.sees(control("list", "Page").textContent, "x")];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    runner.step(&test.steps[0].action).unwrap();
+}
+
+#[test]
 fn a_filtered_page_reads_a_captured_set_before_a_later_add() {
     let pattern = r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
 interface State { items: { title: string }[] }

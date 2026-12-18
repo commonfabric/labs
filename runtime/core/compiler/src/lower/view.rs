@@ -2579,6 +2579,7 @@ fn loop_result(body: &Block) -> Option<&ValueId> {
 struct ProjectionEffects<'a> {
     functions: &'a [Function],
     visiting: Set<FunctionId>,
+    check_writes: bool,
 }
 
 impl<'a> ProjectionEffects<'a> {
@@ -2586,7 +2587,15 @@ impl<'a> ProjectionEffects<'a> {
         Self {
             functions,
             visiting: Set::new(),
+            check_writes: true,
         }
+    }
+
+    /// Replacing a whole frame can discard its private collections. The
+    /// allocation analysis checks their writes against each replayed source.
+    fn can_replace_frame(mut self, frame: &Frame) -> bool {
+        self.check_writes = false;
+        frame.last_unknown_write == 0 && self.block(&frame.block, Set::new()).is_continue()
     }
 
     fn call_has_effects(&mut self, function: FunctionId, private: Set<ValueId>) -> bool {
@@ -2674,7 +2683,9 @@ impl<'a> ProjectionEffects<'a> {
             ArraySort { compare, .. } if self.call_has_effects(*compare, Set::new()) => {
                 return Break(());
             }
-            op if collection_target(op).is_some_and(|id| !private(&id)) => return Break(()),
+            op if self.check_writes && collection_target(op).is_some_and(|id| !private(&id)) => {
+                return Break(());
+            }
             op => {
                 function::allocates_collection(op)
                     || matches!(
