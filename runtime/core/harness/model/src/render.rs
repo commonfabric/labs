@@ -500,36 +500,54 @@ fn plain(text: &str) -> bool {
     }) && tail.iter().all(|&b| b >= 32 && b != 34 && b != 92)
 }
 
+/// Encodes a borrowed string with the same escaping as a JSON value.
+pub(crate) fn encode_text(text: &str, out: &mut Vec<u8>) {
+    if text.len() >= 1024 && plain(text) {
+        out.push(b'"');
+        out.extend_from_slice(text.as_bytes());
+        out.push(b'"');
+    } else {
+        serde_json::to_writer(out, text).expect("a string serializes");
+    }
+}
+
+/// Writes an object's members in map order, allowing a request to
+/// serialize a field directly from its borrowed context.
+pub(crate) fn encode_object(
+    fields: &serde_json::Map<String, Value>,
+    out: &mut Vec<u8>,
+    write: impl Fn(&str, &Value, &mut Vec<u8>),
+) {
+    out.push(b'{');
+    for (i, (key, item)) in fields.iter().enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, key).expect("a key serializes");
+        out.push(b':');
+        write(key, item, out);
+    }
+    out.push(b'}');
+}
+
+/// Writes an array in order, including items that borrow their text.
+pub(crate) fn encode_array<T>(items: &[T], out: &mut Vec<u8>, write: impl Fn(&T, &mut Vec<u8>)) {
+    out.push(b'[');
+    for (i, item) in items.iter().enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        write(item, out);
+    }
+    out.push(b']');
+}
+
 /// Emit the same compact JSON as serde_json, preserving object order.
 pub(crate) fn encode(value: &Value, out: &mut Vec<u8>) {
     match value {
-        Value::String(text) if text.len() >= 1024 && plain(text) => {
-            out.push(b'"');
-            out.extend_from_slice(text.as_bytes());
-            out.push(b'"');
-        }
-        Value::Array(items) => {
-            out.push(b'[');
-            for (i, item) in items.iter().enumerate() {
-                if i != 0 {
-                    out.push(b',');
-                }
-                encode(item, out);
-            }
-            out.push(b']');
-        }
-        Value::Object(fields) => {
-            out.push(b'{');
-            for (i, (key, item)) in fields.iter().enumerate() {
-                if i != 0 {
-                    out.push(b',');
-                }
-                serde_json::to_writer(&mut *out, key).expect("a key serializes");
-                out.push(b':');
-                encode(item, out);
-            }
-            out.push(b'}');
-        }
+        Value::String(text) => encode_text(text, out),
+        Value::Array(items) => encode_array(items, out, encode),
+        Value::Object(fields) => encode_object(fields, out, |_, item, out| encode(item, out)),
         _ => serde_json::to_writer(out, value).expect("a JSON value serializes"),
     }
 }

@@ -96,11 +96,41 @@ fn continuation_of<'a>(
     same.then(|| continuation.get("output")?.as_array())?
 }
 
+/// Plain prompt text can stay in the context until it reaches the wire.
+/// Compaction needs owned messages to compare with the retained window.
+enum Item<'a> {
+    Prompt(&'a str),
+    Owned(Value),
+}
+
+impl Item<'_> {
+    /// Compares a retained message using the same representation for
+    /// borrowed and owned prompts.
+    fn said(&self) -> Option<Said> {
+        match self {
+            Self::Prompt(text) => Said::of(&user(*text)),
+            Self::Owned(item) => Said::of(item),
+        }
+    }
+
+    /// Writes the same object as `user` without allocating a prompt copy.
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            Self::Prompt(text) => {
+                out.extend_from_slice(br#"{"content":[{"text":"#);
+                render::encode_text(text, out);
+                out.extend_from_slice(br#","type":"input_text"}],"role":"user"}"#);
+            }
+            Self::Owned(item) => render::encode(item, out),
+        }
+    }
+}
+
 /// Writes the items of the context.
 struct Input<'a> {
     request: &'a ModelRequest<'a>,
     dialect: Dialect,
-    items: Vec<Value>,
+    items: Vec<Item<'a>>,
     /// The identifier the service knows each call by.
     call_ids: HashMap<&'a CallId, String>,
     /// The messages among the items, which a compaction may retain.
@@ -157,7 +187,7 @@ impl<'a> Input<'a> {
         {
             self.messages.push(Sent { said, kept: kept() });
         }
-        self.items.push(item);
+        self.items.push(Item::Owned(item));
     }
 
     fn message(&mut self, text: &str) {
@@ -201,15 +231,15 @@ impl<'a> Input<'a> {
                     let message = item.get("item").cloned().unwrap_or_default();
                     self.cited(&message);
                 }
-                _ => self.items.push(item.clone()),
+                _ => self.items.push(Item::Owned(item.clone())),
             }
         }
         let window = std::mem::replace(&mut self.items, before);
         for item in &window {
-            let Some(said) = Said::of(item) else {
+            let Some(said) = item.said() else {
                 continue;
             };
-            let same = |earlier: &Value| Said::of(earlier).as_ref() == Some(&said);
+            let same = |earlier: &Item| earlier.said().as_ref() == Some(&said);
             if let Some(place) = self.items.iter().position(same) {
                 self.items.remove(place);
                 if let Some(place) = messages.iter().position(|sent| sent.said == said) {
@@ -252,7 +282,7 @@ impl<'a> Input<'a> {
             "arguments".into(),
             render::arguments(&call.input, stated("arguments")).into(),
         );
-        self.items.push(Value::Object(item));
+        self.items.push(Item::Owned(Value::Object(item)));
         self.call_ids.insert(&call.call, call_id);
     }
 
@@ -296,7 +326,7 @@ impl<'a> Input<'a> {
                         self.call(call, Some(item));
                     }
                 }
-                Some(_) => self.items.push(item.clone()),
+                Some(_) => self.items.push(Item::Owned(item.clone())),
                 None => {}
             }
         }
@@ -376,11 +406,11 @@ impl<'a> Input<'a> {
             }
             Value::Array(parts)
         };
-        self.items.push(json!({
+        self.items.push(Item::Owned(json!({
             "type": "function_call_output",
             "call_id": call_id,
             "output": output,
-        }));
+        })));
         Ok(())
     }
 }
@@ -401,6 +431,13 @@ fn input<'a>(
     };
     for item in request.context {
         match item {
+            ContextItem::Prompt {
+                role,
+                text,
+                attachments,
+            } if !compacting && *role != PromptRole::Quote && attachments.is_empty() => {
+                input.items.push(Item::Prompt(text));
+            }
             ContextItem::Prompt {
                 role,
                 text,
@@ -434,13 +471,14 @@ pub(crate) fn body(
     entry: &ModelEntry,
     stream: bool,
     affinity: &str,
-) -> Result<Value, GatewayFailure> {
+    out: &mut Vec<u8>,
+) -> Result<(), GatewayFailure> {
     let mut input = input(request, dialect, false)?.items;
     if request.purpose == Purpose::Summary {
-        input.push(json!({
+        input.push(Item::Owned(json!({
             "role": "developer",
             "content": [text_part(render::SUMMARY_REQUEST)],
-        }));
+        })));
     }
     let mut tools: Vec<Value> = request
         .tools
@@ -482,7 +520,9 @@ pub(crate) fn body(
         }
         (None, Dialect::Gateway) => {}
     }
-    body.insert("input".into(), input.into());
+    // Reserve the field's place in map order. The encoder writes its
+    // borrowed items directly into the request buffer.
+    body.insert("input".into(), Value::Null);
     if !tools.is_empty() {
         body.insert("tools".into(), tools.into());
     }
@@ -505,7 +545,14 @@ pub(crate) fn body(
     }
     body.insert("tool_choice".into(), "auto".into());
     body.insert("parallel_tool_calls".into(), true.into());
-    Ok(Value::Object(body))
+    render::encode_object(&body, out, |key, item, out| {
+        if key == "input" {
+            render::encode_array(&input, out, Item::encode);
+        } else {
+            render::encode(item, out);
+        }
+    });
+    Ok(())
 }
 
 /// The body of a request that asks the service to compact the context
@@ -519,7 +566,11 @@ pub(crate) fn compaction_body(
     if let Some(instructions) = request.instructions {
         body.insert("instructions".into(), instructions.into());
     }
-    body.insert("input".into(), input.items.into());
+    let items = input.items.into_iter().map(|item| match item {
+        Item::Owned(value) => value,
+        Item::Prompt(text) => user(text),
+    });
+    body.insert("input".into(), Value::Array(items.collect()));
     Ok((Value::Object(body), input.messages))
 }
 
@@ -1072,6 +1123,20 @@ pub(crate) fn read_compaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_prompts_match_the_owned_wire_message_byte_for_byte() {
+        for text in [
+            "",
+            "a\\b\\n\"c\u{0}é",
+            &"x".repeat(256 * 1024),
+            &"文\t".repeat(1024),
+        ] {
+            let mut encoded = Vec::new();
+            Item::Prompt(text).encode(&mut encoded);
+            assert_eq!(encoded, serde_json::to_vec(&user(text)).unwrap());
+        }
+    }
 
     #[test]
     fn cache_keys_require_printable_ascii_and_allow_only_interior_spaces() {
