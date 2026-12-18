@@ -1855,6 +1855,37 @@ export const check = test("guard a projection", t => {
 }
 
 #[test]
+fn a_guard_before_a_slice_can_refuse_the_page() {
+    let plan = compile_scenario(
+        r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+interface State { bad: boolean; items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  const guard = (bad: boolean): void => { if (bad) throw new Error("bad"); };
+  guard(s.bad);
+  return { page: s.items.slice(0, 1) };
+});"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("guard a page", t => {
+  const ada = t.owner("Ada");
+  const good = App({ bad: false, items: [{ title: "first" }, { title: "second" }] });
+  const bad = App({ bad: true, items: [{ title: "first" }, { title: "second" }] });
+  return [
+    ada.sees(good.page, [{ title: "first" }]),
+    ada.sees(bad.page, [{ title: "first" }]),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    runner.step(&test.steps[0].action).unwrap();
+    assert_eq!(
+        runner.step(&test.steps[1].action).unwrap_err(),
+        "query refused: Refused"
+    );
+}
+
+#[test]
 fn both_engines_visit_appended_items_in_for_of() {
     check_created_titles(
         r#"const xs = [1];

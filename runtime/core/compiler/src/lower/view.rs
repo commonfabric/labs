@@ -2581,7 +2581,14 @@ struct ProjectionEffects<'a> {
     visiting: Set<FunctionId>,
 }
 
-impl ProjectionEffects<'_> {
+impl<'a> ProjectionEffects<'a> {
+    fn new(functions: &'a [Function]) -> Self {
+        Self {
+            functions,
+            visiting: Set::new(),
+        }
+    }
+
     fn call_has_effects(&mut self, function: FunctionId, private: Set<ValueId>) -> bool {
         if !self.visiting.insert(function) {
             return true;
@@ -2765,10 +2772,7 @@ fn compact_block(
             next += 1;
         }
     }
-    let mut effects = ProjectionEffects {
-        functions,
-        visiting: Set::new(),
-    };
+    let mut effects = ProjectionEffects::new(functions);
     let mut retained = vec![];
     for (index, ins) in block.instructions.iter_mut().enumerate().rev() {
         if ins.result.is_some() {

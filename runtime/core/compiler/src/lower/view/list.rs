@@ -1258,6 +1258,14 @@ impl<'a> Lower<'a, '_> {
         if self.projection.is_none() {
             return Ok(None);
         }
+        // The pipeline replaces the enclosing frame. Keep ordinary lowering
+        // when that would discard a guard or a write to a shared collection.
+        if ProjectionEffects::new(&self.plan.functions)
+            .block(&f.block, Set::new())
+            .is_break()
+        {
+            return Ok(None);
+        }
         let mut pipe = Pipeline::default();
         let (window, map, count) = match e.get_inner_expression() {
             Expression::StaticMemberExpression(m) if m.property.name == "length" => {
