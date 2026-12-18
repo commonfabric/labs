@@ -137,7 +137,7 @@ import {
   type Dials,
   FULL_RUN_LABEL,
 } from "./test-selection/policy.ts";
-import { appendSummary, say, setStepOutput } from "./step-summary.ts";
+import { appendSummary, clipped, say, setStepOutput } from "./step-summary.ts";
 import {
   errorExcerpt,
   type FailedCommand,
@@ -1612,10 +1612,10 @@ function settleRepeats(
     }
     if (why.length === askers.size) {
       settled.set(unit, why);
-      console.log(
+      console.log(clipped(
         `ci-lane: not repeating ${unit} of ${batch.suite.id} again, because ` +
           why.join("; "),
-      );
+      ));
     }
   }
 }
@@ -3485,7 +3485,7 @@ export function rerunCommands(
       } catch (error) {
         console.warn(
           `could not look up the rerun command of ${
-            testIdentityKey(test.record.test)
+            clipped(testIdentityKey(test.record.test))
           }:`,
           error,
         );
@@ -3585,7 +3585,15 @@ export function reportLane(
   annotated: Set<string> = new Set(),
 ): void {
   printSummary(summary);
-  appendSummary(["```text", ...summaryLines(summary), "```", ""].join("\n"));
+  appendSummary(
+    [
+      "```text",
+      ...summaryLines(summary).map((line) => clipped(line)),
+      "```",
+      "",
+    ]
+      .join("\n"),
+  );
   annotateLaneFailures(summary.tests, annotated, env);
 }
 
@@ -3605,12 +3613,12 @@ export function errorAnnotation(test: TestResult): string {
   const { file } = test.record;
   const properties = [
     ...(file === undefined ? [] : [`file=${annotationProperty(file)}`]),
-    `title=${annotationProperty(testTitle(test.record))}`,
+    `title=${annotationProperty(clipped(testTitle(test.record)))}`,
   ];
   const message = [
     ...(test.rerun === undefined ? [] : [`rerun: ${test.rerun}`]),
     ...errorExcerpt(test.message ?? "failed"),
-  ];
+  ].map((line) => clipped(line));
   return `::error ${properties.join(",")}::${
     annotationData(message.join("\n"))
   }`;
