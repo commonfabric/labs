@@ -415,6 +415,7 @@ impl Client {
 
     pub fn open(&mut self, key: Option<&str>) -> Result<SessionState, ProtocolError> {
         self.request::<SessionResult>(&Call::SessionOpen(SessionOpenParams {
+            prompt_confidentiality: None,
             profile: ProfileChoice::Name("main".into()),
             child_profiles: Default::default(),
             idempotency_key: key.map(IdempotencyKey::from),
@@ -427,6 +428,7 @@ impl Client {
 
     pub fn get(&mut self, session: &SessionId) -> Result<SessionState, ProtocolError> {
         self.request::<SessionResult>(&Call::SessionGet(SessionParams {
+            resume: None,
             session: session.clone(),
         }))
         .map(|found| found.session)
@@ -457,6 +459,7 @@ impl Client {
             binary::part(captures, &part, Path::new("/")).unwrap()
         };
         self.request(&Call::TurnStart(TurnStartParams {
+            prompt_confidentiality: None,
             session: session.clone(),
             parts: vec![part],
             idempotency_key: key.map(IdempotencyKey::from),

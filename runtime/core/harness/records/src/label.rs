@@ -398,6 +398,16 @@ impl JsonSchema for PromptInfluence {
 #[serde(transparent)]
 pub struct Confidentiality(pub kernel::Confidentiality);
 
+impl Confidentiality {
+    /// Returns the declared label without adding integrity claims.
+    pub fn label(&self) -> Label {
+        Label(kernel::Label {
+            confidentiality: self.0.clone(),
+            integrity: Vec::new(),
+        })
+    }
+}
+
 impl JsonSchema for Confidentiality {
     fn schema_name() -> Cow<'static, str> {
         "Confidentiality".into()

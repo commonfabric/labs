@@ -15,6 +15,7 @@
  */
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import { clipped } from "./step-summary.ts";
 
 /**
  * Running a command, as a capability does it: the output on success, and
@@ -604,7 +605,7 @@ export async function logTail(
     `  last ${tail.length} of ${lines.length} line(s)${
       dropped > 0 ? `; ${dropped} earlier dropped` : ""
     }`,
-    ...tail,
+    ...tail.map((line) => clipped(line)),
   ].join("\n");
 }
 

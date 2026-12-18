@@ -56,11 +56,15 @@ export type SessionOpenParams = {
   "credential_owner"?: string | null;
   "idempotency_key"?: IdempotencyKey | null;
   "profile": ProfileChoice;
+  "prompt_confidentiality"?: Confidentiality;
 };
 
 export type SessionResult = { "session": SessionState };
 
-export type SessionParams = { "session": SessionId };
+export type SessionParams = {
+  "resume"?: PromptDeclaration | null;
+  "session": SessionId;
+};
 
 export type SessionListParams = Record<string, unknown>;
 
@@ -69,6 +73,7 @@ export type SessionListResult = { "sessions": Array<SessionSummary> };
 export type TurnStartParams = {
   "idempotency_key"?: IdempotencyKey | null;
   "parts": Array<PromptPart>;
+  "prompt_confidentiality"?: Confidentiality;
   "session": SessionId;
 };
 
@@ -76,6 +81,7 @@ export type TurnResult = { "run": RunId; "turn": TurnId };
 
 export type TurnMessageParams = {
   "parts": Array<PromptPart>;
+  "prompt_confidentiality"?: Confidentiality;
   "session": SessionId;
 };
 
@@ -148,6 +154,7 @@ export type Profile = {
   "owed_reminders"?: number | null;
   "owes"?: Array<ProfileOwed>;
   "pending_ms"?: number | null;
+  "prompt_confidentiality"?: Confidentiality;
   "providers"?: Array<ProviderEntry>;
   "skills"?: Array<string>;
   "working_directory": string;
@@ -186,6 +193,8 @@ export type SuppliedAttribution = {
 
 export type CallerRecord = Record<string, unknown>;
 
+export type Confidentiality = Array<Array<Atom>>;
+
 export type SessionState = {
   "caller"?: CallerRecord | null;
   "ceiling": Label;
@@ -199,6 +208,8 @@ export type SessionState = {
   "session": SessionId;
   "status": SessionStatus;
 };
+
+export type PromptDeclaration = { "promptConfidentiality"?: Confidentiality };
 
 export type SessionId = string;
 
@@ -365,6 +376,18 @@ export type DescribedContextReplacement = { "when": "never" } | {
 
 export type AttributionValue = string;
 
+export type Atom =
+  | { "user": string }
+  | { "service": string }
+  | { "displayable_to_user": string }
+  | { "expires": number }
+  | { "ttl": number }
+  | { "module_policy": PolicyRef }
+  | { "space_reader": { "principal": string; "space": Array<number> } }
+  | "custody_seal"
+  | { "runtime": { "environment": RuntimeEnvironment } }
+  | { "redacted": { "digest": Array<number> } };
+
 export type Timestamp = number;
 
 export type ParentRef = { "call": CallId; "run": RunId; "session": SessionId };
@@ -399,18 +422,6 @@ export type PromptEvidence = {
 };
 
 export type PromptRole = "direct-command" | "context" | "quote";
-
-export type Atom =
-  | { "user": string }
-  | { "service": string }
-  | { "displayable_to_user": string }
-  | { "expires": number }
-  | { "ttl": number }
-  | { "module_policy": PolicyRef }
-  | { "space_reader": { "principal": string; "space": Array<number> } }
-  | "custody_seal"
-  | { "runtime": { "environment": RuntimeEnvironment } }
-  | { "redacted": { "digest": Array<number> } };
 
 export type IntegrityAtom =
   | { "transformed_by": { "chain": Array<Operation> } }
@@ -466,6 +477,7 @@ export type SentToolCallOutcome = { "record": SentToolCall };
 export type ToolDescribed = {
   "descriptor": ToolDescriptor;
   "provider": ProviderName;
+  "sink_changed"?: boolean;
 };
 
 export type ChildStarted = { "child": ChildRecord };
@@ -475,8 +487,10 @@ export type ChildCompleted = { "child": ChildRecord };
 export type SentDecision = {
   "check": Check;
   "class"?: Class | null;
+  "reason"?: string | null;
   "subject": Subject;
   "verdict": Verdict;
+  "warning"?: string | null;
 };
 
 export type SentContextReplaced = {
@@ -537,6 +551,32 @@ export type DescribedNetwork = { "posture": "none" } | {
   "posture": "constrained";
 } | { "posture": "general" };
 
+export type PolicyRef = {
+  "digest": Array<number>;
+  "module": Array<number>;
+  "space": Array<number>;
+  "symbol": string;
+};
+
+export type RuntimeEnvironment = {
+  "app_id"?: string | null;
+  "attestation"?: string | null;
+  "device_id": string;
+  "kind": "local";
+  "platform"?: string | null;
+} | {
+  "attestation": string;
+  "image_hash": string;
+  "kind": "confidential";
+  "provider": string;
+  "tee": string;
+} | {
+  "attestation"?: string | null;
+  "image_hash"?: string | null;
+  "kind": "server";
+  "operator": string;
+};
+
 export type CallInFlight = {
   "call": CallId;
   "input": InputSummary;
@@ -569,32 +609,6 @@ export type PromptSlotInfluence = {
   "surface": string;
   "target_path"?: string | null;
   "value_digest": Array<number>;
-};
-
-export type PolicyRef = {
-  "digest": Array<number>;
-  "module": Array<number>;
-  "space": Array<number>;
-  "symbol": string;
-};
-
-export type RuntimeEnvironment = {
-  "app_id"?: string | null;
-  "attestation"?: string | null;
-  "device_id": string;
-  "kind": "local";
-  "platform"?: string | null;
-} | {
-  "attestation": string;
-  "image_hash": string;
-  "kind": "confidential";
-  "provider": string;
-  "tee": string;
-} | {
-  "attestation"?: string | null;
-  "image_hash"?: string | null;
-  "kind": "server";
-  "operator": string;
 };
 
 export type Operation = {
@@ -697,6 +711,7 @@ export type Check = "gate" | "ceiling" | "destination";
 
 export type Subject =
   | { "call": CallId }
+  | "prompt"
   | { "prompt_part": number }
   | { "handle": Handle }
   | { "child": ProfileName }

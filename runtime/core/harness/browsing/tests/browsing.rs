@@ -207,6 +207,7 @@ impl Reader {
     async fn read(&self, kind: &str) -> ToolOutcome {
         self.provider
             .invoke(Call {
+                observations: None,
                 ifc: None,
                 context: &self.context,
                 tool: &ToolName::new("browser_observe").unwrap(),
@@ -244,6 +245,35 @@ async fn t_agent_7_dom_is_bounded_and_stamped_with_the_committed_origin() {
     );
     drop(reader);
     assert!(host.disconnected(LIMIT));
+}
+
+#[tokio::test]
+async fn only_the_confirmed_site_can_stand_in_for_an_unparseable_address() {
+    let malformed = "https://[invalid/menu";
+    for (url, site, accepted) in [
+        (malformed, Some(SITE), true),
+        (malformed, None, false),
+        (malformed, Some("https://other.test"), false),
+        ("https://other.test/menu", Some(SITE), false),
+        ("http://bread.test/menu", Some(SITE), false),
+    ] {
+        let host = BrowserHost::start(SITE, move |_| {
+            let mut reply = Reply::page(url, json!({"kind":"text","title":"Menu","text":"Rye"}));
+            if let Some(site) = site {
+                reply.body["site"] = json!(site);
+            }
+            Some(reply)
+        })
+        .unwrap();
+        let reader = Reader::open(&host, 0).await;
+        let result = reader.read("text").await;
+        if accepted {
+            assert_eq!(result.disposition, Disposition::Ok);
+            assert_eq!(json!(result.raw)["inline"]["url"], SITE);
+        } else {
+            assert!(matches!(result.disposition, Disposition::Failed { .. }));
+        }
+    }
 }
 
 #[tokio::test]
@@ -430,4 +460,34 @@ async fn a_page_requires_both_bounds_and_keeps_the_first_input_across_public_cal
     assert_eq!(reader.read("text").await.disposition, Disposition::Ok);
     assert_eq!(reader.provider.retained_inputs(), Some(private));
     assert_eq!(host.recorded().len(), 2);
+}
+
+#[tokio::test]
+async fn the_host_records_script_input_handoff_and_takeover_for_the_connection() {
+    for action in [
+        "evaluate", "fill", "type", "select", "press", "handoff", "takeover", "click",
+    ] {
+        let host = BrowserHost::start(SITE, move |r| {
+            let mut page = Reply::page(
+                "https://me:secret@bread.test/news#fragment",
+                json!({"kind":"text","text":"Rye","title":"List"}),
+            );
+            if r.connection == 0 {
+                page.body["actions"] = json!([action]);
+            }
+            Some(page)
+        })
+        .unwrap();
+        let reader = Reader::open(&host, 0).await;
+        let result = reader.read("text").await;
+        assert_eq!(result.disposition, Disposition::Ok, "{action}");
+        let raw = json!(result.raw);
+        assert_eq!(raw["inline"]["written"], action != "click");
+        assert_eq!(raw["inline"]["url"], "https://bread.test/news");
+        let fresh = Reader::open(&host, 0).await;
+        assert_eq!(
+            json!(fresh.read("text").await.raw)["inline"]["written"],
+            false
+        );
+    }
 }

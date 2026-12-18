@@ -260,6 +260,15 @@ pub struct CapabilityDescription {
 /// The parameters of `session.open`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionOpenParams {
+    /// The submitter's prompt declaration, fixed across the conversation.
+    #[serde(
+        default,
+        deserialize_with = "crate::label::prompt",
+        skip_serializing_if = "Option::is_none",
+        alias = "promptConfidentiality"
+    )]
+    #[schemars(with = "crate::Confidentiality")]
+    pub prompt_confidentiality: Option<crate::Confidentiality>,
     /// The profile's name, or the profile.
     pub profile: ProfileChoice,
     /// Where the profile is sent with the request: every child profile it
@@ -284,10 +293,27 @@ pub struct SessionOpenParams {
     pub caller: Option<CallerRecord>,
 }
 
-/// The parameters of a method that takes a session and nothing else:
+/// The prompt declaration in a runner manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptDeclaration {
+    /// The prompt's confidentiality, absent if unknown.
+    #[serde(
+        default,
+        deserialize_with = "crate::label::prompt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "crate::Confidentiality")]
+    pub prompt_confidentiality: Option<crate::Confidentiality>,
+}
+
+/// The parameters of a method that names a session:
 /// `session.get`, `session.close`, and `turn.cancel`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionParams {
+    /// A manifest supplied on resume, checked by session.get.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<PromptDeclaration>,
     /// The session.
     pub session: SessionId,
 }
@@ -409,6 +435,15 @@ pub struct SessionListResult {
 /// The parameters of `turn.start`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TurnStartParams {
+    /// The submitter's prompt declaration, fixed across the conversation.
+    #[serde(
+        default,
+        deserialize_with = "crate::label::prompt",
+        skip_serializing_if = "Option::is_none",
+        alias = "promptConfidentiality"
+    )]
+    #[schemars(with = "crate::Confidentiality")]
+    pub prompt_confidentiality: Option<crate::Confidentiality>,
     /// The session.
     pub session: SessionId,
     /// The prompt parts.
@@ -421,6 +456,15 @@ pub struct TurnStartParams {
 /// The parameters of `turn.message`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TurnMessageParams {
+    /// The submitter's prompt declaration, fixed across the conversation.
+    #[serde(
+        default,
+        deserialize_with = "crate::label::prompt",
+        skip_serializing_if = "Option::is_none",
+        alias = "promptConfidentiality"
+    )]
+    #[schemars(with = "crate::Confidentiality")]
+    pub prompt_confidentiality: Option<crate::Confidentiality>,
     /// The session.
     pub session: SessionId,
     /// The prompt parts to add to the run in flight.

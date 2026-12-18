@@ -6,6 +6,23 @@ use harness_records::{Label, PromptEvidence, PromptRole, StatedOrigin};
 
 use crate::config::Capture;
 
+/// A declaration keeps its clause and alternative multiplicities across
+/// retries. An absent declaration differs from a public one.
+pub fn same_prompt(
+    a: &Option<harness_records::Confidentiality>,
+    b: &Option<harness_records::Confidentiality>,
+) -> bool {
+    let ordered = |label: &harness_records::Confidentiality| {
+        let mut clauses = label.0.clone();
+        for clause in &mut clauses {
+            clause.sort_unstable();
+        }
+        clauses.sort_unstable();
+        clauses
+    };
+    a.as_ref().map(ordered) == b.as_ref().map(ordered)
+}
+
 /// The clearance test: whether a reader whose bound is `bound` may hold
 /// something with the label `value`. Every test of a label against a
 /// ceiling or a destination in the harness is a call of this function, and
@@ -115,13 +132,7 @@ pub(crate) fn write_label(
     let mut label = Label::default();
     include_inputs(&mut label, conversation);
     if let Some(prompt) = prompt {
-        include_inputs(
-            &mut label,
-            &Label(kernel::Label {
-                confidentiality: prompt.0.clone(),
-                integrity: Vec::new(),
-            }),
-        );
+        include_inputs(&mut label, &prompt.label());
     }
     let known = prompt.is_some() && !assumed;
     if known {

@@ -421,7 +421,13 @@ impl Connection {
                 } else {
                     self.visible(&params.session)
                 }
-                .and_then(|()| state(&params.session));
+                .and_then(|()| {
+                    if let Some(cfc) = params.resume {
+                        self.service
+                            .check_prompt(&params.session, &cfc.prompt_confidentiality)?;
+                    }
+                    state(&params.session)
+                });
                 out.respond(id, found).await;
             }
             Call::SessionClose(params) => {

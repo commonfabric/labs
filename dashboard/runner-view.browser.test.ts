@@ -997,6 +997,74 @@ test("RunnersView.show() sets queued jobs out at rest in a row on their heap's f
   }
 });
 
+test("RunnersView stripes the box of a machine whose runners are all out of service from side to side and at full width to its bottom edge, at any size, and not a box of runners in service", () => {
+  // The chrome drawn for a board of one machine's ten runners, shown as
+  // `look` says, and how many canvas pixels span one of the board's as it is
+  // laid out.
+  const drawn = (outOfService: boolean, look: "" | "double") => {
+    const { elements, remove } = mount(look);
+    try {
+      const runners = Array.from({ length: 10 }, (_, i) => ({ ...runner(`ci-mac-01-${i + 1}`), outOfService }));
+      new RunnersView(elements).show(boardOf([], { runners }), noOutcome, true);
+      return { image: pixels(elements.chrome), scale: elements.chrome.width / BOARD_WIDTH };
+    } finally {
+      remove();
+    }
+  };
+  // Whether a pixel is the box's, in the page's text color laid over the
+  // pool at more than the pool's faint tint, and whether it is a stripe's,
+  // laid over the box at more than the box's and the pool's tints together.
+  const boxed = (image: ImageData, x: number, y: number) => {
+    const [r, , , a] = rgba(image, x, y);
+    return r <= 0x40 && a >= 15;
+  };
+  const striped = (image: ImageData, x: number, y: number) => {
+    const [r, , , a] = rgba(image, x, y);
+    return r <= 0x40 && a >= 28;
+  };
+  // How wide, on the board, each stretch of pixels along row `y` for which
+  // `kind` holds is.
+  const widths = (
+    { image, scale }: { image: ImageData; scale: number },
+    y: number,
+    kind: (image: ImageData, x: number, y: number) => boolean,
+  ) => {
+    const found: number[] = [];
+    let start: number | undefined;
+    for (let x = 0; x <= image.width; x++) {
+      if (x < image.width && kind(image, x, y)) {
+        start ??= x;
+      } else if (start !== undefined) {
+        found.push((x - start) / scale);
+        start = undefined;
+      }
+    }
+    return found;
+  };
+  for (const look of ["", "double"] as const) {
+    const out = drawn(true, look);
+    // The lowest row with a stripe in it is the box's bottom edge; the row
+    // checked is a pixel above it.
+    let bottom = out.image.height - 1;
+    while (bottom >= 0 && widths(out, bottom, striped).length === 0) bottom--;
+    const y = bottom - Math.round(out.scale);
+    // Each stripe that does not run into the box's sides, as the first and
+    // last do, is as wide along that row as across the middle: fifteen
+    // pixels across, so about twenty-one along a row at its slant of 45
+    // degrees.
+    const inside = widths(out, y, striped).slice(1, -1);
+    expect(inside.length).toBeGreaterThan(2);
+    for (const width of inside) expect(width).toBeGreaterThan(19);
+    // Stripes start every 42 pixels along a row, so no stretch of the box
+    // between them, or between one and the box's side, is wider than about
+    // twenty-one.
+    const gaps = widths(out, y, (image, x, y) => boxed(image, x, y) && !striped(image, x, y));
+    expect(gaps.length).toBeGreaterThan(2);
+    for (const gap of gaps) expect(gap).toBeLessThan(24);
+    expect(widths(drawn(false, look), y, striped)).toEqual([]);
+  }
+});
+
 test("RunnersView draws the same board at twice the size on a board shown twice as wide, at the device's pixels", async () => {
   const drawn = [];
   for (const look of ["", "double"] as const) {

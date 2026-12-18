@@ -2402,6 +2402,24 @@ async fn agent_33_observe_records_each_failed_check_as_a_gap_and_disabled_record
 }
 
 #[tokio::test]
+async fn an_empty_turn_checks_the_prompt_declaration_before_starting_a_run() {
+    let mut profile = profile();
+    profile.prompt_confidentiality = Some(sink(secret("alice")).confidentiality);
+    let world = World::new(profile, vec![]);
+    let session = world.open("one").await;
+
+    let result = world.harness.start(&session, TurnStart::default()).await;
+
+    assert_eq!(result.unwrap_err().class.as_str(), "ceiling");
+    assert_eq!(world.harness.view(&session), None);
+    assert!(world.script.seen().is_empty());
+    let decisions = world.decisions(&session);
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].subject, harness_records::Subject::Prompt);
+    assert_eq!(decisions[0].verdict, Verdict::Refused);
+}
+
+#[tokio::test]
 async fn t_agent_19_a_part_above_the_ceiling_refuses_the_turn_before_any_request() {
     let world = World::new(profile(), vec![]);
     let session = world.open("one").await;
@@ -4515,8 +4533,10 @@ async fn a_context_write_requires_a_known_input_that_fits_the_declared_sink() {
     ] {
         let mut profile = profile();
         profile.enforcement = mode;
+        profile.ceiling = secret("ada");
         profile.prompt_confidentiality = prompt.then(|| sink(secret("ada")).confidentiality);
         let world = World::new(profile, vec![change()]);
+        world.script.support.lock().unwrap().service = secret("ada");
         if let Some(label) = target {
             world
                 .kit

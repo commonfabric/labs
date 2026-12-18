@@ -16,6 +16,11 @@ use crate::{Browsing, configuration, png_limit, tools};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    person: Option<String>,
+    #[serde(default)]
+    locked_down: bool,
+    #[serde(default)]
+    takeover: bool,
     host: SocketAddr,
     site: String,
     timeout_ms: Option<u64>,
@@ -23,6 +28,9 @@ struct Settings {
 
 #[derive(PartialEq, Eq)]
 pub(crate) struct Policy {
+    pub person: Option<String>,
+    pub locked_down: bool,
+    pub takeover: bool,
     pub host: SocketAddr,
     pub site: String,
     pub timeout_ms: u64,
@@ -54,6 +62,9 @@ impl Policy {
             return Err(configuration("Expected a built-in browser."));
         };
         let Settings {
+            person,
+            locked_down,
+            takeover,
             host,
             site,
             timeout_ms,
@@ -61,6 +72,13 @@ impl Policy {
             .map_err(|_| configuration("Invalid browser host settings."))?;
         let timeout_ms = timeout_ms.unwrap_or(15_000);
         if provider != "browsing"
+            || takeover && !locked_down
+            || locked_down && !matches!(entry.destination, Some(Destination::Site { .. }))
+            || entry
+                .tools
+                .iter()
+                .any(|name| name.as_str() == "browser_passage")
+                && person.as_ref().is_none_or(|p| p.trim().is_empty())
             || !host.ip().is_loopback()
             || host.port() == 0
             || !(1..=60_000).contains(&timeout_ms)
@@ -97,6 +115,9 @@ impl Policy {
             ));
         }
         Ok(Self {
+            person,
+            locked_down,
+            takeover,
             host,
             site,
             timeout_ms,
@@ -147,6 +168,9 @@ impl Browsing {
             if !parents.is_empty()
                 && !parents.iter().any(|task| {
                     role.site == task.site
+                        && role.person == task.person
+                        && role.locked_down == task.locked_down
+                        && role.takeover == task.takeover
                         && role.host == task.host
                         && role.destination == task.destination
                         && role.timeout_ms <= task.timeout_ms

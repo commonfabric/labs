@@ -748,6 +748,7 @@ impl Driver for Binary {
                 _ => None,
             });
         let mut session = BinarySession {
+            prompt: setup.profile.prompt_confidentiality.clone(),
             binary: self.clone(),
             process: spawn(self, &place, setup.halt_after_events)?,
             place,
@@ -772,6 +773,7 @@ impl Driver for Binary {
             })
             .collect();
         let open = Call::SessionOpen(SessionOpenParams {
+            prompt_confidentiality: None,
             profile: ProfileChoice::Inline(Box::new(placed(setup.profile, setup.workspace))),
             child_profiles,
             idempotency_key: Some(IdempotencyKey::from(SESSION_KEY)),
@@ -815,6 +817,7 @@ impl Driver for Binary {
 }
 
 struct BinarySession {
+    prompt: Option<harness_records::Confidentiality>,
     binary: Binary,
     process: Process,
     place: Place,
@@ -891,6 +894,7 @@ impl BinarySession {
     /// The events the session's store holds, once the follow has sent each.
     fn followed(&mut self) -> Result<Vec<Value>, DriverError> {
         let get = Call::SessionGet(SessionParams {
+            resume: None,
             session: self.session.clone(),
         });
         let stored: SessionResult = self.process.connection.accepted(&get)?;
@@ -993,6 +997,7 @@ impl Session for BinarySession {
             return Err(failed("the canceled run did not end"));
         }
         let start = Call::TurnStart(TurnStartParams {
+            prompt_confidentiality: self.prompt.clone(),
             session: self.session.clone(),
             parts: self.parts(parts)?,
             idempotency_key: None,
@@ -1006,6 +1011,7 @@ impl Session for BinarySession {
 
     fn message(&mut self, parts: &[Part]) -> Result<Accepted, DriverError> {
         let message = Call::TurnMessage(TurnMessageParams {
+            prompt_confidentiality: self.prompt.clone(),
             session: self.session.clone(),
             parts: self.parts(parts)?,
         });
@@ -1014,6 +1020,7 @@ impl Session for BinarySession {
 
     fn cancel(&mut self) -> Result<(), DriverError> {
         let cancel = Call::TurnCancel(SessionParams {
+            resume: None,
             session: self.session.clone(),
         });
         self.canceled = true;
@@ -1031,6 +1038,7 @@ impl Session for BinarySession {
 
     fn close(&mut self) -> Result<(), DriverError> {
         let close = Call::SessionClose(SessionParams {
+            resume: None,
             session: self.session.clone(),
         });
         self.process

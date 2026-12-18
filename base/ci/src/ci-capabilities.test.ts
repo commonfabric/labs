@@ -6,12 +6,14 @@ import {
   COMMON_CAPABILITIES,
   type ExecOptions,
   exitOf,
+  logTail,
   openCapabilities,
   resolveCapabilities,
   run,
   spawn,
   takeGithubToken,
 } from "./ci-capabilities.ts";
+import { clipped } from "./step-summary.ts";
 
 /** The capabilities any repository can register, by name. */
 const COMMON: ReadonlyMap<string, Capability> = new Map(
@@ -719,5 +721,16 @@ describe("a registry that cannot be opened in any order", () => {
     expect(() => resolveCapabilities(["jq"], registry)).toThrow(
       "built on itself",
     );
+  });
+});
+
+describe("logTail()", () => {
+  it("clips a line of the log too long for a job's log", async () => {
+    const long = "x".repeat(1024 * 1024);
+    const tail = await logTail("log", () => Promise.resolve(`a\n${long}\n`));
+    const lines = tail.split("\n");
+    expect(lines.slice(0, 2)).toEqual(["  last 2 of 2 line(s)", "a"]);
+    expect(lines[2]).toBe(clipped(long));
+    expect(lines[2]!.length).toBeLessThan(1100);
   });
 });

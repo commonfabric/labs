@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import {
   appendSummary,
+  clipped,
   drawTables,
   fit,
   main,
@@ -412,7 +413,41 @@ describe("step-summary", () => {
     });
   });
 
+  describe("clipped()", () => {
+    it("leaves a line as long as the limit whole", () => {
+      expect(clipped("x".repeat(10), 10)).toBe("x".repeat(10));
+    });
+
+    it("keeps the start of a longer line and says how long it was", () => {
+      expect(clipped("x".repeat(11), 10)).toBe(
+        `${"x".repeat(10)}… (11 characters)`,
+      );
+    });
+
+    it("cuts no character outside the basic plane in half", () => {
+      const line = `${"x".repeat(9)}${"𝄞".repeat(5)}`;
+      expect(clipped(line, 10)).toBe(`${"x".repeat(9)}… (19 characters)`);
+    });
+  });
+
   describe("say()", () => {
+    it("clips a long line in the log and in the summary alike", async () => {
+      const long = `- ${"x".repeat(2 * 1024 * 1024)}`;
+      const logged: string[] = [];
+      const log = console.log;
+      console.log = (line: string) => logged.push(line);
+      let summary: string;
+      try {
+        summary = await withSummary(() => say(["head", long]));
+      } finally {
+        console.log = log;
+      }
+      const expected = `head\n${clipped(long)}\n`;
+      expect(expected.length).toBeLessThan(1100);
+      expect(logged).toEqual([expected]);
+      expect(summary).toBe(expected);
+    });
+
     it("draws its tables in the log and keeps them Markdown in the summary", async () => {
       const lines = ["| a |", "| --- |", "| b |"];
       const logged: string[] = [];

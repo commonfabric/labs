@@ -324,7 +324,11 @@ tools. It is a mediator for what a process in the container read.
   only when that test passes. What label a site has is a row of
   [module 26's rulings](26-agent-harness.md#rulings-needed).
 - **TOOL-38.** The lists that say which facts may be released to which
-  sites are configuration.
+  sites are configuration. A local passage selection has no site destination.
+  The provider receives its own admitted views for that run, their source
+  records, the run clock and the context's assumption mark. It returns only
+  a reference to the model. The private outcome follows the
+  [passage contract](../agent-browsing-sessions.md) for BD34 and BD35.
 
 ### External tools
 
