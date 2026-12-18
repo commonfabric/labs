@@ -1427,7 +1427,7 @@ impl Lower<'_, '_> {
                         input,
                         InputDef {
                             wish: wish(&row.fields[name]),
-                            scope: wish(&row.fields[name]).map(|_| row.scope),
+                            scope: Some(row.scope),
                             ty,
                             kind,
                             default: if matches!(

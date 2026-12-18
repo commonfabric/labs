@@ -1526,6 +1526,76 @@ export const Note=pattern((_s:PatternState<{}>)=>{
     }
 
     #[test]
+    fn generation_status_round_trips_sparse_members_and_private_labels() {
+        use commonfabric_core_exec::{Value as Data, outbox::native};
+        use commonfabric_core_kernel::Atom;
+        let (plan, _) = compile_links(
+            r#"
+import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
+export const Note=pattern((_s:PatternState<{}>)=>({suggestion:generateText({prompt:"hello"}).result}));
+"#,
+        );
+        let id = *plan.rules.keys().next().unwrap();
+        let input = native::input(&plan, id).unwrap();
+        let slot = native::Slot {
+            plan: &plan,
+            instance: [1; 32],
+            input,
+            relation: RelationId(id.0),
+        };
+        let ty = FieldType {
+            ty: plan.inputs[&input].ty,
+            optional: false,
+            requires_integrity: None,
+        };
+        let mut labels = LabelDictionary::new();
+        let private = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(link_member(1).principal)]],
+                ..Default::default()
+            })
+            .unwrap();
+        for label in [labels.public(), private] {
+            for (pending, member) in [
+                (true, None),
+                (false, None),
+                (false, Some((0, "Denied"))),
+                (false, Some((2, "yes"))),
+            ] {
+                let mut world = World::default();
+                match member {
+                    None if !pending => slot.idle(&mut world, label.clone()),
+                    _ => slot.status(
+                        &mut world,
+                        member.map(|(id, text)| {
+                            if id == 0 {
+                                Err(text.into())
+                            } else {
+                                Ok(Data::Text(text.into()))
+                            }
+                        }),
+                        label.clone(),
+                    ),
+                }
+                let (key, column) = &world.inputs[&input];
+                let datum = &world.rows[key].fields[column];
+                let packed = views::Field::pack(&plan, &ty, datum, &labels).unwrap();
+                let restored = packed.restore(&plan, &ty, &mut labels).unwrap();
+                assert_eq!(restored.label, label);
+                let Data::Record(fields) = &*restored.value else {
+                    panic!()
+                };
+                assert_eq!(*fields[&1].value, Data::Bool(pending));
+                assert_eq!(fields.len(), 1 + usize::from(member.is_some()));
+                assert!(fields.values().all(|v| v.label == label));
+                if let Some((id, text)) = member {
+                    assert_eq!(*fields[&id].value, Data::Text(text.into()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn generation_status_wraps_explicit_optional_members_once() {
         use commonfabric_core_exec::{Datum, Value as Data, outbox::native};
         let (mut plan, _) = compile_links(

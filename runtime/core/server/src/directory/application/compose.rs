@@ -1594,6 +1594,24 @@ async fn private_generation_requires_both_sink_and_installer_clearance() -> Host
     private_generation("PerUser", 2, true).await
 }
 
+#[tokio::test]
+async fn intersecting_roles_isolate_identical_generation_requests() -> HostResult<()> {
+    foreign_windows(r#"
+import {pattern,generateText,type PatternState,type Default,type PerUser,type Confidential,type CurrentPrincipal,type UserRole,type AnyOf,type Principal} from "@commonfabric/pattern-language";
+type Viewer={type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal};
+type State={
+    authors:Principal[];
+    editors:Principal[];
+    prompt:Confidential<Default<string,"Note">,readonly [UserRole<"authors">]>;
+    instruction:PerUser<Confidential<Default<string,"">,readonly [AnyOf<readonly [UserRole<"editors">,Viewer]>]>>;
+};
+export const Note=pattern((s:PatternState<State>)=>{
+    const answer=generateText({prompt:s.prompt,system:s.instruction});
+    return {title:answer.result??answer.error??"accepted"};
+});
+"#,Check::Intersecting).await
+}
+
 #[cfg(test)]
 fn configure_demand(
     live: &mut Live,
@@ -1612,7 +1630,7 @@ fn configure_demand(
     let site = Site::from_plan(&plan, instance, rule, "model")?;
     let mut registry = Registry::default();
     let sink_id = [7; 32];
-    struct Model;
+    struct Model(usize);
     impl Connector for Model {
         fn sink_id(&self) -> [u8; 32] {
             [7; 32]
@@ -1621,10 +1639,14 @@ fn configure_demand(
             bytes == br#"{"prompt":"Note"}"#
         }
         fn send(&mut self, _: Delivery<'_>) -> Reply {
-            Reply::Immediate(Ok(br#"{"text":"done"}"#.to_vec()))
+            self.0 += 1;
+            let text = if self.0 == 1 { "done" } else { "second" };
+            Reply::Immediate(Ok(
+                serde_json::to_vec(&serde_json::json!({"text":text})).unwrap()
+            ))
         }
         fn decodes(&self, bytes: &[u8]) -> bool {
-            bytes == br#"{"text":"done"}"#
+            matches!(bytes, br#"{"text":"done"}"# | br#"{"text":"second"}"#)
         }
     }
     registry.register(
@@ -1638,7 +1660,7 @@ fn configure_demand(
             max_retries: 0,
             max_response_bytes: 4096,
         },
-        Model,
+        Model(0),
         vec![SinkBinding {
             plan: hash,
             effect: EffectId(rule.0),
@@ -1704,6 +1726,7 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
 
 #[cfg(test)]
 enum Check {
+    Intersecting,
     Private { viewer: u8, admitted: bool },
     Wave,
     Windows,
@@ -1742,6 +1765,15 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     use tokio_tungstenite::tungstenite::Message;
 
     async fn install(client: &mut Client, n: u8, text: &str) -> HostResult<Address> {
+        install_with_bindings(client, n, text, false).await
+    }
+
+    async fn install_with_bindings(
+        client: &mut Client,
+        n: u8,
+        text: &str,
+        intersecting: bool,
+    ) -> HostResult<Address> {
         let created = client.create(false, None, [n; 32]).await?;
         let base = parse_lenient(created["space_instance"].as_str().unwrap(), None)?;
         let save = Save {
@@ -1759,7 +1791,29 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         let saved = client.send_save(&base, save).await?;
         assert_eq!(saved["status"], "committed", "{saved}");
         let verb = at(&base, Entity::SpaceInstance, vec!["instantiate".into()])?;
-        let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":false});
+        let bindings = if intersecting {
+            let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+            let input =
+                |name: &str| lock.exports.active[&format!("input:entry#Note.{name}")].to_string();
+            let did = |n| key(n).did().to_string();
+            let bindings =
+                |authors| json!({(input("authors")):authors, (input("editors")):[did(1),did(3)]});
+            for (event, roster) in [
+                (71, json!(["not-a-did"])),
+                (72, json!([did(1), "not-a-did"])),
+            ] {
+                let args =
+                    json!({"lineage":saved["lineage"],"bindings":bindings(roster),"root":false});
+                let refused = client
+                    .call(&verb, args, [event; 32], &mut |_| Ok(false))
+                    .await?;
+                assert_eq!(refused["class"], "invalid", "{refused}");
+            }
+            bindings(json!([did(1), did(2)]))
+        } else {
+            json!({})
+        };
+        let args = json!({"lineage":saved["lineage"], "bindings":bindings, "root":false});
         let app = client
             .call(&verb, args, [n + 2; 32], &mut |_| Ok(false))
             .await?;
@@ -1803,8 +1857,14 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         None,
     )
     .await?;
-    let mut note = install(&mut client, 10, provider).await?;
-    if let Check::Private { viewer, admitted } = check {
+    let intersecting = matches!(check, Check::Intersecting);
+    let mut note = install_with_bindings(&mut client, 10, provider, intersecting).await?;
+    let private = match check {
+        Check::Private { viewer, admitted } => Some((viewer, admitted)),
+        Check::Intersecting => Some((1, true)),
+        _ => None,
+    };
+    if let Some((viewer, admitted)) = private {
         use commonfabric_core_kernel::Atom;
         use commonfabric_core_store::{
             events::PrincipalId, labels::Grant, members::Subject, schema::Role,
@@ -1820,17 +1880,25 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         } else {
             vec![]
         };
+        let pair = |n| vec![who.clone(), Atom::User(key(n).did().to_string())];
+        let joined = commonfabric_core_kernel::FactoredLabel::try_from(Label {
+            confidentiality: vec![pair(2), pair(3)],
+            ..Default::default()
+        })?;
         let mut turn = shared.turn(space).await;
         turn.slot.update(|mut live| {
             configure_demand(&mut live, desc.plan_hash, *id, ceiling)?;
             let mut store = live.core.into_store()?;
-            if viewer != 1 {
+            if viewer != 1 || intersecting {
                 store.set_member(
-                    Subject::Principal(PrincipalId(key(viewer).did().digest())),
+                    Subject::Principal(PrincipalId(key(2).did().digest())),
                     Some(Role::Reader),
                 )?;
             }
             let mut labels = LabelStore::open(&store)?;
+            if intersecting {
+                assert!(labels.find_class(&joined).is_none());
+            }
             labels.write(&mut store, |tx| {
                 tx.intern_class(Label {
                     confidentiality: vec![vec![who]],
@@ -1847,6 +1915,14 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
             live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
             Ok(live)
         })?;
+        let before = turn
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .core
+            .store()
+            .read(|s| s.image_positions())?;
         drop(turn);
         let mut socket = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
             .await
@@ -1901,15 +1977,65 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
                 row.fields[&3],
                 commonfabric_core_store::schema::Value::Int(row.labels.existence.into())
             );
+            if intersecting {
+                assert_eq!(
+                    LabelStore::open(live.core.store())?.find_class(&joined),
+                    Some(row.labels.existence)
+                );
+            }
             assert_ne!(row.partition, 0);
             assert_eq!(row.issuer, Some(key(viewer).did().digest()));
+            let after = live.core.store().read(|s| s.image_positions())?;
+            assert_eq!(after.space_position, before.space_position);
+            assert!(after.partitions.get(&row.partition) > before.partitions.get(&row.partition));
         }
         drop(turn);
         if issued {
             let mut reader = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
                 .await
                 .0;
-            assert_eq!(titles(exchange(&mut reader, request).await), ["done"]);
+            assert_eq!(
+                titles(exchange(&mut reader, request.clone()).await),
+                ["done"]
+            );
+        }
+        if intersecting {
+            // The second viewer can read both inputs through a different
+            // audience. The connector sees exactly the same payload.
+            let mut second = socket::open_kind(format!("{endpoint}/ws"), 2, ClientKind::Row)
+                .await
+                .0;
+            assert_eq!(
+                titles(exchange(&mut second, request.clone()).await),
+                ["accepted"]
+            );
+            let mut turn = shared.turn(space).await;
+            turn.slot.update(|live| {
+                live.drive_connectors(
+                    &shared.policy,
+                    &mut None,
+                    std::task::Waker::noop(),
+                    &mut None,
+                    &mut None,
+                )
+            })?;
+            let live = turn.slot.live.as_ref().unwrap();
+            let rows = live.core.store().read(|s| s.scan_relation(relation))?;
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].fields[&2], rows[1].fields[&2]);
+            assert_ne!(rows[0].fields[&3], rows[1].fields[&3]);
+            assert!(rows.iter().any(|r| r.partition == 0 && r.issuer.is_none()));
+            drop(turn);
+            for (viewer, expected) in [(2, "second"), (1, "done")] {
+                let mut reader =
+                    socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
+                        .await
+                        .0;
+                assert_eq!(
+                    titles(exchange(&mut reader, request.clone()).await),
+                    [expected]
+                );
+            }
         }
         stop.cancel();
         server.await??;

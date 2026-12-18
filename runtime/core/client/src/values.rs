@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::plan::{Bytes, Number, PlanHash, Text};
 use commonfabric_core_protocol::argument::{Argument as Input, encode_arguments};
 use commonfabric_core_protocol::{
@@ -260,7 +261,10 @@ async fn input(
                     coefficient: v["coefficient"].as_i64().ok_or_else(invalid)?,
                 }
             }
-            "principal" => Input::Principal(text(v)?.into()),
+            "principal" => {
+                let principal = text(v)?.parse::<MlDsa65Did>().map_err(|_| invalid())?;
+                Input::Principal(principal.as_str().into())
+            }
             "null" if v.is_null() => Input::Null,
             "unit" if v.is_null() => Input::Unit,
             "undefined" if v.is_null() => Input::Undefined,

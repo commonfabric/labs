@@ -2663,6 +2663,12 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
     Ok(ids)
 }
 
+pub(super) fn compact_helper(block: &mut Block, arguments: &mut Vec<ValueId>) -> Result<()> {
+    let ids = compact_block(block, None)?;
+    prune(arguments, &ids);
+    Ok(())
+}
+
 fn prune<T>(slots: &mut Vec<T>, ids: &Map<ValueId, ValueId>) {
     let mut index = 0;
     slots.retain(|_| {

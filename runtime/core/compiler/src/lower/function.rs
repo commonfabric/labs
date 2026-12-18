@@ -2040,6 +2040,11 @@ impl<'a> Lower<'a, '_> {
             inner.returns = Some(self.scalar(ret)?);
         }
         let result = self.body(&mut inner, body)?;
+        // A state capture supplies every slot. Keep only the slots used
+        // by the helper so callers inherit its actual input scopes.
+        if inner.pure && !inner.slots.is_empty() {
+            view::compact_helper(&mut inner.block, &mut arguments)?;
+        }
         f.branch.extend(inner.branch.clone());
         let ty = result
             .as_ref()

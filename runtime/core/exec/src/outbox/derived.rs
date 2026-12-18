@@ -15,7 +15,9 @@ use commonfabric_core_ir::{
         RelationId, RelationSource, RuleBudget, RuleId, RuleTrigger,
     },
 };
-use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary, Principal, can_access};
+use commonfabric_core_kernel::{
+    Atom, IntegrityAtom, Label, LabelDictionary, Principal, can_access,
+};
 use commonfabric_core_store::{
     LabelClassId,
     binding::{Error, Result, Row, RowLabels},
@@ -256,6 +258,49 @@ pub struct DerivedRequests {
     previous: BTreeSet<DerivedRequestKey>,
     usage: BTreeMap<LabelClassId, Usage>,
     errors: BTreeMap<DerivedRequestKey, (DerivedFailure, i64)>,
+}
+
+// A browser presents both user facts for its subject. Other conditions,
+// such as expiry, can restrict access without naming another reader.
+fn private_to(label: &Label, viewer: &str) -> bool {
+    let mut audiences = label.confidentiality.iter().filter_map(|clause| {
+        let users: BTreeSet<_> = clause
+            .iter()
+            .filter_map(|atom| match atom {
+                Atom::User(name) | Atom::DisplayableToUser(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        (!users.is_empty()).then_some(users)
+    });
+    let Some(mut common) = audiences.next() else {
+        return false;
+    };
+    for users in audiences {
+        common.retain(|name| users.contains(name));
+    }
+    common.len() == 1 && common.contains(viewer)
+}
+
+#[test]
+fn private_audience_counts_only_users_common_to_every_roster() {
+    let alice = Atom::User("Alice".into());
+    let bob = Atom::User("Bob".into());
+    let mut label = Label::default();
+    assert!(!private_to(&label, "Alice"));
+    label.confidentiality.push(vec![alice.clone(), bob.clone()]);
+    assert!(!private_to(&label, "Alice"));
+    label
+        .confidentiality
+        .push(vec![alice.clone(), Atom::DisplayableToUser("Bob".into())]);
+    assert!(!private_to(&label, "Alice"));
+    label
+        .confidentiality
+        .push(vec![alice.clone(), Atom::Service("model".into())]);
+    assert!(private_to(&label, "Alice"));
+    assert!(!private_to(&label, "Bob"));
+    label.confidentiality.push(vec![bob]);
+    assert!(!private_to(&label, "Alice"));
 }
 
 fn labels(class: LabelClassId) -> RowLabels {
@@ -614,12 +659,8 @@ impl DerivedRequests {
                         PayerConfig::Viewer => input.viewer.0,
                         PayerConfig::SpaceBudget(account) => account,
                     };
-                    let viewer =
-                        commonfabric_core_kernel::Atom::User((check.subject)(&input.viewer.0));
-                    let private = source
-                        .confidentiality
-                        .iter()
-                        .any(|clause| clause.as_slice() == std::slice::from_ref(&viewer));
+                    let viewer = (check.subject)(&input.viewer.0);
+                    let private = private_to(&source, &viewer);
                     let partition = if private {
                         u32::from_le_bytes(input.viewer.0[..4].try_into().unwrap()).max(1)
                     } else {

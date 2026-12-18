@@ -461,10 +461,7 @@ pub(super) fn roles(
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
     let mut roles = BTreeMap::new();
     let principal = |v: &Value| {
-        let (Value::Text(bytes) | Value::Opaque(bytes)) = v else {
-            return None;
-        };
-        String::from_utf16(&Text::from_index_key(bytes).ok()?.to_utf16()).ok()
+        commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
     };
     for p in parameters(plan) {
         let AtomParameter::Input { input } = p else {

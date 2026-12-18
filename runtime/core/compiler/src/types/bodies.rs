@@ -64,6 +64,8 @@ impl<'a> Checker<'a, '_> {
                         let reads = c.session_reads;
                         let value = c.member(ty.clone(), &k, f.span)?;
                         if reads != c.session_reads {
+                            // Only a use of this binding reads the session field.
+                            c.session_reads = reads;
                             for id in f.value.get_binding_identifiers() {
                                 c.session_bindings.insert(c.key(id)?);
                             }
@@ -244,6 +246,7 @@ impl<'a> Checker<'a, '_> {
             }
             self.active.insert(k.clone());
         }
+        let reads = self.session_reads;
         let args = self.parameters(&f.params, context)?;
         let result = f
             .return_type
@@ -265,6 +268,9 @@ impl<'a> Checker<'a, '_> {
         }
         if let Some(k) = key {
             self.active.remove(&k);
+            if reads != self.session_reads {
+                self.session_bindings.insert(k.clone());
+            }
             self.values.insert(k, ty.clone());
         }
         self.save(f.id.as_ref().map_or(f.span, |id| id.span), &ty)?;
@@ -369,11 +375,15 @@ impl<'a> Checker<'a, '_> {
                     {
                         continue;
                     }
+                    let reads = self.session_reads;
                     self.variable(d)?;
+                    self.session_reads = reads;
                 }
             }
             FunctionDeclaration(f) => {
+                let reads = self.session_reads;
                 self.function(f)?;
+                self.session_reads = reads;
             }
             TSTypeAliasDeclaration(a) => {
                 if a.declare {

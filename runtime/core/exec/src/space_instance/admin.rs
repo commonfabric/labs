@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{
     bundle::{SourceBundle, content_hash},
     identity::Id,
@@ -1196,30 +1197,39 @@ fn private_column(plan: &ExecutablePlan, slot: &InputDef) -> bool {
     }
 }
 
+/// Principal bindings use the canonical ASCII DID in both storage forms.
+pub fn binding_principal(value: &Value) -> Option<MlDsa65Did> {
+    let (Value::Text(bytes) | Value::Opaque(bytes)) = value else {
+        return None;
+    };
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
 fn compatible_value(
-    plan: &ExecutablePlan,
+    types: &[TypeDef],
     ty: commonfabric_core_ir::plan::TypeId,
     value: &Value,
 ) -> bool {
-    let mut ty = &plan.types[ty.0 as usize];
+    let mut ty = &types[ty.0 as usize];
     if let TypeDef::Optional { value } = ty {
-        ty = &plan.types[value.0 as usize];
+        ty = &types[value.0 as usize];
     }
     match (ty, value) {
+        (TypeDef::Principal, value) => binding_principal(value).is_some(),
         (TypeDef::Unit, Value::Unit)
         | (TypeDef::Bool, Value::Bool(_))
         | (TypeDef::Number, Value::Number(_))
         | (TypeDef::Int | TypeDef::Time | TypeDef::Date, Value::Int(_))
-        | (TypeDef::String | TypeDef::Principal, Value::Text(_))
-        | (TypeDef::Opaque | TypeDef::Principal, Value::Opaque(_))
+        | (TypeDef::String, Value::Text(_))
+        | (TypeDef::Opaque, Value::Opaque(_))
         | (TypeDef::Blob, Value::Blob(_))
         | (TypeDef::Bytes, Value::Bytes(_))
         | (TypeDef::Record { .. }, Value::Record(_))
         | (TypeDef::Union { .. }, Value::Union(..))
         | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
         (TypeDef::Array { element }, Value::Array(items)) => items.iter().all(|item| match item {
-            Some(item) => compatible_value(plan, *element, item),
-            None => matches!(plan.types[element.0 as usize], TypeDef::Optional { .. }),
+            Some(item) => compatible_value(types, *element, item),
+            None => matches!(types[element.0 as usize], TypeDef::Optional { .. }),
         }),
         (TypeDef::Enum { cases }, Value::Enum(case)) => cases.contains_key(case),
         (TypeDef::Decimal { scale }, Value::Decimal { scale: actual, .. }) => scale == actual,
@@ -1231,7 +1241,9 @@ fn compatible_value(
 /// and capability checks. This entry point verifies the destination slot.
 fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
     match (&slot.kind, &binding.source) {
-        (InputKind::Value, Source::Value(value)) => compatible_value(plan, slot.ty, &value.value),
+        (InputKind::Value, Source::Value(value)) => {
+            compatible_value(&plan.types, slot.ty, &value.value)
+        }
         (InputKind::Reference { reads, writes }, Source::Reference(link)) => {
             (writes.is_empty() || link.writable)
                 && reads
@@ -2339,5 +2351,31 @@ impl ReplaySave<'_> {
             SaveResult::Saved(saved) => Ok(EventOutcome::Accepted(saved.plan_hash.0.to_vec())),
             _ => Err(AdminError::Save(SaveRefusal::Compile)),
         }
+    }
+}
+
+#[test]
+fn principal_rosters_validate_each_text_and_opaque_binding() {
+    use commonfabric_core_ir::plan::TypeId;
+    let types = [TypeDef::Principal, TypeDef::Array { element: TypeId(0) }];
+    let accepts = |items: Vec<Value>| {
+        compatible_value(
+            &types,
+            TypeId(1),
+            &Value::Array(items.into_iter().map(Some).collect()),
+        )
+    };
+    let did = MlDsa65Did::from_digest([1; 32]).to_string();
+    let principal = Value::Text(did.as_bytes().to_vec());
+    assert!(accepts(vec![
+        principal.clone(),
+        Value::Opaque(did.into_bytes())
+    ]));
+    for bad in [
+        Value::Text(b"not-a-did".to_vec()),
+        Value::Opaque(b"not-a-did".to_vec()),
+    ] {
+        assert!(!accepts(vec![bad.clone()]));
+        assert!(!accepts(vec![principal.clone(), bad]));
     }
 }

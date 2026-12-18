@@ -11,14 +11,18 @@ export const Search = pattern<Input, { waiting: boolean }>(s => {
 });"#;
 
 fn compile(source: &str) -> CompileResponse {
-    compile_in_process(&CompileRequest {
+    compile_in_process(&request(source))
+}
+
+fn request(source: &str) -> CompileRequest {
+    CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
         limits: Limits::default(),
-    })
+    }
 }
 
 fn accepted(source: &str) -> Box<CompiledPlan> {
@@ -425,4 +429,74 @@ export const Draft=pattern((s:PatternState<{{draft:PerSession<Default<string,"he
             "{request}"
         );
     }
+}
+
+fn mixed_request(body: &str) -> String {
+    format!(
+        r#"import {{pattern,generateText,type PatternState,type PerUser,type PerSession,type Default}} from "@commonfabric/pattern-language";
+type State={{title:PerUser<Default<string,"title">>,draft:PerSession<Default<string,"draft">>}};
+export const Note=pattern((s:PatternState<State>)=>{{
+    {body}
+    return {{pending:reply.pending}};
+}});"#
+    )
+}
+
+#[test]
+fn generation_rejects_helpers_capturing_session_state() {
+    for body in [
+        "const draft=s.draft; function prompt() {return draft;} const reply=generateText({prompt:prompt()});",
+        "const {title,draft}=s; const reply=generateText({prompt:draft});",
+    ] {
+        for result in [
+            check_types(&request(&mixed_request(body))),
+            compile(&mixed_request(body)),
+        ] {
+            let CompileResponse::Rejected(errors) = result else {
+                panic!("accepted {body}")
+            };
+            assert!(errors.iter().any(|e| e.rule == "CLIENT-56"), "{errors:?}");
+        }
+    }
+}
+
+#[test]
+fn generation_retains_only_the_used_input_scope() {
+    for body in [
+        "const {title,draft}=s; const reply=generateText({prompt:title});",
+        "function prompt() {const unused=s.draft; return s.title;} const reply=generateText({prompt:prompt()});",
+        "function prompt() {const {title,draft}=s; return title;} const reply=generateText({prompt:prompt()});",
+        "const title=s.title; function prompt() {return title;} const reply=generateText({prompt:prompt()});",
+    ] {
+        let mut plan = decode_executable(&accepted(&mixed_request(body)).plan_bytes).unwrap();
+        let query = &plan.queries[&plan.rules.values().next().unwrap().query];
+        let [
+            Parameter {
+                source: ParameterSource::Input { input },
+                ..
+            },
+        ] = query.parameters.as_slice()
+        else {
+            panic!("{:?}", query.parameters)
+        };
+        assert_eq!(plan.inputs[input].scope, Some(Scope::PerUser));
+        assert!(
+            plan.inputs
+                .values()
+                .any(|i| i.scope == Some(Scope::PerSession))
+        );
+        commonfabric_core_verify::verify_plan(&plan).unwrap();
+        plan.inputs.get_mut(input).unwrap().scope = Some(Scope::PerSession);
+        assert!(commonfabric_core_verify::verify_plan(&plan).is_err());
+    }
+}
+
+#[test]
+fn request_projection_rejects_retained_session_inputs() {
+    let source =
+        mixed_request("const reply=fetchText({url:s.draft});").replace("generateText", "fetchText");
+    let CompileResponse::Rejected(errors) = compile(&source) else {
+        panic!("accepted session URL")
+    };
+    assert!(errors.iter().any(|e| e.rule == "CLIENT-56"), "{errors:?}");
 }
