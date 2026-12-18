@@ -122,7 +122,6 @@ export const urlAddressAtom = (
 ): CfcConfClause => cfcAtom.resource(URL_ADDRESS_CLASS, person, { site });
 
 /** The type of the browser rung's provenance atom (CFC BD1). */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/130
 export const BROWSER_OBSERVED_ATOM_TYPE =
   "https://commonfabric.org/cfc/atom/browser/BrowserObserved";
 
