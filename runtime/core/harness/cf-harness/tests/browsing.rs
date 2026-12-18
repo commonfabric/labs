@@ -685,6 +685,77 @@ fn a_write_marks_later_reads_through_navigation_but_a_fresh_page_starts_clean() 
 }
 
 #[test]
+fn a_refused_message_preserves_the_runs_earlier_read_for_selection_and_replay() {
+    let host = host();
+    let mut page = entry(&host, &["browser_observe", "browser_passage"]);
+    page["source"]["built_in"]["settings"]["person"] = json!("baker");
+    let world = World::new(
+        vec![
+            observe(),
+            held(calls("browser_passage", json!({"text":WORDS}))),
+            says("Done."),
+            calls("browser_passage", json!({"text":WORDS})),
+            says("Done."),
+        ],
+        json!({"providers":[page]}),
+    );
+    releases(&world, json!(Label::default()));
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "Read the page.").unwrap();
+    assert!(world.gateway.wait_for_step(1, LIMIT));
+    let refusal = client.raw(
+        "above",
+        "turn.message",
+        json!({"session":session,"parts":[{"role":"context","text":"Private","label":private()}]}),
+    );
+    world.gateway.release(1);
+    assert_eq!(refusal["error"]["class"], "ceiling", "{refusal}");
+    client.after_runs(&session, 1);
+    client.say(&session, "Select again.").unwrap();
+    let events = client.after_runs(&session, 2);
+    assert_eq!(outcomes(&events)[2]["state"], "refused");
+    let path = world.export_directory("browser");
+    let export = client.export(&session, &path);
+    assert!(serving.end().success());
+    assert_eq!(passage_records(&export)[0]["text"], WORDS);
+    harness_audit::audit(&path, None).unwrap();
+}
+
+#[test]
+fn a_confirmed_site_keeps_the_read_without_an_unparseable_address() {
+    let host = BrowserHost::start(SITE, |_| {
+        let mut reply = Reply::page(
+            "https://[invalid/menu",
+            json!({"kind":"text","title":"Bakery","text":WORDS}),
+        );
+        reply.body["site"] = json!(SITE);
+        reply.body["tls"] = json!(true);
+        Some(reply)
+    })
+    .unwrap();
+    let mut page = entry(&host, &["browser_observe", "browser_passage"]);
+    page["source"]["built_in"]["settings"]["person"] = json!("baker");
+    let world = World::new(
+        vec![
+            observe(),
+            calls("browser_passage", json!({"text":WORDS})),
+            says("Done."),
+        ],
+        json!({"providers":[page]}),
+    );
+    releases(&world, json!(Label::default()));
+    let (_, export) = turn(&world, false);
+    let passage = &passage_records(&export)[0];
+    assert_eq!(passage["text"], WORDS);
+    assert_eq!(passage["observed"]["site"], SITE);
+    assert_eq!(passage["observed"]["credentialed"], false);
+    assert_eq!(passage["observed"]["secure"], true);
+    assert!(passage.get("address").is_none());
+}
+
+#[test]
 fn the_latest_matching_read_supplies_the_text_and_only_citations_reach_the_result() {
     let host = BrowserHost::start(SITE, |_| {
         let mut page = Reply::page(

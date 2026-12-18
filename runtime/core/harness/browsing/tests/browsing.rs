@@ -248,6 +248,35 @@ async fn t_agent_7_dom_is_bounded_and_stamped_with_the_committed_origin() {
 }
 
 #[tokio::test]
+async fn only_the_confirmed_site_can_stand_in_for_an_unparseable_address() {
+    let malformed = "https://[invalid/menu";
+    for (url, site, accepted) in [
+        (malformed, Some(SITE), true),
+        (malformed, None, false),
+        (malformed, Some("https://other.test"), false),
+        ("https://other.test/menu", Some(SITE), false),
+        ("http://bread.test/menu", Some(SITE), false),
+    ] {
+        let host = BrowserHost::start(SITE, move |_| {
+            let mut reply = Reply::page(url, json!({"kind":"text","title":"Menu","text":"Rye"}));
+            if let Some(site) = site {
+                reply.body["site"] = json!(site);
+            }
+            Some(reply)
+        })
+        .unwrap();
+        let reader = Reader::open(&host, 0).await;
+        let result = reader.read("text").await;
+        if accepted {
+            assert_eq!(result.disposition, Disposition::Ok);
+            assert_eq!(json!(result.raw)["inline"]["url"], SITE);
+        } else {
+            assert!(matches!(result.disposition, Disposition::Failed { .. }));
+        }
+    }
+}
+
+#[tokio::test]
 async fn rejects_cross_origin_commits_malformed_and_oversize_results() {
     for (url, result) in [
         (

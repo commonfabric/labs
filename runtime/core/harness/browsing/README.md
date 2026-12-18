@@ -140,9 +140,9 @@ verification. It reports interventions on other surfaces in `actions` before
 returning the affected view. The actions `evaluate`, `fill`, `type`, `select`,
 `press`, `handoff`, `sign-in` by the owner and `takeover` mark the connection
 for its lifetime. Click and check leave the mark unchanged. The provider marks
-its own typing before sending it. A host that cannot give a usable address can
-supply the bound `site` separately and an empty `url`. A cross-origin commit
-fails the exchange.
+its own typing before sending it. When the host confirms the bound `site`
+separately, an empty or unparseable `url` leaves the passage without an address.
+A cross-origin commit fails the exchange.
 
 The only input to `browser_passage` is `{"text":"Rye loaf"}`. It selects the
 latest matching text, DOM or title the role saw in this run. The reference

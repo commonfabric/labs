@@ -59,11 +59,11 @@
   "schemas": [
     {
       "name": "Message",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "Request",
-      "revision": 5
+      "revision": 6
     },
     {
       "name": "Response",
@@ -71,7 +71,7 @@
     },
     {
       "name": "EventFrame",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "NoticeFrame",
@@ -87,7 +87,7 @@
     },
     {
       "name": "DescribeParams",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "CapabilityDescription",
@@ -95,11 +95,11 @@
     },
     {
       "name": "SessionOpenParams",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "SessionParams",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "SessionListParams",
@@ -115,11 +115,11 @@
     },
     {
       "name": "TurnStartParams",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "TurnMessageParams",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "TurnResult",
@@ -131,7 +131,7 @@
     },
     {
       "name": "EventsReadResult",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "EventsFollowParams",
@@ -159,11 +159,11 @@
     },
     {
       "name": "Event",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "SentEvent",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "Notice",
@@ -171,7 +171,7 @@
     },
     {
       "name": "Snapshot",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "TerminalReport",
@@ -203,11 +203,11 @@
     },
     {
       "name": "Profile",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "ProfileSet",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "ToolDescriptor",

@@ -56,7 +56,7 @@ export type SessionOpenParams = {
   "credential_owner"?: string | null;
   "idempotency_key"?: IdempotencyKey | null;
   "profile": ProfileChoice;
-  "prompt_confidentiality"?: Confidentiality | null;
+  "prompt_confidentiality"?: Confidentiality;
 };
 
 export type SessionResult = { "session": SessionState };
@@ -73,7 +73,7 @@ export type SessionListResult = { "sessions": Array<SessionSummary> };
 export type TurnStartParams = {
   "idempotency_key"?: IdempotencyKey | null;
   "parts": Array<PromptPart>;
-  "prompt_confidentiality"?: Confidentiality | null;
+  "prompt_confidentiality"?: Confidentiality;
   "session": SessionId;
 };
 
@@ -81,7 +81,7 @@ export type TurnResult = { "run": RunId; "turn": TurnId };
 
 export type TurnMessageParams = {
   "parts": Array<PromptPart>;
-  "prompt_confidentiality"?: Confidentiality | null;
+  "prompt_confidentiality"?: Confidentiality;
   "session": SessionId;
 };
 
@@ -154,7 +154,7 @@ export type Profile = {
   "owed_reminders"?: number | null;
   "owes"?: Array<ProfileOwed>;
   "pending_ms"?: number | null;
-  "prompt_confidentiality"?: Confidentiality | null;
+  "prompt_confidentiality"?: Confidentiality;
   "providers"?: Array<ProviderEntry>;
   "skills"?: Array<string>;
   "working_directory": string;
@@ -209,9 +209,7 @@ export type SessionState = {
   "status": SessionStatus;
 };
 
-export type PromptDeclaration = {
-  "promptConfidentiality"?: Confidentiality | null;
-};
+export type PromptDeclaration = { "promptConfidentiality"?: Confidentiality };
 
 export type SessionId = string;
 
@@ -713,6 +711,7 @@ export type Check = "gate" | "ceiling" | "destination";
 
 export type Subject =
   | { "call": CallId }
+  | "prompt"
   | { "prompt_part": number }
   | { "handle": Handle }
   | { "child": ProfileName }

@@ -38,13 +38,7 @@ pub fn cited_passages(directory: &Path, signer: Option<&str>) -> Result<Vec<Cite
         let labels = event.labels.as_ref().ok_or("AUD-9: missing result label")?;
         let mut label = labels.conversation.0.clone();
         if let Some(prompt) = &root.snapshot.profile.prompt_confidentiality {
-            label = commonfabric_core_kernel::join_labels(
-                &label,
-                &commonfabric_core_kernel::Label {
-                    confidentiality: prompt.0.clone(),
-                    integrity: vec![],
-                },
-            );
+            label = commonfabric_core_kernel::join_labels(&label, &prompt.label().0);
         }
         let answer = result
             .as_ref()
@@ -89,6 +83,9 @@ impl Records {
         wanted: &str,
     ) -> Result<(Value, &StatedOrigin)> {
         for event in self.events[..index].iter().rev() {
+            if event.run.is_none() {
+                continue;
+            }
             if event.run != self.events[index].run {
                 break;
             }

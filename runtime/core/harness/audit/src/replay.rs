@@ -158,7 +158,7 @@ impl Records {
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                matches!(event.schema.revision, 3 | 4)
+                matches!(event.schema.revision, 3..=5)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -251,13 +251,19 @@ impl Records {
                     parts,
                     source: MessageSource::Caller,
                 }) => {
+                    let prompt = profile
+                        .prompt_confidentiality
+                        .as_ref()
+                        .map(Confidentiality::label);
                     let mut combined: Option<Label> = None;
                     for part in parts {
                         let raw = part.raw.as_ref().ok_or("AUD-9: missing prompt record")?;
                         require(
-                            raw.stated_label
-                                .as_ref()
-                                .is_none_or(|l| within(l, &raw.label))
+                            prompt.as_ref().is_none_or(|p| within(p, &raw.label))
+                                && raw
+                                    .stated_label
+                                    .as_ref()
+                                    .is_none_or(|l| within(l, &raw.label))
                                 && (!enforcing(mode) || within(&raw.label, &profile.ceiling)),
                             "AGENT-26: prompt label",
                         )?;
@@ -298,7 +304,7 @@ impl Records {
                         }
                     }
                     require(
-                        match (&combined, &labels.event) {
+                        match (&combined.or(prompt), &labels.event) {
                             (Some(a), Some(b)) => {
                                 within(a, b) && within(b, a) && a.0.integrity == b.0.integrity
                             }
@@ -351,7 +357,10 @@ impl Records {
                             )?;
                         }
                     }
-                    if !matches!(d.subject, Subject::PromptPart(_) | Subject::ModelRequest(_)) {
+                    if !matches!(
+                        d.subject,
+                        Subject::Prompt | Subject::PromptPart(_) | Subject::ModelRequest(_)
+                    ) {
                         decisions.push(d);
                     }
                 }
@@ -695,7 +704,10 @@ impl Records {
             }
             Check::Ceiling => {
                 let ceiling = compared(d, LabelRole::Ceiling).ok_or("AUD-21: missing ceiling")?;
-                if matches!(d.subject, Subject::Call(_) | Subject::PromptPart(_)) {
+                if matches!(
+                    d.subject,
+                    Subject::Call(_) | Subject::Prompt | Subject::PromptPart(_)
+                ) {
                     require(
                         ceiling == &self.snapshot.profile.ceiling,
                         "AGENT-26: substituted ceiling",

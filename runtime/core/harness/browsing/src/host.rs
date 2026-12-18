@@ -79,12 +79,12 @@ fn address(url: &str) -> Option<String> {
     if url.len() > 8192 || url.contains(['\\', '\n', '\r', '\t']) {
         return None;
     }
-    let rest = url.strip_prefix("https://")?;
+    let (scheme, rest) = url.split_once("://")?;
     let boundary = rest.find(['/', '?']).unwrap_or(rest.len());
     let host = rest[..boundary].rsplit('@').next()?;
     let tail = &rest[boundary..];
     let slash = if tail.starts_with('?') { "/" } else { "" };
-    let clean = format!("https://{host}{slash}{tail}");
+    let clean = format!("{scheme}://{host}{slash}{tail}");
     commonfabric_core_kernel::valid_fetch_url(&clean).then_some(clean)
 }
 
@@ -140,7 +140,7 @@ impl Page {
         }
         reply.url = match address(&reply.url) {
             Some(url) if policy.allows(&url) => url,
-            None if reply.site.is_some() && !reply.url.contains("://") => policy.site.clone(),
+            None if reply.site.is_some() => policy.site.clone(),
             _ => return None,
         };
         self.written |= reply

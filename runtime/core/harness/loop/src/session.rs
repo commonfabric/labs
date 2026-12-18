@@ -173,10 +173,11 @@ pub(crate) struct OpenProvider {
     pub(crate) stored: Mutex<BTreeSet<Digest>>,
 }
 
-/// One accepted part of a prompt.
-pub(crate) struct Accepted {
-    pub(crate) recorded: RecordedPart,
-    pub(crate) label: Label,
+/// The declaration applies even when the caller supplies no parts.
+struct AcceptedPrompt {
+    parts: Vec<RecordedPart>,
+    label: Option<Label>,
+    decisions: Vec<Decision>,
 }
 
 /// The run of a session that has no terminal state.
@@ -1193,37 +1194,31 @@ impl Harness {
         Ok(())
     }
 
-    /// Tests the parts of a prompt against the session's ceiling and its
-    /// surfaces (AGENT-50). `used` are captures that another turn was
-    /// started with: a part that presents one is context. The error holds
-    /// the decisions that refuse the parts.
-    pub(crate) fn evaluate(
+    /// Checks the host's declaration and each part against the ceiling,
+    /// then verifies the parts' surface bindings (AGENT-50).
+    /// A part that presents a capture in `used` is context because the
+    /// capture already started another turn. The error holds the decisions
+    /// that refuse the prompt.
+    fn evaluate(
         &self,
         live: &Live,
         parts: Vec<PromptPart>,
         default: &Label,
         used: &[String],
-    ) -> Result<(Vec<Accepted>, Vec<Decision>), Vec<Decision>> {
+    ) -> Result<AcceptedPrompt, Vec<Decision>> {
         let mode = live.mode();
         let ceiling = &live.profile().ceiling;
         let mut accepted = Vec::with_capacity(parts.len());
         let mut decisions = Vec::new();
         let mut refused = false;
-        for (index, part) in parts.into_iter().enumerate() {
-            let mut label = match &part.label {
-                Some(stated) => labels::join(stated, default),
-                None => default.clone(),
-            };
-            if let Some(prompt) = &live.profile().prompt_confidentiality {
-                labels::include_prompt(&mut label, prompt);
-            }
-            if mode != EnforcementMode::Disabled && !labels::within(&label, ceiling) {
+        let mut check = |subject, label: &Label| {
+            if mode != EnforcementMode::Disabled && !labels::within(label, ceiling) {
                 refused |= enforcing(mode);
                 decisions.push(Decision {
                     reason: None,
                     warning: None,
                     check: Check::Ceiling,
-                    subject: Subject::PromptPart(index as u32),
+                    subject,
                     verdict: if enforcing(mode) {
                         Verdict::Refused
                     } else {
@@ -1245,6 +1240,29 @@ impl Harness {
                     }),
                 });
             }
+        };
+        let prompt = live
+            .profile()
+            .prompt_confidentiality
+            .as_ref()
+            .map(|c| c.label());
+        if let Some(label) = &prompt {
+            check(Subject::Prompt, label);
+        }
+        let mut combined: Option<Label> = None;
+        for (index, part) in parts.into_iter().enumerate() {
+            let mut label = match &part.label {
+                Some(stated) => labels::join(stated, default),
+                None => default.clone(),
+            };
+            check(Subject::PromptPart(index as u32), &label);
+            if let Some(prompt) = &prompt {
+                labels::include_inputs(&mut label, prompt);
+            }
+            combined = Some(match combined {
+                Some(prior) => labels::join(&prior, &label),
+                None => label.clone(),
+            });
             // A slot binding must come from a configured surface, cover the
             // bytes of this part, and name a capture unused by other turns.
             let evidence = part
@@ -1268,24 +1286,25 @@ impl Harness {
                             )
                         })
                 });
-            accepted.push(Accepted {
-                recorded: RecordedPart {
-                    role: labels::role(part.role, evidence.is_some()),
-                    content: part.content,
-                    raw: Some(RecordedPartRaw {
-                        stated_role: part.role,
-                        stated_label: part.label,
-                        label: label.clone(),
-                        evidence,
-                    }),
-                },
-                label,
+            accepted.push(RecordedPart {
+                role: labels::role(part.role, evidence.is_some()),
+                content: part.content,
+                raw: Some(RecordedPartRaw {
+                    stated_role: part.role,
+                    stated_label: part.label,
+                    label,
+                    evidence,
+                }),
             });
         }
         if refused {
             Err(decisions)
         } else {
-            Ok((accepted, decisions))
+            Ok(AcceptedPrompt {
+                parts: accepted,
+                label: combined.or(prompt),
+                decisions,
+            })
         }
     }
 
@@ -1358,11 +1377,14 @@ impl Harness {
                     "The session's run is in flight, and its turns are serial.",
                 ));
             }
-            let (parts, decisions) =
-                match self.evaluate(&live, turn.parts.clone(), &turn.default_label, &used) {
-                    Err(decisions) => break Err(decisions),
-                    Ok(evaluated) => evaluated,
-                };
+            let AcceptedPrompt {
+                parts,
+                label,
+                decisions,
+            } = match self.evaluate(&live, turn.parts.clone(), &turn.default_label, &used) {
+                Err(decisions) => break Err(decisions),
+                Ok(evaluated) => evaluated,
+            };
             let stored = store
                 .session(session)
                 .map_err(failure::store)?
@@ -1376,7 +1398,6 @@ impl Harness {
                 RunId(format!("{session}-r{number}")),
             );
             let mut conversation = lock(&live.conversation);
-            let label = joined(&parts);
             let raised = match &label {
                 Some(label) => labels::join(&conversation, label),
                 None => conversation.clone(),
@@ -1391,7 +1412,7 @@ impl Harness {
                     body: EventBody::TurnStarted(TurnStarted {
                         turn: ids.0.clone(),
                         run: ids.1.clone(),
-                        parts: parts.into_iter().map(|part| part.recorded).collect(),
+                        parts,
                     }),
                     labels: Some(EventLabels {
                         label_assumed: live.assumed(),
@@ -1430,7 +1451,7 @@ impl Harness {
                 self.record_decisions(&live, decisions).await?;
                 Err(caller(
                     LoopClass::Ceiling.into(),
-                    "A part of the prompt has a label above the session's ceiling.",
+                    "The prompt has a label above the session's ceiling.",
                 ))
             }
         }
@@ -1493,18 +1514,20 @@ impl Harness {
         self.images(&live, &parts)?;
         let mut used: Vec<String> = Vec::new();
         let decisions = loop {
-            let (parts, decisions) = match self.evaluate(&live, parts.clone(), default_label, &used)
-            {
+            let AcceptedPrompt {
+                parts,
+                label,
+                decisions,
+            } = match self.evaluate(&live, parts.clone(), default_label, &used) {
                 Ok(evaluated) => evaluated,
                 Err(decisions) => {
                     self.record_decisions(&live, decisions).await?;
                     return Err(caller(
                         LoopClass::Ceiling.into(),
-                        "A part of the message has a label above the session's ceiling.",
+                        "The message has a label above the session's ceiling.",
                     ));
                 }
             };
-            let label = joined(&parts);
             let captures = captures_of(&parts);
             // The run takes the event from the inbox, whose lock is held
             // from before the event has its position, so the inbox holds
@@ -1524,7 +1547,7 @@ impl Harness {
                     run: Some(flight.run.clone()),
                     body: EventBody::TurnMessage(TurnMessage {
                         source: MessageSource::Caller,
-                        parts: parts.into_iter().map(|part| part.recorded).collect(),
+                        parts,
                     }),
                     labels: Some(EventLabels {
                         label_assumed: live.assumed(),
@@ -2060,23 +2083,11 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
     Ok((tools, conversation))
 }
 
-/// The join of the labels of `parts`, where there are any.
-fn joined(parts: &[Accepted]) -> Option<Label> {
-    let mut label: Option<Label> = None;
-    for part in parts {
-        label = Some(match &label {
-            Some(label) => labels::join(label, &part.label),
-            None => part.label.clone(),
-        });
-    }
-    label
-}
-
 /// The captures of the accepted prompt bindings (AGENT-50).
-fn captures_of(parts: &[Accepted]) -> Vec<String> {
+fn captures_of(parts: &[RecordedPart]) -> Vec<String> {
     parts
         .iter()
-        .filter_map(|part| part.recorded.raw.as_ref()?.evidence.as_ref()?.capture())
+        .filter_map(|part| part.raw.as_ref()?.evidence.as_ref()?.capture())
         .map(str::to_owned)
         .collect()
 }

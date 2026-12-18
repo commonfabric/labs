@@ -84,12 +84,14 @@ An authorized submitter may declare `prompt_confidentiality` (also read as
 across resumes. A request declaration must agree with any fixed label and be
 repeated on `turn.start` and `turn.message`, including retries. A named profile
 with a fixed label supplies it for every turn when the submitter leaves the
-declaration to the deployment. An empty array declares public text. An omitted
-declaration or an observation with `label_assumed` leaves the input label
-incomplete. The harness carries this uncertainty across turns and through
-delegation. When the harness replaces a view with a withholding notice, the
-assumption stays on the held value. A write that references its handle has an
-incomplete label. A provider's own `withheld` disposition still lets its view
+declaration to the deployment. The harness checks the declaration against the
+ceiling even when `parts` is empty. A decision about the declaration has subject
+`"prompt"`. An empty array declares public text. The reader rejects an explicit
+`null`. An omitted declaration or an observation with `label_assumed` leaves the
+input label incomplete. The harness carries this uncertainty across turns and
+through delegation. When the harness replaces a view with a withholding notice,
+the assumption stays on the held value. A write that references its handle has
+an incomplete label. A provider's own `withheld` disposition still lets its view
 enter the conversation.
 
 For a tool with a sink, the [call request](examples/CallRequest.note.json)

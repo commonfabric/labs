@@ -267,6 +267,7 @@ pub struct SessionOpenParams {
         skip_serializing_if = "Option::is_none",
         alias = "promptConfidentiality"
     )]
+    #[schemars(with = "crate::Confidentiality")]
     pub prompt_confidentiality: Option<crate::Confidentiality>,
     /// The profile's name, or the profile.
     pub profile: ProfileChoice,
@@ -302,6 +303,7 @@ pub struct PromptDeclaration {
         deserialize_with = "crate::label::prompt",
         skip_serializing_if = "Option::is_none"
     )]
+    #[schemars(with = "crate::Confidentiality")]
     pub prompt_confidentiality: Option<crate::Confidentiality>,
 }
 
@@ -440,6 +442,7 @@ pub struct TurnStartParams {
         skip_serializing_if = "Option::is_none",
         alias = "promptConfidentiality"
     )]
+    #[schemars(with = "crate::Confidentiality")]
     pub prompt_confidentiality: Option<crate::Confidentiality>,
     /// The session.
     pub session: SessionId,
@@ -460,6 +463,7 @@ pub struct TurnMessageParams {
         skip_serializing_if = "Option::is_none",
         alias = "promptConfidentiality"
     )]
+    #[schemars(with = "crate::Confidentiality")]
     pub prompt_confidentiality: Option<crate::Confidentiality>,
     /// The session.
     pub session: SessionId,

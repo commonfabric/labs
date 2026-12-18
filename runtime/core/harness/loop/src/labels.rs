@@ -73,16 +73,6 @@ pub fn include_inputs(label: &mut Label, inputs: &Label) {
     label.0.confidentiality = join(label, inputs).0.confidentiality;
 }
 
-pub(crate) fn include_prompt(label: &mut Label, prompt: &harness_records::Confidentiality) {
-    include_inputs(
-        label,
-        &Label(kernel::Label {
-            confidentiality: prompt.0.clone(),
-            integrity: Vec::new(),
-        }),
-    );
-}
-
 /// The label the kernel gives an external ingest of the origin a provider
 /// states, on top of the confidentiality the configuration gives the
 /// provider. RULING-PENDING(LABEL-102) covers the kernel's function. `None`
@@ -142,7 +132,7 @@ pub(crate) fn write_label(
     let mut label = Label::default();
     include_inputs(&mut label, conversation);
     if let Some(prompt) = prompt {
-        include_prompt(&mut label, prompt);
+        include_inputs(&mut label, &prompt.label());
     }
     let known = prompt.is_some() && !assumed;
     if known {

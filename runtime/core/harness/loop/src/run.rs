@@ -427,7 +427,10 @@ impl crate::Observations for CallFiles<'_> {
                 .map_err(file_fault)?;
             end = from;
             for event in events.into_iter().rev() {
-                if event.run.as_ref() != Some(self.run) {
+                let Some(run) = &event.run else {
+                    continue;
+                };
+                if run != self.run {
                     return Ok(());
                 }
                 let EventBody::ToolCallOutcome(out) = event.body else {

@@ -1090,7 +1090,44 @@ fn a_declared_private_prompt_must_fit_before_the_first_model_request() {
     );
     let session = &open["result"]["session"]["session"];
     assert!(session.is_string(), "{open}");
-    let started=client.raw("private","turn.start",json!({"session":session,"parts":[{"role":"context","text":"Private."}],"promptConfidentiality":label}));
-    assert!(started["error"].is_object(), "{started}");
+    for (id, parts) in [
+        ("private", json!([{"role":"context","text":"Private."}])),
+        ("empty", json!([])),
+    ] {
+        let started = client.raw(
+            id,
+            "turn.start",
+            json!({"session":session,"parts":parts,"promptConfidentiality":label}),
+        );
+        assert_eq!(started["error"]["class"], "ceiling", "{started}");
+    }
     assert!(world.gateway.recorded().is_empty());
+}
+
+#[test]
+fn an_empty_turn_carries_the_declared_label_through_replay() {
+    let label = json!({"confidentiality":[[{"user":"baker"}]],"integrity":[]});
+    let world = World::new(
+        vec![says("Done.")],
+        json!({"ceiling":label,
+        "prompt_confidentiality":label["confidentiality"]}),
+    );
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    let started = client.raw("empty", "turn.start", json!({"session":session,"parts":[]}));
+    assert!(started["result"].is_object(), "{started}");
+    let events = client.after_runs(&session, 1);
+    assert_eq!(events.last().unwrap()["kind"], "run-completed");
+    let path = world.export_directory("empty");
+    let export = client.export(&session, &path);
+    assert!(serving.end().success());
+    let turn = String::from_utf8_lossy(&export["events.jsonl"])
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|e| e["kind"] == "turn-started")
+        .unwrap();
+    assert_eq!(turn["labels"]["event"], label);
+    assert_eq!(turn["labels"]["conversation"], label);
+    harness_audit::audit(&path, None).unwrap();
 }

@@ -472,6 +472,7 @@ pub struct Profile<S = SecretValue> {
         skip_serializing_if = "Option::is_none",
         alias = "promptConfidentiality"
     )]
+    #[schemars(with = "crate::Confidentiality")]
     pub prompt_confidentiality: Option<crate::Confidentiality>,
     /// The enforcement mode.
     pub enforcement: EnforcementMode,

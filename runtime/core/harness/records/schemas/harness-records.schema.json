@@ -4512,14 +4512,7 @@
           ]
         },
         "prompt_confidentiality": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Confidentiality"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/Confidentiality",
           "description": "Confidentiality of the material the host supplies in the prompt."
         },
         "providers": {
@@ -4703,14 +4696,7 @@
       "description": "The prompt declaration in a runner manifest.",
       "properties": {
         "promptConfidentiality": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Confidentiality"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/Confidentiality",
           "description": "The prompt's confidentiality, absent if unknown."
         }
       },
@@ -6647,14 +6633,7 @@
           "description": "The profile's name, or the profile."
         },
         "prompt_confidentiality": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Confidentiality"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/Confidentiality",
           "description": "The submitter's prompt declaration, fixed across the conversation."
         }
       },
@@ -7596,14 +7575,7 @@
           ]
         },
         "prompt_confidentiality": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Confidentiality"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/Confidentiality",
           "description": "Confidentiality of the material the host supplies in the prompt."
         },
         "providers": {
@@ -7886,6 +7858,11 @@
             "call"
           ],
           "type": "object"
+        },
+        {
+          "const": "prompt",
+          "description": "The host's declaration for the whole prompt.",
+          "type": "string"
         },
         {
           "additionalProperties": false,
@@ -8969,14 +8946,7 @@
           "type": "array"
         },
         "prompt_confidentiality": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Confidentiality"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/Confidentiality",
           "description": "The submitter's prompt declaration, fixed across the conversation."
         },
         "session": {
@@ -9030,14 +9000,7 @@
           "type": "array"
         },
         "prompt_confidentiality": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Confidentiality"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/Confidentiality",
           "description": "The submitter's prompt declaration, fixed across the conversation."
         },
         "session": {
