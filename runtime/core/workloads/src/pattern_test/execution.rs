@@ -1715,6 +1715,136 @@ fn compile_scenario(pattern: &str, test: &str) -> TestPlan {
 }
 
 #[cfg(test)]
+fn check_created_titles(body: &str) {
+    use commonfabric_core_reference::plan_exec as reference;
+
+    let plan = compile_scenario(
+        &r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { titles: string[]; note?: string }[] };
+const add = handler<{ note?: string }, State>((draft, s) => {
+  BODY
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#
+            .replace("BODY", body),
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("create a row", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [ada.sends(app.add, {})];
+});"#,
+    );
+    let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    let snap = runner.snapshot(0, 0).unwrap();
+    let decl = runner.instances[0].declaration(0).unwrap();
+    let handler = decl.handler("add").unwrap();
+    let items = decl.relation("items").unwrap();
+    let titles = decl.field(items, "titles").unwrap();
+    let labels = &mut runner.labels;
+    let public = labels.public();
+
+    // Only membership and `titles` have a write policy. Creating a row
+    // without a note must succeed without consulting a policy for it.
+    let write = WritePolicy {
+        ceiling: public.clone(),
+        integrity: None,
+    };
+    let world = World {
+        destinations: [
+            (Destination::Membership(items), write.clone()),
+            (Destination::Field(items, titles), write),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let write = reference::WritePolicy {
+        ceiling: public.clone(),
+        integrity: None,
+    };
+    let oracle = reference::World {
+        destinations: [
+            (reference::Destination::Membership(items), write.clone()),
+            (reference::Destination::Field(items, titles), write),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let event = Datum::new(Value::Record(Default::default()), public.clone());
+    let input = reference::Datum::new(reference::Value::Record(Map::new()), public);
+    let actual = Evaluator::new(
+        &decl.plan,
+        &world,
+        &snap.session,
+        &snap.identity,
+        &Map::new(),
+        &Map::new(),
+    )
+    .trace_handler(handler, vec![event], 1, labels, FUEL)
+    .unwrap();
+    let expected = reference::interpret_handler(
+        decl.plan.executable(),
+        handler,
+        vec![input],
+        &reference::Environment {
+            world: &oracle,
+            clearance: snap.session.clearance(),
+            reader: None,
+            library: &Map::new(),
+            identity: &snap.identity,
+            ingress: 1,
+        },
+        labels,
+        FUEL,
+    )
+    .unwrap();
+    assert_eq!(actual.result.unwrap().label, expected.result.unwrap().label);
+    assert_eq!(actual.changes.len(), 1);
+    assert_eq!(expected.changes.len(), 1);
+    assert_eq!(actual.changes[0].label, expected.changes[0].label);
+    let (Change::Create(key, row), reference::Change::Create(other_key, other)) =
+        (&actual.changes[0].change, &expected.changes[0].change)
+    else {
+        panic!("expected row creation");
+    };
+    assert_eq!(key.relation, items);
+    assert_eq!(other_key.relation, items);
+    assert_eq!(key.id, other_key.id);
+    assert_eq!(row.existence, other.existence);
+    assert_eq!(row.fields.len(), 1);
+    assert_eq!(other.fields.len(), 1);
+    assert_eq!(row.fields[&titles].label, other.fields[&titles].label);
+    let (Value::Array(values), reference::Value::Array(others)) =
+        (&*row.fields[&titles].value, &*other.fields[&titles].value)
+    else {
+        panic!("expected title arrays");
+    };
+    assert_eq!(values.len(), 1);
+    assert_eq!(others.len(), 1);
+    assert_eq!(values[0].label, others[0].label);
+    assert_eq!(*values[0].value, Value::Text("open".into()));
+    assert_eq!(*others[0].value, reference::Value::Text("open".into()));
+    assert_eq!(actual.fuel_used, expected.fuel_used);
+    assert_eq!(actual.fuel_label, expected.fuel_label);
+}
+
+#[test]
+fn both_engines_preserve_the_array_selected_by_map_get() {
+    check_created_titles(
+        r#"let titles: string[] = [];
+  const lookup = new Map<string, string[]>();
+  lookup.set("key", titles);
+  const selected = lookup.get("key") ?? ["fallback"];
+  selected.push("open");
+  s.items.push({ titles });"#,
+    );
+}
+
+#[test]
+fn both_engines_omit_undefined_fields_before_checking_create_policies() {
+    check_created_titles(r#"s.items.push({ titles: ["open"], note: draft.note });"#);
+}
+
+#[cfg(test)]
 fn check_optional_array_push(selection: &str) {
     let plan = compile_scenario(
         &r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";

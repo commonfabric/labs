@@ -1150,6 +1150,8 @@ impl<'a> Lower<'a, '_> {
                 }
                 TypeDef::Map { value, .. } if name == "set" => {
                     let v = self.expected(f, args[1], value)?;
+                    // Evaluating the value can mutate the key through an alias.
+                    f.include_writes(&mut array.trace, &key.allocations);
                     f.store(&array.allocations, MapKey, &key.allocations);
                     f.store(&array.allocations, Element, &v.allocations);
                     array.trace.extend(v.trace);

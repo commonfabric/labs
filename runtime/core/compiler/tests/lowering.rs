@@ -6659,6 +6659,16 @@ fn collection_flow_array_from_set_shares_initial_arrays() {
 }
 
 #[test]
+fn collection_flow_map_key_observes_writes_during_value_evaluation() {
+    check_insert_flow(
+        "{ groups: string[][] }",
+        r#"const groups = new Map<string[], string>();
+  groups.set(titles, insert(titles, draft.mode));
+  s.found.push({ groups: groups.keys() });"#,
+    );
+}
+
+#[test]
 fn collection_flow_map_snapshots_keep_keys_and_values_separate() {
     for (source, input) in [
         ("groups.values()", "mode"),
