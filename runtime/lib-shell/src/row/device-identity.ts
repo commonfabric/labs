@@ -345,17 +345,23 @@ export class DeviceIdentity {
         ) {
           throw new Error("Invalid device session");
         }
-        if (socket && welcome.interaction) {
-          const anchor = sessionAnchor(
-            identity,
-            challenge.nonce,
-            clientNonce,
-            this.#key.publicKey,
-          );
+        const anchor = sessionAnchor(
+          identity,
+          challenge.nonce,
+          clientNonce,
+          this.#key.publicKey,
+        );
+        const binding = checkedWelcome(
+          encodeControl(welcome),
+          0,
+          anchor,
+          welcome.offers,
+        );
+        if (socket) {
           bindSigningSocket(
             socket,
             welcome,
-            checkedWelcome(encodeControl(welcome), 0, anchor, welcome.offers),
+            binding,
             this.#key,
             [],
             identity,

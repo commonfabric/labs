@@ -3055,14 +3055,22 @@ impl Shared {
                     Some(event),
                     changed || live.core.deleted(),
                     branch,
-                    if m.handler == SpaceVerbId::Bind as u32 && live.position > previous {
+                    if matches!(verb, SpaceVerbId::Bind | SpaceVerbId::Remove)
+                        && committed
+                        && (live.position > previous || branch.is_some())
+                    {
                         let Some(call::Value::Bytes(id)) =
                             commonfabric_core_abi::space::read_arguments(&m.arguments)
                                 .and_then(|mut args| args.remove(&1))
                         else {
-                            return Err("Missing instance for rebind".into());
+                            return Err("Missing instance for bind or remove".into());
                         };
-                        Publication::Rebind(id.as_slice().try_into()?)
+                        let instance = id.as_slice().try_into()?;
+                        if verb == SpaceVerbId::Remove {
+                            Publication::Removed(instance)
+                        } else {
+                            Publication::Rebind(instance)
+                        }
                     } else if m.handler == SpaceVerbId::Merge as u32 && live.position > previous {
                         Publication::Merge
                     } else if matches!(m.handler, 5 | 7 | 19 | 20) {
@@ -3218,6 +3226,7 @@ pub(super) enum Publication {
     Space,
     Private,
     Rebind(SpaceId),
+    Removed(SpaceId),
     Application(SpaceId),
     Session(SpaceId),
 }
@@ -3412,7 +3421,9 @@ impl Live {
                                 return true;
                             }
                         }
-                        (Some(read), Publication::Space)
+                        (Some(read), Publication::Removed(instance))
+                            if demand.branch == branch && read.dependencies.contains(instance) => {}
+                        (Some(read), Publication::Space | Publication::Removed(_))
                             if read
                                 .current(self, &peer, demand.branch)
                                 .is_some_and(|p| p.plan.reads_membership()) => {}

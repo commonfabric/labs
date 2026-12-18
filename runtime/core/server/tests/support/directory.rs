@@ -146,6 +146,17 @@ async fn open_features(
     requires: Vec<String>,
     understands: Vec<String>,
 ) -> (Socket, Control) {
+    let (socket, reply, _) = open_with_anchor(addr, n, chain, scope, requires, understands).await;
+    (socket, reply)
+}
+async fn open_with_anchor(
+    addr: SocketAddr,
+    n: u8,
+    chain: Vec<Vec<u8>>,
+    scope: Option<Vec<u8>>,
+    requires: Vec<String>,
+    understands: Vec<String>,
+) -> (Socket, Control, [u8; 32]) {
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
     request
         .headers_mut()
@@ -180,7 +191,13 @@ async fn open_features(
         client: None,
     });
     let reply = exchange(&mut socket, open.encode().unwrap()).await;
-    (socket, Control::decode(&reply).unwrap())
+    let anchor = commonfabric_core_identity::session_anchor(
+        &identity,
+        &nonce,
+        &[8; 16],
+        key(n).public_key(),
+    );
+    (socket, Control::decode(&reply).unwrap(), anchor)
 }
 
 async fn receive(s: &mut Socket) -> Vec<u8> {

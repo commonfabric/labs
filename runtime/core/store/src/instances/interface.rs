@@ -150,6 +150,8 @@ struct Version {
     source: Option<InterfaceSource>,
     #[serde(default)]
     binding: InterfaceBinding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_keys: Option<BTreeMap<u32, Vec<u8>>>,
 }
 
 impl Writer<'_> {
@@ -242,13 +244,12 @@ impl Writer<'_> {
             }
             let c = collection.as_bytes();
             let o = occurrence.as_bytes();
-            let version = Version { row: row.clone(), kinds: kinds.iter().map(|(id, kind)| (id.0, *kind)).collect(), source,binding };
+            let version = Version { row: row.clone(), kinds: kinds.iter().map(|(id, kind)| (id.0, *kind)).collect(), source, binding, legacy_keys: None };
             let bytes = encode(&version)?;
             self.record_space_change(|| crate::space::replay::Mutation::Interface(
                 *c, *o, bytes.clone(), inputs.iter().map(|r| r.0).collect(),
             ));
-            db.execute("INSERT OR REPLACE INTO interface_versions VALUES(?,?,?,?)",
-                params![c, o, self.interface_batch()?, bytes])?;
+            self.record_interface(c, o, Some(&bytes))?;
             db.execute("INSERT INTO interface_rows VALUES(?,?,?) ON CONFLICT DO UPDATE SET payload=excluded.payload",
                 params![c,o,encode(row)?])?;
             db.execute("DELETE FROM interface_keys WHERE collection=? AND occurrence=?", params![c,o])?;
@@ -269,6 +270,43 @@ impl Writer<'_> {
         })
     }
 
+    // The legacy table stores encoded keys without their column kinds.
+    // Preserve them before the first version hides the unversioned row.
+    fn record_interface(
+        &self,
+        collection: &[u8; 32],
+        occurrence: &[u8; 32],
+        projection: Option<&[u8]>,
+    ) -> Result<()> {
+        let db = self.db();
+        let batch = self.interface_batch()?;
+        let ids = params![collection, occurrence];
+        if batch > 0 && let Some(payload) = db.query(
+            "SELECT payload FROM interface_rows WHERE collection=?1 AND occurrence=?2
+             AND NOT EXISTS (SELECT 1 FROM interface_versions WHERE collection=?1 AND occurrence=?2)",
+            ids, |row| row.get::<_, Vec<u8>>(0),
+        )?.pop() {
+            let keys = db.query(
+                "SELECT field,asc_key FROM interface_keys WHERE collection=? AND occurrence=?",
+                ids, |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let baseline = Version {
+                row: decode(&payload)?,
+                kinds: BTreeMap::new(),
+                source: None,
+                binding: InterfaceBinding::Stored,
+                legacy_keys: Some(keys.into_iter().collect()),
+            };
+            db.execute("INSERT INTO interface_versions VALUES(?,?,0,?)",
+                params![collection, occurrence, encode(&baseline)?])?;
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO interface_versions VALUES(?,?,?,?)",
+            params![collection, occurrence, batch, projection],
+        )?;
+        Ok(())
+    }
+
     // Settlement runs before the sequencer advances the durable head.
     fn interface_batch(&self) -> Result<u64> {
         self.committing_batch
@@ -279,14 +317,7 @@ impl Writer<'_> {
     /// Removes one occurrence without affecting another link to its instance.
     pub fn delete_interface(&self, collection: Id, occurrence: Id) -> Result<()> {
         self.write_op(|db| {
-            db.execute(
-                "INSERT OR REPLACE INTO interface_versions VALUES(?,?,?,NULL)",
-                params![
-                    collection.as_bytes(),
-                    occurrence.as_bytes(),
-                    self.interface_batch()?
-                ],
-            )?;
+            self.record_interface(collection.as_bytes(), occurrence.as_bytes(), None)?;
             self.record_space_change(|| {
                 crate::space::replay::Mutation::RemoveInterface(
                     *collection.as_bytes(),
@@ -388,6 +419,7 @@ impl Snapshot<'_> {
                     kinds,
                     source,
                     binding,
+                    legacy_keys,
                 } = decode(&bytes)?;
                 if removed.contains(&row.instance) {
                     return Ok(true);
@@ -415,6 +447,12 @@ impl Snapshot<'_> {
                     entries.insert((Vec::new(), id), row);
                     return Ok(true);
                 };
+                if let Some(mut keys) = legacy_keys {
+                    if let Some(key) = keys.remove(&order.0) {
+                        entries.insert((key, id), row);
+                    }
+                    return Ok(true);
+                }
                 let kind = *kinds
                     .get(&order.0)
                     .ok_or(Error::Format("Missing member order"))?;

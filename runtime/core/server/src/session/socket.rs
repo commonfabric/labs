@@ -1093,7 +1093,6 @@ async fn run(
     let mut resolutions = BTreeMap::<u32, (_, Option<[u8; 32]>)>::new();
     let mut burst_slots = BTreeMap::new();
     let mut edits = Edits::default();
-    let mut signed_session = lease.signed;
     let mut sequences = crate::lifecycle::interaction::Sequences::default();
     let mut ended = lease.ended.clone();
     let mut waiting = None;
@@ -1149,7 +1148,7 @@ async fn run(
                     }
                     seq=seq.checked_add(1).ok_or(Closing::Restart)?;
                     bytes[10..18].copy_from_slice(&seq.to_le_bytes());
-                    if signed_session {
+                    if lease.signed {
                         let auth=&routing.peer.verified;
                         auth.renders.lock().map_err(|_|Closing::Restart)?.delivered(&bytes,seq,crate::lifecycle::now(),auth.validity);
                     }
@@ -1176,11 +1175,10 @@ async fn run(
                         continue;
                     }
                     if matches!(bytes[5],39|40) {
-                        if !lease.live_edits {return Err(End::Protocol)}
+                        if !lease.signed || !lease.live_edits {return Err(End::Protocol)}
                         lease.live()?;
                         // A MAC authenticates a step, but only a checked coalescing
                         // handler can release a projection. Never echo caller rows.
-                        signed_session=true;
                         if let Some(id)=branch_burst(&bytes,&mut burst_slots) {
                             let mut reply=event_reply(&id,crate::queue::rejected(ReasonClass::Invalid)).encode().map_err(|_|End::Protocol)?;
                             seq=seq.checked_add(1).ok_or(Closing::Restart)?;
@@ -1217,7 +1215,7 @@ async fn run(
                     } else {
                         let mut paired_slot=None;
                         let decoded = if matches!(bytes[5],41|42) {
-                            signed_session=true;
+                            if !lease.signed {return Err(End::Protocol)}
                             lease.live()?;
                             let verified=sequences.event(&lease,&state.directory,&bytes).ok_or(End::Protocol)?;
                             if let Some(SealedBurst::Live(b)) = &verified.burst {
@@ -1226,7 +1224,7 @@ async fn run(
                             routing.signed_request(verified,(&edits,&lease), &mut sequences, number, &mut seq, &outgoing).await?
                         } else {
                             let decoded=request(&bytes,&lease.authority)?;
-                            if signed_session && matches!(&decoded,
+                            if lease.signed && matches!(&decoded,
                                 Some((Request::View(ClientMessage::Event(_),_),_))
                                 | Some((Request::Source(SourceMessage::SavePattern{..}),Options{check:false,..}))
                             ) {
@@ -1247,7 +1245,7 @@ async fn run(
                                 routing.peer.verified.renders.lock().map_err(|_|Closing::Restart)?.request(m, extensions.branch.is_none());
                             }
                             match &request{
-                                Request::Resolve(m,Some(address)) if signed_session && address.tokens().is_empty() && Resolve::requests_coordinates(&bytes) => {
+                                Request::Resolve(m,Some(address)) if lease.signed && address.tokens().is_empty() && Resolve::requests_coordinates(&bytes) => {
                                     if resolutions.len() >= 1024 { return Err(End::Protocol) }
                                     if let Some(space)=address.space().and_then(crate::auth::parse_did) {
                                         let instance=match address.entity() {
@@ -1257,7 +1255,7 @@ async fn run(
                                         resolutions.insert(m.request_id,(space.digest(),instance));
                                     }
                                 }
-                                Request::Describe(m) if signed_session => {
+                                Request::Describe(m) if lease.signed => {
                                     if descriptions.len() >= 1024 { return Err(End::Protocol) }
                                     descriptions.insert(m.request_id, m.space);
                                 }

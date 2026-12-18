@@ -363,6 +363,7 @@ pub(super) fn collection<'a>(
     assets: &'a crate::http::PlanAssets,
     branch: Option<(&commonfabric_core_store::history::Branch, &context::Rows)>,
     mut historical: Option<&mut HistoricalRender>,
+    dependencies: &mut BTreeSet<[u8; 32]>,
 ) -> Option<Option<Members<'a>>> {
     if installed.ui.as_ref().is_some_and(Ui::configured)
         && inputs::member_input(&installed.plan).is_some()
@@ -402,7 +403,7 @@ pub(super) fn collection<'a>(
                         .branch
                         .as_ref()
                         .map_or(&[][..], |(_, image)| image.removed.as_slice());
-                    snapshot.projected_interfaces(
+                    let mut entries = snapshot.projected_interfaces(
                         collection,
                         order,
                         batch,
@@ -502,7 +503,15 @@ pub(super) fn collection<'a>(
                                 row,
                             )
                         },
-                    )
+                    )?;
+                    // Remove retains the physical provider for historical reads.
+                    // Only a live Text order needs the current directory membership.
+                    if batch.is_none() && order.is_none() {
+                        entries.retain(|(_, row)| {
+                            live.core.live_instance(Id::from_bytes(row.instance))
+                        });
+                    }
+                    Ok(entries)
                 };
                 // Evaluating a branch export borrows the live reader for its child.
                 if branch.is_some() {
@@ -540,6 +549,10 @@ pub(super) fn collection<'a>(
                 execution.member_asset = Some(asset);
                 execution.render_positions = render_positions;
                 let mut data = execution.project_for(principal, Some(peer), id, &child, true)?;
+                // Publications identify the instance owning the relation. Keep
+                // upstream bindings too, including keys outside the visible slice.
+                dependencies.insert(id);
+                dependencies.append(&mut data.dependencies);
                 let provider = asset.installed.verified();
                 let address = member
                     .resolve_text(eval.plan(), &provider, &data.world, interface, field, false)
@@ -1082,6 +1095,7 @@ impl Browser {
                     .as_ref()
                     .map(|b| (b, &projection.contextual)),
                 projection.historical.as_deref_mut(),
+                dependencies,
             )?
         } else {
             None

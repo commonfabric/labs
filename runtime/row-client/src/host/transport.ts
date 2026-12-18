@@ -605,7 +605,7 @@ export function authenticateSocket(
         }));
         return;
       }
-      if (nonce && !active && message.kind === "welcome") {
+      if (nonce && anchor && !active && message.kind === "welcome") {
         if (
           message.principal !== key.did ||
           !verifyPrincipalSignature(
@@ -616,13 +616,10 @@ export function authenticateSocket(
         ) {
           throw new Error("Invalid deployment signature");
         }
+        const binding = checkedWelcome(bytes, 0, anchor, message.offers);
         schedule(message.expires, message.renewalNonce);
-        if (message.interaction && anchor) {
-          const binding = checkedWelcome(bytes, 0, anchor, message.offers);
-          bindSigningSocket(socket, message, binding, key, options.spaceKeys);
-        }
+        bindSigningSocket(socket, message, binding, key, options.spaceKeys);
         active = true;
-        welcomes.set(socket, message);
         ready.resolve(message);
         return;
       }

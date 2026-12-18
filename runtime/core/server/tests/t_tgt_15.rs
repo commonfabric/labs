@@ -2244,7 +2244,6 @@ async fn reviewed_slice_after_configured_text_provider_removal() -> HostResult<(
     let instance = installed::root(dir, 7, &key(1), &plan);
     let db = Store::open(installed::path(dir, 7))?;
     let member = db.configured_instance(LineageId([10; 32]))?;
-    let batch = db.read(|s| Ok(s.image_positions()?.batch))?;
     let target = (
         id(7),
         *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes(),
@@ -2261,25 +2260,6 @@ async fn reviewed_slice_after_configured_text_provider_removal() -> HostResult<(
     )
     .await;
     let stale = reviewed(&first, &session, instance, &plan, hash.0, 79, None);
-    // Model an unlink at the removal batch so the live list can render without its provider.
-    {
-        let mut db = rusqlite::Connection::open(installed::path(dir, 7))?;
-        let tx = db.transaction()?;
-        tx.execute(
-            "INSERT INTO interface_versions SELECT collection, occurrence, ?, NULL
-             FROM interface_rows WHERE occurrence=?",
-            rusqlite::params![batch + 1, member.as_bytes()],
-        )?;
-        tx.execute(
-            "DELETE FROM interface_keys WHERE occurrence=?",
-            [member.as_bytes()],
-        )?;
-        tx.execute(
-            "DELETE FROM interface_rows WHERE occurrence=?",
-            [member.as_bytes()],
-        )?;
-        tx.commit()?;
-    }
     let mut admin = server.connect(1).await;
     let remove = event(
         target,
@@ -2304,6 +2284,137 @@ async fn reviewed_slice_after_configured_text_provider_removal() -> HostResult<(
     drop((browser, admin));
     server.stop().await;
     assert_original_disclosure(dir, 7, 79, 0, b"Note")
+}
+
+#[tokio::test]
+async fn base_only_session_rejects_signed_invocation_after_compact_withdrawal() -> HostResult<()> {
+    use commonfabric_core_server::lifecycle::{D52_COMPACT, Features};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let (lock, plan, hash) = setup_board(dir, 0, &[1]).await;
+    let instance = installed::root(dir, 7, &key(1), &plan);
+    let server = Server::start(dir, 99).await;
+    let (mut tab, reply, anchor) =
+        open_with_anchor(server.addr, 1, vec![], None, vec![], vec!["base".into()]).await;
+    assert!(matches!(reply, Control::Welcome { .. }));
+    let mut features = Features::default();
+    features.offers.retain(|f| f != D52_COMPACT);
+    server.sessions.set_features(features);
+    assert_eq!(server.sessions.active(), 1);
+
+    let mut signed = wire::Signed {
+        request_id: 1,
+        session_slot: 0,
+        space: key(7).public_key().to_vec(),
+        signature: vec![],
+        body: wire::Body::Invoke(
+            wire::ReplayBurst {
+                burst_id: [7; 16],
+                after_burst_id: None,
+                target: wire::Target {
+                    instance,
+                    handler: lock.exports.active["verb:entry#default.edit"],
+                    owning_row: None,
+                },
+                plan_hash: hash.0,
+                created_at_ms: now(),
+                coalesced_argument: arguments(&[(0, call::Value::text(&"Changed".into()))].into())
+                    .unwrap(),
+            }
+            .recover(1),
+        ),
+    };
+    signed.signature = key(1)
+        .try_sign(&signed.payload(anchor, None, sha256).unwrap())
+        .unwrap()[1952..]
+        .to_vec();
+    let closing = exchange(&mut tab, signed.encode().unwrap()).await;
+    assert_eq!(closing[5], 19);
+    assert_eq!(closing.last(), Some(&4));
+    drop(tab);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_text_reorders_the_consumer_after_a_direct_provider_edit() -> HostResult<()> {
+    use commonfabric_core_ir::plan::{LineageId, decode_executable};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let mut source = BOARD
+        .replace("type BlobRef", "type BlobRef,type Text")
+        .replace(
+            "interface Pin {",
+            r#"interface Pin { body:Default<Text,"Zulu">;"#,
+        )
+        .replace(r#"title: "Note""#, "title: s.body")
+        .replace(r#"title: "Poll""#, "title: s.body")
+        .replace("s.pinned = !s.pinned;", r#"s.body = "Aardvark";"#)
+        .replace(
+            "interface Card { title: string",
+            "interface Card { title: Text",
+        );
+    let start = source.find("[UI]:<div>{s.title}").unwrap();
+    source.replace_range(
+        start..,
+        "[UI]:<div>{s.cards.slice(0,1).map(card=><span>{card.title}</span>)}</div>}));",
+    );
+    let (lock, plan, _) = setup_source(dir, 0, &[1], 2, &source).await;
+    let instance = installed::root(dir, 7, &key(1), &plan);
+    let db = Store::open(installed::path(dir, 7))?;
+    let member = *db.configured_instance(LineageId([10; 32]))?.as_bytes();
+    let space = *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes();
+    db.park()?;
+    let provider = decode_executable(&fs::read(dir.join("note.plan"))?).unwrap();
+    let toggle = provider.interface.verbs.keys().next().unwrap().0;
+    let server = Server::start(dir, 99).await;
+    let (mut reader, first) = socket::subscription(
+        socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await,
+        id(7).to_vec(),
+        instance.to_vec(),
+        false,
+        lock.views.active["entry#default.[UI]"],
+    )
+    .await;
+    assert_eq!(titles(&first.rows, false), ["Alpha"]);
+    let mut author = server.connect(1).await;
+    let mut edit = event(
+        (id(7), member),
+        87,
+        SpaceVerbId::Branch,
+        arguments(&Default::default()).unwrap(),
+        None,
+    );
+    edit.handler = toggle;
+    let reply = invoke(&mut author, edit).await;
+    assert!(
+        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+        "{reply:?}"
+    );
+    let frame = FrameMessage::decode_batch(&receive(&mut reader).await)?.0;
+    assert_eq!(frame.deltas.len(), 1);
+    assert_eq!(titles(&frame.deltas[0].delta, true), ["Aardvark"]);
+
+    // This view reads no roles. Removing its first provider must still
+    // advance the window to the next live title.
+    let remove = event(
+        (id(7), space),
+        88,
+        SpaceVerbId::Remove,
+        arguments(&[(1, call::Value::Bytes(member.to_vec()))].into()).unwrap(),
+        None,
+    );
+    let reply = invoke(&mut author, remove).await;
+    assert!(
+        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+        "{reply:?}"
+    );
+    let frame = FrameMessage::decode_batch(&receive(&mut reader).await)?.0;
+    assert_eq!(frame.deltas.len(), 1);
+    assert_eq!(titles(&frame.deltas[0].delta, true), ["Alpha"]);
+    drop((author, reader));
+    server.stop().await;
+    Ok(())
 }
 
 #[tokio::test]
