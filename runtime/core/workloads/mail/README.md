@@ -142,11 +142,13 @@ middle column below gives the starting point for the latter run.
 | Rare search                     |                   0.932 |                 0.840 |                     1.228 |
 | Common search                   |                  62.711 |                22.770 |                   198.133 |
 
-At 1,000,000 rows each of the first eight medians was at most twice its
-1,000-row value. This endpoint comparison leaves out the update spike to 33.491
-ms at 215,000 in the same run. Neither run sampled 100,000 rows, so the
-five-size check remains open. The newest row per key met 5 ms. The window and
-rows with one key missed 0.1 ms, and the three writes missed 1.5 ms.
+The update-by-key medians at `8cd540389f` ranged from 4.597 ms at 1,000,000 rows
+to 33.491 ms at 215,000. That 7.29× spread exceeds the 2× limit. Neither run
+sampled 100,000 rows, so the five-size comparison is incomplete.
+
+Both newest-per-key medians were below 5 ms at the final sizes. The bound
+applies to p95, which the runs did not establish. The window and rows with one
+key missed the 0.1 ms median target, and the three writes missed 1.5 ms.
 
 The rare search decoded one hit and read a median of 112 and 178 pages at the
 two final sizes. Both times missed twice the SQLite floor (0.108 and 0.198 ms
@@ -163,15 +165,19 @@ samples were too few for a 95th percentile.
 | Bulk write (rows/s)                 |     149 |       120 |             ≥400 |
 | Last tenth (rows/s)                 |     115 |       106 |                  |
 | Bulk text (MB/s)                    |    1.14 |      1.24 |               ≥3 |
-| Write to subscriber (client ms)     |  15.981 |    29.540 |              ≤10 |
+| Write to subscriber (client ms)     |  15.981 |    29.540 |                — |
 | First count after restart (ms)      |  11.546 |    42.701 |              ≤15 |
 | First window after restart (ms)     |  14.284 |    45.087 |              ≤15 |
 
 The final fill intervals started at 10,000 and 215,000 rows respectively. Both
-missed the bulk and subscriber targets. Both restart medians met 15 ms at
-215,000 and missed it at 1,000,000. At a million rows, the server also read back
-a value of 1,048,576 UTF-16 units and remained usable after refusing an
-oversized event.
+missed the bulk throughput targets. The subscriber figures measure time to
+receipt at the client. The 10 ms bound applies to server p95 from event
+admission to handing the frame to the subscriber's socket. These runs leave that
+bound unverified.
+
+Both restart medians met 15 ms at 215,000 and missed it at 1,000,000. At a
+million rows, the server also read back a value of 1,048,576 UTF-16 units and
+remained usable after refusing an oversized event.
 
 ### Measurements on the 18-core host
 

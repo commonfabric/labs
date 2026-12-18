@@ -95,12 +95,14 @@ provenance. Choosing a different document can select a different decision.
   cannot supply identities.
 - A profile root value is the hex-encoded full, unexpired Ed25519 memory
   delegation to its person. The tool verifies it and makes a fresh profile with
-  an IDENT-11 control to the carried person. The profile signs its Home genesis
-  as sole owner so the server can check revocations. The tool then discards the
-  profile key. Supply an existing private `controls` directory. It holds only
-  public statements named by the profile's hex digest with a `.control` suffix.
-  Retrying in a new deployment creates a fresh profile and Home. Use the
-  successful run's `principalMap` to identify the profile.
+  an IDENT-11 control to the carried person. The tool reads back the stored
+  control and checks its bytes, issuer, delegate and signature. The profile then
+  signs its Home genesis as sole owner so the server can check revocations. The
+  tool discards the profile key after signing. Supply an existing private
+  `controls` directory. It holds only public statements named by the profile's
+  hex digest with a `.control` suffix. Retrying in a new deployment creates a
+  fresh profile and Home. Use the successful run's `principalMap` to identify
+  the profile.
 - The report includes `principalMap`, identity failures, omitted member entries
   and item coordinates. The tool skips source Homes and spaces that lack a valid
   ACL or a carried owner. The transition owns a separate directory. Its

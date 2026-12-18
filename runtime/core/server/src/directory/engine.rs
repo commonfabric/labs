@@ -494,10 +494,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
     }
 }
 
-// Nested templates have their own hole and field namespaces. Only the
-// directory's composed mount currently resolves their destinations.
-fn linked_child(live: &Live, installed: &super::views::InstancePlan) -> bool {
-    use commonfabric_core_ir::plan::SinkClass;
+// The directory projects nested destinations and tracks membership
+// changes for children independently of their parent.
+fn projected_child(live: &Live, installed: &super::views::InstancePlan) -> bool {
     if installed.plan.sub_plans.is_empty() {
         return false;
     }
@@ -508,19 +507,7 @@ fn linked_child(live: &Live, installed: &super::views::InstancePlan) -> bool {
         let child = entry.installed.verified();
         *hash != installed.hash
             && (!child.interface.opened_handlers.is_empty()
-                || child
-                    .templates
-                    .values()
-                    .flat_map(|t| t.holes.values())
-                    .any(|h| {
-                        matches!(
-                            h.sink,
-                            SinkClass::InsideLink
-                                | SinkClass::OutsideLink
-                                | SinkClass::BlobSource
-                                | SinkClass::Title
-                        )
-                    }))
+                || super::application::needs_mounted_window(&child))
     })
 }
 
@@ -584,7 +571,7 @@ pub(super) fn handles(
         && (!plan.plan.interface.reviewed_writers.is_empty()
         || !plan.plan.interface.opened_handlers.is_empty()
         || accepts_files(&plan.plan)
-        || linked_child(live,&plan)
+        || projected_child(live,&plan)
         // The directory authorizes exported verbs. Plan delivery (or an
         // unsubscribed Engine retry/write whose peer has no directory IDs)
         // breaks a tie when the same number also names an Engine handler.

@@ -1901,6 +1901,74 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}
     .await;
 }
 
+#[tokio::test]
+async fn mounted_constant_link_in_a_role_region_tracks_public_read_access() {
+    check_role_link(
+        r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{}>) => ({
+    [UI]:<a href="https://example.com">Site</a>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
+const Gate = pattern((s: PatternState<{}>) => ({
+    [UI]:<div>{myRole()==="writer"?"Writer":"Other"}{myRole()==="writer" && <Panel/>}</div>
+}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Gate/></div>}));
+"#,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mounted_members_follow_grants_and_revocations_through_a_plain_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {members,myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Roster = pattern((s: PatternState<{}>) => ({
+    [UI]:<div>{myRole()==="writer"?"Writer":"Other"} {members().length}
+        {members().map(m=><p>{m.role==="reader"?"Guest":"Member"}</p>)}</div>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Roster/></section>}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut writer, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    let rows = &first.dictionaries.identifiers;
+    assert_value(rows, Value::text(&"Writer".into()));
+    assert_value(rows, Value::Number(2.0_f64.to_bits()));
+    assert_value(rows, Value::text(&"Member".into()));
+    for (nonce, change, count) in [
+        (11, SpaceVerb::Grant(person(3), Role::Reader), 3.0_f64),
+        (12, SpaceVerb::Revoke(person(3)), 2.0),
+    ] {
+        commit(&mut owner, target, nonce, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        let rows = &frame.dictionaries.identifiers;
+        assert_value(rows, Value::text(&"Writer".into()));
+        assert_value(rows, Value::Number(count.to_bits()));
+        assert_eq!(
+            contains_value(rows, Value::text(&"Guest".into())),
+            count == 3.0
+        );
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
 async fn check_role_link(source: &str, mounted: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -2384,13 +2452,14 @@ impl Inbox {
     }
 }
 
-fn assert_value(rows: &[u8], value: Value) {
+fn contains_value(rows: &[u8], value: Value) -> bool {
     // Skip the single-field argument count and ID to match the typed value.
     let encoded = arguments(&[(1, value)].into()).unwrap();
-    assert!(
-        rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..]),
-        "{rows:?}"
-    );
+    rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
+}
+
+fn assert_value(rows: &[u8], value: Value) {
+    assert!(contains_value(rows, value), "{rows:?}");
 }
 
 #[tokio::test]

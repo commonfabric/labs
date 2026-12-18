@@ -387,6 +387,7 @@ fn has_nested_return(body: &Block) -> bool {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct LinkAudience {
     everyone_reads: bool,
+    withheld_by_selector: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -394,9 +395,19 @@ impl LinkAudience {
     pub fn new(members: &commonfabric_core_store::members::Members) -> Self {
         use commonfabric_core_store::members::Subject;
         Self {
+            withheld_by_selector: false,
             everyone_reads: members
                 .get(Subject::Everyone)
                 .is_some_and(|m| m.role.can_read()),
+        }
+    }
+
+    /// A mounted destination also reveals the queries that selected its ancestors.
+    pub fn for_mount(self, plan: &ExecutablePlan, path: impl IntoIterator<Item = ViewId>) -> Self {
+        Self {
+            withheld_by_selector: self.withheld_by_selector
+                || path.into_iter().any(|view| !self.permits(plan, view)),
+            ..self
         }
     }
 
@@ -404,6 +415,9 @@ impl LinkAudience {
     // At public egress the row must also fit that boundary. Check the
     // producing query so unrelated views keep their own release decisions.
     fn permits(self, plan: &ExecutablePlan, view: ViewId) -> bool {
+        if self.withheld_by_selector {
+            return false;
+        }
         if self.everyone_reads {
             return true;
         }

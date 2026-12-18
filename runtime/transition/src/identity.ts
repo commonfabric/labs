@@ -92,10 +92,19 @@ async function profileControl(
     );
     bytes = await Deno.readFile(file);
   }
+  return checkedControl(bytes, controller);
+}
+
+/** Checks the persisted control against its controller and any known issuer. */
+function checkedControl(
+  bytes: Uint8Array<ArrayBuffer>,
+  controller: string,
+  issuer?: string,
+) {
   const statement = decodeControl(bytes);
   if (
     statement.delegate !== controller ||
-    !verifyControl(statement, statement.issuer, 0n)
+    !verifyControl(statement, issuer ?? statement.issuer, 0n)
   ) throw new Error("Invalid stored profile control");
   return { did: statement.issuer, control: bytes.toHex() };
 }
@@ -136,8 +145,14 @@ export async function deploymentIdentities(
       });
       const bytes = encodeDelegation(statement);
       await Deno.writeFile(file, bytes, { createNew: true, mode: 0o600 });
+      const stored = await Deno.readFile(file);
+      if (
+        stored.length !== bytes.length ||
+        !stored.every((byte, index) => byte === bytes[index])
+      ) throw new Error("Stored profile control differs from the signed bytes");
+      const control = checkedControl(stored, controller, key.did);
       profiles.push(key);
-      return { did: statement.issuer, control: bytes.toHex() };
+      return control;
     },
   );
   return { identities, profiles };

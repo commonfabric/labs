@@ -18,7 +18,7 @@ pub(super) struct Windows {
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub mounts: Vec<views::Mount>,
     pub reads_membership: bool,
-    checked_membership: std::collections::BTreeSet<PlanHash>,
+    needs_roster: BTreeMap<PlanHash, bool>,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
     pub providers: BTreeMap<[u8; 32], PlanHash>,
@@ -47,7 +47,7 @@ impl Windows {
         Some(assets)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn collect(
+    pub fn collect<'a>(
         &mut self,
         live: &Live,
         peer: &Peer,
@@ -58,6 +58,8 @@ impl Windows {
         labels: &mut LabelDictionary,
         parent: u32,
         depth: usize,
+        audience: views::LinkAudience,
+        with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
     ) -> Option<()> {
         let host = eval.plan();
         if !host
@@ -71,7 +73,15 @@ impl Windows {
             return None;
         }
         let owners = projected::owners(eval, request, display.clone(), image, labels).ok()?;
+        let mut audiences = BTreeMap::new();
         for (template, row) in owners {
+            let selected = *audiences.entry(template).or_insert_with(|| {
+                let path = review_path(host, request.view, template);
+                audience.for_mount(
+                    host,
+                    path.map_or_else(|| image.keys().map(|k| k.0).collect(), |(_, views)| views),
+                )
+            });
             let def = &host.templates[&template];
             for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
                 let (hash, instance, view, world, assets) = match node {
@@ -248,12 +258,23 @@ impl Windows {
                     _ => return None,
                 };
                 let verified = assets.entries.get(&hash)?.installed.verified();
+                // Register even a refused child so a grant can make it visible.
+                let needs_roster = *self.needs_roster.entry(hash).or_insert_with(|| {
+                    let roster = verified.reads_space_members();
+                    self.reads_membership |= roster || verified.reads_viewer_role();
+                    roster
+                });
+                let session = if needs_roster {
+                    with_members(labels)?
+                } else {
+                    eval.session
+                };
                 let bindings = Default::default();
                 let authority = Default::default();
                 let mut child = Evaluator::new(
                     &verified,
                     &world,
-                    eval.session,
+                    session,
                     eval.identity,
                     &bindings,
                     &authority,
@@ -275,18 +296,19 @@ impl Windows {
                         .ok()?;
                     child.query_bindings = Some(&arrays);
                 }
-                // A grant can make a refused child visible. Check each plan
-                // once across all rows and nested mounts of this subscription.
-                if !self.reads_membership && self.checked_membership.insert(hash) {
-                    self.reads_membership = verified.reads_membership();
-                }
                 let mut image = match window(&child, &sub, display, labels) {
                     Ok(image) => image,
                     Err(commonfabric_core_exec::Refusal::Refused) if member => continue,
                     Err(_) if dynamic => continue,
                     Err(_) => return None,
                 };
-                live.release_links(peer, &verified, &mut image, &mut self.dependencies);
+                views::release_links(
+                    &verified,
+                    selected,
+                    &mut image,
+                    |id| live.link_address(peer, id, &mut self.dependencies),
+                    outside_url,
+                );
                 if member || dynamic {
                     if member {
                         self.providers.insert(*instance.as_bytes(), hash);
@@ -328,6 +350,8 @@ impl Windows {
                     labels,
                     self.mounts.len() as u32,
                     depth + 1,
+                    selected,
+                    with_members,
                 )?;
             }
         }

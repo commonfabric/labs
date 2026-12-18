@@ -212,6 +212,25 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
+/// The directory supplies membership evidence and resolves destinations
+/// for a mounted plan in its own field namespace.
+pub(in crate::directory) fn needs_mounted_window(child: &ExecutablePlan) -> bool {
+    child.reads_membership()
+        || child
+            .templates
+            .values()
+            .flat_map(|t| t.holes.values())
+            .any(|hole| {
+                matches!(
+                    hole.sink,
+                    SinkClass::BlobSource
+                        | SinkClass::InsideLink
+                        | SinkClass::OutsideLink
+                        | SinkClass::Title
+                )
+            })
+}
+
 /// Outside links require a checked projection even on a branch. Local
 /// composition could send the source row alongside a withheld destination.
 fn project_windows(
@@ -237,20 +256,7 @@ fn project_windows(
             continue;
         }
         let child = assets.entries.get(&hash)?.installed.verified();
-        if child
-            .templates
-            .values()
-            .flat_map(|t| t.holes.values())
-            .any(|hole| {
-                matches!(
-                    hole.sink,
-                    SinkClass::BlobSource
-                        | SinkClass::InsideLink
-                        | SinkClass::OutsideLink
-                        | SinkClass::Title
-                )
-            })
-        {
+        if needs_mounted_window(&child) {
             return Some(true);
         }
     }
@@ -1128,8 +1134,35 @@ impl Browser {
             .ok()?;
         windows.origins = projection.origins;
         if project {
-            let collected =
-                windows.collect(live, peer, &eval, request, &display, &image, labels, 0, 0);
+            // All mounted readers share one snapshot for this delivery. Only
+            // their checked windows travel in the parent browser policy.
+            let roster = std::cell::OnceCell::new();
+            let with_members = |labels: &LabelDictionary| {
+                if !policy.space_members.is_empty() {
+                    return Some(&caller);
+                }
+                roster
+                    .get_or_init(|| {
+                        let entries = projection.mount_members.as_ref()?.snapshot()?;
+                        let mut mounted = policy.clone();
+                        mounted.space_members = entries.into_iter().map(Into::into).collect();
+                        Some(mounted.session(session, 0, labels).ok()?.0)
+                    })
+                    .as_ref()
+            };
+            let collected = windows.collect(
+                live,
+                peer,
+                &eval,
+                request,
+                &display,
+                &image,
+                labels,
+                0,
+                0,
+                views::LinkAudience::new(live.core.store().members()),
+                &with_members,
+            );
             dependencies.append(&mut windows.dependencies);
             if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
                 return None;
