@@ -228,6 +228,71 @@ fn record<'a>(
     ))
 }
 
+/// Resolves the delivered row identity against the snapshot that produced it.
+pub(super) fn project_row(
+    access: &mut commonfabric_core_exec::sources::Access<'_>,
+    display: &commonfabric_core_kernel::Clearance,
+    source: &Pattern,
+    row_type: TypeId,
+    reference: &Datum,
+    shape: &Shape,
+) -> Result<Json> {
+    use commonfabric_core_exec::{Reference, cfc};
+    let Value::Reference(Reference::Row(row)) = &*reference.value else {
+        return Err("expected a stored row".into());
+    };
+    let shape = match shape {
+        Shape::Optional(inner) => inner.as_ref(),
+        other => other,
+    };
+    let Shape::Record(fields) = shape else {
+        return Err("expected a row record".into());
+    };
+    let relation = access
+        .plan
+        .relations
+        .get(&row.relation)
+        .filter(|r| r.row_type == row_type)
+        .ok_or("wrong row type")?;
+    let names = source
+        .names
+        .get(&ScopeName::Field(row.relation.0))
+        .ok_or("missing row fields")?;
+    let mut object = serde_json::Map::new();
+    for (name, shape) in fields {
+        let field = FieldId(*names.get(name).ok_or("unknown row field")?);
+        let column = FieldUse {
+            relation: row.relation,
+            field,
+        };
+        if access.plan.interface.field_scopes.contains_key(&column)
+            && !access.world.scoped_fields.contains(&column)
+        {
+            return Err("row field unavailable".into());
+        }
+        let link = Datum::new(
+            Value::Reference(Reference::Field {
+                row: row.clone(),
+                field,
+                writable: false,
+            }),
+            reference.label.clone(),
+        );
+        let data = access
+            .dereference(&link)
+            .map_err(debug)?
+            .ok_or("row unavailable")?;
+        if !cfc::readable(&data, display, access.labels).map_err(debug)? {
+            return Err("display refused".into());
+        }
+        object.insert(
+            name.clone(),
+            project(access.plan, relation.fields[&field].ty.ty, &data, shape)?,
+        );
+    }
+    Ok(Json::Object(object))
+}
+
 pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shape) -> Result<Json> {
     if let Shape::Optional(t) = shape {
         return project(plan, ty, v, t);

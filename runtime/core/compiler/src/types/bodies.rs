@@ -61,7 +61,15 @@ impl<'a> Checker<'a, '_> {
                 BindingPattern::ObjectPattern(o) => {
                     for f in &o.properties {
                         let k = c.property_key(&f.key)?;
+                        let reads = c.session_reads;
                         let value = c.member(ty.clone(), &k, f.span)?;
+                        if reads != c.session_reads {
+                            // Only a use of this binding reads the session field.
+                            c.session_reads = reads;
+                            for id in f.value.get_binding_identifiers() {
+                                c.session_bindings.insert(c.key(id)?);
+                            }
+                        }
                         c.bind(&f.value, value)?
                     }
                     if let Some(r) = &o.rest {
@@ -121,6 +129,7 @@ impl<'a> Checker<'a, '_> {
             self.values
                 .insert(k.clone(), T::Function(args.into(), result.into(), true));
         }
+        let reads = self.session_reads;
         let t = match (&v.init, expected) {
             (None, None) => return Err(self.bad(v.span, "write a type or initializer")),
             (None, Some(t)) => t,
@@ -160,6 +169,11 @@ impl<'a> Checker<'a, '_> {
         };
         if let Some(k) = key {
             self.active.remove(&k);
+        }
+        if reads != self.session_reads {
+            for id in v.id.get_binding_identifiers() {
+                self.session_bindings.insert(self.key(id)?);
+            }
         }
         if matches!(t, T::Function(..)) && v.type_annotation.is_some() {
             return Err(self.bad(v.span, "use a function declaration or a query input"));
@@ -232,6 +246,7 @@ impl<'a> Checker<'a, '_> {
             }
             self.active.insert(k.clone());
         }
+        let reads = self.session_reads;
         let args = self.parameters(&f.params, context)?;
         let result = f
             .return_type
@@ -253,6 +268,9 @@ impl<'a> Checker<'a, '_> {
         }
         if let Some(k) = key {
             self.active.remove(&k);
+            if reads != self.session_reads {
+                self.session_bindings.insert(k.clone());
+            }
             self.values.insert(k, ty.clone());
         }
         self.save(f.id.as_ref().map_or(f.span, |id| id.span), &ty)?;
@@ -357,11 +375,15 @@ impl<'a> Checker<'a, '_> {
                     {
                         continue;
                     }
+                    let reads = self.session_reads;
                     self.variable(d)?;
+                    self.session_reads = reads;
                 }
             }
             FunctionDeclaration(f) => {
+                let reads = self.session_reads;
                 self.function(f)?;
+                self.session_reads = reads;
             }
             TSTypeAliasDeclaration(a) => {
                 if a.declare {
@@ -441,7 +463,10 @@ impl<'a> Checker<'a, '_> {
                 }
                 BreakStatement(_) | ContinueStatement(_) => return Ok(true),
                 IfStatement(i) => {
+                    let reads = c.session_reads;
                     c.expr(&i.test, None)?;
+                    let guard = c.session_guard;
+                    c.session_guard |= reads != c.session_reads;
                     let original = c.flow.facts.clone();
                     c.narrow(&i.test, true)?;
                     let a = c.statement(&i.consequent, expected, results)?;
@@ -459,6 +484,7 @@ impl<'a> Checker<'a, '_> {
                             c.flow.facts.retain(|k, v| yes.get(k) == Some(v));
                         }
                     }
+                    c.session_guard = guard;
                     return Ok(a && b);
                 }
                 SwitchStatement(sw) => {

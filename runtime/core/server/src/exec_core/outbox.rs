@@ -455,8 +455,14 @@ impl Invocation<'_> {
                 {
                     return Ok((decision(refused(ReasonClass::Invalid), false), vec![]));
                 }
-                commonfabric_core_abi::event_arguments(&message.arguments, &dictionary.public())
-                    .ok_or("Invalid event argument")?
+                let Some(argument) = commonfabric_core_abi::event_arguments(
+                    &message.arguments,
+                    &dictionary.public(),
+                )
+                .filter(crate::resolve::valid_principals) else {
+                    return Ok((decision(refused(ReasonClass::Invalid), false), vec![]));
+                };
+                argument
             }
             Input::Response(..) | Input::Demand(_) => internal.unwrap(),
         };

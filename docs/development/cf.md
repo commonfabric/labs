@@ -249,7 +249,9 @@ cf read "$app/count"
   `instantiate SPACE LINEAGE [--bindings JSON] [--root]` creates an instance
   with optional input bindings keyed by decimal input ID or by input name.
   Resolving names requires access to the saved source lock. Use numeric IDs
-  when the lock is unavailable. For an empty collection, pass `[]`. For
+  when the lock is unavailable. Array inputs take JSON arrays of the declared
+  element type. For example, a `Principal[]` role takes an array of principal
+  DID strings. For an empty collection, pass `[]`. For
   example, FabriChat accepts `--bindings '{"attachments":[]}'` or, when its
   lock assigns that input ID 1807219663, `--bindings '{"1807219663":[]}'`.
   `--root` makes the new instance the root.
@@ -260,7 +262,7 @@ cf read "$app/count"
   explicit instance addresses. Open the `instance` returned by
   `instantiate`, or select one from `instances SPACE`.
 - `bind SPACE INSTANCE INPUT VALUE` sets one input to a JSON
-  scalar. Use `{"int":7}` for an integer binding. `remove SPACE INSTANCE`
+  scalar or array. Use `{"int":7}` for an integer binding. `remove SPACE INSTANCE`
   removes an instance. `forget SPACE LINEAGE` forgets an unused lineage.
 - `delete SPACE` requests reviewed deletion of the space.
 

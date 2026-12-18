@@ -3873,3 +3873,36 @@ fn loom_instance_arguments_use_local_addresses_and_another_spaces_root() {
         );
     }
 }
+
+#[test]
+fn instantiate_binds_a_user_role_roster() {
+    let s = Server::start();
+    fs::write(s.dir.path().join("team.tsx"), r#"import {pattern, type PatternState, type Confidential, type Principal, type UserRole} from "@commonfabric/pattern-language";
+type State = { team: Principal[]; note: Confidential<string, readonly [UserRole<"team">]> };
+export default pattern((s: PatternState<State>) => ({announcement:s.note}));"#).unwrap();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let saved = s.ok(&["save", space, "team.tsx", "--first"]);
+    let rejected = s.run(
+        1,
+        &[
+            "instantiate",
+            space,
+            saved["lineage"].as_str().unwrap(),
+            "--bindings",
+            r#"{"team":[true],"note":"news"}"#,
+        ],
+        4,
+    );
+    assert_eq!(rejected["class"], "invalid");
+    let bindings = json!({"team":[did(1),did(2)],"note":"news"}).to_string();
+    let installed = s.ok(&[
+        "instantiate",
+        space,
+        saved["lineage"].as_str().unwrap(),
+        "--bindings",
+        &bindings,
+    ]);
+    let path = format!("{}/announcement", installed["instance"].as_str().unwrap());
+    assert_eq!(scalar(&s.ok(&["read", &path])), "news");
+}

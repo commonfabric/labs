@@ -596,12 +596,13 @@ impl Runner<'_> {
         index: usize,
         view: ViewId,
         params: Option<Json>,
-    ) -> Result<QueryOutput> {
-        let mut projection = self.projection(actor, index, view, params)?;
+    ) -> Result<(QueryOutput, Snapshot)> {
+        let (mut projection, snap) = self.deliver(actor, index, view, params)?;
         let query = self.instances[index].plan.verified().views[&view].query;
-        projection
+        let output = projection
             .remove(&(query, 0))
-            .ok_or_else(|| "missing delivered view".into())
+            .ok_or("missing delivered view")?;
+        Ok((output, snap))
     }
 
     pub(super) fn projection(
@@ -611,6 +612,17 @@ impl Runner<'_> {
         view: ViewId,
         params: Option<Json>,
     ) -> Result<views::Delivered> {
+        self.deliver(actor, index, view, params)
+            .map(|(image, _)| image)
+    }
+
+    fn deliver(
+        &mut self,
+        actor: usize,
+        index: usize,
+        view: ViewId,
+        params: Option<Json>,
+    ) -> Result<(views::Delivered, Snapshot)> {
         if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
             return Err("read refused: not-found".into());
         }
@@ -692,12 +704,21 @@ impl Runner<'_> {
             };
             // The renderer selects the active arms and list windows at this snapshot.
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
-            views::check(evaluator, &request, snap.display, &image, &mut self.labels)
-                .map_err(|e| format!("display refused: {e:?}"))?;
+            views::check(
+                evaluator,
+                &request,
+                snap.display.clone(),
+                &image,
+                &mut self.labels,
+            )
+            .map_err(|e| format!("display refused: {e:?}"))?;
         } else {
             read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
         }
-        views::restore(&plan, &image, &mut self.labels).map_err(debug)
+        Ok((
+            views::restore(&plan, &image, &mut self.labels).map_err(debug)?,
+            snap,
+        ))
     }
 
     pub(super) fn read(
@@ -720,7 +741,7 @@ impl Runner<'_> {
             .next()
             .ok_or("missing output field")?
             .field;
-        let output = self.query(actor, index, view, params)?;
+        let (output, snap) = self.query(actor, index, view, params)?;
         let shape = &self.instances[index].source.outputs[&target.name];
         let plan = self.instances[index].plan.verified();
         let shape = match shape {
@@ -744,7 +765,29 @@ impl Runner<'_> {
             ));
         }
         let row = output.rows.first().ok_or("missing output row")?;
-        value::project(&plan, ty, row.field(field).map_err(debug)?, shape)
+        let data = row.field(field).map_err(debug)?;
+        if let TypeDef::Optional { value } = plan.types[ty.0 as usize]
+            && let TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            } = plan.types[value.0 as usize]
+            && let Value::Some(inner) = &*data.value
+        {
+            let mut access = commonfabric_core_exec::sources::Access {
+                world: &snap.world,
+                session: &snap.session,
+                plan: &plan,
+                labels: &mut self.labels,
+            };
+            return value::project_row(
+                &mut access,
+                &snap.display,
+                self.instances[index].source,
+                row_type,
+                inner,
+                shape,
+            );
+        }
+        value::project(&plan, ty, data, shape)
     }
 
     // Use field IDs from the installed verb. Omitting an optional field
@@ -950,7 +993,7 @@ impl Runner<'_> {
             .next()
             .ok_or("missing output field")?
             .field;
-        let output = self.query(actor, index, view, params)?;
+        let (output, _) = self.query(actor, index, view, params)?;
         if let Some(Some(relation)) = scanned {
             let row = output.rows.get(i).ok_or("missing row")?;
             return Ok(Datum::new(

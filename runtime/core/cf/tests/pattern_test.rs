@@ -1667,3 +1667,76 @@ export const reentry = test("restore a publisher's default presence", t => {
     );
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+#[test]
+fn find_projects_the_visible_row_or_undefined() {
+    let dir = scenario(
+        r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+type State = { featured: string; sets: {id: string; title: string}[] };
+export default pattern((s: PatternState<State>) => ({
+  spotlight: s.sets.find(r => r.id === s.featured)
+}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import Catalog from "./main.tsx";
+export const pick = test("spotlight", t => {
+  const ada = t.owner("Ada");
+  const hit = Catalog({featured:"b", sets:[{id:"a",title:"First"},{id:"b",title:"Second"}]});
+  const miss = Catalog({featured:"c", sets:[{id:"a",title:"First"}]});
+  return [ada.sees(hit.spotlight,{id:"b",title:"Second"}), ada.sees(miss.spotlight,undefined)];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn generation_rejects_session_state_before_running_tests() {
+    let dir = scenario(
+        r#"import {pattern, generateText, type PatternState, type PerSession, type Default} from "@commonfabric/pattern-language";
+export default pattern((s: PatternState<{draft: PerSession<Default<string,"hello">>}>) => {
+  const reply = generateText({prompt:s.draft});
+  return {answer:reply.result};
+});"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import Draft from "./main.tsx";
+export const draft = test("draft", t => {
+  const ada = t.owner("Ada");
+  const d = Draft({});
+  return [ada.sees(d.answer,undefined)];
+});"#,
+    );
+    let output = run(dir.path(), &["--json", "main.test.ts"], 2);
+    for term in ["CompileFailed", "PerSession", "PerUser", "PerSpace"] {
+        assert!(output.contains(term), "{output}");
+    }
+}
+
+#[test]
+fn find_checks_each_projected_field_for_the_reader() {
+    let dir = scenario(
+        r#"import {pattern, type Confidential, type PatternState, type Principal, type UserRole} from "@commonfabric/pattern-language";
+type Item = { id: string; title: Confidential<string, readonly [UserRole<"recipient">]> };
+type State = { recipient: Principal; sets: Item[] };
+export default pattern((s: PatternState<State>) => ({
+  spotlight: s.sets.find(r => r.id === "a")
+}));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import Catalog from "./main.tsx";
+export const pick = test("private title", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const item = Catalog({recipient:ada, sets:[{id:"a",title:"Secret"}]});
+  return [ada.sees(item.spotlight,{id:"a",title:"Secret"}), ben.sees(item.spotlight,{id:"a",title:"Secret"})];
+});"#,
+    );
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+    let failure = &report["tests"][0]["failure"];
+    assert!(
+        failure["step"].as_str().unwrap().starts_with("ben.sees"),
+        "{report}"
+    );
+    assert!(
+        failure["detail"].as_str().unwrap().contains("Refused"),
+        "{report}"
+    );
+}

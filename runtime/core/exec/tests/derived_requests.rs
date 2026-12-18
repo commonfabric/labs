@@ -315,6 +315,69 @@ impl Fixture {
 }
 
 #[test]
+fn standing_embedding_advances_only_the_sole_readers_partition() {
+    use commonfabric_core_exec::effects::embed::{EmbeddingBinding, EmbeddingIndex, EmbeddingText};
+    use commonfabric_core_identity::MlDsa65Did;
+    use commonfabric_core_ir::identity::Id;
+
+    let mut f = Fixture::new();
+    let alice = MlDsa65Did::from_digest([2; 32]);
+    let audience = vec![vec![Atom::User(alice.to_string())]];
+    f.sinks.get_mut(&SINK).unwrap().ceiling = audience.clone();
+    let class = LabelStore::open(f.outbox.store())
+        .unwrap()
+        .write(f.outbox.store_mut(), |tx| {
+            tx.intern_class(Label {
+                confidentiality: audience,
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let model = EmbeddingBinding {
+        sink_id: SINK,
+        model_id: [7; 32],
+        dimension: 256,
+    };
+    f.binding.payer = Some(PayerConfig::Installer(WRITER));
+    let mut index = EmbeddingIndex::new(f.site.clone(), model, f.binding.clone()).unwrap();
+    let text = EmbeddingText {
+        position: 1,
+        existence: class,
+        class,
+        text: "private".into(),
+    };
+    let positions = |f: &Fixture| f.outbox.store().read(|s| s.image_positions()).unwrap();
+    let before = positions(&f);
+    let event = f.event(1);
+    let report = index
+        .write(
+            [(Id::from_bytes([3; 32]), Some(text))],
+            &mut f.outbox,
+            &OutboxCheck {
+                sinks: &f.sinks,
+                subject,
+            },
+            event,
+        )
+        .unwrap();
+    assert_eq!(report.outbox.len(), 1);
+    let rows = f.rows();
+    let [row] = rows.as_slice() else { panic!() };
+    assert_eq!(row.partition, u32::from_le_bytes([2; 4]));
+    assert_eq!(row.issuer, Some(alice.digest()));
+    let owner = f
+        .outbox
+        .store()
+        .read(|s| s.partition_principal(row.partition))
+        .unwrap();
+    assert_eq!(owner, Some(alice.digest()));
+    assert_eq!(row.fields[&7], Value::Bytes(WRITER.0.to_vec()));
+    let after = positions(&f);
+    assert_eq!(after.space_position, before.space_position);
+    assert!(after.partitions.get(&row.partition) > before.partitions.get(&row.partition));
+}
+
+#[test]
 fn pending_and_outbox_commit_together_and_deduplicate_across_reopen() {
     let mut f = Fixture::new();
     assert!(f.fire(0).outbox.is_empty());

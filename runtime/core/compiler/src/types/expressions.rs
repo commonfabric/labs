@@ -151,6 +151,9 @@ impl<'a> Checker<'a, '_> {
     pub(super) fn member(&mut self, obj: Ty, name: &str, s: Span) -> Result<Ty> {
         self.step(|c| {
             if let Some(f) = obj.fields().and_then(|fs| fs.get(name)) {
+                if f.attributes.iter().any(|(name, _)| name == "PerSession") {
+                    c.session_reads += 1;
+                }
                 return Ok(f.ty.clone());
             }
             let owner = match &obj {
@@ -508,6 +511,12 @@ impl<'a> Checker<'a, '_> {
         use Expression::*;
         let s = e.span();
         let c = self;
+        if let Identifier(id) = e
+            && c.symbol(id)
+                .is_some_and(|key| c.session_bindings.contains(&key))
+        {
+            c.session_reads += 1;
+        }
         if let Some(k) = c.path(e)
             && let Some(t) = c.flow.facts.get(&k)
         {
@@ -607,13 +616,17 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             LogicalExpression(l) => {
+                let reads = c.session_reads;
                 let a = c.expr(&l.left, None)?;
+                let guard = c.session_guard;
+                c.session_guard |= reads != c.session_reads;
                 let op = l.operator.as_str();
                 let saved = c.flow.facts.clone();
                 if op != "??" {
                     c.narrow(&l.left, op == "&&")?
                 }
                 let b = c.expr(&l.right, expected)?;
+                c.session_guard = guard;
                 c.flow.facts.retain(|k, v| saved.get(k) == Some(v));
                 if op != "&&" && matches!(a, T::Undefined | T::Null) {
                     b
@@ -633,7 +646,10 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             ConditionalExpression(x) => {
+                let reads = c.session_reads;
                 c.expr(&x.test, None)?;
+                let guard = c.session_guard;
+                c.session_guard |= reads != c.session_reads;
                 let saved = c.flow.facts.clone();
                 c.narrow(&x.test, true)?;
                 let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
@@ -655,6 +671,7 @@ impl<'a> Checker<'a, '_> {
                     Some(t) => t,
                     None => c.expr(&x.consequent, Some(&b))?,
                 };
+                c.session_guard = guard;
                 // Preserve optional members when the other arm supplies
                 // only the required fields of a wider record.
                 if let (T::Record(left), T::Record(right)) = (&a, &b)

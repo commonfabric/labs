@@ -780,7 +780,21 @@ impl<'a> Checker<'a, '_> {
                         _ => {}
                     }
                 }
+                let reads = self.session_reads;
                 let request = self.expr(x, None)?;
+                if matches!(n, "generateText" | "generateObject")
+                    && (self.session_guard || self.session_reads != reads)
+                {
+                    return Err(Diagnostic::at(
+                        &self.file,
+                        self.source().program.source_text,
+                        s.start as usize,
+                        "CLIENT-56",
+                        format!(
+                            "Reactive rules such as `{n}()` cannot read `PerSession` state. Use `PerUser` or `PerSpace` state, or submit the draft from an event handler."
+                        ),
+                    ));
+                }
                 if n == "llmDialog" {
                     return Ok(T::record([
                         (

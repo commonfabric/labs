@@ -1476,6 +1476,179 @@ mod tests {
     }
 
     #[test]
+    fn direct_generation_exports_round_trip_through_the_client_image() {
+        use commonfabric_core_exec::{Value as Data, outbox::native};
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
+export const Note=pattern((_s:PatternState<{}>)=>{
+    const reply=generateText({prompt:"hello"});
+    return {suggestion:reply.result,error:reply.error};
+});
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let policy = BrowserPolicy::default();
+        let (session, display) = policy.session(&link_member(1), 0, &labels).unwrap();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let id = *plan.rules.keys().next().unwrap();
+        let slot = native::Slot {
+            plan: &plan,
+            instance: policy.instance,
+            input: native::input(&plan, id).unwrap(),
+            relation: RelationId(id.0),
+        };
+        for (status, name, expected) in [
+            (Ok(Data::Text("yes".into())), "suggestion", "yes"),
+            (Err("Denied".into()), "error", "Denied"),
+            (Ok(Data::Bool(false)), "error", "Decode"),
+        ] {
+            let mut world =
+                client::materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
+            slot.status(&mut world, Some(status), labels.public());
+            let bindings = Default::default();
+            let authority = Default::default();
+            let eval = Evaluator::new(
+                &verified, &world, &session, &identity, &bindings, &authority,
+            );
+            let view = ViewId(lock.views.active[&format!("entry#Note.{name}")]);
+            let query = plan.views[&view].query;
+            let output = eval
+                .query(query, &[], &mut labels, 100000, &mut Default::default())
+                .unwrap();
+            let packed = views::pack(&eval, &display, view, &output, &mut labels).unwrap();
+            let delivered =
+                views::restore(&plan, &[((view, 0), packed)].into(), &mut labels).unwrap();
+            let row = &delivered[&(query, 0)].rows[0];
+            let field = row.fields().unwrap().values().next().unwrap();
+            let Data::Some(inner) = &*field.value else {
+                panic!("missing {name}")
+            };
+            assert_eq!(*inner.value, Data::Text(expected.into()));
+        }
+    }
+
+    #[test]
+    fn generation_status_round_trips_sparse_members_and_private_labels() {
+        use commonfabric_core_exec::{Value as Data, outbox::native};
+        use commonfabric_core_kernel::Atom;
+        let (plan, _) = compile_links(
+            r#"
+import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
+export const Note=pattern((_s:PatternState<{}>)=>({suggestion:generateText({prompt:"hello"}).result}));
+"#,
+        );
+        let id = *plan.rules.keys().next().unwrap();
+        let input = native::input(&plan, id).unwrap();
+        let slot = native::Slot {
+            plan: &plan,
+            instance: [1; 32],
+            input,
+            relation: RelationId(id.0),
+        };
+        let ty = FieldType {
+            ty: plan.inputs[&input].ty,
+            optional: false,
+            requires_integrity: None,
+        };
+        let mut labels = LabelDictionary::new();
+        let private = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(link_member(1).principal)]],
+                ..Default::default()
+            })
+            .unwrap();
+        for label in [labels.public(), private] {
+            for (pending, member) in [
+                (true, None),
+                (false, None),
+                (false, Some((0, "Denied"))),
+                (false, Some((2, "yes"))),
+            ] {
+                let mut world = World::default();
+                match member {
+                    None if !pending => slot.idle(&mut world, label.clone()),
+                    _ => slot.status(
+                        &mut world,
+                        member.map(|(id, text)| {
+                            if id == 0 {
+                                Err(text.into())
+                            } else {
+                                Ok(Data::Text(text.into()))
+                            }
+                        }),
+                        label.clone(),
+                    ),
+                }
+                let (key, column) = &world.inputs[&input];
+                let datum = &world.rows[key].fields[column];
+                let packed = views::Field::pack(&plan, &ty, datum, &labels).unwrap();
+                let restored = packed.restore(&plan, &ty, &mut labels).unwrap();
+                assert_eq!(restored.label, label);
+                let Data::Record(fields) = &*restored.value else {
+                    panic!()
+                };
+                assert_eq!(*fields[&1].value, Data::Bool(pending));
+                assert_eq!(fields.len(), 1 + usize::from(member.is_some()));
+                assert!(fields.values().all(|v| v.label == label));
+                if let Some((id, text)) = member {
+                    assert_eq!(*fields[&id].value, Data::Text(text.into()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generation_status_wraps_explicit_optional_members_once() {
+        use commonfabric_core_exec::{Datum, Value as Data, outbox::native};
+        let (mut plan, _) = compile_links(
+            r#"
+import {pattern,generateText,type PatternState} from "@commonfabric/pattern-language";
+export const Note=pattern((_s:PatternState<{}>)=>({suggestion:generateText({prompt:"hello"}).result}));
+"#,
+        );
+        let id = *plan.rules.keys().next().unwrap();
+        let input = native::input(&plan, id).unwrap();
+        let status = plan.inputs[&input].ty;
+        // Exercise the explicit Optional schema as well as the compiler's sparse members.
+        let optional = TypeId(plan.types.len() as u32);
+        let TypeDef::Record { fields } = &mut plan.types[status.0 as usize] else {
+            panic!()
+        };
+        let value = fields[&2].ty;
+        for field in [0, 2] {
+            fields.get_mut(&field).unwrap().ty = optional;
+        }
+        plan.types.push(TypeDef::Optional { value });
+        let slot = native::Slot {
+            plan: &plan,
+            instance: [1; 32],
+            input,
+            relation: RelationId(id.0),
+        };
+        let label = LabelDictionary::new().public();
+        let text = Data::Text("yes".into());
+        for (status, field, expected) in [
+            (Ok(text.clone()), 2, "yes"),
+            (Ok(Data::Some(Datum::new(text, label.clone()))), 2, "yes"),
+            (Err("Denied".into()), 0, "Denied"),
+            (Ok(Data::Bool(false)), 0, "Decode"),
+        ] {
+            let mut world = commonfabric_core_exec::World::default();
+            slot.status(&mut world, Some(status), label.clone());
+            let (key, column) = &world.inputs[&input];
+            let Data::Record(fields) = &*world.rows[key].fields[column].value else {
+                panic!()
+            };
+            let Data::Some(inner) = &*fields[&field].value else {
+                panic!()
+            };
+            assert_eq!(*inner.value, Data::Text(expected.into()));
+        }
+    }
+
+    #[test]
     fn session_filters_select_distinct_pages_for_one_principal() {
         use commonfabric_core_store::schema::RelationKey;
         let (plan, lock) = compile_links(

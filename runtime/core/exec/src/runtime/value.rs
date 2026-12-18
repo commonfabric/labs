@@ -258,7 +258,7 @@ impl Datum {
     }
 
     /// Visits the children in the value's deterministic structural order.
-    pub(crate) fn children(&self) -> impl Iterator<Item = &Self> {
+    pub fn children(&self) -> impl Iterator<Item = &Self> {
         self.value.children()
     }
 }

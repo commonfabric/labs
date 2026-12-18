@@ -473,8 +473,8 @@ pub struct InputDef {
     pub scope: Option<Scope>,
 }
 
-// The extension precedes the input kind, whose tags are disjoint. Ordinary
-// inputs retain their canonical encoding and executable identity.
+// The extension precedes the input kind, whose tags are disjoint. Inputs
+// without a scope or wish use the short encoding.
 impl Wire for InputDef {
     fn write(&self, w: &mut Writer) -> Result<(), CodecError> {
         w.nested(|w| {

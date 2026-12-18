@@ -1655,6 +1655,9 @@ fn rejects_invalid_declaration_types_and_links() {
         },
     );
     mutation(&plan, InvalidRule, |plan| {
+        plan.relations.get_mut(&RELATION).unwrap().scope = Scope::PerSession;
+    });
+    mutation(&plan, InvalidRule, |plan| {
         plan.rules.get_mut(&RuleId(0)).unwrap().trigger = RuleTrigger::Freshness { seconds: 0 };
     });
     mutation(&plan, InvalidParameter, |plan| {

@@ -560,14 +560,13 @@ fn pack_output(
                 } else {
                     datum
                 };
-                // A successful indexed lookup can yield its reference directly.
-                // Preserve the optional column's shape across the wire codec.
+                // A present sparse record member becomes an explicit
+                // optional when exported as a standalone column.
                 let present;
-                let datum = if display_only.contains(&FieldId(id))
-                    && matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
+                let datum = if matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
                     && !matches!(*datum.value, Value::Undefined | Value::Some(_))
                 {
-                    present = Datum::new(Value::Some(datum.clone()), labels.public());
+                    present = Datum::new(Value::Some(datum.clone()), datum.label.clone());
                     &present
                 } else {
                     datum

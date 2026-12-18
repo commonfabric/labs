@@ -611,29 +611,10 @@ async fn timed_out_create_stays_pending_and_replays_on_the_original_handle() -> 
     Ok(())
 }
 
-/// Resolves one instance with an empty verb and a query backed by a separate view.
-async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
-    use commonfabric_core_ir::plan::{LineageId, PlanHash, WorkCounts};
-    use commonfabric_core_protocol::{
-        describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
-        resolve::{Kind, Resolve, Resolved, ResolvedMessage},
-    };
-    let target = Resolve::decode(&binary(peer).await?).unwrap();
-    let lineage = LineageId([4; 32]);
-    let plan = PlanHash([5; 32]);
-    let resolved = ResolvedMessage {
-        seq: 1,
-        request_id: target.request_id,
-        result: Resolved::Found {
-            kind: Kind::Instance { lineage, plan },
-            space,
-            entity: [6; 32],
-            canonical: target.address,
-        },
-    };
-    send(peer, 0, resolved.encode().unwrap()).await?;
-    let request = Describe::decode(&binary(peer).await?).unwrap();
-    let query = Export {
+fn items_query() -> commonfabric_core_protocol::describe::Export {
+    use commonfabric_core_ir::plan::WorkCounts;
+    use commonfabric_core_protocol::describe::{Export, ExportKind, Field, Type};
+    Export {
         id: 17,
         name: "items".into(),
         kind: ExportKind::Query,
@@ -660,7 +641,70 @@ async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
         },
         needs_person: false,
         callable: None,
+    }
+}
+
+#[tokio::test]
+async fn principal_arrays_require_a_canonical_did_for_every_element() -> Result<()> {
+    use commonfabric_core_protocol::describe::{Field, Type};
+    let dir = tempfile::tempdir()?;
+    let (mut client, _peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let address = client.home_address()?;
+    let mut verb = items_query();
+    verb.kind = commonfabric_core_protocol::describe::ExportKind::Verb;
+    verb.event = Some(Type::Record(vec![Field {
+        id: 1,
+        name: "team".into(),
+        optional: false,
+        label: String::new(),
+        ty: Type::Array(Box::new(Type::Scalar("principal".into()))),
+    }]));
+    let did = client.principal().to_string();
+    let mut encode = async |roster| {
+        crate::values::event(
+            &mut client,
+            &address,
+            [1; 32],
+            commonfabric_core_ir::plan::PlanHash([2; 32]),
+            &verb,
+            [3; 32],
+            &serde_json::json!({"team":roster}),
+        )
+        .await
     };
+    encode(serde_json::json!([did])).await?;
+    for roster in [
+        serde_json::json!(["not-a-did"]),
+        serde_json::json!([did, "not-a-did"]),
+    ] {
+        assert!(encode(roster).await.is_err());
+    }
+    Ok(())
+}
+
+/// Resolves one instance with an empty verb and a query backed by a separate view.
+async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash};
+    use commonfabric_core_protocol::{
+        describe::{Callable, Describe, Described, Export, ExportKind, Type},
+        resolve::{Kind, Resolve, Resolved, ResolvedMessage},
+    };
+    let target = Resolve::decode(&binary(peer).await?).unwrap();
+    let lineage = LineageId([4; 32]);
+    let plan = PlanHash([5; 32]);
+    let resolved = ResolvedMessage {
+        seq: 1,
+        request_id: target.request_id,
+        result: Resolved::Found {
+            kind: Kind::Instance { lineage, plan },
+            space,
+            entity: [6; 32],
+            canonical: target.address,
+        },
+    };
+    send(peer, 0, resolved.encode().unwrap()).await?;
+    let request = Describe::decode(&binary(peer).await?).unwrap();
+    let query = items_query();
     let verb = Export {
         id: 18,
         name: "reset".into(),
