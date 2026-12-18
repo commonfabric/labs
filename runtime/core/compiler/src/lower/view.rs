@@ -2550,7 +2550,10 @@ fn needs_iteration(block: &Block, initial: &[ValueId], live: &Set<ValueId>) -> b
         Operation::MapSet { map, .. } => initial
             .get(map.0 as usize)
             .is_none_or(|id| live.contains(id)),
-        Operation::ArrayPush { .. } | Operation::SetAdd { .. } => true,
+        Operation::ArrayPush { .. }
+        | Operation::SetAdd { .. }
+        | Operation::MapDelete { .. }
+        | Operation::SetDelete { .. } => true,
         Operation::LocalSet { .. } | Operation::Switch { .. } | Operation::Loop { .. } => true,
         Operation::If { yes, no, .. } => {
             needs_iteration(&yes.body, initial, live) || needs_iteration(&no.body, initial, live)
@@ -2600,7 +2603,11 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
             || live.contains(&ValueId(next as u32))
             || matches!(
                 ins.operation,
-                Operation::MapSet { .. } | Operation::ArrayPush { .. } | Operation::SetAdd { .. }
+                Operation::MapSet { .. }
+                    | Operation::ArrayPush { .. }
+                    | Operation::SetAdd { .. }
+                    | Operation::MapDelete { .. }
+                    | Operation::SetDelete { .. }
             );
         retained.push(used);
         if !used {
@@ -2718,6 +2725,18 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | MapGet {
             map: left,
             key: right,
+        }
+        | MapHas {
+            map: left,
+            key: right,
+        }
+        | MapDelete {
+            map: left,
+            key: right,
+        }
+        | SetDelete {
+            set: left,
+            value: right,
         }
         | SetHas {
             set: left,

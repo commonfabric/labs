@@ -1922,27 +1922,31 @@ export const add = test("shallow array spread", t => {
 }
 
 #[test]
-fn set_and_map_snapshots_share_nested_arrays() {
+fn collection_snapshots_keep_scalar_keys_and_share_map_values() {
     let plan = compile_scenario(
         r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
 type State = { found: {
-  spread: string[][]; copy: string[][]; values: string[][]; pairs: string[][]
+  spread: string[]; copy: string[]; values: string[][]; pairs: string[][]; deleted: boolean[]
 }[] };
 const add = handler<{ mode: string }, State>((draft, s) => {
   let titles: string[] = [];
-  const groups = new Set<string[]>();
-  groups.add(titles);
-  const spread = [...groups, ["last"]];
-  const copy = Array.from(new Set([titles]));
+  const groups = new Set<string>();
+  groups.add(draft.mode);
+  const spread = [...groups, "last"];
+  const copy = Array.from(new Set([draft.mode]));
   const lookup = new Map<string, string[]>();
   lookup.set("first", titles);
   const values = Array.from(lookup.values());
   const entries = [...lookup.entries()];
-  groups.add(["later"]);
+  groups.add("later");
   lookup.set("later", ["other"]);
   titles.push(draft.mode);
   const pairs = entries.map(([k, v]) => [k, ...v]);
-  s.found.push({ spread, copy, values, pairs });
+  const deleted = [
+    groups.delete(draft.mode), groups.has(draft.mode), groups.delete(draft.mode),
+    lookup.delete("first"), lookup.has("first"), lookup.delete("first")
+  ];
+  s.found.push({ spread, copy, values, pairs, deleted });
 });
 export default pattern((s: PatternState<State>) => ({ add: add(s), found: s.found }));"#,
         r#"import { test } from "@commonfabric/pattern-language/test";
@@ -1953,7 +1957,8 @@ export const add = test("shallow collection snapshots", t => {
   return [
     ada.sends(app.add, { mode: "open" }),
     ada.sees(app.found, [{
-      spread: [["open"], ["last"]], copy: [["open"]],
+      spread: ["open", "last"], copy: ["open"],
+      deleted: [true, false, false, true, false, false],
       values: [["open"]], pairs: [["first", "open"]],
     }]),
   ];

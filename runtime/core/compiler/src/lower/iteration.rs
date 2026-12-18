@@ -2,7 +2,7 @@
 //! the accumulated result, including the empty input case.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
-use function::Projection::{Element, Field, MapKey};
+use function::Projection::{Element, Field};
 
 #[derive(Default)]
 struct WalkOptions {
@@ -267,11 +267,10 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Set { element } => (
                 element,
                 Operation::SetValues { set: source.id },
-                f.project(&source.allocations, Element),
+                function::Allocations::empty(),
             ),
             TypeDef::Map { key, value } => {
                 let entry = f.fresh_allocation();
-                f.store(&entry, Field(0), &f.project(&source.allocations, MapKey));
                 f.store(&entry, Field(1), &f.project(&source.allocations, Element));
                 (
                     self.layout(&[key, value]),
@@ -305,7 +304,6 @@ impl<'a> Lower<'a, '_> {
                 let rows = self.collection_snapshot(f, rows);
                 Ok(self
                     .iterate(f, rows, Some(set.clone()), |_, inner, v| {
-                        inner.store(&set.allocations, Element, &v.allocations);
                         inner.push(
                             ty,
                             Operation::SetAdd {
@@ -1131,7 +1129,10 @@ impl<'a> Lower<'a, '_> {
             f.collection_write(&mut array);
             return Ok(self.array_length(f, array));
         }
-        if matches!(name, "has" | "get" | "set" | "add") {
+        if matches!(name, "has" | "get" | "set" | "add" | "delete") {
+            receiver
+                .check_collection_key(|id| self.row_types.contains_key(id))
+                .map_err(|msg| f.fail(msg))?;
             let key = match self.plan.types[array.ty.0 as usize] {
                 TypeDef::Map { key: ty, .. } | TypeDef::Set { element: ty } => {
                     self.expected(f, args[0], ty)?
@@ -1151,21 +1152,28 @@ impl<'a> Lower<'a, '_> {
                 TypeDef::Map { value, .. } if name == "get" => {
                     (self.optional(value), Operation::MapGet { map, key: key.id })
                 }
-                TypeDef::Set { .. } if name == "add" => {
-                    f.store(&array.allocations, Element, &key.allocations);
-                    (
-                        array.ty,
-                        Operation::SetAdd {
-                            set: map,
-                            value: key.id,
-                        },
-                    )
+                TypeDef::Map { .. } if name == "has" => {
+                    (bool_ty, Operation::MapHas { map, key: key.id })
                 }
+                TypeDef::Map { .. } if name == "delete" => {
+                    (bool_ty, Operation::MapDelete { map, key: key.id })
+                }
+                TypeDef::Set { .. } if name == "delete" => (
+                    bool_ty,
+                    Operation::SetDelete {
+                        set: map,
+                        value: key.id,
+                    },
+                ),
+                TypeDef::Set { .. } if name == "add" => (
+                    array.ty,
+                    Operation::SetAdd {
+                        set: map,
+                        value: key.id,
+                    },
+                ),
                 TypeDef::Map { value, .. } if name == "set" => {
                     let v = self.expected(f, args[1], value)?;
-                    // Evaluating the value can mutate the key through an alias.
-                    f.include_writes(&mut array.trace, &key.allocations);
-                    f.store(&array.allocations, MapKey, &key.allocations);
                     f.store(&array.allocations, Element, &v.allocations);
                     array.trace.extend(v.trace);
                     (
@@ -1181,8 +1189,10 @@ impl<'a> Lower<'a, '_> {
             };
             // Argument evaluation can write through an alias of the receiver.
             f.refresh(&mut array);
-            if matches!(name, "set" | "add") {
+            if matches!(name, "set" | "add" | "delete") {
                 f.collection_write(&mut array);
+            }
+            if matches!(name, "set" | "add") {
                 return Ok(f
                     .push(ty, op, array.trace)
                     .with_allocations(array.allocations));

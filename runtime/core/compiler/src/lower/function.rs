@@ -32,7 +32,6 @@ pub(super) enum Projection {
     Field(u32),
     Variant(u32),
     Element,
-    MapKey,
 }
 
 #[derive(Clone, Default)]
@@ -2812,7 +2811,7 @@ impl<'a> Lower<'a, '_> {
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Method(t, n)
                     if matches!((t.as_ref(), n.as_str()),
-                        (Ty::Map(..), "set") | (Ty::Set(_), "add") | (Ty::Array(..), "forEach")
+                        (Ty::Map(..), "set" | "delete") | (Ty::Set(_), "add" | "delete") | (Ty::Array(..), "forEach")
                         | (Ty::Array(_, crate::types::Mode::Mutable), "push"))) =>
             {
                 self.intrinsic(f, c)?;

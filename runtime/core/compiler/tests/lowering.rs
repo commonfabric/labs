@@ -6363,6 +6363,59 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
 }
 
 #[test]
+fn collection_keys_require_interfaces_to_resolve_to_row_references() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+interface Item { name: string }
+type Id = string;
+type State = { items: Item[]; found: { active: boolean }[] };
+const add = handler<void, State>((_, s) => {
+  const seen = new Set<Item>();
+  const ids = new Map<Id, Item>();
+  for (const item of s.items) {
+    seen.add(item);
+    ids.set(item.name, item);
+    s.found.push({ active: seen.has(item) && ids.has(item.name) });
+  }
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    accepted(&request(source));
+    let invalid = source.replace("items: Item[]", "items: Item[]; more: Item[]");
+    let diagnostic = refused(&request(&invalid), "PLAN-14");
+    assert!(diagnostic.message.contains("scalar key"), "{diagnostic:?}");
+}
+
+#[test]
+fn collection_keys_support_scalar_operations() {
+    for (ty, key) in [
+        ("string", "draft.mode"),
+        ("number", "1"),
+        ("boolean", "pick"),
+        (r#""open" | "closed""#, "draft.mode"),
+        ("1 | 2", "1"),
+    ] {
+        let inputs = match key {
+            "draft.mode" => &["mode"][..],
+            "pick" => &["pick"][..],
+            _ => &[],
+        };
+        check_collection_write(
+            inputs,
+            &format!(
+                r#"const seen = new Set<{ty}>();
+  const lookup = new Map<{ty}, boolean>();
+  seen.add({key});
+  lookup.set({key}, seen.has({key}));
+  const present = lookup.has({key});
+  const value = lookup.get({key}) ?? false;
+  const removed = seen.delete({key});
+  const deleted = lookup.delete({key});
+  s.found.push({{ active: present && value && removed && deleted }});"#
+            ),
+        );
+    }
+}
+
+#[test]
 fn collection_writes_keep_inputs_through_chains_and_conditional_arms() {
     for body in [
         r#"const modes = new Set<string>();
@@ -6788,62 +6841,58 @@ fn collection_flow_spread_keeps_only_writes_to_shared_elements() {
 }
 
 #[test]
-fn collection_flow_set_spread_shares_added_arrays() {
-    check_found_write(
-        &["mode"],
-        "{ groups: string[][] }",
-        r#"let titles: string[] = [];
-  const groups = new Set<string[]>();
-  groups.add(titles);
-  const copy = [...groups, ["last"]];
-  titles.push(draft.mode);
-  s.found.push({ groups: copy });"#,
-    );
+fn collection_flow_set_snapshots_keep_only_prior_writes() {
+    for body in [
+        r#"const groups = new Set<string>();
+  groups.add(draft.mode);
+  const copy = [...groups, "last"];"#,
+        r#"const groups = new Set([String(draft.mode)]);
+  const copy = Array.from(groups);"#,
+    ] {
+        check_found_write(
+            &["mode"],
+            "{ groups: string[] }",
+            &format!(
+                r#"{body}
+  groups.add(String(pick));
+  s.found.push({{ groups: copy }});"#
+            ),
+        );
+    }
 }
 
 #[test]
-fn collection_flow_array_from_set_shares_initial_arrays() {
-    check_found_write(
-        &["mode"],
-        "{ groups: string[][] }",
-        r#"let titles: string[] = [];
-  const groups = new Set([titles]);
-  const copy = Array.from(groups);
-  groups.add([String(pick)]);
-  titles.push(draft.mode);
-  s.found.push({ groups: copy });"#,
-    );
-}
-
-#[test]
-fn collection_flow_map_key_observes_writes_during_value_evaluation() {
+fn collection_flow_map_value_can_mutate_a_shared_array() {
     check_insert_flow(
-        "{ groups: string[][] }",
-        r#"const groups = new Map<string[], string>();
-  groups.set(titles, insert(titles, draft.mode));
-  s.found.push({ groups: groups.keys() });"#,
+        "{ titles: string[] }",
+        r#"const groups = new Map<string, string>();
+  groups.set("first", insert(titles, draft.mode));
+  s.found.push({ titles });"#,
     );
 }
 
 #[test]
 fn collection_flow_map_snapshots_keep_keys_and_values_separate() {
-    for (source, input) in [
-        ("groups.values()", "mode"),
-        ("groups.keys()", "pick"),
-        ("groups.entries().map(([k, v]) => v)", "mode"),
-        ("[...groups].map(([k, v]) => v)", "mode"),
-        ("Array.from(groups, ([k, v]) => k)", "pick"),
+    for (source, shared) in [
+        ("groups.values()", true),
+        ("groups.keys()", false),
+        ("groups.entries().map(([k, v]) => v)", true),
+        ("[...groups].map(([k, v]) => v)", true),
+        ("Array.from(groups, ([k, v]) => k)", false),
     ] {
         check_found_write(
-            &[input],
-            "{ groups: string[][] }",
+            if shared { &["mode"] } else { &[] },
+            if shared {
+                "{ groups: string[][] }"
+            } else {
+                "{ groups: string[] }"
+            },
             &r#"let titles: string[] = [];
-  let key: string[] = [];
-  const groups = new Map<string[], string[]>();
-  groups.set(key, titles);
+  const groups = new Map<string, string[]>();
+  groups.set("first", titles);
   const copy = SOURCE;
   titles.push(draft.mode);
-  key.push(String(pick));
+  groups.set(String(pick), []);
   s.found.push({ groups: copy });"#
                 .replace("SOURCE", source),
         );

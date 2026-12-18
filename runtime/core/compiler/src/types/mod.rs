@@ -106,6 +106,9 @@ pub(crate) enum Ty {
 }
 use Ty as T;
 
+const COLLECTION_KEY_ERROR: &str =
+    "Map and Set require a scalar key. Use a string, number or row reference instead of an object.";
+
 pub(crate) fn literal_shape(text: &commonfabric_core_ir::plan::Text) -> String {
     match std::str::from_utf8(text.index_key()) {
         Ok(s) => serde_json::to_string(s).unwrap(),
@@ -191,6 +194,29 @@ impl Ty {
             ),
         }
     }
+
+    /// Collection equality requires value keys. Only lowering knows which
+    /// interfaces resolve to a single row relation.
+    pub(crate) fn check_collection_key(
+        &self,
+        linked: impl FnOnce(&Key) -> bool,
+    ) -> std::result::Result<(), &'static str> {
+        let (Self::Map(key, _) | Self::Set(key)) = self else {
+            return Ok(());
+        };
+        let key = match key.as_ref() {
+            Self::Optional(inner) => inner.as_ref(),
+            key => key,
+        };
+        match key {
+            Self::Row(id, _) | Self::Ref(id) => linked(id),
+            Self::Principal | Self::Blob | Self::Instance(_) => true,
+            _ => key.printable(),
+        }
+        .then_some(())
+        .ok_or(COLLECTION_KEY_ERROR)
+    }
+
     fn wide(&self) -> Self {
         match self {
             Self::Literal(_) | Self::Text => Self::String,
@@ -458,6 +484,8 @@ struct Checker<'a, 'b> {
     values: Map<Key, Ty>,
     exchange: Map<Key, exchange::DeclarationKind>,
     aliases: Map<Key, Ty>,
+    state_rows: Set<Key>,
+    key_rows: Map<Key, (String, Span)>,
     active: Set<Key>,
     params: Map<Key, Ty>,
     flow: Flow,
@@ -486,6 +514,8 @@ pub(crate) fn check<'a>(
         values: Map::new(),
         exchange: Map::new(),
         aliases: Map::new(),
+        state_rows: Set::new(),
+        key_rows: Map::new(),
         active: Set::new(),
         params: Map::new(),
         flow: Flow::default(),
@@ -537,6 +567,13 @@ pub(crate) fn check<'a>(
         c.flow = Flow::default();
         for st in &s.program.body {
             c.statement(st, None, &mut vec![])?;
+        }
+    }
+    // A helper can precede the state declaration that gives its key a row identity.
+    for (key, (file, span)) in std::mem::take(&mut c.key_rows) {
+        if !c.state_rows.contains(&key) {
+            c.file = file;
+            return Err(vec![c.error(span, COLLECTION_KEY_ERROR)]);
         }
     }
     Ok(c.facts)

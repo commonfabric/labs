@@ -10,6 +10,18 @@ impl<'a> Checker<'a, '_> {
             })
             .collect()
     }
+
+    pub(super) fn checked_collection(&mut self, ty: Ty, s: Span) -> Result<Ty> {
+        ty.check_collection_key(|key| {
+            self.key_rows
+                .entry(key.clone())
+                .or_insert_with(|| (self.file.clone(), s));
+            true
+        })
+        .map_err(|msg| self.error(s, msg))?;
+        Ok(ty)
+    }
+
     pub(super) fn construct(
         &mut self,
         n: &'a NewExpression<'a>,
@@ -66,6 +78,7 @@ impl<'a> Checker<'a, '_> {
             }
             _ => return Err(self.bad(s, "write Map<K,V> or Set<T> type arguments")),
         };
+        let result = self.checked_collection(result, s)?;
         if let (Some(a), Some(b)) = (item, result.item()) {
             self.require(&a, &b, s)?
         }
@@ -1071,6 +1084,8 @@ impl<'a> Checker<'a, '_> {
             T::Map(_, v) => Some((**v).clone()),
             _ => obj.item(),
         };
+        obj.check_collection_key(|_| true)
+            .map_err(|msg| self.error(s, msg))?;
         let key = match obj {
             T::Map(k, _) | T::Set(k) => (**k).clone(),
             _ => T::Number,

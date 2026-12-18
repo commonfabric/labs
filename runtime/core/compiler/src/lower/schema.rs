@@ -848,6 +848,8 @@ impl Lower<'_, '_> {
     }
 
     pub(super) fn scalar(&mut self, t: &Ty) -> Result<TypeId> {
+        t.check_collection_key(|id| self.row_types.contains_key(id))
+            .map_err(|msg| Error::error("", "PLAN-14", msg))?;
         let definition = match t {
             Ty::Writable(inner) => {
                 let ty = self.scalar(inner)?;

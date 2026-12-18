@@ -215,6 +215,48 @@ fn template_interpolation_rejects_nonprintable_alternatives() {
     }
 }
 
+fn reject_collection_key(body: &str) {
+    let source = format!("function read(){{{body}}}");
+    let CompileResponse::Rejected(ds) = check(&source) else {
+        panic!("accepted {body}")
+    };
+    assert!(
+        ds.iter()
+            .any(|d| d.rule == "Type error" && d.message.contains("scalar key")),
+        "{body}: {ds:?}"
+    );
+}
+
+#[test]
+fn collection_keys_reject_array_set_elements() {
+    reject_collection_key("const seen = new Set<string[]>();");
+}
+
+#[test]
+fn collection_keys_reject_array_map_keys() {
+    reject_collection_key("const seen = new Map<string[], number>();");
+}
+
+#[test]
+fn collection_keys_reject_inferred_contextual_and_nested_objects() {
+    for body in [
+        "const a: string[] = []; const seen = new Set([a]);",
+        "const pairs: [string[], number][] = []; const seen = new Map(pairs);",
+        "const seen: Set<{ name: string }> = new Set();",
+        "const seen = new Map<readonly string[], number>();",
+        "const seen = new Set<Map<string, number>>();",
+        "const seen = new Map<Set<string>, number>();",
+        "const seen = new Set<{tag:'a'} | {tag:'b'}>();",
+        "const seen = new Set<[string, number]>();",
+        "const seen = new Set<unknown>();",
+        "const seen = new Set<Uint8Array>();",
+        "const seen = new Map<string[] | undefined, boolean>();",
+        "interface Local { name: string } const seen = new Set<Local>();",
+    ] {
+        reject_collection_key(body);
+    }
+}
+
 #[test]
 fn typed_map_pairs_allow_mixed_scalars_but_collections_stay_local() {
     let source = r#"function read(){const m=new Map<string,number>([["n",1]]);return m.get("n");}"#;
