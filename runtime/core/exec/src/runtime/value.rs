@@ -139,7 +139,7 @@ pub(super) enum ScalarKey {
 
 impl ScalarKey {
     pub fn new(value: &Value) -> Option<Self> {
-        Some(match value {
+        Some(match value.key_payload() {
             Value::Undefined => Self::Undefined,
             Value::Null => Self::Null,
             Value::Bool(v) => Self::Bool(*v),
@@ -403,14 +403,23 @@ pub enum Value {
 }
 
 impl Value {
+    /// Optionals and unions share a key with their scalar payload.
+    pub(super) fn key_payload(&self) -> &Self {
+        let mut value = self;
+        while let Self::Some(inner) | Self::Union { payload: inner, .. } = value {
+            value = &inner.value;
+        }
+        value
+    }
+
     /// Compares scalar keys using same-value-zero, including undefined.
     pub(crate) fn same_key(&self, other: &Self) -> bool {
-        match (self, other) {
+        match (self.key_payload(), other.key_payload()) {
             (Self::Number(a), Self::Number(b)) => {
                 let (a, b) = (f64::from_bits(a.bits()), f64::from_bits(b.bits()));
                 commonfabric_core_oplib::collections::number_equal(a, b, true)
             }
-            _ => self == other,
+            (left, right) => left == right,
         }
     }
 
@@ -447,6 +456,59 @@ impl Value {
             },
         }
     }
+}
+
+#[test]
+fn union_scalar_keys_agree_in_scans_and_indexes() {
+    use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
+
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let restricted = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::Expires(5)]],
+            ..Label::default()
+        })
+        .unwrap();
+    let union = |tag, value, label| Value::Union {
+        tag,
+        payload: Datum::new(value, label),
+    };
+    let number = |n, label| union(0, Value::Number(Number::new(n)), label);
+    let zero = number(0.0, public.clone());
+    let text = union(1, Value::Text("0".into()), restricted.clone());
+    for (stored, probe) in [
+        (number(-0.0, public.clone()), zero.clone()),
+        (number(0.0, restricted.clone()), zero.clone()),
+        (
+            number(f64::NAN, restricted),
+            number(f64::NAN, public.clone()),
+        ),
+        (
+            text.clone(),
+            union(1, Value::Text("0".into()), public.clone()),
+        ),
+        (Value::Some(Datum::new(zero.clone(), public)), zero.clone()),
+    ] {
+        assert!(stored.same_key(&probe));
+        let key = ScalarKey::new(&stored).expect("scalar union key");
+        assert!(Some(key) == ScalarKey::new(&probe));
+    }
+    assert!(!zero.same_key(&text));
+    assert!(ScalarKey::new(&zero) != ScalarKey::new(&text));
+}
+
+#[test]
+fn optional_scalar_keys_agree_in_scans_and_indexes() {
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    let some = |value| Value::Some(Datum::new(value, public.clone()));
+    let bare = Value::Number(Number::new(0.0));
+    let wrapped = some(Value::Number(Number::new(-0.0)));
+    assert!(wrapped.same_key(&bare));
+    assert!(bare.same_key(&wrapped));
+    assert!(wrapped.same_key(&some(bare.clone())));
+    assert!(!wrapped.same_key(&Value::Undefined));
+    assert!(ScalarKey::new(&wrapped) == ScalarKey::new(&bare));
 }
 
 #[test]

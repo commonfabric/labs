@@ -655,8 +655,20 @@ fn application_support(
     Ok(support)
 }
 
-// Applications follow shared rows. Member views select bound fields from the
-// provider's own partition. Both clearances must admit the whole selection.
+/// Packs the requested columns of a delivered row in the session's partition.
+/// Both session and display clearances must admit the entire selection.
+pub fn pack_reference(
+    evaluator: &Evaluator,
+    display: &Clearance,
+    key: &RowKey,
+    labels: &mut LabelDictionary,
+    selected: &PlanKeys<FieldUse>,
+) -> Result<Row, Refusal> {
+    support_row(evaluator, display, key, labels, Some(selected))
+}
+
+// Application references can follow only shared rows. Member views and
+// direct exports select columns in the session's own partition.
 pub(super) fn support_row(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -693,21 +705,26 @@ pub(super) fn support_row(
         }
     }
     let mut fields = PlanTable::new();
-    for (&field, value) in &target.fields {
-        if selected.is_some_and(|s| {
-            !s.contains(&FieldUse {
-                relation: key.relation,
-                field,
-            })
-        }) {
+    // Absence is observable and carries the same declared floor as a value.
+    for (&field, column) in &plan.relations[&key.relation].fields {
+        let address = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if selected.is_some_and(|s| !s.contains(&address)) {
             continue;
         }
-        let ty = &plan.relations[&key.relation].fields[&field].ty;
+        if plan.interface.field_scopes.contains_key(&address)
+            && !evaluator.world.scoped_fields.contains(&address)
+        {
+            return Err(Refusal::Refused);
+        }
+        let ty = &column.ty;
         let value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
-            Some(value),
+            target.fields.get(&field),
             labels,
         )?;
         for c in clearances {

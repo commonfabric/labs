@@ -181,7 +181,12 @@ impl<'a> Lower<'a, '_> {
         };
         let mut parameters = self.request_parameters.clone();
         let mut inputs = Set::new();
-        view::compact(&mut body.block, &mut inputs, &mut parameters)?;
+        view::compact(
+            &self.plan.functions,
+            &mut body.block,
+            &mut inputs,
+            &mut parameters,
+        )?;
         if body.block.reads_viewer_role() {
             return Err(Error::error(
                 &f.file,

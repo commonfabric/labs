@@ -1,7 +1,22 @@
-//! Iterates snapshots with a block-local index. The loop's leave edge carries
+//! Iterates arrays with a block-local index. The loop's leave edge carries
 //! the accumulated result, including the empty input case.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+use function::Projection::{Element, Field};
+
+pub(super) struct ComparatorArray<'f> {
+    caller: &'f mut Frame,
+    array: &'f Value,
+    wrapped: Option<TypeId>,
+}
+
+#[derive(Default)]
+struct WalkOptions {
+    reverse: bool,
+    fold_start: Option<i64>,
+    passes_source: bool,
+    live_length: bool,
+}
 
 impl<'a> Lower<'a, '_> {
     pub(super) fn iterate(
@@ -27,8 +42,7 @@ impl<'a> Lower<'a, '_> {
             f,
             array,
             initial,
-            false,
-            None,
+            WalkOptions::default(),
             |this, inner, item, index, _| Ok((step(this, inner, item, index)?, None)),
         )
     }
@@ -38,26 +52,36 @@ impl<'a> Lower<'a, '_> {
         f: &mut Frame,
         array: Value,
         initial: Option<Value>,
-        reverse: bool,
-        fold_start: Option<i64>,
+        options: WalkOptions,
         mut step: impl FnMut(
             &mut Self,
             &mut Frame,
             Value,
             ValueId,
             Option<&Value>,
-        ) -> Result<(Trace, Option<ValueId>)>,
+        ) -> Result<(Trace, Option<Value>)>,
     ) -> Result<Option<Value>> {
+        let WalkOptions {
+            reverse,
+            fold_start,
+            passes_source,
+            live_length,
+        } = options;
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(f.fail("expected an array"));
         };
         let int = self.ty(TypeDef::Int);
         let bool_ty = self.ty(TypeDef::Bool);
-        let len = f.push(
-            int,
-            Operation::ArrayLen { array: array.id },
-            array.trace.clone(),
-        );
+        // Iterators observe appends. Array methods such as `map` visit
+        // only the indices below the length at the start of the call.
+        let length = |frame: &mut Frame| {
+            frame.push(
+                int,
+                Operation::ArrayLen { array: array.id },
+                array.trace.clone(),
+            )
+        };
+        let len = (!live_length).then(|| length(f));
         let cursor = self.literal(
             f,
             TypeDef::Int,
@@ -72,15 +96,14 @@ impl<'a> Lower<'a, '_> {
         inner.block.result = initial.as_ref().map(|v| v.ty);
         // A reducer may capture its seed as well as use it as the first
         // accumulator. Give the accumulator its own loop parameter.
-        let carried = initial.as_ref().map(|v| {
-            if fold_start.is_none() {
-                return v.clone();
+        let mut carried = initial.map(|mut v| {
+            if fold_start.is_some() {
+                args.push(v.id);
+                v.id = inner.param(v.ty).id;
             }
-            args.push(v.id);
-            let mut param = inner.param(v.ty);
-            param.trace = v.trace.clone();
-            param
+            v
         });
+        let len = len.unwrap_or_else(|| length(&mut inner));
         let done = inner.push(
             bool_ty,
             Operation::IntCompare {
@@ -138,38 +161,72 @@ impl<'a> Lower<'a, '_> {
             },
             array.trace.clone(),
         );
-        let mut trace = array.trace;
-        let (reads, update) = step(self, &mut inner, item, index, carried.as_ref())?;
-        if inner.inline_callback && !matches!(inner.block.exit, Exit::Yield { .. }) {
-            return Err(inner.fail("use a conditional expression inside the loop"));
-        }
-        trace.extend(reads);
-        if let Some(v) = &initial {
-            trace.extend(v.trace.iter().cloned());
-        }
-        f.merge_bindings(&inner);
-        // Another iteration can read a local before its next assignment.
-        // Conservatively close the influences of the modified accumulators.
-        if inner.inline_callback && inner.assigned.len() > 1 {
-            let mut carried = Trace::new();
-            for binding in f.env.values() {
-                if let Binding::Mutable(local, value) = binding
-                    && inner.assigned.contains(local)
-                {
-                    carried.extend(value.trace.iter().cloned());
-                }
+        // Reuse allocation and function IDs on every pass. The body emits
+        // the same instructions, but a later iteration can read a different
+        // receiver, scalar or nested value before the next assignment.
+        let site = inner.next_allocation.get();
+        let captures = inner.env.values().any(|binding| match binding {
+            Binding::Mutable(..) => true,
+            Binding::Local(value) => !value.allocations.ids.is_empty(),
+            _ => false,
+        });
+        // The source parameter can expose an uncaptured array of scalars
+        // to writes that a later callback invocation reads.
+        let replay = captures
+            || fold_start.is_some()
+            || (passes_source && array.allocations.all_local)
+            || !inner.project(&array.allocations, Element).ids.is_empty();
+        let plan = replay.then(|| self.plan.clone());
+        let sinks = self.sinks.len();
+        let notices = self.notices.len();
+        let (mut inner, reads, update) = loop {
+            let mut body = inner.clone();
+            let mut item = item.clone();
+            // Appended scalars carry their influences on the array itself.
+            if live_length {
+                body.include_writes(&mut item.trace, &array.allocations);
+                body.branch.extend(item.trace.iter().cloned());
+            }
+            item.allocations = body.project(&array.allocations, Element);
+            body.refresh(&mut item);
+            if let Some(acc) = &mut carried {
+                body.refresh(acc);
+            }
+            let (reads, update) = step(self, &mut body, item, index, carried.as_ref())?;
+            if body.inline_callback && !matches!(body.block.exit, Exit::Yield { .. }) {
+                return Err(body.fail("use a conditional expression inside the loop"));
+            }
+            let Some(entry) = &plan else {
+                break (body, reads, update);
+            };
+            let mut changed = inner.merge_bindings(&body);
+            if let (Some(acc), Some(next)) = (&mut carried, &update) {
+                changed |= acc.merge(next);
+            }
+            if !changed {
+                break (body, reads, update);
             }
             self.graph
                 .budget
-                .charge(&f.file, 64 * inner.assigned.len() * carried.len())?;
-            for binding in f.env.values_mut() {
-                if let Binding::Mutable(local, value) = binding
-                    && inner.assigned.contains(local)
-                {
-                    value.trace.extend(carried.iter().cloned());
-                }
-            }
+                .charge(&f.file, 64 * (1 + body.env.len() + body.types.len()))?;
+            // A body can emit rules and handlers that refer to new
+            // functions. Restore them together. Interned types keep their
+            // IDs because the name and variant tables also refer to them.
+            inner.next_allocation.set(site);
+            let types = std::mem::take(&mut self.plan.types);
+            self.plan = entry.clone();
+            self.plan.types = types;
+            self.operations
+                .retain(|id, _| (id.0 as usize) < entry.functions.len());
+            self.sinks.truncate(sinks);
+            self.notices.truncate(notices);
+        };
+        let mut trace = array.trace;
+        trace.extend(reads);
+        if let Some(v) = &carried {
+            trace.extend(v.trace.iter().cloned());
         }
+        f.merge_bindings(&inner);
         if !f.pure {
             f.branch.extend(inner.branch.clone());
             f.branch.extend(trace.clone())
@@ -185,8 +242,8 @@ impl<'a> Lower<'a, '_> {
             Trace::new(),
         );
         let mut back = (0..args.len() as u32).map(ValueId).collect::<Vec<_>>();
-        if let (Some(param), Some(value)) = (carried, update) {
-            back[param.id.0 as usize] = value;
+        if let (Some(param), Some(value)) = (&carried, update) {
+            back[param.id.0 as usize] = value.id;
         }
         back[cursor.id.0 as usize] = next.id;
         inner.block.exit = Exit::Branch {
@@ -200,8 +257,10 @@ impl<'a> Lower<'a, '_> {
             initial: args,
             body: Box::new(inner.block),
         };
-        if let Some(v) = initial {
-            Ok(Some(f.push(v.ty, op, trace)))
+        if let Some(v) = carried {
+            Ok(Some(
+                f.push(v.ty, op, trace).with_allocations(v.allocations),
+            ))
         } else {
             f.effect(op);
             Ok(None)
@@ -213,12 +272,45 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("use a loop binding"));
         };
         let rows = self.expr(f, &st.right)?;
-        self.iterate(f, rows, None, |this, inner, v| {
-            this.bind_value(inner, &decl.declarations[0].id, v)?;
-            this.statement(inner, &st.body)?;
-            Ok(inner.branch.clone())
-        })?;
+        self.walk(
+            f,
+            rows,
+            None,
+            WalkOptions {
+                live_length: true,
+                ..Default::default()
+            },
+            |this, inner, v, _, _| {
+                this.bind_value(inner, &decl.declarations[0].id, v)?;
+                this.statement(inner, &st.body)?;
+                Ok((inner.branch.clone(), None))
+            },
+        )?;
         Ok(())
+    }
+
+    /// Snapshots membership while keeping the identities of the stored elements.
+    pub(super) fn collection_snapshot(&mut self, f: &mut Frame, source: Value) -> Value {
+        let (element, op, children) = match self.plan.types[source.ty.0 as usize] {
+            TypeDef::Set { element } => (
+                element,
+                Operation::SetValues { set: source.id },
+                function::Allocations::empty(),
+            ),
+            TypeDef::Map { key, value } => {
+                let entry = f.fresh_allocation();
+                f.store(&entry, Field(1), &f.project(&source.allocations, Element));
+                (
+                    self.layout(&[key, value]),
+                    Operation::MapEntries { map: source.id },
+                    entry,
+                )
+            }
+            _ => return source,
+        };
+        let result = f.push(self.ty(TypeDef::Array { element }), op, source.trace);
+        f.store(&result.allocations, Element, &children);
+        result
     }
 
     pub(super) fn construct(&mut self, f: &mut Frame, n: &'a NewExpression<'a>) -> Result<Value> {
@@ -227,7 +319,8 @@ impl<'a> Lower<'a, '_> {
             (TypeDef::Map { .. }, []) => {
                 Ok(f.push(ty, Operation::MapNew { entries: vec![] }, Trace::new()))
             }
-            (TypeDef::Set { .. }, args) => {
+            (TypeDef::Set { element }, args) => {
+                let element = *element;
                 let set = f.push(ty, Operation::SetNew { values: vec![] }, Trace::new());
                 let Some(arg) = args.first() else {
                     return Ok(set);
@@ -237,8 +330,10 @@ impl<'a> Lower<'a, '_> {
                     arg.as_expression()
                         .ok_or_else(|| f.fail("expected set elements"))?,
                 )?;
+                let rows = self.collection_snapshot(f, rows);
                 Ok(self
-                    .iterate(f, rows, Some(set.clone()), |_, inner, v| {
+                    .iterate(f, rows, Some(set.clone()), |this, inner, v| {
+                        let v = this.convert_value(inner, v, element)?;
                         inner.push(
                             ty,
                             Operation::SetAdd {
@@ -325,7 +420,7 @@ impl<'a> Lower<'a, '_> {
         file: &str,
         cb: &'a Expression<'a>,
         ty: TypeId,
-        wrapped: Option<TypeId>,
+        mut source: Option<ComparatorArray<'_>>,
     ) -> Result<(FunctionId, Trace)> {
         let (module, body) = match cb.get_inner_expression() {
             Expression::ArrowFunctionExpression(a) => (file.to_owned(), Body::arrow(a)),
@@ -347,16 +442,43 @@ impl<'a> Lower<'a, '_> {
             }
         };
         let mut f = self.frame(&module, true);
+        let mut elements = function::Allocations::default();
+        if let Some(ComparatorArray { caller, array, .. }) = &mut source {
+            f.branch.clone_from(&caller.branch);
+            elements = caller.project(&array.allocations, Element);
+            // Comparators accept only scalar literal captures. Preserve the
+            // mapper diagnostic for a reference to its protected source.
+            if !caller.array_from_sources.is_empty() {
+                for (key, binding) in &caller.env {
+                    match binding {
+                        Binding::Local(v) | Binding::Mutable(_, v, _)
+                            if !v.allocations.ids.is_disjoint(&caller.array_from_sources) => {}
+                        Binding::ProtectedComparatorCapture => {}
+                        _ => continue,
+                    }
+                    f.env
+                        .insert(key.clone(), Binding::ProtectedComparatorCapture);
+                }
+            }
+            f.take_call_heap(caller);
+        }
         let number = self.ty(TypeDef::Number);
         f.returns = Some(number);
         let params = body
             .params
             .items
             .iter()
-            .map(|_| f.param(ty))
+            .map(|_| {
+                let mut param = f.param(ty).with_allocations(elements.clone());
+                if let Some(source) = &source {
+                    param.trace = source.array.trace.clone();
+                    f.refresh(&mut param);
+                }
+                param
+            })
             .collect::<Vec<_>>();
         for (p, v) in body.params.items.iter().zip(params) {
-            let v = if let Some(element) = wrapped {
+            let v = if let Some(element) = source.as_ref().and_then(|s| s.wrapped) {
                 f.column(&v, 0, element)
             } else {
                 v
@@ -368,6 +490,9 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("return a comparison"))?;
         let mut trace = value.trace;
         trace.extend(f.branch.iter().cloned());
+        if let Some(source) = source {
+            f.restore_call_heap(source.caller);
+        }
         Ok((self.finish(f, number, false)?, trace))
     }
 
@@ -863,6 +988,7 @@ impl<'a> Lower<'a, '_> {
         }
         if matches!(&target,Ty::Builtin(n) if n=="String") {
             let value = self.expr(f, args[0])?;
+            let value = self.present(f, value)?;
             return self.stringify(f, value);
         }
         if let Ty::Author(n) = &target {
@@ -933,7 +1059,7 @@ impl<'a> Lower<'a, '_> {
             }
             (Ty::Regex, "test") => {
                 let id = self.regex(f, m.object())?;
-                let v = self.expr(f, args[0])?;
+                let v = self.method_operand(f, args[0])?;
                 return Ok(f.push(
                     bool_ty,
                     Operation::Library {
@@ -1005,27 +1131,75 @@ impl<'a> Lower<'a, '_> {
         };
         let mut args = args.as_slice();
         let mut name = name.as_str();
+        let mut snapshot_sources = Set::new();
         if from {
             args = &args[1..];
-            if let TypeDef::Set { element } = self.plan.types[array.ty.0 as usize] {
-                array = f.push(
-                    self.ty(TypeDef::Array { element }),
-                    Operation::SetValues { set: array.id },
-                    array.trace,
-                );
+            if matches!(
+                self.plan.types[array.ty.0 as usize],
+                TypeDef::Set { .. } | TypeDef::Map { .. }
+            ) {
+                snapshot_sources = array.allocations.ids.clone();
+                array = self.collection_snapshot(f, array);
                 if args.is_empty() {
                     return Ok(array);
                 }
             }
             name = if args.is_empty() { "values" } else { "map" };
+        } else if matches!(name, "keys" | "values" | "entries") {
+            match self.plan.types[array.ty.0 as usize] {
+                TypeDef::Map { key, value } => {
+                    let entries = self.collection_snapshot(f, array);
+                    let (field, element) = match name {
+                        "keys" => (0, key),
+                        "values" => (1, value),
+                        _ => return Ok(entries),
+                    };
+                    return self.map_values(f, entries, element, |_, inner, entry| {
+                        Ok(inner.column(&entry, field, element))
+                    });
+                }
+                TypeDef::Set { element } => {
+                    let items = self.collection_snapshot(f, array);
+                    if name != "entries" {
+                        return Ok(items);
+                    }
+                    let pair = self.layout(&[element, element]);
+                    return self.map_values(f, items, pair, |this, inner, item| {
+                        Ok(this.value_record(inner, pair, &[item.clone(), item]))
+                    });
+                }
+                _ => {}
+            }
         }
-        if name == "has" || name == "get" || name == "set" {
-            let key = self.expr(f, args[0])?;
+        if name == "push"
+            && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Mutable))
+            && let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize]
+        {
+            if !array.allocations.all_local {
+                return Err(f.fail("use `push` on a local array or assign a new array to state"));
+            }
+            let values = args
+                .iter()
+                .map(|arg| self.expected(f, arg, element))
+                .collect::<Result<Vec<_>>>()?;
+            f.refresh(&mut array);
+            for mut value in values {
+                f.refresh(&mut value);
+                let trace = self.append(f, &array, value);
+                array.trace.extend(trace);
+            }
+            f.collection_write(&mut array);
+            return Ok(self.array_length(f, array));
+        }
+        if matches!(name, "has" | "get" | "set" | "add" | "delete") {
+            receiver
+                .check_collection_key(|id| self.row_types.contains_key(id))
+                .map_err(|msg| f.fail(msg))?;
             let key = match self.plan.types[array.ty.0 as usize] {
                 TypeDef::Map { key: ty, .. } | TypeDef::Set { element: ty } => {
-                    self.cast_value(f, key, ty, args[0].span())?
+                    self.expected(f, args[0], ty)?
                 }
-                _ => key,
+                _ => return Err(f.fail("unsupported collection operation")),
             };
             array.trace.extend(key.trace);
             let map = array.id;
@@ -1040,17 +1214,30 @@ impl<'a> Lower<'a, '_> {
                 TypeDef::Map { value, .. } if name == "get" => {
                     (self.optional(value), Operation::MapGet { map, key: key.id })
                 }
-                TypeDef::Map { .. } if name == "set" => {
-                    let v = self.expr(f, args[1])?;
+                TypeDef::Map { .. } if name == "has" => {
+                    (bool_ty, Operation::MapHas { map, key: key.id })
+                }
+                TypeDef::Map { .. } if name == "delete" => {
+                    (bool_ty, Operation::MapDelete { map, key: key.id })
+                }
+                TypeDef::Set { .. } if name == "delete" => (
+                    bool_ty,
+                    Operation::SetDelete {
+                        set: map,
+                        value: key.id,
+                    },
+                ),
+                TypeDef::Set { .. } if name == "add" => (
+                    array.ty,
+                    Operation::SetAdd {
+                        set: map,
+                        value: key.id,
+                    },
+                ),
+                TypeDef::Map { value, .. } if name == "set" => {
+                    let v = self.expected(f, args[1], value)?;
+                    f.store(&array.allocations, Element, &v.allocations);
                     array.trace.extend(v.trace);
-                    array.trace.extend(f.branch.iter().cloned());
-                    for binding in f.env.values_mut() {
-                        if let Binding::Local(value) = binding
-                            && value.id == map
-                        {
-                            value.trace.extend(array.trace.iter().cloned());
-                        }
-                    }
                     (
                         array.ty,
                         Operation::MapSet {
@@ -1062,7 +1249,29 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => return Err(f.fail("unsupported collection operation")),
             };
-            return Ok(f.push(ty, op, array.trace));
+            // Argument evaluation can write through an alias of the receiver.
+            f.refresh(&mut array);
+            if matches!(name, "set" | "add" | "delete") {
+                if !array.allocations.ids.is_disjoint(&f.array_from_sources) {
+                    return Err(self.graph.error(
+                        &f.file,
+                        c.span,
+                        "PLAN-61",
+                        "An `Array.from` mapper cannot mutate its source `Map` or `Set`.",
+                    ));
+                }
+                f.collection_write(&mut array);
+            }
+            if matches!(name, "set" | "add") {
+                return Ok(f
+                    .push(ty, op, array.trace)
+                    .with_allocations(array.allocations));
+            }
+            let mut result = f.push(ty, op, array.trace);
+            if name == "get" {
+                result.allocations = f.project(&array.allocations, Element);
+            }
+            return Ok(result);
         }
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(self.graph.error(
@@ -1133,10 +1342,12 @@ impl<'a> Lower<'a, '_> {
         }
         if name == "concat" && !scalar {
             let mut arrays = vec![array.id];
-            let mut trace = array.trace;
+            let mut sources = array.allocations;
+            let mut elements = function::Allocations::empty();
             for arg in args {
                 let item = self.expr(f, arg)?;
                 let part = if item.ty == element {
+                    elements.merge(&item.allocations);
                     f.push(
                         array.ty,
                         Operation::ArrayNew {
@@ -1145,32 +1356,31 @@ impl<'a> Lower<'a, '_> {
                         item.trace,
                     )
                 } else {
-                    self.cast_value(f, item, array.ty, arg.span())?
+                    let part = self.cast_value(f, item, array.ty, arg.span())?;
+                    sources.merge(&part.allocations);
+                    part
                 };
                 arrays.push(part.id);
-                trace.extend(part.trace);
+                array.trace.extend(part.trace);
             }
-            return Ok(f.push(array.ty, Operation::ArrayConcat { arrays }, trace));
-        }
-        if name == "join" && !scalar {
-            let Ty::Array(item, _) = receiver.as_ref() else {
-                return Err(f.fail("join an array"));
-            };
-            let string = self.ty(TypeDef::String);
-            array = self.map_values(f, array, string, |this, inner, v| {
-                this.join_item(inner, v, item)
-            })?;
+            // Later arguments can mutate earlier arrays or their elements.
+            f.include_writes(&mut array.trace, &sources);
+            f.include_writes(&mut array.trace, &elements);
+            elements.merge(&f.project(&sources, Element));
+            let copy = f.push(array.ty, Operation::ArrayConcat { arrays }, array.trace);
+            f.store(&copy.allocations, Element, &elements);
+            return Ok(copy);
         }
         if matches!(name, "indexOf" | "lastIndexOf") && !scalar {
             let target = self.expected(f, args[0], element)?;
+            let start = args.get(1).map(|e| self.expr(f, e)).transpose()?;
+            f.refresh(&mut array);
             let flags = self.map_values(f, array, bool_ty, |this, inner, item| {
                 this.binary(inner, item, "===", target.clone())
             })?;
             let yes = self.literal(f, TypeDef::Bool, Literal::Bool { value: true });
             let mut values = vec![flags, yes];
-            if let Some(start) = args.get(1) {
-                values.push(self.expr(f, start)?);
-            }
+            values.extend(start);
             let op = if name == "indexOf" {
                 Op::ArrayIndexOf
             } else {
@@ -1199,16 +1409,32 @@ impl<'a> Lower<'a, '_> {
             _ => None,
         };
         if let Some((op, result)) = library {
-            let mut values = vec![array];
+            let mut values = Vec::with_capacity(args.len() + 1);
             for e in args {
-                values.push(self.expr(f, e)?)
+                let value = self.expr(f, e)?;
+                values.push(self.widen_enum(f, value)?);
             }
+            f.refresh(&mut array);
+            for value in &mut values {
+                f.refresh(value);
+            }
+            if name == "join" && !scalar {
+                let Ty::Array(item, _) = receiver.as_ref() else {
+                    return Err(f.fail("join an array"));
+                };
+                let string = self.ty(TypeDef::String);
+                array = self.map_values(f, array, string, |this, inner, v| {
+                    this.join_item(inner, v, item)
+                })?;
+            }
+            values.insert(0, array);
             return Ok(self.library(f, op, result, values));
         }
         if name == "at" {
             // Row handles and other opaque values cannot cross the library
             // boundary. Normalize the index before the typed array read.
             let raw = self.expr(f, args[0])?;
+            f.refresh(&mut array);
             let index = self.library(f, Op::MathTrunc, TypeDef::Number, vec![raw]);
             let zero = self.literal(
                 f,
@@ -1244,15 +1470,26 @@ impl<'a> Lower<'a, '_> {
                 index.trace,
             );
             array.trace.extend(index.trace);
-            return Ok(f.push(
-                self.optional(element),
-                Operation::ArrayGet {
-                    array: array.id,
-                    index: index.id,
-                    out_of_range: OutOfRange::Absent,
-                },
-                array.trace,
-            ));
+            let item = f
+                .push(
+                    self.ty(TypeDef::Optional { value: element }),
+                    Operation::ArrayGet {
+                        array: array.id,
+                        index: index.id,
+                        out_of_range: OutOfRange::Absent,
+                    },
+                    array.trace,
+                )
+                .with_allocations(f.project(&array.allocations, Element));
+            // ArrayGet adds an absence layer even for optional elements.
+            // TypeScript gives a missing index and an undefined item the same type.
+            if matches!(
+                self.plan.types[element.0 as usize],
+                TypeDef::Optional { .. }
+            ) {
+                return self.map_optional(f, item, |_, _, value| Ok(value));
+            }
+            return Ok(item);
         }
         if matches!(name, "slice" | "values" | "toSorted" | "toReversed") {
             let mut bounds = vec![];
@@ -1262,11 +1499,13 @@ impl<'a> Lower<'a, '_> {
                     array.trace.extend(v.trace);
                     bounds.push(v.id);
                 }
+                f.refresh(&mut array);
             }
             let start = bounds
                 .first()
                 .copied()
                 .unwrap_or_else(|| self.literal(f, TypeDef::Int, Literal::Int { value: 0 }).id);
+            let elements = f.project(&array.allocations, Element);
             array = f.push(
                 array.ty,
                 Operation::ArraySlice {
@@ -1276,6 +1515,7 @@ impl<'a> Lower<'a, '_> {
                 },
                 array.trace,
             );
+            f.store(&array.allocations, Element, &elements);
             if matches!(name, "slice" | "values") {
                 return Ok(array);
             }
@@ -1293,8 +1533,16 @@ impl<'a> Lower<'a, '_> {
                     let mut wrapped = self.map_values(f, array, wrapper, |this, inner, v| {
                         Ok(this.value_record(inner, wrapper, &[v]))
                     })?;
-                    let (compare, trace) =
-                        self.comparator(&f.file, comparator, wrapper, Some(element))?;
+                    let (compare, trace) = self.comparator(
+                        &f.file.clone(),
+                        comparator,
+                        wrapper,
+                        Some(ComparatorArray {
+                            caller: f,
+                            array: &wrapped,
+                            wrapped: Some(element),
+                        }),
+                    )?;
                     wrapped.trace.extend(trace);
                     let sorted = f.push(
                         wrapped.ty,
@@ -1309,23 +1557,36 @@ impl<'a> Lower<'a, '_> {
                         Ok(inner.column(&v, 0, element))
                     });
                 }
-                let (compare, trace) = self.comparator(&f.file, comparator, element, None)?;
+                let (compare, trace) = self.comparator(
+                    &f.file.clone(),
+                    comparator,
+                    element,
+                    Some(ComparatorArray {
+                        caller: f,
+                        array: &array,
+                        wrapped: None,
+                    }),
+                )?;
                 array.trace.extend(trace);
-                return Ok(f.push(
-                    array.ty,
-                    Operation::ArraySort {
-                        array: array.id,
-                        compare,
-                        captures: vec![],
-                    },
-                    array.trace,
-                ));
+                return Ok(f
+                    .push(
+                        array.ty,
+                        Operation::ArraySort {
+                            array: array.id,
+                            compare,
+                            captures: vec![],
+                        },
+                        array.trace,
+                    )
+                    .with_allocations(array.allocations));
             }
-            array = f.push(
-                array.ty,
-                Operation::ArrayReverse { array: array.id },
-                array.trace,
-            );
+            array = f
+                .push(
+                    array.ty,
+                    Operation::ArrayReverse { array: array.id },
+                    array.trace,
+                )
+                .with_allocations(array.allocations);
             if name == "toReversed" {
                 return Ok(array);
             }
@@ -1333,8 +1594,9 @@ impl<'a> Lower<'a, '_> {
         let arg = args.first().ok_or_else(|| f.fail("missing callback"))?;
         let probe = if name == "includes" {
             let value = self.expected(f, arg, element)?;
-            if let Some(start) = args.get(1) {
-                let start = self.expr(f, start)?;
+            let start = args.get(1).map(|e| self.expr(f, e)).transpose()?;
+            f.refresh(&mut array);
+            if let Some(start) = start {
                 array.trace.extend(start.trace);
                 array = f.push(
                     array.ty,
@@ -1399,7 +1661,9 @@ impl<'a> Lower<'a, '_> {
         let init = match name {
             "reduce" | "reduceRight" => {
                 if let Some(seed) = args.get(1) {
-                    self.expr(f, seed)?
+                    let seed = self.expr(f, seed)?;
+                    f.refresh(&mut array);
+                    seed
                 } else {
                     // An empty, unseeded reduction faults at its first read.
                     let index = if reverse {
@@ -1430,6 +1694,7 @@ impl<'a> Lower<'a, '_> {
                         },
                         array.trace.clone(),
                     )
+                    .with_allocations(f.project(&array.allocations, Element))
                 }
             }
             "findIndex" | "findLastIndex" => self.literal(
@@ -1462,36 +1727,48 @@ impl<'a> Lower<'a, '_> {
             ),
             _ => return Err(f.fail(&format!("unsupported array method {name}"))),
         };
-        let start = reduce.then_some(i64::from(args.len() == 1));
+        let callback = match arg.get_inner_expression() {
+            _ if probe.is_some() => None,
+            Expression::ArrowFunctionExpression(cb) => Some((Body::arrow(cb), None)),
+            Expression::Identifier(id) => {
+                let key = self
+                    .graph
+                    .target(&f.file, id)
+                    .ok_or_else(|| f.fail("use a resolved callback"))?;
+                let body = self
+                    .graph
+                    .helper(&key)
+                    .ok_or_else(|| f.fail("use an inline or named callback"))?;
+                Some((body, Some(key)))
+            }
+            _ => None,
+        };
+        let passes_source = !from
+            && callback
+                .as_ref()
+                .is_some_and(|(body, _)| body.params.items.len() > 2 + usize::from(reduce));
         let source = array.clone();
         let result = self.walk(
             f,
             array,
             (name != "forEach").then_some(init.clone()),
-            reverse,
-            start,
+            WalkOptions {
+                reverse,
+                fold_start: reduce.then_some(i64::from(args.len() == 1)),
+                passes_source,
+                live_length: false,
+            },
             |this, inner, item, index, acc| {
+                inner.array_from_sources.extend(&snapshot_sources);
                 inner.snapshots.extend(snapshots.clone());
                 let index_search = matches!(name, "findIndex" | "findLastIndex");
                 let mut position = None;
                 let test = if let Some(probe) = &probe {
                     this.binary(inner, item.clone(), "===", probe.clone())?
                 } else {
-                    let (body, key) = match arg.get_inner_expression() {
-                        Expression::ArrowFunctionExpression(cb) => (Body::arrow(cb), None),
-                        Expression::Identifier(id) => {
-                            let key = this
-                                .graph
-                                .target(&inner.file, id)
-                                .ok_or_else(|| inner.fail("use a resolved callback"))?;
-                            let body = this
-                                .graph
-                                .helper(&key)
-                                .ok_or_else(|| inner.fail("use an inline or named callback"))?;
-                            (body, Some(key))
-                        }
-                        _ => return Err(inner.fail("use an inline or named array callback")),
-                    };
+                    let (body, key) = callback
+                        .clone()
+                        .ok_or_else(|| inner.fail("use an inline or named array callback"))?;
                     let mut params = vec![];
                     if reduce {
                         params.push(acc.unwrap().clone());
@@ -1502,8 +1779,10 @@ impl<'a> Lower<'a, '_> {
                         position = Some(number.clone());
                         params.push(number);
                     }
-                    if !from && body.params.items.len() > params.len() {
-                        params.push(source.clone());
+                    if passes_source {
+                        let mut current = source.clone();
+                        inner.refresh(&mut current);
+                        params.push(current);
                     }
                     inner.returns = None;
                     inner.inline_callback = true;
@@ -1513,8 +1792,8 @@ impl<'a> Lower<'a, '_> {
                         let bindings = params
                             .into_iter()
                             .take(body.params.items.len())
-                            .map(Binding::Local)
-                            .collect();
+                            .map(|value| this.helper_argument(inner, value))
+                            .collect::<Result<_>>()?;
                         let result =
                             this.invoke_helper(inner, helper, key, body, bindings, &signature)?;
                         if name == "forEach" {
@@ -1545,7 +1824,7 @@ impl<'a> Lower<'a, '_> {
                 };
                 if reduce {
                     let value = this.cast_value(inner, test, init.ty, args[0].span())?;
-                    return Ok((value.trace, Some(value.id)));
+                    return Ok((Trace::new(), Some(value)));
                 }
                 if name == "flatMap"
                     && matches!(this.plan.types[test.ty.0 as usize], TypeDef::Array { .. })
@@ -1558,6 +1837,7 @@ impl<'a> Lower<'a, '_> {
                     let mut yes = this.branch_frame(inner, 0)?;
                     let mut no = this.branch_frame(inner, 1)?;
                     if name == "filter" {
+                        inner.store(&init.allocations, Element, &item.allocations);
                         yes.push(
                             int,
                             Operation::ArrayPush {
@@ -1592,7 +1872,12 @@ impl<'a> Lower<'a, '_> {
                 Ok((test.trace, None))
             },
         )?;
-        Ok(result.unwrap_or(init))
+        let mut result = result.unwrap_or(init);
+        if matches!(name, "find" | "findLast") {
+            result.allocations = f.project(&source.allocations, Element);
+            f.refresh(&mut result);
+        }
+        Ok(result)
     }
 
     // Nested arrays and entry pairs use commas regardless of the outer
@@ -1633,6 +1918,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     fn append(&mut self, f: &mut Frame, out: &Value, value: Value) -> Trace {
+        f.store(&out.allocations, Element, &value.allocations);
         f.push(
             self.ty(TypeDef::Int),
             Operation::ArrayPush {

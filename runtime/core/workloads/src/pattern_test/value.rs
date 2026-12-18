@@ -228,69 +228,38 @@ fn record<'a>(
     ))
 }
 
-/// Resolves the delivered row identity against the snapshot that produced it.
-pub(super) fn project_row(
-    access: &mut commonfabric_core_exec::sources::Access<'_>,
-    display: &commonfabric_core_kernel::Clearance,
-    source: &Pattern,
+/// Projects named columns in the source shape using the view or relation IDs.
+pub(super) fn project_columns(
+    plan: &ExecutablePlan,
     row_type: TypeId,
-    reference: &Datum,
-    shape: &Shape,
+    names: &Map<String, Shape>,
+    ids: &Map<String, u32>,
+    values: &PlanTable<u32, Datum>,
 ) -> Result<Json> {
-    use commonfabric_core_exec::{Reference, cfc};
-    let Value::Reference(Reference::Row(row)) = &*reference.value else {
-        return Err("expected a stored row".into());
+    let TypeDef::Row { fields } = &plan.types[row_type.0 as usize] else {
+        return Err("missing view row".into());
     };
-    let shape = match shape {
-        Shape::Optional(inner) => inner.as_ref(),
-        other => other,
-    };
-    let Shape::Record(fields) = shape else {
-        return Err("expected a row record".into());
-    };
-    let relation = access
-        .plan
-        .relations
-        .get(&row.relation)
-        .filter(|r| r.row_type == row_type)
-        .ok_or("wrong row type")?;
-    let names = source
-        .names
-        .get(&ScopeName::Field(row.relation.0))
-        .ok_or("missing row fields")?;
-    let mut object = serde_json::Map::new();
-    for (name, shape) in fields {
-        let field = FieldId(*names.get(name).ok_or("unknown row field")?);
-        let column = FieldUse {
-            relation: row.relation,
-            field,
+    let mut record = serde_json::Map::new();
+    for (name, shape) in names {
+        if matches!(shape, Shape::Undefined) {
+            continue;
+        }
+        let Some(id) = ids.get(name) else {
+            if matches!(shape, Shape::Optional(_)) {
+                continue;
+            }
+            return Err(format!("missing column `{name}`"));
         };
-        if access.plan.interface.field_scopes.contains_key(&column)
-            && !access.world.scoped_fields.contains(&column)
-        {
-            return Err("row field unavailable".into());
+        let field = fields.get(&FieldId(*id)).ok_or("unknown column")?;
+        match values.get(id) {
+            Some(v) if !matches!(*v.value, Value::Undefined) => {
+                record.insert(name.clone(), project(plan, field.ty, v, shape)?);
+            }
+            _ if field.optional || matches!(shape, Shape::Optional(_)) => {}
+            _ => return Err(format!("missing required field `{name}`")),
         }
-        let link = Datum::new(
-            Value::Reference(Reference::Field {
-                row: row.clone(),
-                field,
-                writable: false,
-            }),
-            reference.label.clone(),
-        );
-        let data = access
-            .dereference(&link)
-            .map_err(debug)?
-            .ok_or("row unavailable")?;
-        if !cfc::readable(&data, display, access.labels).map_err(debug)? {
-            return Err("display refused".into());
-        }
-        object.insert(
-            name.clone(),
-            project(access.plan, relation.fields[&field].ty.ty, &data, shape)?,
-        );
     }
-    Ok(Json::Object(object))
+    Ok(Json::Object(record))
 }
 
 pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shape) -> Result<Json> {
@@ -320,15 +289,21 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
             };
             json!(text(cases.get(tag).ok_or("unknown enum case")?))
         }
-        Value::Union { tag, payload } if matches!(shape, Shape::Union(_)) => {
-            let TypeDef::Union { cases } = def else {
+        Value::Union { tag, payload } => {
+            let (TypeDef::Union { cases }, Shape::Union(variants)) = (def, shape) else {
                 return Err("expected a union export".into());
             };
             project(
                 plan,
                 *cases.get(tag).ok_or("unknown union case")?,
                 payload,
-                shape,
+                if matches!(*payload.value, Value::Record(_)) {
+                    variants
+                        .get(*tag as usize)
+                        .ok_or("missing union case shape")?
+                } else {
+                    shape
+                },
             )?
         }
         Value::Bool(b) => json!(b),
@@ -349,10 +324,20 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
                 return Err("expected a record export".into());
             };
             let mut record = serde_json::Map::new();
-            for ((name, shape), (id, field)) in fs.iter().zip(fields) {
+            let mut slots = fields.iter();
+            for (name, shape) in fs {
+                // Tests can name an inferred `undefined` field, but only
+                // fields with a payload occupy slots in the lowered record.
+                if matches!(shape, Shape::Undefined) {
+                    continue;
+                }
+                let (id, field) = slots.next().ok_or("missing record export slot")?;
                 if let Some(v) = vs.get(id) {
                     record.insert(name.clone(), project(plan, field.ty, v, shape)?);
                 }
+            }
+            if slots.next().is_some() {
+                return Err("unexpected record export slot".into());
             }
             Json::Object(record)
         }

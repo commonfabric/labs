@@ -53,7 +53,15 @@ impl<'a> Lower<'a, '_> {
             .iter()
             .flat_map(|v| v.trace.iter().cloned())
             .collect();
-        f.push(ty, Operation::RecordNew { fields }, trace)
+        let record = f.push(ty, Operation::RecordNew { fields }, trace);
+        for (i, value) in values.iter().enumerate() {
+            f.store(
+                &record.allocations,
+                function::Projection::Field(i as u32),
+                &value.allocations,
+            );
+        }
+        record
     }
 
     pub(super) fn map_values(
@@ -72,6 +80,11 @@ impl<'a> Lower<'a, '_> {
         Ok(self
             .iterate(f, source, Some(out.clone()), |this, inner, item| {
                 let v = map(this, inner, item)?;
+                inner.store(
+                    &out.allocations,
+                    function::Projection::Element,
+                    &v.allocations,
+                );
                 inner.push(
                     this.ty(TypeDef::Int),
                     Operation::ArrayPush {
@@ -412,6 +425,7 @@ impl<'a> Lower<'a, '_> {
                     id,
                     ty: self.plan.relations[&relation].row_type,
                     trace: Trace::new(),
+                    allocations: Default::default(),
                 },
                 _ => self.expr(f, args[0])?,
             };
@@ -885,5 +899,6 @@ impl Frame {
             },
             v.trace.clone(),
         )
+        .with_allocations(self.project(&v.allocations, function::Projection::Field(field)))
     }
 }

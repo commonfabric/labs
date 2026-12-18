@@ -10,6 +10,7 @@ pub(super) struct CollectionRows {
 
 #[derive(Default)]
 struct Pipeline {
+    unsafe_replay: Option<(Span, &'static str)>,
     skip: Option<NodeId>,
     nodes: Vec<QueryNode>,
     inputs: Set<ViewInput>,
@@ -73,7 +74,7 @@ impl Frame {
         }
         for b in self.env.values_mut() {
             if let Binding::Local(v) = b {
-                shift(&mut v.id)
+                shift(&mut v.id);
             }
         }
         self.types.insert(at, ty);
@@ -82,6 +83,7 @@ impl Frame {
             id: ValueId(at as u32),
             ty,
             trace: Trace::new(),
+            allocations: Default::default(),
         })
     }
 }
@@ -152,7 +154,7 @@ impl<'a> Lower<'a, '_> {
         pipe: &mut Pipeline,
         e: &'a Expression<'a>,
     ) -> Result<QueryArgument> {
-        let (base, params) = self.projection.as_ref().unwrap();
+        let ProjectionSnapshot { base, params, .. } = self.projection.as_ref().unwrap();
         let (e, negative) = Self::bound_operand(e);
         if !negative
             && let Some(Binding::Local(value)) = self.binding(base, e)
@@ -230,20 +232,27 @@ impl<'a> Lower<'a, '_> {
         &mut self,
         pipe: &mut Pipeline,
         bound: &'a Expression<'a>,
-    ) -> Result<QueryArgument> {
+    ) -> Result<Option<QueryArgument>> {
         if let Ok(argument) = self.list_argument(pipe, bound) {
-            return Ok(argument);
+            return Ok(Some(argument));
         }
-        let (base, _) = self.projection.as_ref().unwrap();
-        let (argument, param, trace) = self.computed_bound(base.clone(), bound, None)?;
-        if let Some(p) = param {
-            if let ParameterSource::Input { input } = p.source {
-                pipe.inputs.insert(ViewInput::Binding { input });
+        let base = &self.projection.as_ref().unwrap().base;
+        match self.computed_bound(base.clone(), bound, None)? {
+            ComputedBound::Snapshot(reason) => {
+                pipe.unsafe_replay = Some((bound.span(), reason));
+                Ok(None)
             }
-            pipe.parameter(&p);
+            ComputedBound::Query(argument, param, trace) => {
+                if let Some(p) = param {
+                    if let ParameterSource::Input { input } = p.source {
+                        pipe.inputs.insert(ViewInput::Binding { input });
+                    }
+                    pipe.parameter(&p);
+                }
+                pipe.trace.extend(trace);
+                Ok(Some(argument))
+            }
         }
-        pipe.trace.extend(trace);
-        Ok(argument)
     }
 
     fn pipeline_labels(&mut self, query: QueryId, pipe: &mut Pipeline) -> Option<InstructionSite> {
@@ -312,17 +321,10 @@ impl<'a> Lower<'a, '_> {
         pipe: &mut Pipeline,
         e: &'a Expression<'a>,
     ) -> Result<Option<QueryEdge>> {
-        let Some((base, _)) = self.projection.as_ref() else {
+        let Some(ProjectionSnapshot { base, .. }) = self.projection.as_ref() else {
             return Ok(None);
         };
-        let window = match e.get_inner_expression() {
-            Expression::Identifier(id) => self
-                .graph
-                .symbol(&base.file, id)
-                .and_then(|key| self.graph.initializer(&key)),
-            expr => Some(expr),
-        };
-        let Some(Expression::CallExpression(slice)) = window else {
+        let Expression::CallExpression(slice) = e.get_inner_expression() else {
             return Ok(None);
         };
         if !matches!(self.graph.operation(&base.file,slice)?, Ty::Method(_,n) if n=="slice")
@@ -499,6 +501,35 @@ impl<'a> Lower<'a, '_> {
         Ok((hit, self.finish(f, hit, false)?))
     }
 
+    // A row projection supplies a single item to an inline callback.
+    // Named callbacks and callbacks that need an index or array run on the snapshot.
+    fn row_callback(call: &'a CallExpression<'a>) -> Option<Body<'a>> {
+        let [arg] = call.arguments.as_slice() else {
+            return None;
+        };
+        let Expression::ArrowFunctionExpression(cb) = arg.as_expression()?.get_inner_expression()
+        else {
+            return None;
+        };
+        let body = Body::arrow(cb);
+        if body.params.items.len() > 1
+            || body.params.rest.is_some()
+            || body
+                .params
+                .items
+                .iter()
+                .any(|p| p.initializer.is_some() || p.optional)
+        {
+            return None;
+        }
+        body.returned()?;
+        Some(body)
+    }
+
+    fn takes_one_row(call: &'a CallExpression<'a>) -> bool {
+        Self::row_callback(call).is_some_and(|body| body.params.items.len() == 1)
+    }
+
     // Array snapshots and indexed callbacks keep their array semantics.
     // Only an expression rooted in keyed inputs can become a union query.
     fn keyed_source(
@@ -562,8 +593,7 @@ impl<'a> Lower<'a, '_> {
                         true
                     }
                     "filter" | "map" => {
-                        if !matches!(c.arguments.as_slice(), [Argument::ArrowFunctionExpression(cb)] if cb.params.items.len() == 1)
-                        {
+                        if !Self::takes_one_row(c) {
                             return Ok(None);
                         }
                         false
@@ -640,16 +670,18 @@ impl<'a> Lower<'a, '_> {
         Ok((sources, arguments))
     }
 
+    fn list_alias(&self, file: &str, e: &'a Expression<'a>) -> Option<(Key, &'a Expression<'a>)> {
+        let Expression::Identifier(id) = e.get_inner_expression() else {
+            return None;
+        };
+        let key = self.graph.symbol(file, id)?;
+        let init = self.graph.initializer(&key)?;
+        Some((key, init))
+    }
+
     fn list_initializer(&self, file: &str, mut e: &'a Expression<'a>) -> &'a Expression<'a> {
         for _ in 0..64 {
-            let Expression::Identifier(id) = e.get_inner_expression() else {
-                break;
-            };
-            let Some(init) = self
-                .graph
-                .symbol(file, id)
-                .and_then(|key| self.graph.initializer(&key))
-            else {
+            let Some((_, init)) = self.list_alias(file, e) else {
                 break;
             };
             e = init;
@@ -666,18 +698,24 @@ impl<'a> Lower<'a, '_> {
         guard: &'a Expression<'a>,
         path: &str,
     ) -> Result<QueryEdge> {
-        let (base, _) = self.projection.as_ref().unwrap();
+        let ProjectionSnapshot { base, params, .. } = self.projection.as_ref().unwrap();
         self.graph.budget.charge(
             &base.file,
             64 * (base.types.len() + base.env.len() + base.block.instructions.len()),
         )?;
-        let (mut f, params) = self.projection.clone().unwrap();
+        let mut f = base.clone();
+        let params = params.clone();
         self.fork_projection(&mut f);
+        let start = f.callback_start();
         let test = self.expr(&mut f, guard)?;
         let test = self.truthy(&mut f, test)?;
         let mut yes = self.branch_frame(&f, 0)?;
         let mut no = self.branch_frame(&f, 1)?;
         let value = self.expr(&mut yes, source)?;
+        // The bound runs separately and cannot observe writes by the guard or source.
+        if yes.wrote_capture(start) {
+            pipe.unsafe_replay = Some((source.span(), COLLECTION_MUTATION));
+        }
         let TypeDef::Array { element } = self.plan.types[value.ty.0 as usize] else {
             return Err(f.fail("expected an array"));
         };
@@ -700,7 +738,7 @@ impl<'a> Lower<'a, '_> {
         f.block.exit = Exit::Return {
             value: Some(result.id),
         };
-        let live = compact_block(&mut f.block, None)?;
+        let live = compact_block(&self.plan.functions, &mut f.block, None)?;
         let (sources, arguments) =
             self.pipeline_arguments(pipe, &f, &params, &live, &Set::new())?;
         let site = self
@@ -728,13 +766,13 @@ impl<'a> Lower<'a, '_> {
         e: &'a Expression<'a>,
         path: &str,
     ) -> Result<Option<(QueryEdge, Window)>> {
-        let mut expr = self.list_initializer(&f.file, e);
+        let mut expr = e.get_inner_expression();
         let mut guard = None;
         if let Expression::ConditionalExpression(c) = expr
             && matches!(c.alternate.get_inner_expression(),Expression::ArrayExpression(a) if a.elements.is_empty())
         {
             guard = Some(&c.test);
-            expr = self.list_initializer(&f.file, &c.consequent);
+            expr = self.replay_initializer(pipe, &c.consequent)?;
         }
         let Expression::CallExpression(slice) = expr else {
             return Ok(None);
@@ -762,6 +800,7 @@ impl<'a> Lower<'a, '_> {
             let Some(arg) = arg.as_expression() else {
                 return Ok(None);
             };
+            self.replay_initializer(pipe, source)?;
             compare = Some(arg);
             let Some(member) = sort.callee.as_member_expression() else {
                 return Ok(None);
@@ -775,8 +814,17 @@ impl<'a> Lower<'a, '_> {
         };
         // Use the same named record layout for a bare row and a mapped record.
         edge = self.materialize_record(pipe, &f.file, edge, source.span())?;
-        let count = self.slice_argument(pipe, end)?;
-        let mut spec = self.window(None, Some(count));
+        // A query evaluates its window even when the guarded source is empty.
+        // Keep computed bounds inside the ordinary conditional expression.
+        let count = if guard.is_some() {
+            let Ok(argument) = self.list_argument(pipe, end) else {
+                return Ok(None);
+            };
+            Some(argument)
+        } else {
+            self.slice_argument(pipe, end)?
+        };
+        let mut spec = self.window(None, count);
         if let Some(compare) = compare {
             let (compare, trace) = self.comparator(&f.file, compare, edge.row_type, None)?;
             pipe.trace.extend(trace);
@@ -845,8 +893,7 @@ impl<'a> Lower<'a, '_> {
                     );
                 }
                 Ty::Method(_, name) if name == "filter" || name == "map" => {
-                    if !matches!(stage.arguments.as_slice(),[Argument::ArrowFunctionExpression(cb)] if cb.params.items.len()==1)
-                    {
+                    if !Self::takes_one_row(stage) {
                         return Ok(false);
                     }
                 }
@@ -907,12 +954,13 @@ impl<'a> Lower<'a, '_> {
             };
             match method.as_str() {
                 "filter" => {
+                    let Some(body) = Self::row_callback(call) else {
+                        return Ok(None);
+                    };
                     // Preserve the field IDs until verification can prove
                     // the exact comparison from the lowered function.
-                    equality = self.graph.callback(&f.file, call).is_ok_and(|body| {
-                        let Some(BindingPattern::BindingIdentifier(param)) =
-                            body.params.items.first().map(|item| &item.pattern)
-                        else {
+                    equality = body.params.items.first().is_some_and(|item| {
+                        let BindingPattern::BindingIdentifier(param) = &item.pattern else {
                             return false;
                         };
                         let Some(Expression::BinaryExpression(test)) =
@@ -1241,7 +1289,7 @@ impl<'a> Lower<'a, '_> {
                 })
                 .collect::<Result<Vec<_>>>()?
                 .into_iter();
-            let spec = self.window(args.next(), args.next());
+            let spec = self.window(args.next().flatten(), args.next().flatten());
             edge = pipe.add(ty, Operator::Window { from: edge, spec });
         }
         Ok(Some(edge))
@@ -1257,7 +1305,11 @@ impl<'a> Lower<'a, '_> {
         if self.projection.is_none() {
             return Ok(None);
         }
+        if !ProjectionEffects::new(&self.plan.functions).can_replace_frame(f) {
+            return Ok(None);
+        }
         let mut pipe = Pipeline::default();
+        let e = self.replay_initializer(&mut pipe, e)?;
         let (window, map, count) = match e.get_inner_expression() {
             Expression::StaticMemberExpression(m) if m.property.name == "length" => {
                 (&m.object, None, true)
@@ -1271,26 +1323,28 @@ impl<'a> Lower<'a, '_> {
             }
             _ => (e, None, false),
         };
+        let window = self.replay_initializer(&mut pipe, window)?;
+        if pipe.unsafe_replay.is_some() {
+            return Ok(None);
+        }
         let grouped = self.grouped_source(&mut pipe, f, e, path)?;
         let (grouped, map) = if grouped.is_none() && map.is_some() {
             (self.grouped_source(&mut pipe, f, window, path)?, map)
         } else {
             (grouped, None)
         };
+        if let Some(c) = map
+            && !Self::takes_one_row(c)
+        {
+            return Ok(None);
+        }
         let mut mapped = map.is_some();
         let mut tail = None;
         let mut collection_type = None;
         // A local collection retains its stored field IDs through the sort.
         // A supplied collection can require the provider's record layout.
         let collection = self.collection_rows(f, window)?.filter(|source| {
-            (!count || source.search)
-                && map.is_none_or(|c| {
-                    (source.equality || source.search)
-                        && self
-                            .graph
-                            .callback(&f.file, c)
-                            .is_ok_and(|body| body.params.items.len() == 1)
-                })
+            (!count || source.search) && (map.is_none() || source.equality || source.search)
         });
         let local = collection
             .as_ref()
@@ -1311,12 +1365,7 @@ impl<'a> Lower<'a, '_> {
             edge
         } else if let Some(edge) = self.vector_window(&mut pipe, window)? {
             edge
-        } else if map.is_none_or(|c| {
-            self.graph
-                .callback(&f.file, c)
-                .is_ok_and(|body| body.params.items.len() == 1)
-        }) && self.keyed_source(f, window, 0)? == Some(true)
-        {
+        } else if self.keyed_source(f, window, 0)? == Some(true) {
             // A bare union exports one value per row just like an identity map.
             mapped = !count;
             self.list_source(&mut pipe, window, window.span(), 0)?
@@ -1340,6 +1389,9 @@ impl<'a> Lower<'a, '_> {
         let hit = edge.row_type;
         if let Some(map) = map {
             edge = self.project(&mut pipe, edge, map, None)?;
+        }
+        if pipe.unsafe_replay.is_some() {
+            return Ok(None);
         }
         // Returning the materialized row exposes its columns in addition to
         // the key used to rank it. Scalar projections track their own reads.
@@ -1629,7 +1681,7 @@ impl<'a> Lower<'a, '_> {
         let fields = values
             .iter()
             .enumerate()
-            .map(|(i, v)| (i as u32, field_type(v.ty)))
+            .map(|(i, v)| (i as u32, self.sparse_field(v.ty)))
             .collect();
         let ty = self.record_type(names, fields);
         let record = self.value_record(&mut f, ty, &values);
@@ -1685,6 +1737,34 @@ impl<'a> Lower<'a, '_> {
         Ok(pipe.add(ty, Operator::Union { sources }))
     }
 
+    /// Checks each alias at its own evaluation point, including aliases
+    /// that window recognition unwraps before constructing the list source.
+    fn replay_initializer(
+        &mut self,
+        pipe: &mut Pipeline,
+        mut e: &'a Expression<'a>,
+    ) -> Result<&'a Expression<'a>> {
+        let base = &self.projection.as_ref().unwrap().base;
+        for _ in 0..64 {
+            let Some((key, init)) = self.list_alias(&base.file, e) else {
+                break;
+            };
+            self.graph.budget.charge(&base.file, 64)?;
+            if !base.replay_safe(&mut self.graph, &key, init.span())? {
+                pipe.unsafe_replay = Some((init.span(), COLLECTION_MUTATION));
+            }
+            e = init;
+        }
+        Ok(e.get_inner_expression())
+    }
+
+    fn check_list_replay(&self, file: &str, pipe: &Pipeline) -> Result<()> {
+        if let Some((span, reason)) = pipe.unsafe_replay {
+            return Err(self.plan_error(file, span, reason));
+        }
+        Ok(())
+    }
+
     // Keep the query site through aliases. A constant can be declared far
     // from the map that needs row identity.
     fn list_source(
@@ -1696,11 +1776,12 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<QueryEdge> {
         self.graph
             .budget
-            .charge(&self.projection.as_ref().unwrap().0.file, 64)?;
+            .charge(&self.projection.as_ref().unwrap().base.file, 64)?;
+        let e = self.replay_initializer(pipe, e)?;
         if let Some(edge) = self.vector_window(pipe, e)? {
             return Ok(edge);
         }
-        let (base, _) = self.projection.as_ref().unwrap();
+        let base = &self.projection.as_ref().unwrap().base;
         let file = base.file.clone();
         if depth > 64 {
             return Err(self.plan_error(&file, site, "list pipeline too deep"));
@@ -1750,12 +1831,6 @@ impl<'a> Lower<'a, '_> {
                 ));
             }
             return Ok(pipe.scan(slot.relation, element));
-        }
-        if let Expression::Identifier(id) = e.get_inner_expression()
-            && let Some(key) = self.graph.symbol(&file, id)
-            && let Some(init) = self.graph.initializer(&key)
-        {
-            return self.list_source(pipe, init, site, depth + 1);
         }
         if let Expression::ArrayExpression(a) = e.get_inner_expression() {
             let mut sources = Vec::new();
@@ -1838,7 +1913,7 @@ impl<'a> Lower<'a, '_> {
                             .map(|e| self.slice_argument(pipe, e))
                             .collect::<Result<Vec<_>>>()?
                             .into_iter();
-                        let spec = self.window(bounds.next(), bounds.next());
+                        let spec = self.window(bounds.next().flatten(), bounds.next().flatten());
                         Ok(pipe.add(from.row_type, Operator::Window { from, spec }))
                     }
                     "toSorted" => {
@@ -1999,7 +2074,7 @@ impl<'a> Lower<'a, '_> {
         c: &'a CallExpression<'a>,
         item: Option<(ViewId, TemplateId)>,
     ) -> Result<QueryEdge> {
-        let (base, params) = self.projection.as_ref().unwrap();
+        let ProjectionSnapshot { base, params, .. } = self.projection.as_ref().unwrap();
         self.graph
             .budget
             .charge(&base.file, 64 * (base.types.len() + base.env.len()))?;
@@ -2041,6 +2116,7 @@ impl<'a> Lower<'a, '_> {
                 guards.insert(wrapper);
             }
         }
+        let start = f.callback_start();
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
@@ -2076,11 +2152,14 @@ impl<'a> Lower<'a, '_> {
         } else {
             self.callback_value(&mut f, arg, row.clone())?
         };
+        if f.wrote_capture(start) {
+            pipe.unsafe_replay = Some((arg.span(), COLLECTION_MUTATION));
+        }
         pipe.trace.extend(value.trace);
         f.block.exit = Exit::Return {
             value: Some(value.id),
         };
-        let live = compact_block(&mut f.block, Some(row.id))?;
+        let live = compact_block(&self.plan.functions, &mut f.block, Some(row.id))?;
         let (sources, arguments) = self.pipeline_arguments(pipe, &f, &params, &live, &guards)?;
         let function = self.finish(f, value.ty, false)?;
         let ty = if filter { from.row_type } else { value.ty };
@@ -2119,8 +2198,13 @@ impl<'a> Lower<'a, '_> {
             .as_member_expression()
             .ok_or_else(|| f.fail("expected a mapped list"))?
             .object();
-        let choice = self.list_initializer(&f.file, source);
-        if matches!(choice, Expression::ConditionalExpression(_)) {
+        if matches!(
+            self.list_initializer(&f.file, source),
+            Expression::ConditionalExpression(_)
+        ) {
+            let mut pipe = Pipeline::default();
+            let choice = self.replay_initializer(&mut pipe, source)?;
+            self.check_list_replay(&f.file, &pipe)?;
             return self.list_arm(f, p, c, choice, &path);
         }
         self.list_arm(f, p, c, source, &path)
@@ -2215,12 +2299,18 @@ impl<'a> Lower<'a, '_> {
             }
             return Ok(TemplateNode::Fragment { children });
         }
+        // A separate query starts at the projection snapshot, before the
+        // enclosing JSX expressions and guards have run.
+        if f.wrote_capture(self.projection.as_ref().unwrap().start) {
+            return Err(self.plan_error(&f.file, c.span, COLLECTION_MUTATION));
+        }
         let mut pipe = Pipeline {
             ready: f.ready.clone(),
             ..Default::default()
         };
         let from = self.list_source(&mut pipe, source, c.span, 0)?;
         let output = self.project(&mut pipe, from, c, Some((view, template)))?;
+        self.check_list_replay(&f.file, &pipe)?;
         let query = QueryId(view.0);
         if let Some(source) = pipe.skip {
             self.plan.interface.listing_reads.insert(query, source);

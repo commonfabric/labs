@@ -1,6 +1,7 @@
 //! Lowers typed projections and constructors. A record keeps its field names
 //! until all accesses have been translated to positional slots.
 use super::*;
+use function::{Allocations, Projection};
 
 impl<'a> Lower<'a, '_> {
     /// Records readiness only on the edge proved by the input's own guard.
@@ -250,6 +251,18 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn convert_value(&mut self, f: &mut Frame, v: Value, ty: TypeId) -> Result<Value> {
+        self.convert_checked_value(f, v, ty, None)
+    }
+
+    /// A singleton string type shares its plan representation with any string.
+    /// The checked field type supplies the cases allowed at an enum column.
+    pub(super) fn convert_checked_value(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        ty: TypeId,
+        checked: Option<&Ty>,
+    ) -> Result<Value> {
         if matches!(
             self.plan.types[ty.0 as usize],
             TypeDef::Reference {
@@ -269,7 +282,7 @@ impl<'a> Lower<'a, '_> {
             && !self.variants.contains_key(&ty)
         {
             if let Some((&tag, _)) = cases.iter().find(|(_, payload)| **payload == v.ty) {
-                return Ok(f.push(ty, Operation::UnionNew { tag, value: v.id }, v.trace));
+                return Ok(f.union(ty, tag, v));
             }
             // A guard can narrow an optional field to one scalar case.
             if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
@@ -285,20 +298,59 @@ impl<'a> Lower<'a, '_> {
                 return self.convert_scalar_cases(f, v, ty);
             }
         }
+        let payload = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        let source = match self.plan.types[v.ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => v.ty,
+        };
+        // A guard can restrict a source enum to fewer cases than its plan type.
+        if source != payload
+            && matches!(
+                self.plan.types[source.0 as usize],
+                TypeDef::String | TypeDef::Enum { .. }
+            )
+            && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. })
+            && let Some(checked) = checked
+        {
+            let checked = match checked {
+                Ty::Optional(inner) => inner.as_ref(),
+                other => other,
+            };
+            let converted = self.map_optional(f, v, |this, arm, value| {
+                this.enum_initializer(arm, value, payload, checked)
+            })?;
+            return self.convert_value(f, converted, ty);
+        }
+        if source != payload
+            && matches!(self.plan.types[source.0 as usize], TypeDef::Enum { .. })
+            && matches!(
+                self.plan.types[payload.0 as usize],
+                TypeDef::String | TypeDef::Enum { .. }
+            )
+        {
+            if payload == ty {
+                let present = self.present(f, v)?;
+                return self.convert_scalar_cases(f, present, ty);
+            }
+            let converted = self.map_optional(f, v, |this, arm, value| {
+                this.convert_scalar_cases(arm, value, payload)
+            })?;
+            return self.convert_value(f, converted, ty);
+        }
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && value == v.ty
         {
-            return Ok(f.push(ty, Operation::OptionalSome { value: v.id }, v.trace));
+            return Ok(f
+                .push(ty, Operation::OptionalSome { value: v.id }, v.trace)
+                .with_allocations(v.allocations));
         }
         if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
             && value == ty
         {
             return self.present(f, v);
-        }
-        if self.plan.types[ty.0 as usize] == TypeDef::String
-            && self.plan.types[v.ty.0 as usize] == viewer_role_type()
-        {
-            return self.stringify(f, v);
         }
         Err(f.fail(&format!(
             "Incompatible values. Expected `{}`, but received `{}`.",
@@ -309,6 +361,15 @@ impl<'a> Lower<'a, '_> {
 
     /// The verifier needs a local proof even when an earlier guard returned.
     pub(super) fn present(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
+        self.present_or(f, v, None)
+    }
+
+    pub(super) fn present_or(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        default: Option<ConstantId>,
+    ) -> Result<Value> {
         let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize] else {
             return Ok(v);
         };
@@ -324,16 +385,27 @@ impl<'a> Lower<'a, '_> {
             v.trace.clone(),
         );
         let mut no = self.branch_frame(f, 1)?;
-        no.block.exit = Exit::InvalidValue;
+        let fallback = if let Some(constant) = default {
+            Some(
+                no.push(value, Operation::Constant { constant }, Trace::new())
+                    .id,
+            )
+        } else {
+            no.block.exit = Exit::InvalidValue;
+            None
+        };
+        let mut allocations = v.allocations;
+        allocations.all_local &= fallback.is_none();
         Ok(f.push(
             value,
             Operation::If {
                 condition: condition.id,
-                no: Box::new(no.arm(value, None)),
+                no: Box::new(no.arm(value, fallback)),
                 yes: Box::new(yes.arm(value, Some(got.id))),
             },
             v.trace,
-        ))
+        )
+        .with_allocations(allocations))
     }
 
     pub(super) fn member(
@@ -384,7 +456,8 @@ impl<'a> Lower<'a, '_> {
                         field,
                     },
                     trace,
-                ))
+                )
+                .with_allocations(f.project(&v.allocations, Projection::Field(field))))
             }
             TypeDef::Reference {
                 kind: RefKind::Instance { interface },
@@ -471,15 +544,18 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Union { cases } => {
                 let mut arms = Map::new();
                 let mut result = None;
+                let mut allocations = Allocations::empty();
                 for (tag, ty) in cases.clone() {
                     let mut arm = self.branch_frame(f, tag)?;
                     if self.names[&ty].iter().any(|n| n == name) {
-                        let record = arm.push(
+                        let mut record = arm.push(
                             ty,
                             Operation::UnionGet { union: v.id, tag },
                             v.trace.clone(),
                         );
+                        record.allocations = f.project(&v.allocations, Projection::Variant(tag));
                         let field = self.member(&mut arm, record, name, span)?;
+                        allocations.merge(&field.allocations);
                         if let Some(other) = result.replace(field.ty)
                             && other != field.ty
                         {
@@ -509,7 +585,8 @@ impl<'a> Lower<'a, '_> {
                         default: None,
                     },
                     v.trace,
-                ))
+                )
+                .with_allocations(allocations))
             }
             TypeDef::Set { .. } if name == "size" => {
                 let int = self.ty(TypeDef::Int);
@@ -539,8 +616,20 @@ impl<'a> Lower<'a, '_> {
         m: &'a StaticMemberExpression<'a>,
     ) -> Result<Value> {
         let v = self.expr(f, &m.object)?;
+        self.map_optional(f, v, |lower, frame, row| {
+            lower.member(frame, row, m.property.name.as_str(), m.span)
+        })
+    }
+
+    /// Applies the projection only on the edge where the payload exists.
+    pub(super) fn map_optional(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        project: impl FnOnce(&mut Self, &mut Frame, Value) -> Result<Value>,
+    ) -> Result<Value> {
         let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize] else {
-            return self.member(f, v, m.property.name.as_str(), m.span);
+            return project(self, f, v);
         };
         let condition = f.push(
             self.ty(TypeDef::Bool),
@@ -548,14 +637,14 @@ impl<'a> Lower<'a, '_> {
             v.trace.clone(),
         );
         let mut yes = self.branch_frame(f, 0)?;
-        let row = yes.push(
+        let inner = yes.push(
             value,
             Operation::OptionalGet { value: v.id },
             v.trace.clone(),
         );
-        let field = self.member(&mut yes, row, m.property.name.as_str(), m.span)?;
-        let ty = self.optional(field.ty);
-        let field = self.cast_value(&mut yes, field, ty, m.span)?;
+        let projected = project(self, &mut yes, inner.with_allocations(v.allocations))?;
+        let ty = self.optional(projected.ty);
+        let projected = self.convert_value(&mut yes, projected, ty)?;
         let mut no = self.branch_frame(f, 1)?;
         let none = no.push(ty, Operation::OptionalNone, Trace::new());
         if !f.pure {
@@ -566,10 +655,11 @@ impl<'a> Lower<'a, '_> {
             Operation::If {
                 condition: condition.id,
                 no: Box::new(no.arm(ty, Some(none.id))),
-                yes: Box::new(yes.arm(ty, Some(field.id))),
+                yes: Box::new(yes.arm(ty, Some(projected.id))),
             },
-            field.trace,
-        ))
+            projected.trace,
+        )
+        .with_allocations(projected.allocations))
     }
 
     pub(super) fn tuple_field(&self, f: &mut Frame, value: &Value, index: u32) -> Result<Value> {
@@ -638,7 +728,7 @@ impl<'a> Lower<'a, '_> {
         {
             return self.instantiate(f, call, Some(ty));
         }
-        if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+        let payload = if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
             if self.undefined(f, e) {
                 return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
             }
@@ -649,16 +739,14 @@ impl<'a> Lower<'a, '_> {
                 let v = self.expected(f, e, value)?;
                 return self.cast_value(f, v, ty, e.span());
             }
-        }
+            value
+        } else {
+            ty
+        };
         if let Expression::StringLiteral(l) = e
-            && let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize]
+            && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
         {
-            let text = crate::frontend::literal(l);
-            let tag = cases
-                .iter()
-                .find(|(_, n)| **n == text)
-                .map(|(t, _)| *t)
-                .ok_or_else(|| f.fail("unknown enum literal"))?;
+            let tag = self.enum_tag(f, ty, &crate::frontend::literal(l))?;
             let constant = self.constant(ty, Literal::Enum { tag });
             return Ok(f.push(ty, Operation::Constant { constant }, Trace::new()));
         }
@@ -682,12 +770,13 @@ impl<'a> Lower<'a, '_> {
                         })
                         .ok_or_else(|| f.fail("missing discriminant"))? as u32;
                 let v = self.expected(f, e, cases[&tag])?;
-                return Ok(f.push(ty, Operation::UnionNew { tag, value: v.id }, v.trace));
+                return Ok(f.union(ty, tag, v));
             }
             if let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] {
                 let fields = fields.clone();
                 let mut entries = vec![];
                 let mut trace = Trace::new();
+                let mut children = vec![];
                 for p in &o.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = p else {
                         return Err(f.fail("use named record fields"));
@@ -697,17 +786,27 @@ impl<'a> Lower<'a, '_> {
                         .static_name()
                         .filter(|_| !p.computed)
                         .ok_or_else(|| f.fail("expected a named property"))?;
-                    let field = self.names[&ty]
-                        .iter()
-                        .position(|n| n == &name)
-                        .ok_or_else(|| f.fail("unknown record field"))?
-                        as u32;
+                    let Some(index) = self.names[&ty].iter().position(|n| n == &name) else {
+                        if self.undefined(f, &p.value) {
+                            continue;
+                        }
+                        return Err(f.fail("unknown record field"));
+                    };
+                    let field = index as u32;
                     let want = self.read_type(&fields[&field]);
                     let v = self.expected(f, &p.value, want)?;
+                    children.push((field, v.allocations));
                     trace.extend(v.trace);
                     entries.push(RecordEntry { field, value: v.id });
                 }
-                return Ok(f.push(ty, Operation::RecordNew { fields: entries }, trace));
+                for (_, child) in &children {
+                    f.include_writes(&mut trace, child);
+                }
+                let record = f.push(ty, Operation::RecordNew { fields: entries }, trace);
+                for (field, value) in children {
+                    f.store(&record.allocations, Projection::Field(field), &value);
+                }
+                return Ok(record);
             }
         }
         if let Expression::ArrayExpression(a) = e
@@ -726,6 +825,9 @@ impl<'a> Lower<'a, '_> {
                     )?,
                 );
             }
+            for value in &mut values {
+                f.refresh(value);
+            }
             return Ok(self.value_record(f, ty, &values));
         }
         if let Expression::ArrayExpression(a) = e
@@ -734,7 +836,8 @@ impl<'a> Lower<'a, '_> {
             let mut elements = vec![];
             let mut trace = Trace::new();
             let mut arrays = vec![];
-            for el in &a.elements {
+            let mut children = Allocations::empty();
+            for (i, el) in a.elements.iter().enumerate() {
                 if let ArrayExpressionElement::SpreadElement(spread) = el {
                     if !elements.is_empty() {
                         arrays.push(
@@ -748,14 +851,35 @@ impl<'a> Lower<'a, '_> {
                             .id,
                         );
                     }
-                    let v = if matches!(
+                    let snapshot = matches!(
                         self.graph.checked(&f.file, spread.argument.span())?,
-                        Ty::Set(_)
-                    ) {
-                        let set = self.expr(f, &spread.argument)?;
-                        f.push(ty, Operation::SetValues { set: set.id }, set.trace)
+                        Ty::Set(_) | Ty::Map(..)
+                    );
+                    let v = if snapshot {
+                        let source = self.expr(f, &spread.argument)?;
+                        let rows = self.collection_snapshot(f, source);
+                        if rows.ty == ty {
+                            rows
+                        } else {
+                            self.map_values(f, rows, element, |this, inner, item| {
+                                this.convert_value(inner, item, element)
+                            })?
+                        }
                     } else {
                         self.expected(f, &spread.argument, ty)?
+                    };
+                    children.merge(&f.project(&v.allocations, Projection::Element));
+                    // Later elements can mutate the source before concatenation.
+                    let v = if !snapshot && i + 1 < a.elements.len() {
+                        let start = self.literal(f, TypeDef::Int, Literal::Int { value: 0 }).id;
+                        let slice = Operation::ArraySlice {
+                            array: v.id,
+                            start,
+                            end: None,
+                        };
+                        f.push(ty, slice, v.trace)
+                    } else {
+                        v
                     };
                     trace.extend(v.trace);
                     arrays.push(v.id);
@@ -768,19 +892,98 @@ impl<'a> Lower<'a, '_> {
                     element,
                 )?;
                 elements.push(v.id);
+                children.merge(&v.allocations);
                 trace.extend(v.trace);
             }
-            if !arrays.is_empty() {
+            f.include_writes(&mut trace, &children);
+            let result = if !arrays.is_empty() {
                 arrays.push(
                     f.push(ty, Operation::ArrayNew { elements }, trace.clone())
                         .id,
                 );
-                return Ok(f.push(ty, Operation::ArrayConcat { arrays }, trace));
-            }
-            return Ok(f.push(ty, Operation::ArrayNew { elements }, trace));
+                f.push(ty, Operation::ArrayConcat { arrays }, trace)
+            } else {
+                f.push(ty, Operation::ArrayNew { elements }, trace)
+            };
+            f.store(&result.allocations, Projection::Element, &children);
+            return Ok(result);
         }
         let v = self.expr(f, e)?;
+        if v.ty != ty && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. }) {
+            let checked = self.graph.checked(&f.file, e.span())?.clone();
+            return self.convert_checked_value(f, v, ty, Some(&checked));
+        }
         self.cast_value(f, v, ty, e.span())
+    }
+
+    pub(super) fn enum_tag(&self, f: &Frame, ty: TypeId, name: &Text) -> Result<u32> {
+        let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize] else {
+            return Err(f.fail("expected an enum"));
+        };
+        cases
+            .iter()
+            .find_map(|(&tag, text)| (text == name).then_some(tag))
+            .ok_or_else(|| f.fail("unknown enum literal"))
+    }
+
+    fn enum_initializer(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        ty: TypeId,
+        checked: &Ty,
+    ) -> Result<Value> {
+        if let Some(Operation::Constant { constant }) = f.definition(v.id)
+            && let Constant::Value {
+                value: Literal::String { value },
+                ..
+            } = &self.plan.constants[constant.0 as usize]
+        {
+            let tag = self.enum_tag(f, ty, value)?;
+            let constant = self.constant(ty, Literal::Enum { tag });
+            return Ok(f.push(ty, Operation::Constant { constant }, v.trace));
+        }
+        // A narrower enum can assign different tags. Index by the actual
+        // string so the selected tag carries the source label.
+        let literals = match checked {
+            Ty::Union(items) => items.as_slice(),
+            t => std::slice::from_ref(t),
+        };
+        let string = self.stringify(f, v)?;
+        let mut entries = Vec::with_capacity(literals.len());
+        for literal in literals {
+            let Ty::Literal(name) = literal else {
+                return Err(f.fail("expected a string literal or enum"));
+            };
+            let tag = self.enum_tag(f, ty, name)?;
+            let key = self.literal(
+                f,
+                TypeDef::String,
+                Literal::String {
+                    value: name.clone(),
+                },
+            );
+            let constant = self.constant(ty, Literal::Enum { tag });
+            let value = f.push(ty, Operation::Constant { constant }, Trace::new());
+            entries.push(MapEntry {
+                key: key.id,
+                value: value.id,
+            });
+        }
+        let map_ty = self.ty(TypeDef::Map {
+            key: string.ty,
+            value: ty,
+        });
+        let map = f.push(map_ty, Operation::MapNew { entries }, Trace::new());
+        let found = f.push(
+            self.optional(ty),
+            Operation::MapGet {
+                map: map.id,
+                key: string.id,
+            },
+            string.trace,
+        );
+        self.present(f, found)
     }
 
     pub(super) fn undefined(&self, f: &Frame, e: &Expression) -> bool {
@@ -811,6 +1014,7 @@ impl<'a> Lower<'a, '_> {
     /// Tests a value without replacing the operand returned by short circuiting.
     pub(super) fn truthy(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
         use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+        let v = self.widen_enum(f, v)?;
         let boolean = self.ty(TypeDef::Bool);
         match self.plan.types[v.ty.0 as usize] {
             TypeDef::Optional { value } => {
@@ -873,6 +1077,8 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Reference { .. }
             | TypeDef::Record { .. }
             | TypeDef::Array { .. }
+            | TypeDef::Set { .. }
+            | TypeDef::Map { .. }
             | TypeDef::Bytes
             | TypeDef::Vector { .. } => {
                 let mut yes = self.literal(f, TypeDef::Bool, Literal::Bool { value: true });
@@ -949,15 +1155,24 @@ impl<'a> Lower<'a, '_> {
         };
         let first = if absent_ref {
             keep.push(ty, Operation::OptionalNone, Trace::new())
-        } else if op == "??" && left.ty != ty {
-            keep.push(ty, Operation::OptionalGet { value: left.id }, left.trace)
         } else {
-            self.cast_value(&mut keep, left, ty, expression.left.span())?
+            let value = if op == "??"
+                && let TypeDef::Optional { value } = self.plan.types[left.ty.0 as usize]
+            {
+                keep.push(value, Operation::OptionalGet { value: left.id }, left.trace)
+                    .with_allocations(left.allocations)
+            } else {
+                left
+            };
+            self.cast_value(&mut keep, value, ty, expression.left.span())?
         };
         let other = self.cast_value(&mut evaluate, other, ty, right.span())?;
         if !f.pure {
             f.branch.extend(evaluate.branch.iter().cloned());
         }
+        f.merge_bindings(&evaluate);
+        let mut allocations = first.allocations;
+        allocations.merge(&other.allocations);
         let keep = Box::new(keep.arm(ty, Some(first.id)));
         let evaluate = Box::new(evaluate.arm(ty, Some(other.id)));
         let (yes, no) = if and {
@@ -973,7 +1188,8 @@ impl<'a> Lower<'a, '_> {
                 no,
             },
             trace,
-        ))
+        )
+        .with_allocations(allocations))
     }
 
     pub(super) fn compare_optional(
@@ -1095,7 +1311,8 @@ impl<'a> Lower<'a, '_> {
             default: None,
         };
         if let Some(ty) = result {
-            Ok(Some(f.push(ty, op, trace)))
+            let value = f.push(ty, op, trace);
+            Ok(Some(value.with_allocations(f.return_allocations.clone())))
         } else {
             f.branch.extend(trace);
             f.effect(op);

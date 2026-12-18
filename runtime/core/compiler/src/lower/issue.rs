@@ -86,7 +86,12 @@ impl<'a> Lower<'a, '_> {
             };
             let mut parameters = parameters.to_vec();
             let mut inputs = inputs.clone();
-            view::compact(&mut f.block, &mut inputs, &mut parameters)?;
+            view::compact(
+                &self.plan.functions,
+                &mut f.block,
+                &mut inputs,
+                &mut parameters,
+            )?;
             let function = self.finish(f, result, false)?;
             let reads = &self.plan.functions[function.0 as usize].effects.reads;
             inputs.extend(

@@ -441,13 +441,9 @@ impl InstructionCheck<'_, '_, '_> {
                             | key.provenance.origins
                             | self.typed(*id, *value)?.provenance.origins
                     }
-                    Operation::MapHas { .. } => {
+                    _ => {
                         self.result_kind(kind::BOOL)?;
                         0
-                    }
-                    _ => {
-                        self.exact_result(Some(map.ty))?;
-                        map.provenance.origins
                     }
                 }
             }
@@ -494,7 +490,10 @@ impl InstructionCheck<'_, '_, '_> {
                     return Err(OperandType);
                 };
                 let value = self.typed(*value, *element)?;
-                if matches!(operation, Operation::SetHas { .. }) {
+                if matches!(
+                    operation,
+                    Operation::SetHas { .. } | Operation::SetDelete { .. }
+                ) {
                     self.result_kind(kind::BOOL)?;
                     0
                 } else {

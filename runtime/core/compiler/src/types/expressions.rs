@@ -186,6 +186,7 @@ impl<'a> Checker<'a, '_> {
                         .ok_or_else(|| c.bad(s, "unresolved recursive row"))?;
                     return c.member(row, name, s);
                 }
+                T::Union(_) if obj.string_enum() => return c.member(T::String, name, s),
                 T::Union(xs) => {
                     let mut ts = vec![];
                     for x in xs.iter() {
@@ -469,7 +470,14 @@ impl<'a> Checker<'a, '_> {
         Ok(t.array())
     }
     fn binary(&mut self, op: &str, l: Ty, r: Ty, s: Span) -> Result<Ty> {
-        let (a, b) = (l.wide(), r.wide());
+        let operand = |t: &Ty| {
+            if matches!(op, "+" | "<" | ">" | "<=" | ">=") && t.string_enum() {
+                T::String
+            } else {
+                t.wide()
+            }
+        };
+        let (a, b) = (operand(&l), operand(&r));
         match op {
             "===" | "!==" if self.assignable(&l, &r)? || self.assignable(&r, &l)? || a == b => {
                 Ok(T::Bool)

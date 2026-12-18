@@ -4970,6 +4970,534 @@ fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
 }
 
 #[test]
+fn projection_keeps_an_unused_call_that_writes_to_a_set() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const seen = new Set<string>();
+        const mark = (xs: Set<string>) => { xs.add("x"); return "x"; };
+        const visit = (xs: Set<string>) => [1].map(n => mark(xs)).length;
+        const unused = CALL(seen);
+        return { present: seen.has("x") };
+    });"#;
+    for call in ["mark", "visit"] {
+        let (_, plan) = accepted(&request(&source.replace("CALL", call)));
+        let projection = plan
+            .functions
+            .iter()
+            .find(|f| {
+                f.body
+                    .contains_op(|op| matches!(op, Operation::SetHas { .. }))
+            })
+            .expect("projection reads the set");
+        assert!(
+            projection
+                .body
+                .contains_op(|op| matches!(op, Operation::Call { .. })),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn collection_replay_preserves_row_exports_across_unrelated_writes() {
+    use commonfabric_core_ir::plan::Operator;
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{ items: { title: string }[] }>) => {
+        const unrelated = new Set<string>();
+        BODY
+    });"#;
+    for body in [
+        r#"unrelated.add("other");
+        return { page: s.items.filter(r => r.title === "x") };"#,
+        r#"const seen = new Set<string>();
+        const alias = seen;
+        const mark = () => alias.add("x").size;
+        const count = mark();
+        const page = s.items.filter(r => seen.has(r.title));
+        unrelated.add("other");
+        return { page };"#,
+        r#"const box = { values: unrelated };
+        box.values.add("other");
+        return { page: s.items.filter(r => r.title === "x") };"#,
+        r#"return { page: s.items.filter(r => {
+          const local = new Set<string>();
+          return local.add(r.title).size === 1;
+        }) };"#,
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("BODY", body)));
+        let (view, page) = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, o)| o.name.current == "page".into())
+            .unwrap();
+        let query = &plan.queries[&plan.views[view].query];
+        let Operator::Scan { relation } = query.nodes[0].operator else {
+            panic!("expected a collection scan for {body}");
+        };
+        assert_eq!(page.row_type, plan.relations[&relation].row_type, "{body}");
+        assert!(
+            query
+                .nodes
+                .iter()
+                .any(|n| matches!(n.operator, Operator::Project { filter: true, .. })),
+            "{body}"
+        );
+        assert_eq!(
+            page.fields.values().next().unwrap().name.current,
+            "title".into()
+        );
+    }
+}
+
+#[test]
+fn keyed_lists_allow_a_guard_to_mutate_a_helper_local_set() {
+    let source = r#"import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+
+    function distinct(a: string, b: string): boolean {
+        const seen = new Set<string>();
+        return seen.add(a).add(b).size === 2;
+    }
+
+    export default pattern((s: PatternState<{
+        a: string;
+        b: string;
+        items: { title: string }[];
+    }>) => ({
+        [UI]: <ul>{distinct(s.a, s.b) &&
+            s.items.map(r => <li>{r.title}</li>)}</ul>
+    }));"#;
+    accepted(&request(source));
+}
+
+#[test]
+fn collection_replay_rejects_stateful_keyed_callbacks() {
+    let source = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{ items: { title: string }[] }>) => {
+        const seen = new Set<string>();
+        const mark = (title: string) => seen.add(title).size;
+        return { [UI]: <ul>{LIST}</ul> };
+    });"#;
+    for list in [
+        "s.items.filter(r => seen.add(r.title).size === 1).map(r => <li>{r.title}</li>)",
+        "s.items.filter(r => mark(r.title) === 1).map(r => <li>{r.title}</li>)",
+        "s.items.map(r => <li>{mark(r.title)}</li>)",
+        r#"s.items.map(r => r.title !== "" ? <li>{seen.add(r.title).size}</li> : <li/>)"#,
+        r#"s.items.slice(0, seen.add("x").size).map(r => <li>{r.title}</li>)"#,
+        r#"seen.add("x").size === 1 && s.items.slice(0, seen.size).map(r => <li>{r.title}</li>)"#,
+    ] {
+        let error = refused(&request(&source.replace("LIST", list)), "PLAN-61");
+        assert!(error.message.contains("collection mutation"), "{error:?}");
+    }
+}
+
+#[test]
+fn keyed_lists_reject_replaying_a_filter_after_a_captured_set_changes() {
+    let source = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{ items: { title: string }[] }>) => {
+        const seen = new Set<string>();
+        const alias = seen;
+        const matches = (title: string) => alias.has(title);
+        const page = s.items.filter(r => PREDICATE).slice(0, 1);
+        seen.add("x");
+        return { [UI]: <ul>{page.map(r => <li>{r.title}</li>)}</ul> };
+    });"#;
+    for predicate in ["seen.has(r.title)", "matches(r.title)"] {
+        let error = refused(&request(&source.replace("PREDICATE", predicate)), "PLAN-61");
+        assert!(error.message.contains("collection mutation"), "{error:?}");
+    }
+}
+
+#[test]
+fn projection_keeps_a_faulting_guard_through_helper_calls() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{bad: boolean}>) => {
+        const guard = (bad: boolean): void => { if (bad) throw new Error("bad"); };
+        const check = (bad: boolean): void => { guard(bad); };
+        check(s.bad);
+        return { ok: true };
+    });"#;
+    let (compiled, plan) = accepted(&request(source));
+    let output = compiled
+        .flows
+        .iter()
+        .find(|flow| flow.sink == "output ok")
+        .unwrap();
+    assert!(
+        plan.functions[output.function as usize]
+            .body
+            .contains_op(|op| matches!(op, Operation::Call { .. }))
+    );
+}
+
+#[test]
+fn nested_helpers_cannot_return_wrapped_reducer_collections() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const m = new COLLECTION();
+        const result = [m, m].reduce((acc, x) => {
+            const escape = HELPER;
+            escape();
+            return acc;
+        });
+        return { present: result.has("k") };
+    });"#;
+    for (collection, helper) in [
+        ("Map<string, number>", "() => ({ m: acc })"),
+        (
+            "Map<string, number>",
+            "(): Map<string, number> | undefined => acc",
+        ),
+        ("Set<string>", "() => [acc]"),
+    ] {
+        let source = source
+            .replace("COLLECTION", collection)
+            .replace("HELPER", helper);
+        let error = refused(&request(&source), "Type error");
+        assert!(
+            error.message.contains("Map and Set must stay"),
+            "{helper}: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn an_inline_reducer_cannot_return_a_map_from_a_nested_helper() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const m = new Map<string, number>();
+        const result = [m, m].reduce((acc, x) => {
+            const escape = () => acc;
+            return escape();
+        });
+        return { present: result.has("k") };
+    });"#;
+    let error = refused(&request(source), "Type error");
+    assert!(error.message.contains("Map and Set must stay"), "{error:?}");
+}
+
+#[test]
+fn projection_keeps_an_unused_reduce_that_writes_through_its_accumulator() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const m = new Map<string, number>();
+        const unused = [m, m].METHOD((acc, x) => { acc.set("k", 1); return acc; });
+        return { present: m.has("k") };
+    });"#;
+    for method in ["reduce", "reduceRight"] {
+        let (_, plan) = accepted(&request(&source.replace("METHOD", method)));
+        assert!(
+            plan.functions.iter().any(|f| {
+                f.body
+                    .contains_op(|op| matches!(op, Operation::MapHas { .. }))
+                    && f.body
+                        .contains_op(|op| matches!(op, Operation::MapSet { .. }))
+            }),
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn projection_keeps_a_reducer_write_visible_through_an_earlier_alias() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const m = new Map<string, number>();
+        const alias = { m };
+        const unused = [1].reduce((acc, x) => { acc.set("k", x); return acc; }, m);
+        return { present: alias.m.has("k") };
+    });"#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.functions.iter().any(|f| {
+        f.body
+            .contains_op(|op| matches!(op, Operation::MapHas { .. }))
+            && f.body
+                .contains_op(|op| matches!(op, Operation::MapSet { .. }))
+    }));
+}
+
+#[test]
+fn projection_keeps_an_unused_sort_that_writes_through_an_element() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const seen = new Set(["x"]);
+        const unused = [seen, seen].toSorted((a, b) => { a.delete("x"); return 0; });
+        return { present: seen.has("x") };
+    });"#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.functions.iter().any(|f| {
+        f.body
+            .contains_op(|op| matches!(op, Operation::SetHas { .. }))
+            && f.body
+                .contains_op(|op| matches!(op, Operation::ArraySort { .. }))
+    }));
+}
+
+#[test]
+fn comparator_writes_carry_the_enclosing_branch_into_later_reads() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{flag: boolean}>) => {
+        const seen = new Set<string>();
+        const unused = s.flag ? [seen, seen].toSorted((a, b) => { a.add("x"); return 0; }).length : 0;
+        return { present: seen.has("x") };
+    });"#;
+    let (compiled, _) = accepted(&request(source));
+    let flow = compiled
+        .flows
+        .iter()
+        .find(|flow| flow.sink == "output present")
+        .unwrap();
+    assert!(
+        flow.value.iter().any(|input| input.read == "flag"),
+        "{flow:?}"
+    );
+}
+
+#[test]
+fn comparator_parameters_carry_element_influences_into_set_writes() {
+    for param in ["a", "b"] {
+        check_collection_write(
+            &["mode"],
+            &r#"const seen = new Set<string>();
+  const item = { seen, key: mode === "open" ? "x" : "y" };
+  const unused = [item, item].toSorted((a, b) => {
+    PARAM.seen.add(PARAM.key);
+    return 0;
+  });
+  s.found.push({ active: seen.has("x") });"#
+                .replace("PARAM", param),
+        );
+    }
+}
+
+#[test]
+fn projection_drops_a_pure_helper_from_an_unrelated_output() {
+    check_projection_with_helpers(
+        "const identity = (value: string) => value;",
+        r#"s.flag ? identity(s.key) : """#,
+        &["flag", "key"],
+    );
+}
+
+#[test]
+fn projection_drops_a_purely_local_builder_from_an_unrelated_output() {
+    check_projection_with_helpers(
+        "const add = (xs: Set<string>, key: string) => xs.add(key).size;
+         const size = (key: string) => add(new Set<string>(), key);",
+        "s.flag ? size(s.key) : 0",
+        &["flag", "key"],
+    );
+}
+
+#[test]
+fn projection_keeps_a_conditional_helper_write_to_a_captured_set() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{flag: boolean}>) => {
+        const seen = new Set<string>();
+        const mark = (xs: Set<string>) => { xs.add("x"); return "x"; };
+        const unused = s.flag ? EXPR : 0;
+        return { present: seen.has("x") };
+    });"#;
+    for expr in [
+        "new Set([mark(seen)]).size",
+        "[1].map(x => { const ignored = mark(seen); return x; }).length",
+    ] {
+        let (_, plan) = accepted(&request(&source.replace("EXPR", expr)));
+        let projection = plan
+            .functions
+            .iter()
+            .find(|f| {
+                f.body
+                    .contains_op(|op| matches!(op, Operation::SetHas { .. }))
+            })
+            .expect("projection reads the set");
+        let calls_mark = projection.body.contains_op(|op| {
+            let Operation::Call { function, .. } = op else {
+                return false;
+            };
+            plan.functions[function.0 as usize]
+                .body
+                .contains_op(|op| matches!(op, Operation::SetAdd { .. }))
+        });
+        assert!(calls_mark, "{expr}");
+    }
+}
+
+#[test]
+fn projection_keeps_a_map_callback_write_when_one_arm_aliases_a_captured_set() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{flag: boolean}>) => {
+        const seen = new Set<string>();
+        const unused = [1].map(x => (s.flag ? seen : new Set<string>()).add("x").size);
+        return { present: seen.has("x") };
+    });"#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.functions.iter().any(|f| {
+        f.body
+            .contains_op(|op| matches!(op, Operation::SetHas { .. }))
+            && f.body
+                .contains_op(|op| matches!(op, Operation::SetAdd { .. }))
+    }));
+}
+
+#[test]
+fn for_of_traces_appended_scalars_into_later_writes() {
+    check_found_write(
+        &["mode"],
+        "{ value: string }",
+        r#"const xs: string[] = ["seed"];
+  for (const value of xs) {
+    if (value === "seed") xs.push(mode);
+    s.found.push({ value });
+  }"#,
+    );
+}
+
+fn check_projection_inputs(expr: &str, expected: &[&str]) {
+    check_projection_with_helpers("", expr, expected);
+}
+
+fn check_projection_with_helpers(helpers: &str, expr: &str, expected: &[&str]) {
+    use commonfabric_core_ir::plan::{InputId, ViewInput};
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export const App = pattern((s: PatternState<{flag: boolean; other: boolean; key: string; count: number}>) => {
+        HELPERS
+        const n = EXPR;
+        return { n, count: s.count };
+    });"#;
+    let (compiled, plan) = accepted(&request(
+        &source.replace("HELPERS", helpers).replace("EXPR", expr),
+    ));
+    let binding = |name: &str| ViewInput::Binding {
+        input: InputId(compiled.updated_lock.exports.active[&format!("input:entry#App.{name}")]),
+    };
+    let inputs = |name: &str| {
+        let (id, _) = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, output)| output.name.current == name.into())
+            .unwrap();
+        &plan.queries[&plan.views[id].query].inputs
+    };
+    assert_eq!(inputs("count"), &[binding("count")].into());
+    assert_eq!(
+        inputs("n"),
+        &expected.iter().map(|name| binding(name)).collect()
+    );
+}
+
+#[test]
+fn projection_drops_branch_local_set_from_unrelated_output() {
+    for expr in ["new Set([s.key]).size", "new Set([s.key]).add(s.key).size"] {
+        check_projection_inputs(&format!("s.flag ? {expr} : 0"), &["flag", "key"]);
+    }
+}
+
+#[test]
+fn projection_drops_a_private_set_selected_by_a_nested_conditional() {
+    check_projection_inputs(
+        "s.flag ? (s.other ? new Set<string>() : new Set<string>()).add(s.key).size : 0",
+        &["flag", "other", "key"],
+    );
+}
+
+#[test]
+fn projection_drops_a_private_set_built_in_a_map_callback() {
+    check_projection_inputs(
+        "[1].map(x => s.flag ? new Set([s.key]).size : 0)",
+        &["flag", "key"],
+    );
+}
+
+fn comparator_in_mapper(items: &str, receiver: &str) -> CompileRequest {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export const App = pattern((s: PatternState<{}>) => {
+        const set = new Set([1, 2]);
+        const values = Array.from(set, n => ITEMS.toSorted((a, b) => {
+            RECEIVER.delete(2);
+            return 0;
+        }).length);
+        return { values };
+    });"#;
+    request(&source.replace("ITEMS", items).replace("RECEIVER", receiver))
+}
+
+#[test]
+fn array_from_mapper_cannot_mutate_its_source_through_a_comparator_parameter() {
+    for (items, receiver) in [("[set, set]", "a"), ("[{set}, {set}]", "b.set")] {
+        let error = refused(&comparator_in_mapper(items, receiver), "PLAN-61");
+        assert!(error.message.contains("`Array.from` mapper"), "{error:?}");
+    }
+    accepted(&comparator_in_mapper("[new Set([1]), new Set([2])]", "a"));
+}
+
+#[test]
+fn array_from_mapper_cannot_mutate_its_source_through_a_comparator_capture() {
+    let error = refused(&comparator_in_mapper("[set, set]", "set"), "PLAN-61");
+    assert!(error.message.contains("`Array.from` mapper"), "{error:?}");
+}
+
+#[test]
+fn array_from_mapper_cannot_mutate_its_map_or_set() {
+    let source = |body: &str| {
+        request(
+            &r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+        export const App = pattern((s: PatternState<{}>) => {
+            BODY
+            return { values };
+        });"#
+                .replace("BODY", body),
+        )
+    };
+    for body in [
+        "const m = new Map<number, number>(); m.set(1, 10); m.set(2, 20);
+         const values = Array.from(m, ([k, v]) => { m.delete(2); return v; });",
+        "const set = new Set([1, 2]); const alias = set;
+         const values = Array.from(set, n => { alias.add(3); return n; });",
+        "const set = new Set([1, 2]);
+         const remove = (xs: Set<number>) => { xs.delete(2); };
+         const values = Array.from(set, n => { if (n === 1) remove(set); return n; });",
+    ] {
+        let error = refused(&source(body), "PLAN-61");
+        assert!(error.message.contains("`Array.from` mapper"), "{error:?}");
+    }
+    accepted(&source(
+        "const set = new Set([1, 2]); const other = new Set<number>();
+         const values = Array.from(set, n => { other.add(n); return n; });
+         set.delete(2);",
+    ));
+}
+
+#[test]
+fn projection_keeps_a_conditional_delete_with_an_unused_result() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{remove: boolean}>) => {
+        const seen = new Set<string>();
+        seen.add("x");
+        const removed = s.remove ? seen.delete("x") : false;
+        return { present: seen.has("x") };
+    });"#;
+    let (_, plan) = accepted(&request(source));
+    let projection = plan
+        .functions
+        .iter()
+        .find(|f| {
+            f.body
+                .contains_op(|op| matches!(op, Operation::SetHas { .. }))
+        })
+        .expect("projection reads the set");
+    assert!(projection.body.contains_op(|op| {
+        match op {
+            Operation::If { yes, .. } => yes
+                .body
+                .contains_op(|op| matches!(op, Operation::SetDelete { .. })),
+            _ => false,
+        }
+    }));
+}
+
+#[test]
 fn t_lang_122_reviewed_constants_and_disclosures_after_a_fold() {
     let source = r#"import {pattern,handler,UI,type PatternState,type Principal,type TrustedActionWrite} from "@commonfabric/pattern-language";
     interface Row {name:string; peer?:Principal}
@@ -5952,4 +6480,1306 @@ export const App = pattern((s: PatternState<{}>) => {
     assert_eq!((d.line, d.column), (5, 5), "{d:?}");
     assert!(d.message.contains("number[]"), "{d:?}");
     assert!(d.message.contains("(number | string)[]"), "{d:?}");
+}
+
+#[test]
+fn parenthesized_initializer_overrides_the_row_default() {
+    let source = LIST.replace("push({title})", "push({title,priority:0})");
+    let wrapped = source.replace("priority:0", "priority:(0)");
+    let plan = accepted(&request(&wrapped)).0.plan_hash;
+    assert_eq!(plan, accepted(&request(&source)).0.plan_hash);
+    assert_ne!(plan, accepted(&request(LIST)).0.plan_hash);
+}
+
+fn assert_undefined_matches_omission(list: &str) {
+    let source = list.replace(
+        "s.items.push({title});",
+        "const next={title};s.items.push(next);",
+    );
+    let explicit = source.replace("next={title}", "next={title,priority:undefined}");
+    assert_eq!(
+        accepted(&request(&explicit)).0.plan_hash,
+        accepted(&request(&source)).0.plan_hash
+    );
+}
+
+#[test]
+fn undefined_in_an_inferred_record_uses_the_row_default() {
+    assert_undefined_matches_omission(LIST);
+}
+
+#[test]
+fn undefined_in_an_inferred_record_omits_the_optional_column() {
+    assert_undefined_matches_omission(
+        &LIST.replace("priority:Default<number,1>", "priority?:number"),
+    );
+}
+
+#[test]
+fn narrowed_record_uses_the_readonly_row_default() {
+    assert_readonly_priority(
+        "const raw = { title, priority: 42 };
+  const next: { title: string } = raw;
+  s.items.push(next);",
+    );
+}
+
+#[test]
+fn creation_uses_the_asserted_record_fields() {
+    assert_readonly_priority(
+        "const raw = { title, priority: 42 };
+  s.items.push(raw as { title: string });",
+    );
+}
+
+#[test]
+fn creation_rejects_an_excess_field_in_a_direct_literal_assertion() {
+    let source = LIST
+        .replace("priority:Default", "readonly priority:Default")
+        .replace(
+            "push({title})",
+            "push(({ title, priority: 42 }) as { title: string })",
+        );
+    let d = refused(&request(&source), "Type error");
+    assert_eq!(d.message, "unexpected field priority");
+}
+
+#[test]
+fn creation_uses_the_outer_assertion_on_a_checked_literal() {
+    assert_readonly_priority(
+        "s.items.push(({ title, priority: 42 } satisfies { title: string; priority: number }) as { title: string });",
+    );
+}
+
+#[test]
+fn creation_rejects_readonly_fields_on_interfaces_and_intersections() {
+    let list = LIST
+        .replace("priority:Default", "readonly priority:Default")
+        .replace(
+            "s.items.push({title});",
+            "const next: Draft = { title, priority: 42 }; s.items.push(next);",
+        );
+    for declaration in [
+        "interface Draft { title: string; priority: number }",
+        "interface Raw { title: string; priority: number } type Draft = Raw;",
+        "interface Base { title: string } type Draft = Base & { priority: number };",
+    ] {
+        let source = list.replace("type Item", &format!("{declaration}\ntype Item"));
+        let d = refused(&request(&source), "Type error");
+        assert_eq!(
+            d.message, "unexpected row field `priority`",
+            "{declaration}"
+        );
+    }
+}
+
+fn assert_readonly_priority(body: &str) {
+    use commonfabric_core_ir::plan::{Constant, Literal, Number, ValueId};
+
+    let source = LIST
+        .replace("priority:Default", "readonly priority:Default")
+        .replace("s.items.push({title});", body);
+    let (compiled, plan) = accepted(&request(&source));
+    let write = compiled
+        .flows
+        .iter()
+        .find(|v| v.sink == "write to items")
+        .unwrap();
+    let block = &plan.functions[write.function as usize].body;
+    let definition = |id: ValueId| {
+        &block
+            .instructions
+            .iter()
+            .filter(|i| i.result.is_some())
+            .nth(id.0 as usize - block.parameters.len())
+            .unwrap()
+            .operation
+    };
+    let Operation::RowCreate {
+        relation, record, ..
+    } = block.instructions[write.instruction as usize].operation
+    else {
+        panic!("expected row creation");
+    };
+    let Operation::RecordNew { fields } = definition(record) else {
+        panic!("expected a row initializer");
+    };
+    let priority = compiled.updated_lock.fields[&relation.0].active["priority"];
+    let entry = fields.iter().find(|e| e.field == priority).unwrap();
+    let Operation::Constant { constant } = definition(entry.value) else {
+        panic!("expected a constant priority");
+    };
+    assert!(matches!(
+        plan.constants[constant.0 as usize],
+        Constant::Value { value: Literal::Number { value }, .. } if value == Number::new(1.)
+    ));
+}
+
+#[test]
+fn pushes_a_local_record_with_a_default_and_an_optional_field() {
+    let source = LIST
+        .replace("priority:Default", "note?:string;priority:Default")
+        .replace(
+            "s.items.push({title});",
+            "const next={title};s.items.push(next);",
+        );
+    let (compiled, _) = accepted(&request(&source));
+    let write = compiled
+        .flows
+        .iter()
+        .find(|v| v.sink == "write to items")
+        .unwrap();
+    assert!(write.value.iter().any(|i| i.read == "title"));
+    assert_eq!(write.decision, flow::Decision::DecidedAtRunTime);
+}
+
+#[test]
+fn identifies_the_computed_local_at_the_callback_capture() {
+    let source = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { n: number }[] };
+const threshold = 1 + 2;
+export default pattern((s: PatternState<State>) => {
+  return { selected: s.items.filter(i => i.n > threshold).map(i => i.n) };
+});"#;
+    let d = refused(&request(source), "PLAN-35");
+    let line = source.lines().nth(4).unwrap();
+    assert_eq!((d.line, d.column), (5, line.find("threshold").unwrap() + 1));
+    assert!(d.message.contains("cannot capture `threshold`"), "{d:?}");
+    assert!(d.message.contains("scalar literal"));
+    assert!(d.message.contains("compute it inside the callback"));
+    assert!(d.message.contains("constant scalar"));
+}
+
+#[test]
+fn pushes_a_record_expression_with_nested_and_optional_fields() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type Item = { title: string; done: boolean; note?: string; detail: { count: number } };
+type State = {items: Item[]};
+function make(title:string):Item { return {title,done:false,detail:{count:1}}; }
+const add = handler<{title:string}, State>(({title},s)=>{s.items.push(make(title));});
+export default pattern((s:PatternState<State>)=>({add:add(s)}));"#;
+    accepted(&request(source));
+    accepted(&request(&source.replace(
+        "handler<{title:string}, State>(({title},s)=>{s.items.push(make(title));",
+        "handler<Item, State>((event,s)=>{s.items.push(event);",
+    )));
+}
+
+#[test]
+fn reports_invalid_row_fields_at_the_push_argument() {
+    for (literal, problem) in [
+        ("{priority:1}", "missing required row field `title`"),
+        ("{title:1}", "incompatible type for row field `title`"),
+        (
+            "{title:undefined}",
+            "incompatible type for row field `title`",
+        ),
+        ("{title, extra:1}", "unexpected row field `extra`"),
+        ("{title, extra:undefined}", "unexpected row field `extra`"),
+    ] {
+        let source = LIST.replace(
+            "s.items.push({title});",
+            &format!("const next={literal};s.items.push(next);"),
+        );
+        let d = refused(&request(&source), "Type error");
+        assert_eq!(d.message, problem);
+        assert_eq!(
+            (d.line, d.column),
+            (5, source.lines().nth(4).unwrap().rfind("next").unwrap() + 1)
+        );
+    }
+}
+
+#[test]
+fn local_row_keeps_the_confidential_source_in_the_write_check() {
+    let source = SECRET
+        .replace("visible:number", "items:{value:number}[]")
+        .replace(
+            "if(read(s)>0){s.visible=1;}",
+            "const next={value:s.secret};s.items.push(next);",
+        );
+    let d = refused(&request(&source), "D18");
+    assert!(
+        d.message.contains("secret") && d.message.contains("items"),
+        "{d:?}"
+    );
+}
+
+#[test]
+fn a_draft_enum_keeps_the_condition_in_the_optional_column_write() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { title?: string }[] };
+const add = handler<{ active: boolean }, State>(({ active }, s) => {
+  const draft: { mode: "open" | "closed" } = { mode: active ? "open" : "closed" };
+  s.items.push({ title: draft.mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "active")
+    }));
+}
+
+#[test]
+fn widening_an_optional_draft_enum_keeps_the_input_in_the_write() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { title?: string }[] };
+const add = handler<{ mode: "open" | "closed" }, State>(({ mode }, s) => {
+  const draft: { mode?: "open" | "closed" } = { mode };
+  s.items.push({ title: draft.mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "mode")
+    }));
+}
+
+#[test]
+fn defaulting_an_optional_enum_keeps_the_event_field_in_the_write() {
+    let source = r#"import {Default, handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { title: Default<string, "fallback"> }[] };
+const add = handler<{ title?: "open" | "closed" }, State>((event, s) => {
+  s.items.push(event);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "title")
+    }));
+}
+
+#[test]
+fn comparing_a_draft_enum_with_a_string_keeps_both_inputs_in_the_write() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { same: boolean }[] };
+const add = handler<{ mode: "open" | "closed"; text: string }, State>(({ mode, text }, s) => {
+  const draft: { mode: "open" | "closed" } = { mode };
+  s.items.push({ same: COMPARISON });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for comparison in [
+        "draft.mode === text",
+        "draft.mode !== text",
+        "text === draft.mode",
+        "text !== draft.mode",
+    ] {
+        let (compiled, _) = accepted(&request(&source.replace("COMPARISON", comparison)));
+        assert!(compiled.flows.iter().any(|flow| {
+            flow.sink == "write to items"
+                && flow.value.iter().any(|input| input.read == "mode")
+                && flow.value.iter().any(|input| input.read == "text")
+        }));
+    }
+}
+
+#[test]
+fn string_operations_keep_enum_inputs_in_the_write() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { result: RESULT }[] };
+type Event = { mode: "open" | "closed"; other: "archived" | "open" | "closed" };
+const add = handler<Event, State>(({ mode, other }, s) => {
+  const draft: { mode?: "open" | "closed" } = { mode };
+  s.items.push({ result: EXPR });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for (ty, expr) in [
+        ("string", "draft.mode ?? String(other)"),
+        ("boolean", "mode === other"),
+        ("boolean", "mode !== other"),
+        ("boolean", "mode.includes(other)"),
+        ("string", "mode + other"),
+        ("string", "`${mode}:${other}`"),
+        ("string", "mode.replace(/open/, other)"),
+    ] {
+        let (compiled, _) = accepted(&request(
+            &source.replace("RESULT", ty).replace("EXPR", expr),
+        ));
+        assert!(
+            compiled.flows.iter().any(|flow| {
+                flow.sink == "write to items"
+                    && flow.value.iter().any(|input| input.read == "mode")
+                    && flow.value.iter().any(|input| input.read == "other")
+            }),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn enum_conversions_keep_event_inputs_in_each_write() {
+    let source = r#"import {Default, handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type Mode = "archived" | "closed" | "open";
+type State = {
+  items: { mode: Mode }[];
+  optional: { mode?: Mode }[];
+  saved: { mode: Default<Mode, "archived"> }[];
+  flags: { active: boolean }[];
+  titles: { title: string }[];
+  mapped: { title: string }[];
+  listed: { title: string }[];
+  found: { active: boolean }[];
+};
+type Event = { mode: "closed" | "open"; note?: string };
+const add = handler<Event, State>(({ mode, note }, s) => {
+  const draft: { mode: "closed" | "open" } = { mode };
+  const next: { mode?: "closed" | "open" } = { mode };
+  const text: { note?: string } = { note };
+  s.items.push(draft);
+  s.optional.push(next);
+  s.saved.push(next);
+  s.flags.push({ active: !draft.mode });
+  s.titles.push({ title: text.note ? `${text.note}` : "fallback" });
+  const m = new Map<string, string>();
+  m.set("mode", draft.mode);
+  s.mapped.push({ title: m.get("mode") ?? "missing" });
+  let titles: string[] = [];
+  titles.push(draft.mode);
+  s.listed.push({ title: titles.join(",") });
+  const modes = new Set<string>();
+  modes.add(draft.mode);
+  s.found.push({ active: modes.has("open") });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    for (sink, read) in [
+        ("items", "mode"),
+        ("optional", "mode"),
+        ("saved", "mode"),
+        ("flags", "mode"),
+        ("titles", "note"),
+        ("mapped", "mode"),
+        ("listed", "mode"),
+        ("found", "mode"),
+    ] {
+        assert!(
+            compiled.flows.iter().any(|flow| {
+                flow.sink == format!("write to {sink}")
+                    && flow.value.iter().any(|input| input.read == read)
+            }),
+            "{sink} should depend on {read}"
+        );
+    }
+}
+
+fn check_collection_write(inputs: &[&str], body: &str) {
+    check_found_write(inputs, "{ active: boolean }", body);
+}
+
+fn check_found_write(inputs: &[&str], row: &str, body: &str) {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { found: ROW[] };
+type Event = { mode: "closed" | "open"; pick: boolean };
+const add = handler<Event, State>(({ mode, pick }, s) => {
+  const draft: { mode: "closed" | "open" } = { mode };
+  BODY
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(&source.replace("ROW", row).replace("BODY", body)));
+    let flow = compiled
+        .flows
+        .iter()
+        .find(|flow| flow.sink == "write to found")
+        .expect("write to found");
+    for name in ["mode", "pick"] {
+        assert_eq!(
+            flow.value.iter().any(|input| input.read == name),
+            inputs.contains(&name),
+            "{body}: {name}"
+        );
+    }
+}
+
+#[test]
+fn collection_keys_require_interfaces_to_resolve_to_row_references() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+interface Item { name: string }
+type Id = string;
+type State = { items: Item[]; found: { active: boolean }[] };
+const add = handler<void, State>((_, s) => {
+  const seen = new Set<Item>();
+  const ids = new Map<Id, Item>();
+  for (const item of s.items) {
+    seen.add(item);
+    ids.set(item.name, item);
+    s.found.push({ active: seen.has(item) && ids.has(item.name) });
+  }
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    accepted(&request(source));
+    let invalid = source.replace("items: Item[]", "items: Item[]; more: Item[]");
+    let diagnostic = refused(&request(&invalid), "PLAN-14");
+    assert!(diagnostic.message.contains("scalar key"), "{diagnostic:?}");
+}
+
+#[test]
+fn collection_keys_support_scalar_operations() {
+    for (ty, key) in [
+        ("string", "draft.mode"),
+        ("number", "1"),
+        ("boolean", "pick"),
+        (r#""open" | "closed""#, "draft.mode"),
+        ("1 | 2", "1"),
+    ] {
+        let inputs = match key {
+            "draft.mode" => &["mode"][..],
+            "pick" => &["pick"][..],
+            _ => &[],
+        };
+        check_collection_write(
+            inputs,
+            &format!(
+                r#"const seen = new Set<{ty}>();
+  const lookup = new Map<{ty}, boolean>();
+  seen.add({key});
+  lookup.set({key}, seen.has({key}));
+  const present = lookup.has({key});
+  const value = lookup.get({key}) ?? false;
+  const removed = seen.delete({key});
+  const deleted = lookup.delete({key});
+  s.found.push({{ active: present && value && removed && deleted }});"#
+            ),
+        );
+    }
+}
+
+#[test]
+fn collection_writes_keep_inputs_through_chains_and_conditional_arms() {
+    for body in [
+        r#"const modes = new Set<string>();
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: modes.has("open") });"#,
+        r#"let modes = new Map<string, string>();
+  modes.set("first", "closed").set("next", draft.mode);
+  s.found.push({ active: modes.get("next") === "open" });"#,
+    ] {
+        check_collection_write(&["mode"], body);
+    }
+    check_collection_write(
+        &["mode", "pick"],
+        r#"const modes = new Set<string>();
+  const result = pick ? modes.add(draft.mode) : modes.add("closed");
+  s.found.push({ active: modes.has("open") });"#,
+    );
+}
+
+#[test]
+fn conditional_set_keeps_chained_add_inputs() {
+    check_collection_write(
+        &["mode", "pick"],
+        r#"const modes = pick ? new Set<string>() : new Set<string>();
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: modes.has("open") });"#,
+    );
+}
+
+#[test]
+fn conditional_map_keeps_chained_set_inputs() {
+    check_collection_write(
+        &["mode", "pick"],
+        r#"let modes = pick ? new Map<string, string>() : new Map<string, string>();
+  modes.set("first", "closed").set("next", draft.mode);
+  s.found.push({ active: modes.get("next") === "open" });"#,
+    );
+}
+
+#[test]
+fn conditional_alias_writes_reach_both_original_collections() {
+    for alias in ["left", "right"] {
+        check_collection_write(
+            &["mode", "pick"],
+            &r#"const left = new Set<string>();
+  const right = new Set<string>();
+  const modes = pick ? left : right;
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: ALIAS.has("open") });"#
+                .replace("ALIAS", alias),
+        );
+    }
+}
+
+#[test]
+fn conditional_writes_leave_unrelated_collections_alone() {
+    check_collection_write(
+        &[],
+        r#"const modes = pick ? new Set<string>() : new Set<string>();
+  const other = new Set<string>();
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: other.has("open") });"#,
+    );
+}
+
+#[test]
+fn collection_flow_nullish_set_reaches_both_aliases() {
+    for alias in ["left", "right"] {
+        check_collection_write(
+            &["mode", "pick"],
+            &r#"const left = new Set<string>();
+  const right = new Set<string>();
+  const modes = (pick ? left : undefined) ?? right;
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: ALIAS.has("open") });"#
+                .replace("ALIAS", alias),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_nullish_map_reaches_both_aliases() {
+    for alias in ["left", "right"] {
+        check_collection_write(
+            &["mode", "pick"],
+            &r#"const left = new Map<string, string>();
+  const right = new Map<string, string>();
+  const modes = (pick ? left : undefined) ?? right;
+  modes.set("first", "closed").set("next", draft.mode);
+  s.found.push({ active: ALIAS.get("next") === "open" });"#
+                .replace("ALIAS", alias),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_short_circuit_keeps_collection_aliases() {
+    for expression in [
+        "(pick ? left : undefined) || right",
+        "((pick ? left : undefined) && right) ?? left",
+    ] {
+        check_collection_write(
+            &["mode", "pick"],
+            &r#"const left = new Set<string>();
+  const right = new Set<string>();
+  const modes = EXPRESSION;
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: right.has("open") });"#
+                .replace("EXPRESSION", expression),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_set_write_reaches_a_later_iteration() {
+    check_collection_write(
+        &["mode", "pick"],
+        r#"const left = new Set<string>();
+  const right = new Set<string>();
+  let modes = left;
+  for (const n of [1, 2]) {
+    modes.add("closed").add(draft.mode);
+    modes = pick ? left : right;
+  }
+  s.found.push({ active: right.has("open") });"#,
+    );
+}
+
+#[test]
+fn collection_flow_map_write_follows_multiple_loop_assignments() {
+    check_collection_write(
+        &["mode", "pick"],
+        r#"const left = new Map<string, string>();
+  const right = new Map<string, string>();
+  let modes = left;
+  let next = left;
+  for (const n of [1, 2, 3]) {
+    modes.set("first", "closed").set("next", draft.mode);
+    modes = next;
+    next = pick ? left : right;
+  }
+  s.found.push({ active: right.get("next") === "open" });"#,
+    );
+}
+
+#[test]
+fn collection_flow_loop_set_observation_reaches_scalar() {
+    check_collection_write(
+        &["mode"],
+        r#"const left = new Set<string>();
+  const right = new Set<string>();
+  let modes = left;
+  let active: boolean = false;
+  for (const n of [1, 2]) {
+    modes.add(draft.mode);
+    active = right.has("open");
+    modes = right;
+  }
+  s.found.push({ active });"#,
+    );
+}
+
+#[test]
+fn collection_flow_loop_map_observation_reaches_scalar() {
+    check_collection_write(
+        &["mode"],
+        r#"const left = new Map<string, string>();
+  const right = new Map<string, string>();
+  let modes = left;
+  let active: boolean = false;
+  for (const n of [1, 2]) {
+    modes.set("key", draft.mode);
+    active = right.get("key") === "open";
+    modes = right;
+  }
+  s.found.push({ active });"#,
+    );
+}
+
+#[test]
+fn collection_flow_loop_sink_reads_previous_write() {
+    check_collection_write(
+        &["mode", "pick"],
+        r#"const left = new Set<string>();
+  const right = new Set<string>();
+  let modes = left;
+  let next = left;
+  for (const n of [1, 2, 3, 4]) {
+    s.found.push({ active: right.has("open") });
+    modes.add(draft.mode);
+    modes = next;
+    next = pick ? left : right;
+  }"#,
+    );
+}
+
+#[test]
+fn collection_flow_loop_element_reads_previous_set_write() {
+    check_collection_write(
+        &["mode"],
+        r#"const xs = new Set<string>();
+  for (const x of [xs, xs]) {
+    s.found.push({ active: x.has("open") });
+    x.add(draft.mode);
+  }"#,
+    );
+}
+
+#[test]
+fn collection_flow_loop_element_reads_previous_map_write() {
+    check_collection_write(
+        &["mode"],
+        r#"const xs = new Map<string, string>();
+  for (const x of [xs, xs]) {
+    s.found.push({ active: x.get("key") === "open" });
+    x.set("key", draft.mode);
+  }"#,
+    );
+}
+
+#[test]
+fn collection_flow_callback_source_observes_previous_iteration_writes() {
+    check_found_write(
+        &["mode"],
+        "{ flags: boolean[] }",
+        r#"const flags = ["a", "b"].map((x, i, all) => {
+    const seen = [...all].includes("open");
+    all.push(draft.mode);
+    return seen;
+  });
+  s.found.push({ flags });"#,
+    );
+}
+
+#[test]
+fn collection_flow_replays_literal_callback_source_without_captured_collections() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { found: { active: boolean }[] };
+const add = handler<{ mode: string }, State>(({ mode }, s) => {
+  const active = ["a", "b"].some((x, i, all) => {
+    const seen = [...all].includes("open");
+    all.push(mode);
+    return seen;
+  });
+  s.found.push({ active });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to found" && flow.value.iter().any(|input| input.read == "mode")
+    }));
+}
+
+#[test]
+fn collection_flow_find_keeps_predicate_writes_to_the_match() {
+    check_predicate_write("find");
+}
+
+#[test]
+fn collection_flow_find_last_keeps_predicate_writes_to_the_match() {
+    check_predicate_write("findLast");
+}
+
+fn check_predicate_write(method: &str) {
+    check_collection_write(
+        &["mode"],
+        &r#"let titles: string[] = [];
+  const chosen = [titles].METHOD(x => {
+    x.push(mode);
+    return true;
+  }) ?? ["fallback"];
+  const active = [...chosen].includes("open");
+  s.found.push({ active });"#
+            .replace("METHOD", method),
+    );
+}
+
+#[test]
+fn collection_flow_reducers_keep_seed_and_callback_arrays() {
+    for method in ["reduce", "reduceRight"] {
+        for (result, mutated) in [("acc", "titles"), ("other", "other")] {
+            check_found_write(
+                &["mode"],
+                "{ titles: string[] }",
+                &r#"let titles: string[] = [];
+  let other: string[] = [];
+  const row = { titles: [1, 2].METHOD((acc, n) => RESULT, titles) };
+  MUTATED.push(draft.mode);
+  s.found.push(row);"#
+                    .replace("METHOD", method)
+                    .replace("MUTATED", mutated)
+                    .replace("RESULT", result),
+            );
+        }
+        check_found_write(
+            &["mode"],
+            "{ titles: string[] }",
+            &r#"let titles: string[] = [];
+  const row = { titles: [titles].METHOD((acc, item) => acc) };
+  titles.push(draft.mode);
+  s.found.push(row);"#
+                .replace("METHOD", method),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_helper_writes_reach_caller_aliases() {
+    check_collection_write(
+        &["mode"],
+        r#"const insert = (xs: Set<string>, key: string) => { xs.add(key); };
+  const modes = new Set<string>();
+  insert(modes, draft.mode);
+  s.found.push({ active: modes.has("open") });"#,
+    );
+    check_collection_write(
+        &["mode"],
+        r#"const insert = (xs: Map<string, string>, key: string) => { xs.set(key, "yes"); };
+  const modes = new Map<string, string>();
+  insert(modes, draft.mode);
+  s.found.push({ active: modes.get("open") === "yes" });"#,
+    );
+    for (name, inputs) in [("titles", &["mode"][..]), ("other", &[][..])] {
+        check_found_write(
+            inputs,
+            "{ titles: string[] }",
+            &r#"const append = (xs: string[], key: string) => { xs.push(key); };
+  let titles: string[] = [];
+  let other: string[] = [];
+  const row = { titles: ARRAY };
+  append(titles, draft.mode);
+  s.found.push(row);"#
+                .replace("ARRAY", name),
+        );
+    }
+}
+
+#[test]
+fn helper_early_return_of_state_array_rejects_push() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { titles: string[] };
+const add = handler<{ mode: string; pick: boolean }, State>((draft, s) => {
+  const choose = (x: string[], y: string[], flag: boolean): string[] => {
+    if (flag) return x;
+    return y;
+  };
+  let local: string[] = [];
+  choose(s.titles, local, draft.pick).push(draft.mode);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let error = refused(&request(source), "PLAN-61");
+    assert!(error.message.contains("local array"), "{error:?}");
+}
+
+#[test]
+fn collection_reads_include_receiver_writes_during_argument_evaluation() {
+    for body in [
+        r#"const insert = (xs: Set<string>, key: string): string => {
+    xs.add(key);
+    return "open";
+  };
+  const modes = new Set<string>();
+  s.found.push({ active: modes.has(insert(modes, draft.mode)) });"#,
+        r#"const insert = (xs: Map<string, string>, key: string): string => {
+    xs.set(key, "yes");
+    return "open";
+  };
+  const modes = new Map<string, string>();
+  s.found.push({ active: modes.get(insert(modes, draft.mode)) === "yes" });"#,
+        r#"const insert = (xs: string[], key: string): string => {
+    xs.push(key);
+    return "open";
+  };
+  let modes: string[] = [];
+  s.found.push({ active: modes.includes(insert(modes, draft.mode)) });"#,
+    ] {
+        check_collection_write(&["mode"], body);
+    }
+}
+
+fn check_insert_flow(row: &str, body: &str) {
+    check_found_write(
+        &["mode"],
+        row,
+        &format!(
+            r#"const insert = (xs: string[], key: string): string => {{
+    xs.push(key);
+    return "closed";
+  }};
+  let titles: string[] = [];
+  {body}"#
+        ),
+    );
+}
+
+#[test]
+fn collection_flow_concat_observes_later_argument_writes() {
+    check_insert_flow(
+        "{ active: boolean }",
+        r#"let prefix: string[] = [];
+  s.found.push({ active: prefix.concat(titles, insert(titles, draft.mode)).includes("open") });"#,
+    );
+}
+
+#[test]
+fn collection_flow_spread_keeps_only_writes_to_shared_elements() {
+    for (result, inputs) in [("snapshot", &[][..]), ("copy.at(0) ?? []", &["mode"][..])] {
+        check_found_write(
+            inputs,
+            "{ titles: string[] }",
+            &r#"const insert = (xs: string[], key: string): string => {
+    xs.push(key);
+    return "closed";
+  };
+  let titles: string[] = [];
+  const groups = [titles];
+  const copy = [...groups, ["last"]];
+  const snapshot = [...titles, insert(titles, draft.mode)];
+  s.found.push({ titles: RESULT });"#
+                .replace("RESULT", result),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_set_snapshots_keep_only_prior_writes() {
+    for body in [
+        r#"const groups = new Set<string>();
+  groups.add(draft.mode);
+  const copy = [...groups, "last"];"#,
+        r#"const groups = new Set([String(draft.mode)]);
+  const copy = Array.from(groups);"#,
+    ] {
+        check_found_write(
+            &["mode"],
+            "{ groups: string[] }",
+            &format!(
+                r#"{body}
+  groups.add(String(pick));
+  s.found.push({{ groups: copy }});"#
+            ),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_map_value_can_mutate_a_shared_array() {
+    check_insert_flow(
+        "{ titles: string[] }",
+        r#"const groups = new Map<string, string>();
+  groups.set("first", insert(titles, draft.mode));
+  s.found.push({ titles });"#,
+    );
+}
+
+#[test]
+fn collection_flow_map_snapshots_keep_keys_and_values_separate() {
+    for (source, shared) in [
+        ("groups.values()", true),
+        ("groups.keys()", false),
+        ("groups.entries().map(([k, v]) => v)", true),
+        ("[...groups].map(([k, v]) => v)", true),
+        ("Array.from(groups, ([k, v]) => k)", false),
+    ] {
+        check_found_write(
+            if shared { &["mode"] } else { &[] },
+            if shared {
+                "{ groups: string[][] }"
+            } else {
+                "{ groups: string[] }"
+            },
+            &r#"let titles: string[] = [];
+  const groups = new Map<string, string[]>();
+  groups.set("first", titles);
+  const copy = SOURCE;
+  titles.push(draft.mode);
+  groups.set(String(pick), []);
+  s.found.push({ groups: copy });"#
+                .replace("SOURCE", source),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_nested_concat_observes_later_argument_writes() {
+    check_insert_flow(
+        "{ groups: string[][] }",
+        r#"let prefix: string[][] = [];
+  s.found.push({ groups: prefix.concat([titles], [[insert(titles, draft.mode)]]) });"#,
+    );
+}
+
+#[test]
+fn collection_flow_push_observes_later_argument_writes() {
+    check_insert_flow(
+        "{ groups: string[][] }",
+        r#"let groups: string[][] = [];
+  groups.push(titles, [insert(titles, draft.mode)]);
+  s.found.push({ groups });"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_observes_later_field_writes() {
+    check_insert_flow(
+        "{ titles: string[]; label: string }",
+        r#"const row = { titles, label: insert(titles, draft.mode) };
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_inline_row_observes_later_field_writes() {
+    check_insert_flow(
+        "{ titles: string[]; label: string }",
+        "s.found.push({ titles, label: insert(titles, draft.mode) });",
+    );
+}
+
+#[test]
+fn collection_flow_array_observes_later_element_writes() {
+    check_insert_flow(
+        "{ groups: string[][] }",
+        "s.found.push({ groups: [titles, [insert(titles, draft.mode)]] });",
+    );
+}
+
+#[test]
+fn collection_flow_tuple_observes_later_element_writes() {
+    check_insert_flow(
+        "{ pair: [string[], string] }",
+        r#"const pair: [string[], string] = [titles, insert(titles, draft.mode)];
+  s.found.push({ pair });"#,
+    );
+}
+
+#[test]
+fn collection_flow_tagged_union_retains_payload_arrays() {
+    let holder =
+        r#"{ item: { kind: "list"; titles: string[] } | { kind: "archive"; titles: string[] } }"#;
+    for (row, value) in [
+        (holder, "holder"),
+        ("{ titles: string[] }", "{ titles: holder.item.titles }"),
+    ] {
+        check_found_write(
+            &["mode"],
+            row,
+            &r#"let titles: string[] = [];
+  const holder: HOLDER = { item: { kind: "list", titles } };
+  const row = VALUE;
+  titles.push(draft.mode);
+  s.found.push(row);"#
+                .replace("HOLDER", holder)
+                .replace("VALUE", value),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_projected_field_retains_its_own_array() {
+    for (name, inputs) in [("titles", &["mode"][..]), ("other", &[][..])] {
+        check_found_write(
+            inputs,
+            "{ titles: string[] }",
+            &r#"let titles: string[] = [];
+  let other: string[] = [];
+  const holder = { titles, other };
+  const row = { titles: holder.FIELD };
+  titles.push(draft.mode);
+  s.found.push(row);"#
+                .replace("FIELD", name),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_projected_map_value_retains_its_array() {
+    check_found_write(
+        &["mode"],
+        "{ titles: string[] }",
+        r#"let titles: string[] = [];
+  const lookup = new Map<string, string[]>();
+  lookup.set("key", titles);
+  const row = { titles: lookup.get("key") ?? ["fallback"] };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_projected_spread_element_retains_its_array() {
+    check_found_write(
+        &["mode"],
+        "{ titles: string[] }",
+        r#"let titles: string[] = [];
+  const groups = [titles];
+  const copy = [...groups];
+  const row = { titles: copy.at(0) ?? ["fallback"] };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_projected_slice_retains_element_arrays() {
+    check_found_write(
+        &["mode"],
+        "{ groups: { titles: string[] }[] }",
+        r#"let titles: string[] = [];
+  const groups = [{ titles }];
+  const row = { groups: groups.slice() };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_shallow_copies_exclude_later_appends_to_the_source() {
+    for copy in ["groups.slice()", "[...groups]"] {
+        check_found_write(
+            &[],
+            "{ groups: { titles: string[] }[] }",
+            &r#"let groups: { titles: string[] }[] = [];
+  const row = { groups: COPY };
+  groups.push({ titles: [draft.mode] });
+  s.found.push(row);"#
+                .replace("COPY", copy),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_map_projection_follows_loop_carried_values() {
+    check_found_write(
+        &["mode"],
+        "{ titles: string[] }",
+        r#"let titles: string[] = [];
+  let selected: string[] = [];
+  const lookup = new Map<string, string[]>();
+  for (const n of [1, 2]) {
+    lookup.set("key", selected);
+    selected = titles;
+  }
+  const row = { titles: lookup.get("key") ?? ["fallback"] };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_push_reads_current_array_contents() {
+    check_found_write(
+        &["mode"],
+        "{ titles: string[] }",
+        r#"let titles: string[] = [];
+  const row = { titles };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_push_reads_nested_array_contents() {
+    check_found_write(
+        &["mode"],
+        "{ groups: { titles: string[] }[] }",
+        r#"let titles: string[] = [];
+  const row = { groups: [{ titles }] };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_tracks_arrays_added_after_construction() {
+    check_found_write(
+        &["mode"],
+        "{ groups: { titles: string[] }[] }",
+        r#"let titles: string[] = [];
+  let groups: { titles: string[] }[] = [];
+  const row = { groups };
+  groups.push({ titles });
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_tracks_arrays_captured_on_later_iterations() {
+    check_found_write(
+        &["mode"],
+        "{ groups: { titles: string[] }[] }",
+        r#"let titles: string[] = [];
+  let later: string[] = [];
+  let groups: { titles: string[] }[] = [];
+  const row = { groups };
+  for (const n of [1, 2]) {
+    groups.push({ titles });
+    titles = later;
+  }
+  later.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_keeps_the_captured_allocation_after_reassignment() {
+    check_found_write(
+        &[],
+        "{ titles: string[] }",
+        r#"let titles: string[] = [];
+  const row = { titles };
+  titles = [];
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_loop_leaves_independently_assigned_collections_alone() {
+    check_collection_write(
+        &[],
+        r#"const left = new Set<string>();
+  const right = new Set<string>();
+  const other = new Set<string>();
+  let modes = left;
+  let separate = new Set<string>();
+  for (const n of [1, 2]) {
+    modes.add("closed").add(draft.mode);
+    modes = pick ? left : right;
+    separate = other;
+  }
+  s.found.push({ active: other.has("open") });"#,
+    );
+}
+
+#[test]
+fn scalar_state_arrays_reject_in_place_push() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { titles: string[] };
+const add = handler<{}, State>((_, s) => {
+  BODY
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for body in [
+        r#"let a: string[] = []; for (const n of [1, 2]) { a.push("x"); a = s.titles; }"#,
+        r#"let a: string[] = [];
+  let b: string[] = [];
+  for (const n of [1, 2, 3]) { a.push("x"); a = b; b = s.titles; }"#,
+        r#"const holder = { titles: s.titles }; const a = holder.titles; a.push("x");"#,
+        r#"const lookup = new Map<string, string[]>();
+  lookup.set("key", s.titles);
+  const a = lookup.get("key") ?? ["local"]; a.push("x");"#,
+        r#"const append = (xs: string[]) => { xs.push("x"); }; append(s.titles);"#,
+        r#"let local: string[] = [];
+  const selected = [1, 2].reduce((acc, n) => s.titles, local);
+  selected.push("x");"#,
+        r#"s.titles.push("x");"#,
+        r#"const titles = s.titles; titles.push("x");"#,
+        r#"const length = s.titles.push("x");"#,
+        r#"const titles = s.titles.length ? s.titles : ["local"]; titles.push("x");"#,
+        r#"const titles = (s.titles.length ? s.titles : undefined) ?? ["local"]; titles.push("x");"#,
+    ] {
+        let error = refused(&request(&source.replace("BODY", body)), "PLAN-61");
+        assert!(error.message.contains("local array"), "{error:?}");
+    }
+}
+
+#[test]
+fn singleton_enum_columns_keep_the_source_input() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { mode: "closed" | "open" }[] };
+const add = handler<{ mode: "open" }, State>(({ mode }, s) => {
+  const draft: { mode: "open" } = { mode };
+  s.items.push(draft);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "mode")
+    }));
+}
+
+#[test]
+fn optional_fallback_keeps_both_inputs() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { title?: string }[] };
+const add = handler<{ note?: string; backup?: string }, State>(({ note, backup }, s) => {
+  s.items.push({ title: note ? PRESENT : backup });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for present in ["note", "String(note)"] {
+        let (compiled, _) = accepted(&request(&source.replace("PRESENT", present)));
+        for name in ["note", "backup"] {
+            assert!(compiled.flows.iter().any(|flow| {
+                flow.sink == "write to items" && flow.value.iter().any(|input| input.read == name)
+            }));
+        }
+    }
+}
+
+#[test]
+fn guarded_string_results_accept_required_fallbacks() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { title: string }[] };
+const add = handler<{ note?: string }, State>(({ note }, s) => {
+  s.items.push({ title: note ? PRESENT : "fallback" });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for present in ["note", "String(note)"] {
+        accepted(&request(&source.replace("PRESENT", present)));
+    }
+}
+
+#[test]
+fn optional_singleton_enum_columns_keep_the_source_input() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { mode?: "closed" | "open" }[] };
+const add = handler<{ mode?: "open" }, State>(({ mode }, s) => {
+  const draft: { mode?: "open" } = { mode };
+  s.items.push({ mode: draft.mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "mode")
+    }));
+}
+
+#[test]
+fn optional_enum_columns_accept_only_the_cases_left_by_a_guard() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { mode?: "closed" | "open" }[] };
+const add = handler<{ mode: "archived" | "closed" | "open" }, State>(({ mode }, s) => {
+  if (mode !== "archived") s.items.push({ mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    accepted(&request(source));
 }
