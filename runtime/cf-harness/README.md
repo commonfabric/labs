@@ -4459,17 +4459,18 @@ as `[[passage-…]]`, and each of its tools refuses an input that names one. The
 stored text is the passage as the page laid it out, or, where the page's white
 space would take it past 500 characters, as compared, each run of white space
 one space. Each passage also carries, from the harness's record of the read, a
-`BrowserObserved` atom (CFC BD34) naming the site, the digest of the text,
-whether the read was in a locked-down session (`credentialed`), `secure` only
-where the host reported a secure connection (it reports one for locked-down
-sessions only), and when it was read, unless, before the read, an agent of the
-run had run a script in the session, given it input or handed it to the person,
-or the run had taken it over from an earlier job
-(`BrowsingSessions.wroteInto()`). Where the host reported more than the page's
-origin and the harness could parse it, a passage also carries the page's address
-under its `url-address` clause, which only the person's display admits
-(`src/tools/answer.ts`). A passage read by an agent whose context holds an
-assumed label is marked `labelAssumed`, and a browsing run, a checker given
+`BrowserObserved` atom (CFC BD34) naming the site, the digest of the text with
+each run of white space one space and the ends trimmed (not of the stored text,
+which may keep the page's line breaks), whether the read was in a locked-down
+session (`credentialed`), `secure` only where the host reported a secure
+connection (it reports one for locked-down sessions only), and when it was read,
+unless, before the read, an agent of the run had run a script in the session,
+given it input or handed it to the person, or the run had taken it over from an
+earlier job (`BrowsingSessions.wroteInto()`). Where the host reported more than
+the page's origin and the harness could parse it, a passage also carries the
+page's address under its `url-address` clause, which only the person's display
+admits (`src/tools/answer.ts`). A passage read by an agent whose context holds
+an assumed label is marked `labelAssumed`, and a browsing run, a checker given
 `context` and a reading run carry the mark of the agent that starts them. The
 agent runner keeps the passages a completed answer cites, with their labels,
 addresses and whether each label is assumed, for the person's display, and so
