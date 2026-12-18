@@ -12,6 +12,16 @@
 
 const canvasOnCpu = "--disable-accelerated-2d-canvas";
 
+const args = [canvasOnCpu];
+if (Deno.env.get("CI")) {
+  args.push("--no-sandbox");
+  // GitHub's Linux runners have no GPU. Use ANGLE's software driver to run
+  // the WebGL draw and context-loss tests with an actual WebGL context.
+  if (Deno.build.os === "linux") {
+    args.push("--use-gl=angle", "--use-angle=swiftshader");
+  }
+}
+
 export default {
-  args: Deno.env.get("CI") ? [canvasOnCpu, "--no-sandbox"] : [canvasOnCpu],
+  args,
 };
