@@ -10,6 +10,7 @@ import {
   HARNESS_CFC_MODEL_CONTEXT_READS_LIMIT,
   HARNESS_CFC_MODEL_CONTEXT_REPORT_READS_LIMIT,
   type HarnessCfcModelContext,
+  harnessCfcModelContextLabelAssumed,
   type HarnessCfcModelContextObservationInput,
   type HarnessCfcModelContextRead,
   harnessCfcModelContextReads,
@@ -314,6 +315,38 @@ describe("cfc-model-context", () => {
         [commandOutput(2, []), commandOutput(3, [], [])],
         "2026-09-21T10:00:00.000Z",
       )).toBeUndefined();
+    });
+
+    it("records a public output whose label is assumed, and the context stays assumed through later observations and once carried on", () => {
+      const assumed = { ...commandOutput(1, []), labelAssumed: true as const };
+      const context = appendHarnessCfcModelContextObservations(
+        undefined,
+        [assumed],
+        "2026-09-21T10:00:00.000Z",
+      );
+      expect(context?.observations.map((o) => o.labelAssumed)).toEqual([true]);
+      expect(harnessCfcModelContextLabelAssumed(context)).toBe(true);
+      const later = appendHarnessCfcModelContextObservations(
+        context,
+        [commandOutput(2, [observedSecret])],
+        "2026-09-21T10:01:00.000Z",
+      );
+      expect(harnessCfcModelContextLabelAssumed(later)).toBe(true);
+      // A child that inherits the context, or a resumed run or chat turn
+      // that carries it, holds the same observations.
+      expect(harnessCfcModelContextLabelAssumed(structuredClone(later))).toBe(
+        true,
+      );
+      expect(
+        harnessCfcModelContextLabelAssumed(
+          appendHarnessCfcModelContextObservations(
+            undefined,
+            [commandOutput(1, [observedSecret])],
+            "2026-09-21T10:00:00.000Z",
+          ),
+        ),
+      ).toBe(false);
+      expect(harnessCfcModelContextLabelAssumed(undefined)).toBe(false);
     });
 
     it("keeps a labeled output's declaration that it read nothing, and the label it joins", () => {

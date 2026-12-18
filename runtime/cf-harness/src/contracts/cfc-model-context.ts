@@ -84,7 +84,12 @@ export interface HarnessCfcModelContextObservation {
   channels: readonly HarnessCfcModelContextChannel[];
   policy: "observed";
 
-  /** The output's confidentiality; `{confidentiality: []}` for a public one. */
+  /**
+   * The output's confidentiality: `{confidentiality: []}` for a public one,
+   * and for one whose label is not known (`labelAssumed`), where it is only
+   * what the harness knows of it. A reader that releases or seals by this
+   * label checks `labelAssumed` first.
+   */
   label: IFCLabel;
   truncated?: boolean;
 
@@ -94,6 +99,17 @@ export interface HarnessCfcModelContextObservation {
    * says nothing about what it read.
    */
   reads?: readonly HarnessCfcModelContextRead[];
+
+  /**
+   * Present when the output's label is assumed rather than known: something
+   * reached the model with no label of its own and no declared reads (labeled
+   * by its query, or not at all: any output no observation labelled, unless
+   * its tool labels its output itself), or a child run that observed such an
+   * output returned to this one. `label` is then a lower bound, not the
+   * label. A run whose context holds one cannot know the label of what it
+   * writes (`harnessCfcModelContextLabelAssumed`).
+   */
+  labelAssumed?: true;
 }
 
 export interface HarnessCfcModelContextObservationInput {
@@ -104,14 +120,30 @@ export interface HarnessCfcModelContextObservationInput {
   label: IFCLabel;
   truncated?: boolean;
   reads?: readonly HarnessCfcModelContextRead[];
+  labelAssumed?: true;
 }
+
+/**
+ * Whether anything in `context` reached the model under an assumed label
+ * (`HarnessCfcModelContextObservation.labelAssumed`). The context goes
+ * wherever the run's label goes (a child inherits it, a continuation and an
+ * interactive chat's next turn carry it, a child's return is observed by its
+ * parent), so this does too.
+ */
+export const harnessCfcModelContextLabelAssumed = (
+  context: HarnessCfcModelContext | undefined,
+): boolean =>
+  context?.observations.some((observation) =>
+    observation.labelAssumed === true
+  ) ?? false;
 
 /**
  * The record of what entered the model through tool outputs: one observation
  * per output that reached it under a confidentiality label or that declares
  * the reads it made, whatever its label, and the running join of their
  * confidentiality as `label`. An output with no confidentiality that declares
- * no reads leaves no observation. A host that declares its reads makes this
+ * no reads leaves no observation, unless its label is assumed
+ * (`labelAssumed`): then it is kept, with what is known of its label. A host that declares its reads makes this
  * the record of what the model was shown of the person's data, which a host
  * builds its receipts from (`harnessCfcModelContextReads`).
  *
@@ -179,7 +211,8 @@ export const mergeConfidentialityOnlyLabels = (
 
 /**
  * The observation `input` records, or `undefined` when it reached the model
- * through no channel, or carried no confidentiality and declares no read.
+ * through no channel, or carried no confidentiality, declares no read and has
+ * a known label.
  * Reads past {@link HARNESS_CFC_MODEL_CONTEXT_READS_LIMIT} are refused: the
  * tool that made the output bounds them before the model sees it.
  */
@@ -193,7 +226,8 @@ export const createHarnessCfcModelContextObservation = (
   const { reads } = input;
   if (
     input.channels.length === 0 ||
-    (label === undefined && (reads === undefined || reads.length === 0))
+    (label === undefined && (reads === undefined || reads.length === 0) &&
+      input.labelAssumed !== true)
   ) {
     return undefined;
   }
@@ -216,6 +250,7 @@ export const createHarnessCfcModelContextObservation = (
     label: label ?? { confidentiality: [] },
     ...(input.truncated === true ? { truncated: true } : {}),
     ...(reads !== undefined ? { reads: cloneJsonValue(reads) } : {}),
+    ...(input.labelAssumed === true ? { labelAssumed: true } : {}),
   };
 };
 
@@ -307,12 +342,14 @@ export const appendHarnessCfcModelContextObservations = (
       ...newObservations.map((observation) => observation.label),
     ]),
   );
-  // An observation that declares a read is kept whatever its label; one that
-  // declares none and whose only confidentiality was prompt-slot influence
-  // is not.
+  // An observation that declares a read, or whose label is assumed, is kept
+  // whatever its label; one that declares none and whose only
+  // confidentiality was prompt-slot influence is not.
   if (
     label === undefined &&
-    !newObservations.some((observation) => (observation.reads?.length ?? 0) > 0)
+    !newObservations.some((observation) =>
+      (observation.reads?.length ?? 0) > 0 || observation.labelAssumed === true
+    )
   ) {
     return context;
   }
