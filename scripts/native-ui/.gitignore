@@ -1,0 +1,5 @@
+/target/
+/control/
+/card/
+/presentation/
+__pycache__/

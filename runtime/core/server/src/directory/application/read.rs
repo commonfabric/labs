@@ -1015,6 +1015,14 @@ impl Read {
     ) -> Option<Rendered> {
         let mut projection = projection;
         let mut subscription = subscription.clone();
+        let native = super::native::arguments(
+            live,
+            peer,
+            &subscription,
+            installed,
+            &mut projection,
+            dependencies,
+        )?;
         let prepared = projection.prepare_search(
             live,
             peer,
@@ -1057,7 +1065,7 @@ impl Read {
             &eval,
             &display,
             &mut labels,
-            template,
+            (template, native.as_ref().map(|args| args.params.as_slice())),
             None,
         )? {
             Ok(image) => image,
@@ -1077,6 +1085,9 @@ impl Read {
         )?;
         if !admits_image(peer, &image) {
             return None;
+        }
+        if let Some(args) = &native {
+            args.check_mount(&image, subscription.view)?;
         }
         // Check direct editor copies against session defaults, as on a
         // browser mount. A row client receives no durable singleton state.
@@ -1102,7 +1113,8 @@ impl Read {
             positions,
             rows: vec![],
             plans: Default::default(),
-            mounted_membership: false,
+            // Losing public access withdraws a widget even if the owner can still read.
+            mounted_membership: native.as_ref().is_some_and(|args| args.widget),
             providers: Default::default(),
         })
     }

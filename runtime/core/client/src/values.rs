@@ -427,26 +427,51 @@ pub async fn event(
     ))
 }
 
-fn binding(v: &Json) -> Result<Value> {
+fn binding(v: &Json, base: Option<&Address>, references: &mut Vec<Address>) -> Result<Value> {
     Ok(match v {
         Json::Null => Value::Unit,
         Json::Bool(b) => Value::Bool(*b),
         Json::Number(n) => Value::number(n.as_f64().ok_or("Invalid number")?),
         Json::String(s) => Value::text(&s.as_str().into()),
+        Json::Object(map) if map.len() == 1 && v["instance"].is_string() => {
+            let base = base.ok_or("Missing binding address")?;
+            let target = instance_address(base, text(&v["instance"])?)?;
+            let Some(Entity::Row(id)) = target.entity() else {
+                return Err("Expected instance row".into());
+            };
+            if base.space() != target.space() {
+                return Err("Expected same-space instance".into());
+            }
+            if references.len() >= crate::journal::MAX_INSTANCES {
+                return Err(usage("Too many instance bindings for the journal").into());
+            }
+            references.push(target.clone());
+            Value::Ref(*id)
+        }
         Json::Object(map) if map.len() == 1 && v["int"].is_i64() => {
             Value::Int(v["int"].as_i64().unwrap())
         }
         Json::Array(items) => Value::Array(
             items
                 .iter()
-                .map(|item| binding(item).map(Some))
+                .map(|item| binding(item, base, references).map(Some))
                 .collect::<Result<_>>()?,
         ),
         _ => return Err(usage("Expected a scalar or array binding").into()),
     })
 }
 
+#[cfg(test)]
 pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
+    reserved_at(export, args, None, &mut Vec::new())
+}
+
+pub fn reserved_at(
+    export: &Export,
+    args: &Json,
+    base: Option<&Address>,
+    references: &mut Vec<Address>,
+) -> Result<Vec<u8>> {
     let Some(Type::Record(fs)) = &export.event else {
         return Err("Missing space verb type".into());
     };
@@ -468,7 +493,7 @@ pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
                 "bytes" => {
                     Value::Bytes(hex::decode(text(v)?).map_err(|_| usage("Expected hex bytes"))?)
                 }
-                "value" => binding(v)?,
+                "value" => binding(v, base, references)?,
                 "record" => {
                     let mut bindings = BTreeMap::new();
                     for (key, value) in v
@@ -476,7 +501,10 @@ pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
                         .ok_or_else(|| usage("Expected binding object"))?
                     {
                         let id = key.parse().map_err(|_| usage("Expected input ID"))?;
-                        if bindings.insert(id, binding(value)?).is_some() {
+                        if bindings
+                            .insert(id, binding(value, base, references)?)
+                            .is_some()
+                        {
                             return Err(usage(&format!("Repeated input {key}")).into());
                         }
                     }
@@ -511,7 +539,7 @@ mod tests {
     #[test]
     fn bindings_preserve_nested_arrays_and_reject_unknown_objects() {
         assert_eq!(
-            binding(&json!([[true, false], []])).unwrap(),
+            binding(&json!([[true, false], []]), None, &mut Vec::new()).unwrap(),
             Value::Array(vec![
                 Some(Value::Array(vec![
                     Some(Value::Bool(true)),
@@ -520,7 +548,18 @@ mod tests {
                 Some(Value::Array(vec![])),
             ])
         );
-        assert!(binding(&json!([{"unknown":1}])).is_err());
+        assert!(binding(&json!([{"unknown":1}]), None, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn nested_instance_bindings_stop_at_the_journal_limit() {
+        let space = MlDsa65Did::from_digest([6; 32]);
+        let base = crate::parse_lenient(&format!("cf://example.com/{space}"), None).unwrap();
+        let item = json!([[{"instance": hex::encode([7; 32])}]]);
+        let mut references = vec![base.clone(); crate::journal::MAX_INSTANCES - 1];
+        binding(&item, Some(&base), &mut references).unwrap();
+        assert!(binding(&item, Some(&base), &mut references).is_err());
+        assert_eq!(references.len(), crate::journal::MAX_INSTANCES);
     }
 
     #[test]

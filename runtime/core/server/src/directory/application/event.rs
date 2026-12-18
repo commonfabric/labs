@@ -2097,11 +2097,35 @@ impl Execution<'_> {
                 )
             });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
+                // System decisions are always present. Leave a provider with
+                // deployment review rules entirely on its configured path.
+                let can_mount = settings.is_some_and(|policy| {
+                    let plan = crate::auth::hex(&installed.hash.0);
+                    policy.endorsed_plans.is_empty()
+                        && !policy
+                            .reviewed_actions
+                            .iter()
+                            .any(|action| action.plan == plan)
+                });
+                let mounted = if can_mount
+                    && template.is_none()
+                    && target.is_some()
+                    && message.evidence.is_some()
+                {
+                    crate::directory::gesture::mounted(peer, message, |review| {
+                        super::native::disclosure(self.live?, peer, review)
+                    })
+                } else {
+                    None
+                };
                 let approval = crate::directory::gesture::verify_gesture(
                     &mut self.reader.borrow_mut(),
                     peer,
                     message,
-                    surface.as_ref(),
+                    crate::directory::gesture::ReviewSurfaces {
+                        mounted,
+                        installed: surface.as_ref(),
+                    },
                     &mut caller,
                     target,
                     template

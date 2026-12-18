@@ -26,6 +26,10 @@ pub mod lock;
 #[path = "table.rs"]
 mod vocabulary;
 
+/// Target symbols accepted as computed keys in addition to the browser UI.
+pub const PRESENTATION_SYMBOLS: &[&str] =
+    &["UIterminal", "UIswift", "UIandroid", "UIwidget", "UIgpu"];
+
 /// The authoring vocabulary and ephemeral field operations.
 pub mod table {
     pub use super::vocabulary::*;
@@ -41,7 +45,13 @@ pub mod table {
             ("Presence", "type", &[1][..]),
             ("Profile", "interface", &[0][..]),
             ("present", "function", &[1][..]),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            super::PRESENTATION_SYMBOLS
+                .iter()
+                .map(|&name| (name, "const", &[0][..])),
+        ) {
             table.exports.insert(
                 name,
                 Export {

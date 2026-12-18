@@ -1,0 +1,16 @@
+[package]
+name = "fabric-ui-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+commonfabric-core-client = { path = "../../../runtime/core/client" }
+commonfabric-core-identity = { path = "../../../runtime/core/identity" }
+hex = "0.4"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+zeroize = "1"

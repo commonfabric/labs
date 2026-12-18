@@ -164,7 +164,7 @@ and an implementer does not settle one silently.
 | Q18 | The numbers with no default: the retry window, the lifetimes of a session, a build, the description, a delegation, and an invitation, the uses of an invitation, and the spaces a principal may create | 17, 20, 21, 22, 23 |
 | Q19 | The exit status the command line gives for each class of outcome | 20 |
 | Q20 | May a pattern declare a release of the one fact that an action was taken, for a handler that branches on confidential data? | 20 |
-| Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 21, 24 |
+| Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 09, 21, 24 |
 | Q23 | Does the cutover wait until every person to be carried has a binding, or is a person with none left out of every member relation and asked to join again (LIFE-76)? | 13 |
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
 | Q26 | How long may one event hold a space's writer? `event-bytes` bounds it, and the large-store targets ask for an event of at least 8 MiB | 20, 06 |

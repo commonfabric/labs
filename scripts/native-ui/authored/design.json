@@ -1,0 +1,205 @@
+{
+  "embeddedInsets": [14, 10, 22, 10],
+  "layout": {
+    "points": [
+      [
+        0.464,
+        0.357
+      ],
+      [
+        0.171,
+        0.146
+      ],
+      [
+        0.688,
+        0.108
+      ],
+      [
+        0.831,
+        0.461
+      ],
+      [
+        0.704,
+        0.77
+      ],
+      [
+        0.342,
+        0.734
+      ],
+      [
+        0.143,
+        0.452
+      ]
+    ],
+    "edges": [
+      [
+        1,
+        2
+      ],
+      [
+        1,
+        3
+      ],
+      [
+        1,
+        4
+      ],
+      [
+        1,
+        5
+      ],
+      [
+        1,
+        6
+      ],
+      [
+        1,
+        7
+      ],
+      [
+        2,
+        7
+      ],
+      [
+        3,
+        4
+      ],
+      [
+        4,
+        5
+      ],
+      [
+        5,
+        6
+      ],
+      [
+        6,
+        7
+      ]
+    ],
+    "mobile": [
+      [
+        0.488,
+        0.339
+      ],
+      [
+        0.173,
+        0.108
+      ],
+      [
+        0.688,
+        0.081
+      ],
+      [
+        0.829,
+        0.394
+      ],
+      [
+        0.767,
+        0.728
+      ],
+      [
+        0.359,
+        0.7
+      ],
+      [
+        0.164,
+        0.427
+      ]
+    ],
+    "insets": [
+      89,
+      12,
+      70,
+      12
+    ],
+    "mobileInsets": [
+      112,
+      0,
+      19,
+      0
+    ],
+    "compactAt": 690,
+    "zoom": [
+      0.85,
+      2.1
+    ],
+    "motion": [
+      3.0,
+      0.26
+    ],
+    "hit": [
+      206,
+      128
+    ],
+    "smallHit": [
+      115,
+      91
+    ],
+    "byOrder": true
+  },
+  "passes": [
+    {
+      "primitive": "screen",
+      "vertex": "quad.glsl",
+      "fragment": "dust.glsl",
+      "blend": "opaque"
+    },
+    {
+      "primitive": "edge",
+      "vertex": "quad.glsl",
+      "fragment": "filament.glsl",
+      "width": 9,
+      "blend": "add"
+    },
+    {
+      "primitive": "point",
+      "vertex": "quad.glsl",
+      "fragment": "beacon.glsl",
+      "extent": [
+        236,
+        236
+      ],
+      "smallExtent": [
+        140,
+        140
+      ],
+      "blend": "add"
+    },
+    {
+      "primitive": "label",
+      "vertex": "quad.glsl",
+      "fragment": "ink.glsl",
+      "extent": [
+        228,
+        96
+      ],
+      "smallExtent": [
+        121,
+        73
+      ],
+      "offset": [
+        0,
+        89
+      ],
+      "smallOffset": [
+        0,
+        58
+      ],
+      "blend": "over",
+      "font": "500 14px -apple-system, BlinkMacSystemFont, Arial, sans-serif",
+      "smallFont": "500 11px Arial",
+      "line": 17,
+      "smallLine": 12,
+      "secondary": "11px ui-monospace, monospace",
+      "smallSecondary": "9px ui-monospace, monospace",
+      "color": "#f2f4ff",
+      "muted": "#99abc8",
+      "highlight": "#ffdaa1",
+      "shadow": "#030617",
+      "blur": 5,
+      "lines": 3,
+      "smallLines": 2
+    }
+  ]
+}

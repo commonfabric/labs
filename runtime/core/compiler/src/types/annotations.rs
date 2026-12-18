@@ -560,7 +560,8 @@ impl<'a> Checker<'a, '_> {
         }
         if let PropertyKey::Identifier(id) = k
             && let T::Author(n) = self.identifier(id)?
-            && matches!(n.as_str(), "UI" | "TITLE")
+            && (matches!(n.as_str(), "UI" | "TITLE")
+                || crate::PRESENTATION_SYMBOLS.contains(&n.as_str()))
         {
             return Ok(format!("[{n}]"));
         }

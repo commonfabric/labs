@@ -239,7 +239,8 @@ struct Lookup<'a> {
 
 // Only signed invocations admitted by the socket can carry this evidence.
 // Resolve the delivery again at commit, after any time in the writer queue.
-fn rendered(
+fn resolve_render(
+    mounted: bool,
     peer: &Peer,
     message: &EventMessage,
 ) -> Option<(
@@ -267,11 +268,12 @@ fn rendered(
         return None;
     };
     let auth = &peer.verified;
-    let render = auth
-        .renders
-        .lock()
-        .ok()?
-        .resolve(message, &review, now(), auth.validity)?;
+    let renders = auth.renders.lock().ok()?;
+    let render = if mounted {
+        renders.mounted(message, &review, now(), auth.validity)?
+    } else {
+        renders.resolve(message, &review, now(), auth.validity)?
+    };
     Some((review, render))
 }
 
@@ -310,7 +312,7 @@ pub(super) fn original_slice(
     message: &EventMessage,
     action: &super::application::TemplateAction,
 ) -> Option<Vec<u8>> {
-    let (review, _) = rendered(peer, message)?;
+    let (review, _) = resolve_render(false, peer, message)?;
     signed_slice(&review, message.plan?, action)
 }
 
@@ -321,7 +323,7 @@ fn confirmation(
 ) -> Option<(SignedGesture, NonceRecord, Option<Vec<u8>>)> {
     use commonfabric_core_identity::sha256;
     use trusted::interaction::{Binding, discloses_digest};
-    let (review, render) = rendered(peer, message)?;
+    let (review, render) = resolve_render(false, peer, message)?;
     let proof = SignedGesture {
         payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
         signature: peer.verified.reviewed_signature(message)?,
@@ -375,7 +377,7 @@ fn confirmation(
 
 /// Resolves signed delivery handles or a legacy challenge.
 pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateReview> {
-    if let Some((r, render)) = rendered(peer, message) {
+    if let Some((r, render)) = resolve_render(false, peer, message) {
         return Some(TemplateReview {
             owning_row: r.row_handle.as_slice().try_into().ok()?,
             template_hash: r.template_hash,
@@ -435,11 +437,107 @@ pub(super) struct ApprovalEvidence {
     pub slice: Option<Vec<u8>>,
 }
 
+pub(super) struct Mounted {
+    surface: Surface,
+    proof: SignedGesture,
+    record: NonceRecord,
+    endorsement: String,
+    slice: Vec<u8>,
+}
+
+// The outer review names the exact platform template and delivery. The inner
+// gesture authorizes only the write contract of the provider at that edge.
+pub(super) fn mounted(
+    peer: &Peer,
+    m: &EventMessage,
+    project: impl FnOnce(&trusted::interaction::Review) -> Option<(serde_json::Value, String)>,
+) -> Option<Mounted> {
+    use commonfabric_core_identity::sha256;
+    use trusted::interaction::{Binding, discloses_digest, snapshot_bytes};
+    let (r, render) = resolve_render(true, peer, m)?;
+    let proof = SignedGesture {
+        payload: std::str::from_utf8(r.path.get(8..)?).ok()?.to_owned(),
+        signature: peer.verified.reviewed_signature(m)?,
+    };
+    let evidence: trusted::Evidence = serde_json::from_str(&proof.payload).ok()?;
+    if evidence.gesture_time as f64 != m.created_at_ms
+        || evidence.nonce != hex(&m.client_event_id)
+        || render.positions.user.is_some()
+    {
+        return None;
+    }
+    let (disclosure, endorsement) = project(&r)?;
+    let values: Values = serde_json::from_value(disclosure).ok()?;
+    let plan = m.plan?;
+    if *values.get("template")? != hex(&r.template_hash)
+        || *values.get("provider")? != hex(&m.instance)
+        || *values.get("plan")? != hex(&plan)
+        || *values.get("verb")? != m.handler.to_string()
+    {
+        return None;
+    }
+    let holes = values
+        .iter()
+        .map(|(k, v)| Binding {
+            name: k.as_bytes(),
+            value: v.as_bytes(),
+            label: &[],
+            provenance: &r.instance_handle,
+            threshold: &plan,
+        })
+        .collect::<Vec<_>>();
+    let slice = snapshot_bytes(&holes)?;
+    if sha256(&slice) != r.snapshot_digest
+        || discloses_digest(&holes, sha256)? != r.discloses_digest
+        || discloses_digest(&[], sha256)? != r.inputs_digest
+    {
+        return None;
+    }
+    let surface = Surface {
+        plan: hex(&plan),
+        verb: m.handler,
+        template: values.get("contract")?.clone(),
+        action: values.get("action")?.clone(),
+        purpose: "Mounted review".into(),
+        inputs: Default::default(),
+    };
+    let record = NonceRecord {
+        session: hex(&peer.id),
+        principal_key: peer.session.session_signing_key,
+        claim_class: m.handler,
+        nonce: evidence.nonce,
+        issued_at: render.at,
+        expires_at: render.at.checked_add(peer.verified.validity)?,
+        instance: hex(&m.instance),
+        owning_row: values.get("owner")?.clone(),
+        plan_hash: surface.plan.clone(),
+        template_hash: surface.template.clone(),
+        action_node: surface.action.clone(),
+        positions: [("space".into(), render.positions.space)].into(),
+        disclosed_bindings: values,
+    };
+    Some(Mounted {
+        surface,
+        proof,
+        record,
+        endorsement,
+        slice,
+    })
+}
+
+pub(super) struct ReviewSurfaces<'a> {
+    pub mounted: Option<Mounted>,
+    pub installed: Option<&'a EndorsedSurface<'a>>,
+}
+
 pub(super) fn verify_gesture(
     reader: &mut commonfabric_core_store::binding::Reader,
     peer: &Peer,
     m: &EventMessage,
-    surface: Option<&EndorsedSurface<'_>>,
+    ReviewSurfaces {
+        mounted,
+        installed: surface,
+    }: ReviewSurfaces<'_>,
     session: &mut commonfabric_core_exec::cfc::Session,
     target: Option<ReviewTarget>,
     template: Option<(
@@ -452,14 +550,25 @@ pub(super) fn verify_gesture(
     if m.evidence.is_none() && surface.is_none() && target.is_none() {
         return Ok(None);
     }
-    let EndorsedSurface {
-        surface,
-        endorsement,
-    } = surface.ok_or(Refusal::Endorsement)?;
+    let (surface, endorsement, receipt) = match mounted {
+        Some(Mounted {
+            ref surface,
+            ref endorsement,
+            proof,
+            record,
+            slice,
+        }) => (surface, endorsement.as_str(), Some((proof, record, slice))),
+        None => {
+            let installed = surface.ok_or(Refusal::Endorsement)?;
+            (&installed.surface, installed.endorsement, None)
+        }
+    };
     if peer.session.acts_for || (template.is_none() && m.owning_row.is_some()) {
         return Err(Refusal::Session);
     }
-    let (signed, direct, slice) = if let Some(signed) = m
+    let (signed, direct, slice) = if let Some((proof, record, slice)) = receipt {
+        (proof, Some(record), Some(slice))
+    } else if let Some(signed) = m
         .evidence
         .as_deref()
         .and_then(SignedGesture::decode_evidence)
@@ -506,14 +615,14 @@ pub(super) fn verify_gesture(
         gesture: Some(&signed),
         presence: None,
     };
+    let crypto = GestureCrypto {
+        verified: tx.direct.as_ref().map(|_| &signed),
+        principal: peer.session.session_signing_key,
+    };
     if let Some((_, plan, handler, ingress)) = template {
-        let crypto = GestureCrypto {
-            verified: tx.direct.as_ref().map(|_| &signed),
-            principal: peer.session.session_signing_key,
-        };
         session.verify_template(&crypto, &mut tx, request, (plan, handler, ingress))?;
     } else if let Some(target) = target {
-        session.verify_review(&ReviewCrypto, &mut tx, request, target)?;
+        session.verify_review(&crypto, &mut tx, request, target)?;
     } else {
         trusted::commit(&ReviewCrypto, &mut tx, request)?;
     }

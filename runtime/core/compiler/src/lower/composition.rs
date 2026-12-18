@@ -171,10 +171,13 @@ pub(super) fn declarations<'a>(
             let ObjectPropertyKind::ObjectProperty(p) = prop else {
                 return Err(graph.error(&body_file, prop.span(), "PLAN-61", "name each output"));
             };
-            let name = if p.computed && graph.author(&body_file, p.key.span(), "UI") {
-                "[UI]".into()
-            } else if p.computed && graph.author(&body_file, p.key.span(), "TITLE") {
-                "[TITLE]".into()
+            let name = if p.computed
+                && let Some(symbol) = ["UI", "TITLE"]
+                    .into_iter()
+                    .chain(crate::PRESENTATION_SYMBOLS.iter().copied())
+                    .find(|symbol| graph.author(&body_file, p.key.span(), symbol))
+            {
+                format!("[{symbol}]")
             } else if !p.computed
                 && let Some(name) = p.key.static_name()
             {

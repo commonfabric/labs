@@ -775,7 +775,7 @@ impl Live {
                 &eval,
                 &display,
                 labels,
-                ui::is_directory(&installed),
+                (ui::is_directory(&installed), None),
                 Some(&selected),
             )?
             .ok()?;

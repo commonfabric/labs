@@ -1129,7 +1129,15 @@ impl Browser {
         }
         let mut image = projection
             .mounted
-            .image(live, request, &eval, &display, labels, project, None)?
+            .image(
+                live,
+                request,
+                &eval,
+                &display,
+                labels,
+                (project, None),
+                None,
+            )?
             .inspect_err(|&error| *failure = Some((error, error.visible(world, &display, labels))))
             .ok()?;
         windows.origins = projection.origins;
@@ -1538,11 +1546,28 @@ impl MountedSearch {
         eval: &Evaluator,
         display: &commonfabric_core_kernel::Clearance,
         labels: &mut LabelDictionary,
-        directory: bool,
+        (directory, native): (bool, Option<&[commonfabric_core_exec::Datum]>),
         selected: Option<&BTreeSet<ViewId>>,
     ) -> Option<Result<views::Image, ReadFailure>> {
-        let mut render = |evaluator: &Evaluator| {
-            view_image(
+        let native = match native {
+            Some(params) => Some(Arguments {
+                params,
+                floor: Some(&params.first()?.label),
+                selected,
+            }),
+            None => None,
+        };
+        let mut render = |evaluator: &Evaluator| match native {
+            Some(args) => with_arguments(
+                eval.plan(),
+                request,
+                evaluator,
+                display,
+                labels,
+                directory,
+                args,
+            ),
+            None => view_image(
                 eval.plan(),
                 request,
                 evaluator,
@@ -1550,7 +1575,7 @@ impl MountedSearch {
                 labels,
                 directory,
                 selected,
-            )
+            ),
         };
         if self.sites.is_empty() {
             return Some(render(eval));
@@ -1590,6 +1615,41 @@ pub(super) fn view_image(
         .iter()
         .map(|p| constant_datum(p, &labels.public()))
         .collect::<Vec<_>>();
+    with_arguments(
+        plan,
+        request,
+        eval,
+        display,
+        labels,
+        directory,
+        Arguments {
+            params: &params,
+            floor: None,
+            selected,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct Arguments<'a> {
+    params: &'a [commonfabric_core_exec::Datum],
+    floor: Option<&'a commonfabric_core_kernel::TimedLabel>,
+    selected: Option<&'a BTreeSet<ViewId>>,
+}
+
+fn with_arguments(
+    plan: &ExecutablePlan,
+    request: &BrowserSubscription,
+    eval: &Evaluator,
+    display: &commonfabric_core_kernel::Clearance,
+    labels: &mut LabelDictionary,
+    directory: bool,
+    Arguments {
+        params,
+        floor,
+        selected,
+    }: Arguments<'_>,
+) -> Result<views::Image, ReadFailure> {
     let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
     let mut image = views::Image::new();
     let walked = views::walk(plan, request, |id, nested| {
@@ -1609,7 +1669,7 @@ pub(super) fn view_image(
                 .iter()
                 .any(|p| p.source == ParameterSource::Caller)
         {
-            params.as_slice()
+            params
         } else {
             &[]
         };
@@ -1632,6 +1692,18 @@ pub(super) fn view_image(
             }
             0
         };
+        // Even an empty output or a constant heading can depend on the
+        // native composition resolving. Protect the whole occurrence.
+        if let Some(mark) = floor {
+            output.existence = labels
+                .observe(&output.existence, mark)
+                .map_err(|_| commonfabric_core_exec::Refusal::Refused)?;
+            for row in &mut output.rows {
+                row.record.label = labels
+                    .observe(&row.record.label, mark)
+                    .map_err(|_| commonfabric_core_exec::Refusal::Refused)?;
+            }
+        }
         image.insert(
             (id, slot),
             if directory {
