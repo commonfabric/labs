@@ -59,13 +59,18 @@ dedicated worker.
   rows_, which are the rows the server sent for its subscriptions with the
   positions they are current at; its pending events; the state of each
   mounted view; the session-scope partitions; and the plans it has
-  installed, by hash.
+  installed, by hash. A client that keeps a replica holds the confirmed
+  rows, the plans, the pending events, and the session-scope partitions in
+  it as well, across sessions ([Client replica](30-client-replica.md)).
 - **CLIENT-8.** The browser build is the one CORE-16 defines: the function
   representation, the operation library, the kernel, the plan verifier, the
   executor, the memory image, and the entry points, from the same source as
-  the server's build. It has no SQLite binding and no server host. Confirmed
-  rows are held in the memory image. The core verifies a plan before it
-  installs it, as the server does.
+  the server's build. It has no server host and no sequencer. It has the
+  SQLite binding, which it uses for the client's replica and for nothing
+  else (REPLICA-2). Confirmed rows are held in the memory image, and in the
+  replica where the client keeps one. The core verifies a plan before it
+  installs it, as the server does, when it receives the plan and again when
+  it loads the plan from a replica.
 - **CLIENT-9.** Templates bind to the components that `runtime/ui` registers.
   There is no second set of elements under the `cf-*` names, and no mapping
   from a component's name to a plain HTML element.
@@ -117,6 +122,7 @@ that a reader can skip
 | `seal` | Client to server | The 32-byte `space_digest` (SPACE-1), `session_slot`, `burst_slot`, `burst_id`, optional `after_burst_id`, `plan_hash`, opening `created_at_ms`, `to_seq`, the burst's chain head digest $H_{\text{to\_seq}}$, `sealed_at_ms`, and one ML-DSA-65 batch signature (CLIENT-115) |
 | `first` | Server to client | The response to a `subscribe` (and a slow-session resync, CONN-18): the plans the client lacks, the confirmed window rows and support rows at the durable positions, a filled change list, and for a maintained subscription (without `once`) an optional `provisional_snapshot` with its `provisional_rev` when speculative overlays touch the window (VIEW-93) |
 | `frame` | Server to client | A session sequence number, positions, the confirmed deltas of every subscription that changed, any provisional live deltas, byte-equivalent seal promotions, provisional reverts, or `burst_expired(burst_id)` writer notices (VIEW-93, CLIENT-114 to CLIENT-116), the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
+| `released` | Server to client | A subscription number and the positions the client holds for it. The server no longer keeps the subscription current, and the client keeps its rows ([REPLICA-28](30-client-replica.md#holding-more-than-is-shown)) |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
 | `present` | Client to server | A room, named by a subscription that reads it, the field, and the owning row. The label of the value. The session's value for the room, or none to clear it (CLIENT-95) |
@@ -133,7 +139,11 @@ that a reader can skip
 
 A `subscribe` may also carry the flag `once`
 ([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
-and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)). A
+and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)).
+Under the feature `replica`, a `subscribe` may carry the hold's kind, the
+plan hash and the generation and positions the client holds, an extent, and
+the flag `held`, and a `window` may carry an extent
+([REPLICA-16, REPLICA-23, REPLICA-24](30-client-replica.md)). A
 `save` may also carry a client event identifier, a condition, the flag
 `check`, and a branch (LIFE-64 to LIFE-70), and `saved` and `bundle` state
 the lineage's revision (LIFE-63). An `event` may name a branch.
@@ -320,9 +330,13 @@ enum Change {
 - **CLIENT-34.** A list subscribes to a window of its view. The client mounts
   the rows of the window and a fixed number beyond each end. The number of
   mounted items and the number of rows the client holds do not depend on the
-  size of the collection.
+  size of the collection. A client that asks for an extent or an input hold
+  holds more, within the bounds the server states
+  ([REPLICA-23, REPLICA-26](30-client-replica.md#holding-more-than-is-shown)).
 - **CLIENT-35.** Scrolling sends a `window` message. The client holds no copy
-  of the whole collection and builds no index over it.
+  of the whole collection and builds no index over it, except under an
+  input hold, where it holds the view's input set in its replica with the
+  plan's indexes and evaluates the window itself (REPLICA-8, REPLICA-9).
 - **CLIENT-36.** A list's key is the row's identifier, the occurrence's
   identifier where a collection may hold a row twice, or the derived
   element's identity of DATA-41.
@@ -480,7 +494,8 @@ a [guest frame](#guest-frames) reads and writes the same rooms.
   view reads the field or its entries, for that instance or for a row in the
   subscription's window, and while it may read the field (LABEL-106). The
   server derives this from the subscription and the plan, and no message joins
-  or leaves a room. A session in a room has at most one _entry_ there, however
+  or leaves a room. A subscription with the flag `held` puts its session in
+  no room (REPLICA-24). A session in a room has at most one _entry_ there, however
   many of its views read the room. It has one while its value of the field is
   not `undefined`, which a default makes true from the start. The server host
   gives an entry a number when it is first published, unique in the room for
@@ -1767,6 +1782,9 @@ process, with the registered `cf-*` components.
   message's content.
 - [Server host](11-server-host.md) owns the transport, the session, and the
   per-session table of sent identifiers.
+- [Client replica](30-client-replica.md) specifies what a client keeps
+  between sessions, how it starts from that and catches up, and how it
+  holds more than it shows.
 
 ## Rulings needed
 
@@ -1803,14 +1821,10 @@ Three items remain open in that table.
   handler from the rows a client holds. How many handlers in the pattern
   corpus that covers, and how large their support rows are, is counted by the
   language survey.
-- **Whether confirmed rows are kept across page loads.** The browser build
-  has no SQLite binding, and the cold-open target assumes a client that
-  holds nothing about the content it opens. Keeping rows in the browser's
-  storage would help a reopen and would add a copy that a revocation has to
-  reach (CLIENT-21).
-- **Whether session-scope rows survive a reload.** Keeping them in the tab's
-  session storage would keep a draft across a reload. What authors expect is
-  for the survey.
+- **Session-scope rows in another tab.** A client that keeps a replica keeps
+  session-scope rows across a reload of the same client instance
+  ([REPLICA-36](30-client-replica.md#with-no-connection)). Whether a second
+  tab or a second device should see a draft is for the survey.
 - **Worker hop and the one-frame target.** A gesture crosses to the worker
   and back before the screen changes. T-CLIENT-18 measures whether that fits
   one frame at the 95th percentile on the reference client.
