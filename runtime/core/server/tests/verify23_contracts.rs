@@ -96,13 +96,21 @@ fn cli() -> &'static Path {
 
 impl Deployment {
     fn launch(root: &Path, serve: bool) -> Self {
+        Self::launch_with_issuers(root, serve, &[])
+    }
+
+    fn launch_with_issuers(root: &Path, serve: bool, issuers: &[u8]) -> Self {
         let file = root.join("server.json");
         if !file.exists() {
             fs::create_dir(root.join("public")).unwrap();
             fs::write(root.join("seed"), [99; 32]).unwrap();
+            let mut creators = json!({(did(&id(1))):4});
+            for &issuer in issuers {
+                creators[did(&id(issuer))] = json!(1);
+            }
             fs::write(
                 root.join("creation.json"),
-                json!({"creators":{(did(&id(1))):4},"invitation_lifetime_ms":60000}).to_string(),
+                json!({"creators":creators,"invitation_lifetime_ms":60000}).to_string(),
             )
             .unwrap();
             fs::write(
@@ -880,7 +888,13 @@ async fn profile(
 #[tokio::test]
 async fn t_conn_14_ident_14_profile_grant_and_revocation_survive_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Deployment::launch(dir.path(), false);
+    // The profile and controller each need a home for revocation checks.
+    let issuers = [2, 4];
+    let server = Deployment::launch_with_issuers(dir.path(), false, &issuers);
+    for issuer in issuers {
+        let mut socket = server.connect(issuer).await;
+        create(&mut socket, &genesis(issuer, issuer, 7)).await;
+    }
     let mut owner = server.connect(1).await;
     let (home, app, desc, _) = list(&mut owner, 1).await;
     receipt(&invoke(&mut owner, add(app, &desc, 5)).await);
