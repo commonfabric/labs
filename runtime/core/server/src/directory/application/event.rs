@@ -2119,7 +2119,7 @@ impl Execution<'_> {
                 } else {
                     None
                 };
-                let id = crate::directory::gesture::verify_gesture(
+                let approval = crate::directory::gesture::verify_gesture(
                     &mut self.reader.borrow_mut(),
                     peer,
                     message,

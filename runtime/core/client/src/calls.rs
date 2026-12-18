@@ -356,9 +356,8 @@ impl Client {
         pin: &Json,
     ) -> Result<Json> {
         use commonfabric_core_identity::sha256;
-        use commonfabric_core_kernel::trusted::{
-            SignedGesture,
-            interaction::{Binding, Review, discloses_digest, snapshot_digest},
+        use commonfabric_core_kernel::trusted::interaction::{
+            Binding, Review, discloses_digest, snapshot_digest,
         };
         use commonfabric_core_protocol::interaction::{
             Action, Authority, Body, Event, Invocation, Signed, Target,
@@ -416,14 +415,9 @@ impl Client {
         let payload=json!({"plan_hash":shown["plan"],"template_hash":shown["contract"],"action_node":shown["action"],
             "instance":provider,"owning_row":shown["owner"],"positions":{"space":position},"disclosed_digest":digest,
             "user_inputs":{},"nonce":hex::encode(id),"gesture_time":m.created_at_ms as u64}).to_string();
-        let signature = self
-            .credentials
-            .signer
-            .try_sign(format!("cf-gesture\n{payload}").as_bytes())?
-            .to_vec();
         let mut path = sub.to_le_bytes().to_vec();
         path.extend(view.to_le_bytes());
-        path.extend(SignedGesture { payload, signature }.encode_evidence());
+        path.extend(payload.as_bytes());
         let instance = hex::decode(presenter)?;
         let holes = values
             .iter()

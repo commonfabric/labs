@@ -217,13 +217,14 @@ its pins once when the session starts. The server refuses mounted reviews if the
 deployment configures its own reviewed actions for the provider or a plan
 allowlist.
 
-The outer signed review identifies the presenter subscription, view, delivery,
-platform template and provider. The inner gesture binds the provider contract,
-row, disclosure and event ID. With `CF_NATIVE` set, the server checks the live
-receipt, repeats the composition under the caller at admission and requires the
-same disclosed terms. The existing CFC review verifier checks the write and the
-sequencer records the claim. An expired receipt requires reopening the view. A
-stale review can leave a pending entry in the disposable CLI journal.
+A single signed interaction binds the presenter subscription, view, delivery,
+platform template, provider contract, row, disclosure and event ID. The server
+retains the disclosure bytes that match the signed snapshot digest. With
+`CF_NATIVE` set, the server checks the live receipt, repeats the composition
+under the caller at admission and requires the same disclosed terms. The
+existing CFC review verifier checks the write and the sequencer records the
+claim. An expired receipt requires reopening the view. A stale review can leave
+a pending entry in the disposable CLI journal.
 
 This experiment supports one zero-argument action over a public numeric value
 and a boolean guard on one space-scoped row. A confidential disclosure fails

@@ -9,6 +9,7 @@ commonfabric-core-protocol = { path = "../protocol", features = ["tooling"] }
 
 [features]
 native-lab = []
+measure = ["commonfabric-core-identity/measure", "commonfabric-core-store/measure"]
 embed-assets = []
 
 [[bin]]

@@ -1059,20 +1059,14 @@ impl Read {
         eval.prepared_search = prepared.as_ref();
         let template = installed.plan.views[&view].template.is_some();
 
-        let arguments = match &native {
-            Some(args) => Some(super::ui::Arguments {
-                params: args,
-                floor: Some(&args.first()?.label),
-            }),
-            None => None,
-        };
         let mut image = match mounted.image(
             live,
             &subscription,
             &eval,
             &display,
             &mut labels,
-            (template, arguments),
+            (template, native.as_deref()),
+            None,
         )? {
             Ok(image) => image,
             Err(reached) => {

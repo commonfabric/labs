@@ -1129,7 +1129,15 @@ impl Browser {
         }
         let mut image = projection
             .mounted
-            .image(live, request, &eval, &display, labels, (project, None))?
+            .image(
+                live,
+                request,
+                &eval,
+                &display,
+                labels,
+                (project, None),
+                None,
+            )?
             .inspect_err(|&error| *failure = Some((error, error.visible(world, &display, labels))))
             .ok()?;
         windows.origins = projection.origins;
@@ -1538,8 +1546,17 @@ impl MountedSearch {
         eval: &Evaluator,
         display: &commonfabric_core_kernel::Clearance,
         labels: &mut LabelDictionary,
-        (directory, native): (bool, Option<Arguments<'_>>),
+        (directory, native): (bool, Option<&[commonfabric_core_exec::Datum]>),
+        selected: Option<&BTreeSet<ViewId>>,
     ) -> Option<Result<views::Image, ReadFailure>> {
+        let native = match native {
+            Some(params) => Some(Arguments {
+                params,
+                floor: Some(&params.first()?.label),
+                selected,
+            }),
+            None => None,
+        };
         let mut render = |evaluator: &Evaluator| match native {
             Some(args) => with_arguments(
                 eval.plan(),
@@ -1550,7 +1567,15 @@ impl MountedSearch {
                 directory,
                 args,
             ),
-            None => view_image(eval.plan(), request, evaluator, display, labels, directory),
+            None => view_image(
+                eval.plan(),
+                request,
+                evaluator,
+                display,
+                labels,
+                directory,
+                selected,
+            ),
         };
         if self.sites.is_empty() {
             return Some(render(eval));
@@ -1600,24 +1625,30 @@ pub(super) fn view_image(
         Arguments {
             params: &params,
             floor: None,
+            selected,
         },
     )
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Arguments<'a> {
-    pub params: &'a [commonfabric_core_exec::Datum],
-    pub floor: Option<&'a commonfabric_core_kernel::TimedLabel>,
+struct Arguments<'a> {
+    params: &'a [commonfabric_core_exec::Datum],
+    floor: Option<&'a commonfabric_core_kernel::TimedLabel>,
+    selected: Option<&'a BTreeSet<ViewId>>,
 }
 
-pub(super) fn with_arguments(
+fn with_arguments(
     plan: &ExecutablePlan,
     request: &BrowserSubscription,
     eval: &Evaluator,
     display: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
     directory: bool,
-    Arguments { params, floor }: Arguments<'_>,
+    Arguments {
+        params,
+        floor,
+        selected,
+    }: Arguments<'_>,
 ) -> Result<views::Image, ReadFailure> {
     let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
     let mut image = views::Image::new();
