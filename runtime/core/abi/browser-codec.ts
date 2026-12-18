@@ -182,8 +182,6 @@ function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
   if (depth >= 32) throw new RangeError("Gesture nesting limit");
   if (value === undefined) {
     write.u8(0);
-  } else if (value === null) {
-    write.u8(6);
   } else if (typeof value === "boolean") {
     write.u8(1);
     write.bool(value);
@@ -203,14 +201,19 @@ function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
     write.u8(5);
     write.blob(new Uint8Array(value));
   } else if (value instanceof Map) {
-    write.u8(9);
-    write.list([...value], ([field, item]) => {
+    const fields: [number, unknown][] = [];
+    for (const [field, item] of value) {
       if (
         typeof field !== "number" || !Number.isInteger(field) ||
         field < 0 || field > 0xffff_ffff
       ) {
         throw new RangeError("Invalid gesture record field");
       }
+      fields.push([field, item]);
+    }
+    fields.sort(([a], [b]) => a - b);
+    write.u8(9);
+    write.list(fields, ([field, item]) => {
       write.u32(field);
       writeValue(write, item, depth + 1);
     });

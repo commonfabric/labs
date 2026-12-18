@@ -617,11 +617,12 @@ describe("browserCoreCodec.encodeGesture", () => {
       payload,
     }) as Parameters<typeof abi.browserCoreCodec.encodeGesture>[0];
 
-  it("rejects out-of-range integers, unsupported values, and non-u32 Map keys", () => {
+  it("rejects out-of-range integers, null, unsupported values, and non-u32 Map keys", () => {
     for (
       const bad of [
         { n: 1n << 63n },
         { n: -(1n << 63n) - 1n },
+        { a: null },
         { obj: { a: 1 } },
         { sym: Symbol("x") },
         { map: new Map<unknown, unknown>([["field", 1]]) },
@@ -635,8 +636,10 @@ describe("browserCoreCodec.encodeGesture", () => {
     }
   });
 
-  it("encodes null as tag 6 rather than undefined", () => {
-    const encoded = abi.browserCoreCodec.encodeGesture(gesture({ a: null }));
+  it("sorts record Map entries in ascending field order", () => {
+    const encoded = abi.browserCoreCodec.encodeGesture(
+      gesture({ rec: new Map([[3, "b"], [1, "a"]]) }),
+    );
     const reader = new FrameReader(encoded);
     expect(reader.u8()).toBe(0);
     expect(reader.u32()).toBe(1);
@@ -644,8 +647,11 @@ describe("browserCoreCodec.encodeGesture", () => {
     expect(reader.text()).toBe("click");
     expect(reader.u32()).toBe(0);
     expect(reader.u32()).toBe(1);
-    expect(reader.text()).toBe("a");
-    expect(reader.u8()).toBe(6);
+    expect(reader.text()).toBe("rec");
+    expect(reader.u8()).toBe(9);
+    expect(reader.u32()).toBe(2);
+    expect([reader.u32(), reader.u8(), reader.text()]).toEqual([1, 4, "a"]);
+    expect([reader.u32(), reader.u8(), reader.text()]).toEqual([3, 4, "b"]);
     reader.end();
   });
 });
