@@ -6484,6 +6484,39 @@ fn collection_flow_loop_element_reads_previous_map_write() {
 }
 
 #[test]
+fn collection_flow_callback_source_observes_previous_iteration_writes() {
+    check_found_write(
+        &["mode"],
+        "{ flags: boolean[] }",
+        r#"const flags = ["a", "b"].map((x, i, all) => {
+    const seen = [...all].includes("open");
+    all.push(draft.mode);
+    return seen;
+  });
+  s.found.push({ flags });"#,
+    );
+}
+
+#[test]
+fn collection_flow_replays_literal_callback_source_without_captured_collections() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { found: { active: boolean }[] };
+const add = handler<{ mode: string }, State>(({ mode }, s) => {
+  const active = ["a", "b"].some((x, i, all) => {
+    const seen = [...all].includes("open");
+    all.push(mode);
+    return seen;
+  });
+  s.found.push({ active });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to found" && flow.value.iter().any(|input| input.read == "mode")
+    }));
+}
+
+#[test]
 fn collection_flow_reducers_keep_seed_and_callback_arrays() {
     for method in ["reduce", "reduceRight"] {
         for (result, mutated) in [("acc", "titles"), ("other", "other")] {

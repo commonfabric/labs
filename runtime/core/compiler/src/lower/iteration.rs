@@ -4,6 +4,13 @@ use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 use function::Projection::{Element, Field, MapKey};
 
+#[derive(Default)]
+struct WalkOptions {
+    reverse: bool,
+    fold_start: Option<i64>,
+    passes_source: bool,
+}
+
 impl<'a> Lower<'a, '_> {
     pub(super) fn iterate(
         &mut self,
@@ -28,8 +35,7 @@ impl<'a> Lower<'a, '_> {
             f,
             array,
             initial,
-            false,
-            None,
+            WalkOptions::default(),
             |this, inner, item, index, _| Ok((step(this, inner, item, index)?, None)),
         )
     }
@@ -39,8 +45,7 @@ impl<'a> Lower<'a, '_> {
         f: &mut Frame,
         array: Value,
         initial: Option<Value>,
-        reverse: bool,
-        fold_start: Option<i64>,
+        options: WalkOptions,
         mut step: impl FnMut(
             &mut Self,
             &mut Frame,
@@ -49,6 +54,11 @@ impl<'a> Lower<'a, '_> {
             Option<&Value>,
         ) -> Result<(Trace, Option<Value>)>,
     ) -> Result<Option<Value>> {
+        let WalkOptions {
+            reverse,
+            fold_start,
+            passes_source,
+        } = options;
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(f.fail("expected an array"));
         };
@@ -146,8 +156,11 @@ impl<'a> Lower<'a, '_> {
             Binding::Local(value) => !value.allocations.ids.is_empty(),
             _ => false,
         });
+        // The source parameter can expose an uncaptured array of scalars
+        // to writes that a later callback invocation reads.
         let replay = captures
             || fold_start.is_some()
+            || (passes_source && array.allocations.all_local)
             || !inner.project(&array.allocations, Element).ids.is_empty();
         let plan = replay.then(|| self.plan.clone());
         let sinks = self.sinks.len();
@@ -1608,14 +1621,36 @@ impl<'a> Lower<'a, '_> {
             ),
             _ => return Err(f.fail(&format!("unsupported array method {name}"))),
         };
-        let start = reduce.then_some(i64::from(args.len() == 1));
+        let callback = match arg.get_inner_expression() {
+            _ if probe.is_some() => None,
+            Expression::ArrowFunctionExpression(cb) => Some((Body::arrow(cb), None)),
+            Expression::Identifier(id) => {
+                let key = self
+                    .graph
+                    .target(&f.file, id)
+                    .ok_or_else(|| f.fail("use a resolved callback"))?;
+                let body = self
+                    .graph
+                    .helper(&key)
+                    .ok_or_else(|| f.fail("use an inline or named callback"))?;
+                Some((body, Some(key)))
+            }
+            _ => None,
+        };
+        let passes_source = !from
+            && callback
+                .as_ref()
+                .is_some_and(|(body, _)| body.params.items.len() > 2 + usize::from(reduce));
         let source = array.clone();
         let result = self.walk(
             f,
             array,
             (name != "forEach").then_some(init.clone()),
-            reverse,
-            start,
+            WalkOptions {
+                reverse,
+                fold_start: reduce.then_some(i64::from(args.len() == 1)),
+                passes_source,
+            },
             |this, inner, item, index, acc| {
                 inner.snapshots.extend(snapshots.clone());
                 let index_search = matches!(name, "findIndex" | "findLastIndex");
@@ -1623,21 +1658,9 @@ impl<'a> Lower<'a, '_> {
                 let test = if let Some(probe) = &probe {
                     this.binary(inner, item.clone(), "===", probe.clone())?
                 } else {
-                    let (body, key) = match arg.get_inner_expression() {
-                        Expression::ArrowFunctionExpression(cb) => (Body::arrow(cb), None),
-                        Expression::Identifier(id) => {
-                            let key = this
-                                .graph
-                                .target(&inner.file, id)
-                                .ok_or_else(|| inner.fail("use a resolved callback"))?;
-                            let body = this
-                                .graph
-                                .helper(&key)
-                                .ok_or_else(|| inner.fail("use an inline or named callback"))?;
-                            (body, Some(key))
-                        }
-                        _ => return Err(inner.fail("use an inline or named array callback")),
-                    };
+                    let (body, key) = callback
+                        .clone()
+                        .ok_or_else(|| inner.fail("use an inline or named array callback"))?;
                     let mut params = vec![];
                     if reduce {
                         params.push(acc.unwrap().clone());
@@ -1648,8 +1671,10 @@ impl<'a> Lower<'a, '_> {
                         position = Some(number.clone());
                         params.push(number);
                     }
-                    if !from && body.params.items.len() > params.len() {
-                        params.push(source.clone());
+                    if passes_source {
+                        let mut current = source.clone();
+                        inner.refresh(&mut current);
+                        params.push(current);
                     }
                     inner.returns = None;
                     inner.inline_callback = true;
