@@ -1272,33 +1272,54 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
     [chatManager, chatRoom],
   ));
 
+/** Holds subscriptions to Home until the test releases them. */
+async function holdHome(page: Page, did: string) {
+  const digest = spaceDigest(did);
+  const reading = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  await page.routeWebSocket("**/*", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage(async (bytes) => {
+      if (typeof bytes !== "string" && bytes[5] === 0) {
+        const request = decodeClientMessage(new Uint8Array(bytes));
+        if (request.kind === "subscribe" && request.space !== digest) {
+          reading.resolve();
+          await resume.promise;
+        }
+      }
+      server.send(bytes);
+    });
+  });
+  return { reading: reading.promise, release: resume.resolve };
+}
+
 describe("row-assets", () => {
+  it("renders an exported view while Home is still loading", () =>
+    withPatterns(async ({ page, install, writer, open }) => {
+      const room = await install("patterns/examples/counter/main.tsx", "root");
+      await writer(room);
+      const home = await holdHome(page, room.split("/")[3]);
+      try {
+        await open(room + "/value");
+        await withStuckNet(home.reading, "Home directory read");
+        await page.locator("main ol li").getByText("0", { exact: true })
+          .waitFor({ timeout: 9000 });
+      } finally {
+        home.release();
+      }
+    }, true));
+
   it("renders and commits a click while Home is still loading", () =>
     withPatterns(async ({ page, install, writer, open }) => {
       const room = await install("patterns/examples/counter/main.tsx", "root");
       await writer(room);
       const did = room.split("/")[3];
-      const digest = spaceDigest(did);
-      const reading = Promise.withResolvers<void>();
-      const resume = Promise.withResolvers<void>();
-      await page.routeWebSocket("**/*", (socket) => {
-        const server = socket.connectToServer();
-        socket.onMessage(async (bytes) => {
-          if (typeof bytes !== "string" && bytes[5] === 0) {
-            const request = decodeClientMessage(new Uint8Array(bytes));
-            if (request.kind === "subscribe" && request.space !== digest) {
-              reading.resolve();
-              await resume.promise;
-            }
-          }
-          server.send(bytes);
-        });
-      });
+      const home = await holdHome(page, did);
       const increment = page.getByRole("button", { name: "+ Increment" });
       await open(room);
       let top: number;
       try {
-        await withStuckNet(reading.promise, "Home directory read");
+        await withStuckNet(home.reading, "Home directory read");
         await increment.click();
         await page.getByText("Counter is the 1st number").waitFor();
         await settled(page);
@@ -1306,7 +1327,7 @@ describe("row-assets", () => {
           button.getBoundingClientRect().top
         );
       } finally {
-        resume.resolve();
+        home.release();
       }
       await page.locator("aside").getByRole("link", { name: did, exact: true })
         .waitFor();

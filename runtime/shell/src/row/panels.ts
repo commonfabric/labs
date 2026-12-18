@@ -334,45 +334,44 @@ export async function displayPanels(
     inspect(app, driver, description);
     return;
   }
-  const designation = result.target;
-  const ui = interfaceView(result, description);
-  if (!state.panel && ui && mount) {
-    try {
+  try {
+    const designation = result.target;
+    const ui = interfaceView(result, description);
+    if (!state.panel && ui && mount) {
       await mount(app, ui);
-    } finally {
-      // Let the session resume journaled actions without waiting for Home.
-      if (deferSidebar && sidebar.isConnected) void populateSidebar(true);
+      return;
     }
-    return;
-  }
-  if (deferSidebar && sidebar.isConnected) await populateSidebar(true);
-  const view = description.exports.find((e) =>
-    designation.kind === "export"
-      ? e.id === designation.export && e.kind === designation.what
-      : e.kind === "view"
-  );
-  if (!view || view.kind === "verb") {
-    inspect(app, driver, description);
-    return;
-  }
-  const projection = projectedHistoryView(driver, {
-    instance,
-    view: view.id,
-    subId: 1,
-  }, projectedRows(app));
-  if (state.panel === "history") {
-    const toolbar = element("header");
-    app.before(toolbar);
-    const controller = new HistoryScrubberController(driver, projection);
-    return await mountHistoryScrubber(toolbar, controller);
-  }
-  await projection.show(undefined, async (handler, args, binding) => {
-    const event = driver.event(handler, args, undefined, binding);
-    return await session.invoke(
-      event,
-      description.exports.find((e) => e.kind === "verb" && e.id === handler)
-        ?.name ?? "Action",
+    const view = description.exports.find((e) =>
+      designation.kind === "export"
+        ? e.id === designation.export && e.kind === designation.what
+        : e.kind === "view"
     );
-  }, () => {});
-  globalThis.addEventListener("pagehide", projection.close, { once: true });
+    if (!view || view.kind === "verb") {
+      inspect(app, driver, description);
+      return;
+    }
+    const projection = projectedHistoryView(driver, {
+      instance,
+      view: view.id,
+      subId: 1,
+    }, projectedRows(app));
+    if (state.panel === "history") {
+      const toolbar = element("header");
+      app.before(toolbar);
+      const controller = new HistoryScrubberController(driver, projection);
+      return await mountHistoryScrubber(toolbar, controller);
+    }
+    await projection.show(undefined, async (handler, args, binding) => {
+      const event = driver.event(handler, args, undefined, binding);
+      return await session.invoke(
+        event,
+        description.exports.find((e) => e.kind === "verb" && e.id === handler)
+          ?.name ?? "Action",
+      );
+    }, () => {});
+    globalThis.addEventListener("pagehide", projection.close, { once: true });
+  } finally {
+    // Let the session resume journaled actions without waiting for Home.
+    if (deferSidebar && sidebar.isConnected) void populateSidebar(true);
+  }
 }
