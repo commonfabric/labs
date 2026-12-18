@@ -3,6 +3,9 @@
 import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
+import { dirname, join } from "@std/path";
+
+import { didFromDigest } from "@commonfabric/lib-shell/row";
 
 import {
   decodeServerMessage,
@@ -10,7 +13,12 @@ import {
 } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome } from "../../row-client/integration/browser.ts";
+import { chrome, type Page } from "../../row-client/integration/browser.ts";
+import {
+  createSpace,
+  instantiate,
+} from "../../row-client/integration/directory.ts";
+import { RowDriver } from "../../row-client/src/driver/mod.ts";
 import { commitGesture } from "../../row-client/scripts/browser-transfers.ts";
 import {
   decodeDelegation,
@@ -184,5 +192,145 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
         installBuild("../shell/test/row-shell-page.ts"),
       );
     }, ["--disable-updater-scheduler"]);
+  });
+});
+
+/** Saves source and opens a new instance in a fresh space or beside the installed root. */
+async function exerciseInstance(
+  source: URL,
+  visit: (page: Page) => Promise<void>,
+  standalone = false,
+) {
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  const owner = new SigningKey(seed);
+  await withDirectory(
+    owner,
+    owner.did,
+    async ({ url, identity, space: installed }, _, dir) => {
+      const space = standalone
+        ? (await createSpace(url, identity, owner)).space
+        : installed;
+      const key = join(dirname(dir), "owner.key");
+      await Deno.writeFile(key, seed, { mode: 0o600 });
+      const driver = await RowDriver.connectDirectory(
+        url,
+        owner,
+        identity,
+        space,
+      );
+      try {
+        const entry = "main.tsx";
+        const { result } = await driver.save(
+          {
+            entry,
+            modules: new Map([[entry, await Deno.readFile(source)]]),
+          },
+          "init",
+          undefined,
+          {
+            condition: { kind: "first" },
+            clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+          },
+        );
+        if (
+          result.kind !== "accepted" || result.outcome.kind !== "committed"
+        ) throw new Error("Save failed");
+        const { lineage } = JSON.parse(new TextDecoder().decode(result.lock));
+        const instance = await instantiate(driver, lineage, false);
+        const base = new URL(url);
+        const did = didFromDigest(Uint8Array.fromHex(space));
+        const route = rowLocation(base, {
+          address: `cf://${base.host}/${did}/cfrow1:${instance}`,
+          embed: false,
+        });
+        await chrome(async (page) => {
+          const closed: number[] = [];
+          let admitted = false;
+          page.on("websocket", (socket) => {
+            socket.on("framereceived", ({ payload }) => {
+              if (typeof payload === "string") return;
+              const message = decodeServerMessage(new Uint8Array(payload));
+              if (message.kind === "presence" && message.admitted) {
+                admitted = true;
+              }
+              if (message.kind === "editorClosed") closed.push(message.subId);
+            });
+          });
+          await page.goto(route.href);
+          await page.getByLabel("Identity key file").setInputFiles(key);
+          await visit(page);
+          expect(closed).toEqual([]);
+          if (await page.locator("cf-code-editor").count()) {
+            expect(admitted).toBe(true);
+          }
+        });
+      } finally {
+        await driver.close();
+      }
+    },
+    installBuild("../shell/src/row/start.ts"),
+    false,
+    {},
+    "commonfabric-row-server",
+    // The shell also creates the owner's personal space at sign-in.
+    standalone ? 3 : 2,
+  );
+}
+
+describe("directory instances", { ignore: unavailable }, () => {
+  for (const standalone of [true, false]) {
+    const location = standalone
+      ? "a fresh space"
+      : "a space with an installed root";
+    it(`persists edits to a note instantiated in ${location}`, async () => {
+      await exerciseInstance(
+        new URL("../../../patterns/system/notes/note.tsx", import.meta.url),
+        async (page) => {
+          const editor = page.locator(
+            "cf-code-editor[data-version] textarea:not([readonly])",
+          );
+          await editor.waitFor();
+          const peer = await page.context().newPage();
+          await peer.goto(page.url());
+          await peer.locator(
+            'cf-code-editor[data-version="0"] textarea:not([readonly])',
+          ).waitFor();
+          await editor.pressSequentially("Milk");
+          const confirmed = page.locator(
+            'cf-code-editor[data-pending=false]:not([data-version="0"]) textarea',
+          );
+          await confirmed.waitFor();
+          const version = await page.locator("cf-code-editor").getAttribute(
+            "data-version",
+          );
+          const remote = peer.locator(
+            `cf-code-editor[data-version="${version}"] textarea`,
+          );
+          await remote.waitFor();
+          expect(await remote.inputValue()).toBe("Milk");
+          await peer.close();
+          await page.reload();
+          await editor.waitFor();
+          expect(await editor.inputValue()).toBe("Milk");
+        },
+        standalone,
+      );
+    });
+  }
+  it("renders the local draft and commits it with Add item", async () => {
+    await exerciseInstance(
+      new URL("./session-list.fixture.tsx", import.meta.url),
+      async (page) => {
+        await page.locator("cf-input input").pressSequentially("Milk");
+        await page.locator('span:text-is("Milk")').waitFor();
+        await page.getByRole("button", { name: "Add item" }).click();
+        const item = page.locator('p:text-is("Milk")');
+        await item.waitFor();
+        await page.locator('span:text-is("Milk")').waitFor({ state: "hidden" });
+        expect(await page.locator("cf-input input").inputValue()).toBe("");
+        await page.reload();
+        await item.waitFor();
+      },
+    );
   });
 });

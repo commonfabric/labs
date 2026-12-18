@@ -306,6 +306,11 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
                 },
             )?
         }
+        Value::Reference(commonfabric_core_exec::Reference::Handle(id))
+            if matches!(shape, Shape::Instance) =>
+        {
+            json!(id.as_bytes())
+        }
         Value::Bool(b) => json!(b),
         Value::Number(n) => json!(f64::from_bits(n.bits())),
         Value::Int(n) => json!(n),

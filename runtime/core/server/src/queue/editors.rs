@@ -16,38 +16,72 @@ fn address(field: Field) -> Room {
     (field.relation, field.row, field.field)
 }
 
-#[derive(Default)]
-pub(super) struct Relay {
-    streams: BTreeMap<(SessionId, Editor), Subscription>,
-    dirty: std::collections::BTreeSet<Room>,
-    records: BTreeMap<(Room, SessionId), Selection>,
+pub(crate) trait Recipient {
+    type Key: Copy + Ord;
+    fn key(&self) -> Self::Key;
+    fn actor(&self) -> ActingSession;
+    fn closed(&self) -> bool;
+    fn deliver_editor(&self, delivery: Delivery);
 }
 
-struct Subscription {
-    session: Weak<Session>,
+impl Recipient for Session {
+    type Key = SessionId;
+    fn key(&self) -> SessionId {
+        self.acting.id
+    }
+    fn actor(&self) -> ActingSession {
+        self.acting
+    }
+    fn closed(&self) -> bool {
+        self.closed.is_cancelled()
+    }
+    fn deliver_editor(&self, delivery: Delivery) {
+        self.editor(delivery);
+    }
+}
+
+pub(crate) struct Relay<S: Recipient = Session> {
+    streams: BTreeMap<(S::Key, Editor), Subscription<S>>,
+    dirty: std::collections::BTreeSet<Room>,
+    records: BTreeMap<(Room, S::Key), Selection>,
+}
+
+impl<S: Recipient> Default for Relay<S> {
+    fn default() -> Self {
+        Self {
+            streams: Default::default(),
+            dirty: Default::default(),
+            records: Default::default(),
+        }
+    }
+}
+
+struct Subscription<S> {
+    session: Weak<S>,
     field: Option<Room>,
     streaming: bool,
     joining: bool,
     version: Option<u64>,
     resume: Option<Vec<u8>>,
+    acks: BTreeMap<u64, Vec<u8>>,
     joined: bool,
     publish: Option<Selection>,
 }
 
-fn send(session: &Session, editor: Editor, update: Update) {
-    session.editor(Delivery {
+fn send(session: &impl Recipient, editor: Editor, update: Update) {
+    session.deliver_editor(Delivery {
         seq: 1,
         editor,
         update,
     });
 }
 
-fn room(session: &Session, editor: Editor, admitted: bool, records: Vec<Record>) {
+fn room(session: &impl Recipient, editor: Editor, admitted: bool, records: Vec<Record>) {
     send(session, editor, Update::Presence { admitted, records });
 }
 
-impl Relay {
-    pub(super) fn forget(&mut self, id: SessionId, sub: Option<u32>) {
+impl<S: Recipient> Relay<S> {
+    pub(crate) fn forget(&mut self, id: S::Key, sub: Option<u32>) {
         self.streams.retain(|(session, editor), s| {
             let keep = *session != id || sub.is_some_and(|sub| sub != editor.sub_id);
             if !keep && s.joined {
@@ -57,12 +91,12 @@ impl Relay {
         });
     }
 
-    pub(super) fn request(&mut self, session: &Arc<Session>, m: Control) {
-        let key = (session.acting.id, m.editor);
+    pub(crate) fn request(&mut self, session: &Arc<S>, m: Control) {
+        let key = (session.key(), m.editor);
         if !self.streams.contains_key(&key)
             && matches!(m.action, Action::Leave | Action::Publish(_))
         {
-            room(session, m.editor, false, vec![]);
+            room(&**session, m.editor, false, vec![]);
             return;
         }
         let s = self.streams.entry(key).or_insert_with(|| Subscription {
@@ -70,6 +104,7 @@ impl Relay {
             field: None,
             version: None,
             resume: None,
+            acks: Default::default(),
             joined: false,
             streaming: false,
             joining: false,
@@ -95,46 +130,56 @@ impl Relay {
                     self.dirty.extend(s.field);
                 }
                 s.joined = false;
-                room(session, m.editor, false, vec![]);
+                room(&**session, m.editor, false, vec![]);
             }
             Action::Publish(p) if s.joined => s.publish = Some(p),
-            Action::Publish(_) => room(session, m.editor, false, vec![]),
+            Action::Publish(_) => room(&**session, m.editor, false, vec![]),
         }
+    }
+
+    pub(crate) fn settle(
+        &mut self,
+        id: S::Key,
+        message: &crate::protocol::EventMessage,
+        outcome: &Outcome,
+    ) {
+        if message.handler != EDIT {
+            return;
+        }
+        let Some(submission) = Submission::decode(&message.arguments) else {
+            return;
+        };
+        let Some(s) = self.streams.get_mut(&(id, submission.editor)) else {
+            return;
+        };
+        if let Outcome::Receipt(receipt) = outcome
+            && let call::Disposition::Committed {
+                result: call::Shown::Value(Value::Int(v)),
+                ..
+            } = receipt.disposition
+        {
+            s.acks.insert(v as u64, message.client_event_id.clone());
+        } else {
+            s.version = None;
+        }
+    }
+
+    pub(crate) fn joined(&self, id: S::Key, editor: Editor) -> bool {
+        self.streams.get(&(id, editor)).is_some_and(|s| s.joined)
     }
 
     /// Rechecks every member before assembling any sibling list so that
     /// an expired sender cannot appear in another session's next delivery.
-    fn refresh(
+    pub(crate) fn refresh_with(
         &mut self,
-        core: &ExecSpaceCore,
-        read: CoreRead,
-        events: &[AdmittedRequest],
-        outcomes: &[Outcome],
+        mut read: impl FnMut(
+            &S,
+            Editor,
+            crate::exec_core::Cursor<'_>,
+        ) -> Option<crate::exec_core::Stream>,
     ) {
-        let mut acknowledgments = BTreeMap::new();
-        for (event, outcome) in events.iter().zip(outcomes) {
-            if event.message.handler != EDIT {
-                continue;
-            }
-            let Some(submission) = Submission::decode(&event.message.arguments) else {
-                continue;
-            };
-            let key = (event.session.id, submission.editor);
-            if let Outcome::Receipt(receipt) = outcome
-                && let call::Disposition::Committed {
-                    result: call::Shown::Value(Value::Int(v)),
-                    ..
-                } = receipt.disposition
-            {
-                acknowledgments.insert((key, v as u64), event.message.client_event_id.clone());
-            } else if let Some(s) = self.streams.get_mut(&key) {
-                // A refusal discards the attempted base. Never apply the
-                // rejected replacement to the new document.
-                s.version = None;
-            }
-        }
         self.streams.retain(|&(id, editor), s| {
-            let Some(session) = s.session.upgrade().filter(|c| !c.closed.is_cancelled()) else {
+            let Some(session) = s.session.upgrade().filter(|c| !c.closed()) else {
                 if s.joined {
                     self.dirty.extend(s.field);
                 }
@@ -143,13 +188,8 @@ impl Relay {
             if !s.streaming && !s.joined {
                 return false;
             }
-            let result = core.editor_stream(
-                CoreRead {
-                    worlds: read.worlds,
-                    labels: read.labels,
-                    sequencer: read.sequencer,
-                },
-                session.acting,
+            let result = read(
+                &session,
                 editor,
                 crate::exec_core::Cursor {
                     streaming: s.streaming,
@@ -158,16 +198,15 @@ impl Relay {
                     publishing: s.publish.is_some(),
                 },
             );
-            let Some(stream) = result
-                .ok()
-                .filter(|stream| s.field.is_none_or(|f| f == address(stream.field)))
+            let Some(stream) =
+                result.filter(|stream| s.field.is_none_or(|f| f == address(stream.field)))
             else {
                 if s.joined {
                     self.dirty.extend(s.field);
-                    room(&session, editor, false, vec![]);
+                    room(&*session, editor, false, vec![]);
                 }
                 if s.streaming {
-                    send(&session, editor, Update::Closed);
+                    send(&*session, editor, Update::Closed);
                 }
                 return false;
             };
@@ -179,12 +218,13 @@ impl Relay {
             s.version = Some(stream.version);
             for mut update in stream.updates {
                 if let Update::Edit { version, event, .. } = &mut update
-                    && let Some(ack) = acknowledgments.remove(&((id, editor), *version))
+                    && let Some(ack) = s.acks.remove(version)
                 {
                     *event = Some(ack);
                 }
-                send(&session, editor, update);
+                send(&*session, editor, update);
             }
+            s.acks.clear();
             if let Some(p) = s.publish.take() {
                 if p.version > stream.version
                     || p.from > p.to
@@ -192,7 +232,7 @@ impl Relay {
                 {
                     s.joined = false;
                     self.dirty.insert(field);
-                    room(&session, editor, false, vec![]);
+                    room(&*session, editor, false, vec![]);
                 } else if p.version == stream.version && self.records.get(&(field, id)) != Some(&p)
                 {
                     self.records.insert((field, id), p);
@@ -208,7 +248,7 @@ impl Relay {
         for (&(id, _), s) in &self.streams {
             if s.joined
                 && let Some(field) = s.field
-                && let Some(peer) = s.session.upgrade().filter(|p| !p.closed.is_cancelled())
+                && let Some(peer) = s.session.upgrade().filter(|p| !p.closed())
             {
                 members.insert((field, id), peer);
             }
@@ -229,15 +269,42 @@ impl Relay {
                         return None;
                     }
                     Some(Record {
-                        session: other.0,
-                        principal: members[&(field, other)].acting.principal.0,
+                        session: members[&(field, other)].actor().id.0,
+                        principal: members[&(field, other)].actor().principal.0,
                         selection: selection.clone(),
                     })
                 })
                 .collect();
-            room(session, editor, true, siblings);
+            room(&**session, editor, true, siblings);
         }
         self.dirty.clear();
+    }
+}
+
+impl Relay {
+    fn refresh(
+        &mut self,
+        core: &ExecSpaceCore,
+        read: CoreRead,
+        events: &[AdmittedRequest],
+        outcomes: &[Outcome],
+    ) {
+        for (event, outcome) in events.iter().zip(outcomes) {
+            self.settle(event.session.id, &event.message, outcome);
+        }
+        self.refresh_with(|session, editor, cursor| {
+            core.editor_stream(
+                CoreRead {
+                    worlds: read.worlds,
+                    labels: read.labels,
+                    sequencer: read.sequencer,
+                },
+                session.acting,
+                editor,
+                cursor,
+            )
+            .ok()
+        });
     }
 }
 

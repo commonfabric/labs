@@ -664,6 +664,8 @@ impl Shared {
 impl Live {
     pub(super) fn remove_subscriber(&mut self, id: SpaceId) {
         self.subscribers.remove(&id);
+        self.editors.forget(id, None);
+        self.refresh_editors();
         self.clear_edits(|(writer, _)| writer == id);
     }
 
@@ -2689,6 +2691,21 @@ impl Shared {
                 && peer.verified.unrestricted()
                 && !peer.session.acts_for
             {
+                if live
+                    .subscribers
+                    .get(&peer.id)
+                    .is_some_and(|s| s.demands.contains_key(&control.editor.sub_id))
+                {
+                    live.editors.request(peer, control.clone());
+                    live.refresh_editors();
+                    let mut rooms = peer.rooms.lock().unwrap();
+                    if live.editors.joined(peer.id, control.editor) {
+                        rooms.insert(control.editor);
+                    } else {
+                        rooms.remove(&control.editor);
+                    }
+                    return Ok(());
+                }
                 return slot.update(|live| live.editor_turn(peer, control.clone(), &self.policy));
             }
             peer.refuse(&request);
@@ -3092,8 +3109,12 @@ impl Shared {
                     .remove(&m.sub_id);
                 if let Some(s) = live.subscribers.get_mut(&peer.id) {
                     s.demands.remove(&m.sub_id);
+                    peer.rooms.lock().unwrap().retain(|e| e.sub_id != m.sub_id);
                     if s.demands.is_empty() {
                         live.remove_subscriber(peer.id);
+                    } else {
+                        live.editors.forget(peer.id, Some(m.sub_id));
+                        live.refresh_editors();
                     }
                 }
                 return Ok(());
@@ -3371,6 +3392,7 @@ impl Shared {
                 if branch.is_none()
                     && m.plan.is_some()
                     && !peer.ids.lock().unwrap().permits(m)
+                    && live.editor_submission(peer, m).is_none()
                     && (live
                         .reader
                         .borrow_mut()
@@ -3889,6 +3911,7 @@ impl Live {
             subscribers.extend(retained);
             self.subscribers = subscribers;
             self.clear_departed(before);
+            self.refresh_editors();
         }
         author_result
     }
@@ -4883,6 +4906,127 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             ServerMessage::decode(&output.try_recv()?.0)?,
             ServerMessage::First(_)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn instantiated_note_stream_follows_its_subscription() -> HostResult<()> {
+        use commonfabric_core_abi::collaborative::{
+            Action, Delivery, Editor, Request as Control, Update,
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, mut output) = connect(&host);
+        Arc::get_mut(&mut peer).unwrap().engine = true;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, ..) = install_setter(
+            live,
+            &peer,
+            include_str!("../../../../../patterns/system/notes/note.tsx"),
+        )?;
+        let plan = live.instance_plan(&peer, instance, None).unwrap();
+        let (&view, holes) = plan.plan.interface.text_editors.first_key_value().unwrap();
+        let editor = Editor {
+            sub_id: 1,
+            view: view.0,
+            hole: holes.first_key_value().unwrap().0.0,
+        };
+        subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view.0, 1)?;
+        let mut request = |editor, action| -> HostResult<Update> {
+            shared.serve(
+                &mut turn.slot,
+                &peer,
+                Request::Editor(Control { editor, action }),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )?;
+            Ok(Delivery::decode(&output.try_recv()?.0).unwrap().update)
+        };
+        assert_eq!(
+            request(editor, Action::Snapshot)?,
+            Update::Snapshot {
+                version: 0,
+                value: vec![]
+            }
+        );
+        assert!(matches!(
+            request(editor, Action::Join)?,
+            Update::Presence { admitted: true, .. }
+        ));
+        assert_eq!(
+            request(
+                Editor {
+                    sub_id: 2,
+                    ..editor
+                },
+                Action::Snapshot
+            )?,
+            Update::Closed
+        );
+        use commonfabric_core_abi::collaborative::{EDIT, Submission};
+        let change = commonfabric_core_ir::collaborative::Change {
+            from: 0,
+            to: 0,
+            insert: "hello".encode_utf16().collect(),
+        };
+        let message = crate::protocol::EventMessage {
+            space: id.to_vec(),
+            instance: instance.to_vec(),
+            handler: EDIT,
+            plan: Some(plan.hash.0),
+            session_values: vec![],
+            arguments: Submission {
+                editor,
+                base: 0,
+                changes: vec![change.clone()],
+            }
+            .encode()
+            .unwrap(),
+            ..setter_message(42, "")
+        };
+        let mut wrong = message.clone();
+        wrong.instance = vec![0; 32];
+        assert!(
+            turn.slot
+                .live
+                .as_ref()
+                .unwrap()
+                .editor_submission(&peer, &wrong)
+                .is_none()
+        );
+        turn.slot.update(|live| {
+            let effects = live.application.effects.clone();
+            let (live, outcome, _) =
+                live.application_event(&peer, &message, &shared.policy, &effects, None)?;
+            assert!(
+                matches!(&outcome, Some(Outcome::Receipt(r)) if matches!(
+                    r.disposition, crate::protocol::Disposition::Committed { .. }
+                )),
+                "{outcome:?}"
+            );
+            Ok(live)
+        })?;
+        assert_eq!(
+            Delivery::decode(&output.try_recv()?.0).unwrap().update,
+            Update::Edit {
+                version: 1,
+                changes: vec![change],
+                event: Some(message.client_event_id),
+            }
+        );
         Ok(())
     }
 
@@ -8303,6 +8447,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         )
         .unwrap();
         let mut live = Live {
+            editors: Default::default(),
             journal_gap_gen: 0,
             core,
             application,

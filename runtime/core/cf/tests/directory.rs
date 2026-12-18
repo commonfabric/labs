@@ -3845,24 +3845,35 @@ fn loom_instance_arguments_use_local_addresses_and_another_spaces_root() {
         ]);
     }
     let panels = s.ok(&["read", &format!("{app}/panels")]);
-    for label in ["Local", "Short", "Hex", "Other", "Root"] {
-        assert!(panels["edits"].to_string().contains(label), "{panels}");
-    }
-    // The second viewer owns none of the panels, so only the open flag
-    // can be true in each projected panel.
-    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
-    let open = || {
-        let view = s.run(2, &["read", &format!("{app}/panels")], 0);
-        scalar(&view)
-            .as_array()
-            .unwrap()
+    // The record fields in a scalar export are numbered in name order:
+    // addedBy, label, mine, open, piece. A foreign instance has a stable
+    // handle in the Loom's space even before the viewer may open it.
+    let foreign = &scalar(&panels)[3]["4"];
+    assert!(foreign.as_str().unwrap().starts_with("cf://"));
+    assert_ne!(foreign, note);
+    let check = |view: &Value, mine: bool, foreign_open: bool| {
+        let rows = scalar(view);
+        assert_eq!(rows.as_array().unwrap().len(), 5);
+        for (i, label) in ["Local", "Short", "Hex", "Other", "Root"]
             .iter()
-            .filter(|panel| panel.as_object().unwrap().values().any(|v| v == true))
-            .count()
+            .enumerate()
+        {
+            assert_eq!(rows[i]["1"], *label);
+            assert_eq!(rows[i]["2"], mine);
+            assert_eq!(rows[i]["3"], i < 3 || foreign_open);
+            if i < 3 {
+                assert_eq!(rows[i]["4"], note);
+            } else {
+                assert_eq!(&rows[i]["4"], foreign);
+            }
+        }
     };
-    assert_eq!(open(), 3);
+    check(&panels, true, true);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let read = || s.run(2, &["read", &format!("{app}/panels")], 0);
+    check(&read(), false, false);
     s.ok(&["grant", other, &did(2), "reader", "--confirm-stdin"]);
-    assert_eq!(open(), 5);
+    check(&read(), false, true);
     for piece in ["cfrow1:abc", &format!("{note}/title"), "bad address"] {
         assert_eq!(
             s.run(
@@ -3876,6 +3887,40 @@ fn loom_instance_arguments_use_local_addresses_and_another_spaces_root() {
             )["status"],
             "usage"
         );
+    }
+}
+
+#[test]
+fn loom_accepts_a_panel_without_a_title() {
+    let s = Server::start();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/loom");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let instantiate = |file: &str, args: &str| {
+        let saved = s.ok(&["save", space, path.join(file).to_str().unwrap(), "--first"]);
+        s.ok(&[
+            "instantiate",
+            space,
+            saved["lineage"].as_str().unwrap(),
+            "--bindings",
+            args,
+        ])
+    };
+    let loom = instantiate("main.tsx", "{}");
+    let app = loom["instance"].as_str().unwrap();
+    let named = instantiate("named.fixture.tsx", r#"{"name":"List"}"#);
+    let piece = named["instance"].as_str().unwrap();
+    s.ok(&[
+        "call",
+        &format!("{app}/addPanel"),
+        &json!({"label":"Tasks","piece":piece}).to_string(),
+    ]);
+    let panels = s.ok(&["read", &format!("{app}/panels")]);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let joined = s.run(2, &["read", &format!("{app}/panels")], 0);
+    for view in [&panels, &joined] {
+        assert_eq!(scalar(view)[0]["1"], "Tasks");
+        assert_eq!(scalar(view)[0]["4"], piece);
     }
 }
 

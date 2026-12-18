@@ -45,10 +45,9 @@ export interface ProfileView {
   profile?: { principal: Principal; displayName: string; picture?: BlobRef };
 }
 
-/** Any instance a panel can show: it exports a title. */
-export interface Shown {
-  title: string;
-}
+/** Panels use their own labels and require no exports from the target. */
+// deno-lint-ignore no-empty-interface -- The compiler checks this empty set of exports structurally.
+export interface Shown {}
 
 /** A panel points at an instance in this space or in another one. */
 export interface Panel {
@@ -278,6 +277,7 @@ export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
     role: myRole(),
     canAdminister: myRole() === "owner",
     panels: shown.map((p) => ({
+      piece: p.piece,
       label: p.label,
       addedBy: p.addedBy,
       mine: p.addedBy === me,

@@ -6,7 +6,7 @@ pub(crate) mod demand;
 mod editor;
 mod engine;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
-pub(crate) use editor::Cursor;
+pub(crate) use editor::{Cursor, EditorProjection, Stream};
 pub use engine::{
     HeadReader, LoadedInstance, PublishedExport, PublishedSpaceHead, SpaceEngine, Target,
 };
