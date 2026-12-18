@@ -285,7 +285,7 @@ struct Pending {
     ordinal: u64,
     time: i64,
     handler: Option<HandlerId>,
-    confirmed_mixed: bool,
+    confirmed_mixed: Option<HandlerId>,
     remote_reset: Option<(crate::RowKey, FieldId)>,
     args: Vec<Datum>,
     session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
@@ -653,8 +653,10 @@ impl BrowserCore {
                     // Resolve provisional references in recovered session
                     // edits against the same allocation map as predictions.
                     let event = &self.pending[index];
-                    let replay = if event.confirmed_mixed && event.edits.is_empty() {
-                        self.committed_session(index).ok()
+                    let replay = if let Some(handler) = event.confirmed_mixed
+                        && event.edits.is_empty()
+                    {
+                        self.committed_session(index, handler).ok()
                     } else {
                         None
                     };
@@ -993,6 +995,7 @@ impl BrowserCore {
         let mut request = self.snapshots[&id].request.clone();
         let installed = self.plans[&plan].clone();
         let verified = installed.verified();
+        let root_event = child.is_none();
         let target_instance = child
             .as_ref()
             .and_then(|_| self.snapshots[&id].policy.targets.get(&plan).copied());
@@ -1142,10 +1145,21 @@ impl BrowserCore {
         let mut session_fields = binding.session_reads.clone();
         let mut edits = vec![];
         let mut handler = None;
-        let mut confirmed_mixed = false;
+        let mut confirmed_mixed = None;
         if let Some(id) = remote {
             if !projected {
-                session_fields.extend(session_reads(&verified, &verified.handlers[&id], &policy));
+                let def = &verified.handlers[&id];
+                session_fields.extend(session_reads(&verified, def, &policy));
+                if root_event
+                    && matches!(binding.target, EventBindingTarget::Handler { .. })
+                    && def
+                        .state
+                        .values()
+                        .any(|input| !world.inputs.contains_key(input))
+                    && writes_session(&verified, def, &world)
+                {
+                    confirmed_mixed = Some(id);
+                }
             }
             for (row, field) in world.inputs.values() {
                 if session_fields.contains(&FieldUse {
@@ -1164,21 +1178,15 @@ impl BrowserCore {
             evaluator
                 .check_arguments(def.function, &args)
                 .map_err(|_| Refusal::Refused)?;
-            let effects = &def.effects;
-            let session_row = |id: &RelationId| verified.relations[id].scope == Scope::PerSession;
-            let writes_session = writes_to(effects, session_row)
-                || effects.writes_through_parameters.keys().any(|param| {
-                    def.state
-                        .get(param)
-                        .and_then(|input| world.inputs.get(input))
-                        .is_some_and(|(row, _)| session_row(&row.relation))
-                });
+            let writes_session = writes_session(&verified, def, &world);
             if binding.prediction != Prediction::ConfirmedOnly
                 || !session_fields.is_empty()
                 || writes_session
             {
                 handler = Some(*id);
-                confirmed_mixed = writes_session && binding.prediction == Prediction::ConfirmedOnly;
+                confirmed_mixed = (writes_session
+                    && binding.prediction == Prediction::ConfirmedOnly)
+                    .then_some(*id);
                 let run = if session_local {
                     evaluator.run_handler(
                         *id,
@@ -1561,15 +1569,33 @@ impl BrowserCore {
 
     /// Recovers the session writes on the pre-frame image when a confirmed
     /// event could not be predicted. A fault leaves the draft intact.
-    fn committed_session(&mut self, index: usize) -> Result<crate::runtime::Run, Refusal> {
+    fn committed_session(
+        &mut self,
+        index: usize,
+        handler: HandlerId,
+    ) -> Result<crate::runtime::Run, Refusal> {
         let id = self.pending[index].subscription;
         let policy = self.delivery_policy(id)?;
         let request = self.snapshots[&id].request.clone();
-        let root;
+        let mut root;
         let world = if same_target(&request, &self.pending[index]) {
             root = self.world(&request, &policy)?;
+            let event = &self.pending[index];
+            if event.handler.is_none() {
+                let plan = self.plans[&event.plan].verified();
+                image::bind_write_only(
+                    &mut root,
+                    &policy,
+                    &plan,
+                    &plan.handlers[&handler],
+                    &self.labels.public(),
+                )?;
+            }
             &root
         } else {
+            if self.pending[index].handler.is_none() {
+                return Err(Refusal::Missing);
+            }
             self.trees
                 .session_world(&self.pending[index])
                 .ok_or(Refusal::Missing)?
@@ -1586,13 +1612,19 @@ impl BrowserCore {
             Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
         evaluator.session_inputs = Some(&event.session_values);
         evaluator.committed_session = true;
-        evaluator.run_handler(
-            event.handler.ok_or(Refusal::Missing)?,
-            event.args.clone(),
-            event.ordinal,
-            &mut self.labels,
-            BUDGET,
-        )
+        let mut args = event.args.clone();
+        if event.handler.is_none() {
+            for &input in verified.handlers[&handler].state.values() {
+                args.push(prediction::captured(
+                    &Binding::Input { input },
+                    None,
+                    &evaluator,
+                    &mut self.labels,
+                    &mut Default::default(),
+                )?);
+            }
+        }
+        evaluator.run_handler(handler, args, event.ordinal, &mut self.labels, BUDGET)
     }
 
     // A finalized session owns current row state, independent of pending capacity.
@@ -2033,6 +2065,18 @@ fn seconds(now_ms: f64) -> Result<i64, Refusal> {
         return Err(Refusal::InvalidInput);
     }
     Ok((now_ms / 1000.0) as i64)
+}
+
+fn writes_session(plan: &ExecutablePlan, def: &HandlerDef, world: &World) -> bool {
+    let effects = &def.effects;
+    let session_row = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
+    writes_to(effects, session_row)
+        || effects.writes_through_parameters.keys().any(|param| {
+            def.state
+                .get(param)
+                .and_then(|input| world.inputs.get(input))
+                .is_some_and(|(row, _)| session_row(&row.relation))
+        })
 }
 
 /// CLIENT-50 leaves durable reads to the server. A committed receipt can

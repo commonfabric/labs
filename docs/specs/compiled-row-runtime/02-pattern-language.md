@@ -1041,11 +1041,15 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   that space's instance
   ([SPACE-16](21-spaces-and-membership.md#the-space-instance)), so it
   changes when the role does, and it is evaluated for each viewer as a
-  field of the user scope is. Through a reference into a space where the
-  viewer has no role it is unavailable as `refused` (XSPACE-56). The
-  value is confidential to the viewer, as the row of `me` it reads is
-  given to that principal alone. A call in a handler or in a rule is a
-  compile error. What a principal may send is the role its verb declares
+  field of the user scope is. For a viewer whose role is `reader` or
+  higher, the result carries that space's confidentiality label, as
+  `members()` does (LANG-129). A `sender` result and the `refused` result
+  for a viewer with no role (XSPACE-56) are confidential to the viewer.
+  With a reference, the role and the space label come from the space
+  the reference names. If its label is unavailable, the result stays
+  confidential to the viewer. The reference's own label joins the result
+  in every case. A call in a handler or in a rule is a compile error.
+  What a principal may send is the role its verb declares
   ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)),
   and what a handler decides about a person it decides from `issuer` and
   the pattern's own rows (LANG-30). The list of members is read with
@@ -1794,8 +1798,12 @@ implementation plan sets out.
   the control on the connection that is open. A list of ten rooms in ten
   spaces shows `myRole(room)` for each, and a room in a space where the
   viewer has no role reads as `refused`, in equal bytes with a room whose
-  space was deleted. A call in a handler and one in a rule fail to
-  compile. In plain evaluation the harness states the viewer's role.
+  space was deleted. A writer uses a role-dependent button to update
+  shared and session state, and a guest receives the same condition.
+  A sender's role, a refusal, and a role read from a space with a narrower
+  audience cannot flow into an ordinary shared field of the room.
+  A call in a handler and one in a rule fail to compile. In plain
+  evaluation the harness states the viewer's role.
 - **T-LANG-28. Presence in the language.** A board declares a pointer typed
   `Presence`. With two tabs of one person and a second person, a view over
   `present` shows three entries, two with one principal, and each tab's own

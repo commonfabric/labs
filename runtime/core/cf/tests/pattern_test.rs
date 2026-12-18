@@ -322,6 +322,42 @@ fn scenario(pattern: &str, test: &str) -> TempDir {
 }
 
 #[test]
+fn role_dependent_controls_write_shared_and_session_state() {
+    let dir = scenario(
+        include_str!("fixtures/my-role/main.tsx"),
+        r#"import { button, test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const choices = test("editable list", (t) => {
+  const owner = t.owner("Ada");
+  const writer = t.writer("Ben");
+  const reader = t.reader("Cam");
+  const list = List({});
+  return [
+    owner.presses(button("Add")),
+    reader.lacks(button("Choose")),
+    writer.presses(button("Choose")),
+    writer.sees(list.draft, "pear"),
+    owner.sees(list.draft, "none"),
+    reader.sees(list.selected, "pear"),
+    owner.presses(button("Remove")),
+    writer.sees(list.count, 0),
+  ];
+});"#,
+    );
+    for file in ["index.html", "guest.js"] {
+        fs::copy(
+            Path::new("tests/fixtures/my-role").join(file),
+            dir.path().join(file),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS editable list\n"
+    );
+}
+
+#[test]
 fn finds_sibling_fields_and_mapped_buttons_in_the_active_projection() {
     let dir = scenario(
         r#"import {

@@ -437,6 +437,82 @@ pub fn session_key(instance: [u8; 32], relation: RelationId, partition: u32) -> 
     }
 }
 
+/// A checked view can omit the durable singletons a committed handler
+/// overwrites. Only replay straight-line assignments from the event or
+/// literals. No instruction can read a missing row or copy its reference.
+/// These empty destinations live only in the replay image. The machine
+/// discards their writes and admits the session writes under CLIENT-54.
+pub(super) fn bind_write_only(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    handler: &HandlerDef,
+    public: &TimedLabel,
+) -> Result<(), Refusal> {
+    let body = &plan.functions[handler.function.0 as usize].body;
+    if !matches!(body.exit, Exit::Return { value: None })
+        || !body.instructions.iter().all(|i| match i.operation {
+            Operation::Constant { .. }
+            | Operation::RowGet {
+                row: ValueId(0), ..
+            } => true,
+            Operation::FieldSet { reference, value } => {
+                handler.state.contains_key(&ParameterId(reference.0))
+                    && value.0 as usize >= body.parameters.len()
+            }
+            _ => false,
+        })
+    {
+        return Err(Refusal::Missing);
+    }
+    let mut scratch = PlanSet::new();
+    for &id in handler.state.values() {
+        if world.inputs.contains_key(&id) {
+            continue;
+        }
+        let input = &plan.inputs[&id];
+        let TypeDef::Reference {
+            kind: RefKind::Writable { row_type, field },
+        } = plan.types[input.ty.0 as usize]
+        else {
+            return Err(Refusal::Missing);
+        };
+        let mut matches = plan
+            .relations
+            .iter()
+            .filter(|(_, r)| r.row_type == row_type);
+        let (&relation, def) = matches.next().ok_or(Refusal::Missing)?;
+        let column = def.fields.get(&field).ok_or(Refusal::Missing)?;
+        if matches.next().is_some()
+            || def.scope != Scope::PerSpace
+            || def.source != RelationSource::Stored
+            || def.policies != RelationPolicies::default()
+            || column.floor.is_some()
+            || column.write_ceiling.is_some()
+            || column.storage != StorageClass::Column
+            || input.wish.is_some()
+            || input.default.is_some()
+        {
+            return Err(Refusal::Missing);
+        }
+        let key = session_key(policy.instance, relation, policy.partition);
+        if scratch.insert(relation) {
+            if world.rows.contains_key(&key) {
+                return Err(Refusal::Missing);
+            }
+            world.rows.insert(
+                key.clone(),
+                Row {
+                    existence: public.clone(),
+                    fields: PlanTable::new(),
+                },
+            );
+        }
+        world.inputs.insert(id, (key, field));
+    }
+    Ok(())
+}
+
 fn bind_inputs(
     world: &mut World,
     policy: &super::BrowserPolicy,

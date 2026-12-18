@@ -137,9 +137,10 @@ impl Instance<'_> {
                 .snapshot_for(&provider, actor, policy, labels)
                 .map_err(debug)?;
             if let Some(role) = policy.viewer_role {
-                host.world
-                    .instance_roles
-                    .insert(child.state.id, (actor.principal.as_str().into(), role));
+                host.world.instance_roles.insert(
+                    child.state.id,
+                    (actor.principal.as_str().into(), role, labels.public()),
+                );
             }
             for (&export, required) in &parent.plan.interface.requires[&interface].outputs {
                 let name = text(&required.name.current);

@@ -386,6 +386,7 @@ impl Live {
                     handle,
                     interface,
                     label: label.clone(),
+                    audience: audience.clone(),
                     role,
                 };
                 if let Some(exports) = &source.exports {
@@ -571,6 +572,7 @@ impl Live {
             handle,
             interface,
             label: label.clone(),
+            audience: audience.clone(),
             role,
         };
         let mut cacheable = true;
@@ -797,6 +799,7 @@ impl Live {
                     (
                         current.session.principal.as_str().into(),
                         self.core.role(peer.session.principal)?,
+                        current.labels.public(),
                     ),
                 );
             }
@@ -837,6 +840,7 @@ impl Live {
                         handle: id,
                         interface,
                         label: mark,
+                        audience: current.labels.public(),
                         role: peer.access(self)?,
                     };
                     frame
