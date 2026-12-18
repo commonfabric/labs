@@ -411,18 +411,15 @@ impl Demand {
         let Some(read) = self.application.as_mut().filter(|read| read.unchanged) else {
             return false;
         };
-        // The recipient keeps its last announced positions. Expiration
-        // still needs the current rows and positions behind that image.
+        // A preview can expose a field that the confirmed output hides.
+        // Keep the recipient's last announced positions while reprojecting.
         if let Some(mut overlay) = read.overlay.take() {
-            let count = overlay.edits.len();
-            if overlay.refresh(live, peer, read).is_none() || overlay.edits.len() != count {
-                let preview = overlay.cached(live, peer, self, sub);
-                if let Some(change) = overlay
-                    .update(preview)
-                    .and_then(|c| Provisional::change(sub, c))
-                {
-                    peer.enqueue_live(live, &[change]);
-                }
+            let preview = overlay.project(live, peer, self, sub);
+            if let Some(change) = overlay
+                .update(preview)
+                .and_then(|c| Provisional::change(sub, c))
+            {
+                peer.enqueue_live(live, &[change]);
             }
             self.application.as_mut().unwrap().keep_overlay(overlay);
         }
@@ -3519,10 +3516,13 @@ impl Live {
                                 return true;
                             }
                         }
+                        // Cached previews depend on membership for writer access
+                        // and the snapshot used when a writer disconnects.
                         (Some(read), Publication::Space)
-                            if read
-                                .current(self, &peer, demand.branch)
-                                .is_some_and(|p| p.plan.reads_membership()) => {}
+                            if read.overlay.is_some()
+                                || read
+                                    .current(self, &peer, demand.branch)
+                                    .is_some_and(|p| p.plan.reads_membership()) => {}
                         (Some(_), Publication::Merge) => {}
                         (Some(read), _) => {
                             if read.current(self, &peer, demand.branch).is_some() {
@@ -4554,6 +4554,24 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         count: u32,
         check: impl FnOnce(&Shared, SpaceId, &Arc<Peer>, &mut DeliveryQueue, Opening) -> HostResult<()>,
     ) -> HostResult<()> {
+        with_preview_source(
+            count,
+            &r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">, sibling: Default<string, "PADDING">};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}));
+"#
+            .replace("PADDING", &"s".repeat(12 * 1024)),
+            check,
+        )
+    }
+
+    fn with_preview_source(
+        count: u32,
+        source: &str,
+        check: impl FnOnce(&Shared, SpaceId, &Arc<Peer>, &mut DeliveryQueue, Opening) -> HostResult<()>,
+    ) -> HostResult<()> {
         use commonfabric_core_protocol::interaction::Target;
 
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
@@ -4571,17 +4589,8 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         let shared = &directory.shared;
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
-        let (instance, handler, view, plan_hash) = install_setter(
-            turn.slot.live.as_mut().unwrap(),
-            &writer,
-            &r#"
-import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
-type State = {title: Default<string, "Room">, sibling: Default<string, "PADDING">};
-const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
-export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}));
-"#
-            .replace("PADDING", &"s".repeat(12 * 1024)),
-        )?;
+        let (instance, handler, view, plan_hash) =
+            install_setter(turn.slot.live.as_mut().unwrap(), &writer, source)?;
         for sub_id in 1..=count {
             subscribe_preview(
                 shared,
@@ -4670,8 +4679,15 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     ) -> HostResult<()> {
         with_live_previews(1, |shared, id, viewer, output, opening| {
             let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-            let (_lease, writer, mut replies) = connect(&host);
+            let (_lease, writer, mut replies) = connect_as(&host, AuthorityCase::Direct, 4);
             let mut turn = shared.available(id).unwrap();
+            grant_role(
+                turn.slot.live.as_mut().unwrap(),
+                viewer,
+                2,
+                &writer,
+                Role::Writer,
+            )?;
             let view = turn.slot.live.as_ref().unwrap().subscribers[&viewer.id].demands[&1].view;
             subscribe_preview(
                 shared,
@@ -4757,25 +4773,146 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         })
     }
 
+    fn preview_step(
+        shared: &Shared,
+        writer: &Arc<Peer>,
+        opening: &Opening,
+        value: &str,
+        output: &mut DeliveryQueue,
+    ) -> HostResult<Vec<u8>> {
+        shared
+            .micro(
+                shared.available(opening.space_digest).unwrap(),
+                writer,
+                opening,
+                &preview_arguments(value),
+            )
+            .unwrap();
+        let (_, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+        assert_eq!(changes[0].kind, LiveKind::Provisional);
+        Ok(changes[0].delta.clone())
+    }
+
+    #[test]
+    fn membership_demotion_immediately_reverts_the_writers_preview() -> HostResult<()> {
+        with_two_preview_writers(|shared, id, owner, writer, output, opening| {
+            let total = shared.preview_bytes.available_permits();
+            preview_step(shared, writer, &opening, "draft", output)?;
+            let mut turn = shared.available(id).unwrap();
+            let live = turn.slot.live.as_mut().unwrap();
+            grant_role(live, owner, 2, writer, Role::Reader)?;
+            live.release(None, true, None, Publication::Space)?;
+            let (frame, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert!(frame.deltas.is_empty());
+            assert_eq!(changes.len(), 1);
+            assert_eq!(
+                (changes[0].kind, changes[0].revision),
+                (LiveKind::Reverted, 2)
+            );
+            assert_eq!(shared.preview_bytes.available_permits(), total);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn membership_refresh_preserves_the_surviving_preview_on_disconnect() -> HostResult<()> {
+        with_two_preview_writers(|shared, id, owner, writer, output, opening| {
+            let first = preview_step(shared, owner, &opening, "first", output)?;
+            assert_ne!(
+                preview_step(shared, writer, &opening, "cover", output)?,
+                first
+            );
+            let mut turn = shared.available(id).unwrap();
+            let live = turn.slot.live.as_mut().unwrap();
+            grant_role(live, owner, 2, writer, Role::Owner)?;
+            live.release(None, true, None, Publication::Space)?;
+            assert!(output.try_recv().is_err());
+            live.remove_subscriber(writer.id);
+            let (frame, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert!(frame.deltas.is_empty());
+            assert_eq!(changes.len(), 1);
+            assert_eq!(
+                (changes[0].kind, changes[0].revision),
+                (LiveKind::Provisional, 3)
+            );
+            assert_eq!(changes[0].delta, first);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn durable_write_changes_only_the_preview_of_a_conditional_output() -> HostResult<()> {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        use commonfabric_core_store::schema::Value;
+
+        let source = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">, body: Default<string, "">};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+const updateBody = handler<{value:string},State>(({value},s)=>{s.body=value;});
+export default pattern((s: PatternState<State>)=>({
+  save:save(s), updateBody:updateBody(s), note:s.title === "Room" ? "Room" : s.title + s.body
+}));
+"#;
+        with_preview_source(1, source, |shared, id, viewer, output, mut opening| {
+            let instance = opening.target.instance;
+            let turn = shared.available(id).unwrap();
+            let live = turn.slot.live.as_ref().unwrap();
+            let plan = live.instance_plan(viewer, instance, None).unwrap().plan;
+            let verb = |name: &str| {
+                plan.interface
+                    .verbs
+                    .iter()
+                    .find(|(_, v)| v.name.current.index_key() == name.as_bytes())
+                    .unwrap()
+                    .0
+                    .0
+            };
+            opening.target.handler = verb("save");
+            let mut event = shared
+                .micro(turn, viewer, &opening, &preview_arguments("Hall"))
+                .unwrap();
+            let (_, first) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert_eq!(first[0].kind, LiveKind::Provisional);
+
+            event.handler = verb("updateBody");
+            event.arguments = preview_arguments("way");
+            event.client_event_id = vec![8; 32];
+            let mut turn = shared.available(id).unwrap();
+            turn.slot.update(|live| {
+                let effects = live.application.effects.clone();
+                let (mut live, outcome, publication) =
+                    live.application_event(viewer, &event, &shared.policy, &effects, None)?;
+                assert!(publication.is_some(), "{outcome:?}");
+                live.release(None, true, None, publication.unwrap())?;
+                Ok(live)
+            })?;
+            let (frame, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert!(frame.deltas.is_empty());
+            assert_eq!(changes.len(), 1);
+            assert_eq!(
+                (changes[0].kind, changes[0].revision),
+                (LiveKind::Provisional, 2)
+            );
+            assert_eq!(changes[0].positions, first[0].positions);
+            let edits = decode_projection(&changes[0].delta, true).unwrap();
+            assert!(edits.values().flatten().any(|edit| matches!(edit,
+                Edit::Update { fields, .. } if fields.values().flatten()
+                    .any(|field| field.value == Some(Value::text(&"Hallway".into())))
+            )));
+            Ok(())
+        })
+    }
+
     #[test]
     fn preview_revalidation_reveals_the_surviving_setter_on_unchanged_rows() -> HostResult<()> {
         with_two_preview_writers(|shared, id, viewer, writer, output, opening| {
-            let mut step = |peer: &Arc<Peer>, value: &str| -> HostResult<_> {
-                shared
-                    .micro(
-                        shared.available(id).unwrap(),
-                        peer,
-                        &opening,
-                        &preview_arguments(value),
-                    )
-                    .unwrap();
-                let (_, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
-                assert_eq!(changes[0].kind, LiveKind::Provisional);
-                Ok(changes[0].delta.clone())
-            };
-            let first = step(viewer, "first")?;
+            let first = preview_step(shared, viewer, &opening, "first", output)?;
             let remaining = shared.preview_bytes.available_permits();
-            assert_ne!(step(writer, "cover")?, first);
+            assert_ne!(
+                preview_step(shared, writer, &opening, "cover", output)?,
+                first
+            );
             *writer.ids.lock().unwrap() = Default::default();
             let mut turn = shared.available(id).unwrap();
             turn.slot
