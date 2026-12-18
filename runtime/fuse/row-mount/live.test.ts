@@ -28,7 +28,7 @@ describe("row mount connections", () => {
         const body = { identity: deployment.did, socket: "/socket" };
         const signature = deployment.signBare(
           encoder.encode(
-            "cf-row/description\0" + host + "\0" + JSON.stringify(body),
+            "cf-row/description-v2\0" + host + "\0" + JSON.stringify(body),
           ),
         );
         return Response.json({

@@ -41,7 +41,7 @@ describe("reload", { ignore: unitOnly }, () => {
             identity: key.did,
           };
           const signature = key.signBare(new TextEncoder().encode(
-            "cf-row/description\0" + authority + "\0" +
+            "cf-row/description-v2\0" + authority + "\0" +
               JSON.stringify(description),
           )).toHex();
           await page.route("**/.well-known/cf-server", (route) =>

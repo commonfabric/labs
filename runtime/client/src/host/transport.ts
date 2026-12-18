@@ -11,6 +11,7 @@ import {
   didFromPublicKey,
   parseDid,
   proveOpen,
+  proveRenewal,
   type SigningKey,
   verifyWelcome,
 } from "../identity/mod.ts";
@@ -482,7 +483,6 @@ export function interactionSession(socket: WebSocket) {
 }
 
 const welcomes = new WeakMap<WebSocket, Welcome>();
-const utf8 = new TextEncoder();
 
 /** Resolves the signed endpoint and system lineages for one deployment. */
 export async function directoryEndpoint(
@@ -545,14 +545,6 @@ export async function sessionSocket(base: string, identity: string) {
   return (await directorySocket(base, identity)).socket;
 }
 
-function signed(domain: string, nonce: Bytes, suffix = "") {
-  return Uint8Array.of(
-    ...utf8.encode("cf-row/" + domain + "\0"),
-    ...nonce,
-    ...utf8.encode(suffix),
-  );
-}
-
 /** Authenticates a socket before exposing any row deliveries. Control messages
  * stay on this listener through renewal and termination. */
 export function authenticateSocket(
@@ -583,7 +575,7 @@ export function authenticateSocket(
       socket.send(
         encodeControl({
           kind: "renew",
-          signature: key.sign(signed("renew", renewalNonce)).subarray(1952),
+          signature: proveRenewal(key, renewalNonce),
         }),
       );
     }, Math.floor(remaining / 2));

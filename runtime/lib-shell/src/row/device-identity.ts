@@ -31,6 +31,7 @@ import {
   issueDelegation,
   parseDid,
   proveOpen,
+  proveRenewal,
   type Scope,
   SigningKey,
   signRevocation,
@@ -103,20 +104,6 @@ export type RecordStatement = (
   verb: "record-delegation" | "revoke-delegation",
   bytes: Bytes,
 ) => Promise<void>;
-
-/** Encodes the fixed-width nonce and the domain of a deployment handshake. */
-function challengeBytes(
-  kind: "open" | "welcome" | "renew",
-  nonce: Bytes,
-  suffix = "",
-) {
-  if (nonce.length !== 16) throw new Error("Invalid session nonce");
-  return Uint8Array.of(
-    ...utf8.encode("cf-row/" + kind + "\0"),
-    ...nonce,
-    ...utf8.encode(suffix),
-  );
-}
 
 /** Returns a host's proof payload bound to one shell, origin and space. */
 export function hostProofBytes(
@@ -520,7 +507,7 @@ export class DeviceIdentity {
   renew(nonce: Bytes) {
     return {
       kind: "renew" as const,
-      signature: this.#key.sign(challengeBytes("renew", nonce)).subarray(1952),
+      signature: proveRenewal(this.#key, nonce),
     };
   }
 

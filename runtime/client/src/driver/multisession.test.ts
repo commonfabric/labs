@@ -301,7 +301,7 @@ describe("RowDriver", () => {
         expect(
           verifySignature(
             device.publicKey,
-            Uint8Array.of(...utf8("cf-row/renew\0"), ...nonce(9)),
+            Uint8Array.of(...utf8("cf-row/renew-v2\0"), ...nonce(9)),
             renew.signature,
           ),
         ).toBe(device.did);

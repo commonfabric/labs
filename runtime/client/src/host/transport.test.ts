@@ -202,7 +202,7 @@ describe("WebSocketRowTransport", {
       expect(
         verifySignature(
           key.publicKey,
-          Uint8Array.of(...utf8.encode("cf-row/renew\0"), ...renewalNonce),
+          Uint8Array.of(...utf8.encode("cf-row/renew-v2\0"), ...renewalNonce),
           renew.signature,
         ),
       ).toBe(key.did);

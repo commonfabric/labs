@@ -141,7 +141,8 @@ describe("manifest", () => {
       socket: "/socket",
     };
     const signature = key.signBare(encoder.encode(
-      "cf-row/description\0" + origin.host + "\0" + JSON.stringify(description),
+      "cf-row/description-v2\0" + origin.host + "\0" +
+        JSON.stringify(description),
     )).toHex();
     const publish = () =>
       data.set(

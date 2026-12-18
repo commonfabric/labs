@@ -20,7 +20,7 @@ export function openStatement(
   authority: string,
 ): Bytes {
   return Uint8Array.of(
-    ...utf8.encode("cf-row/open\0"),
+    ...utf8.encode("cf-row/open-v2\0"),
     ...nonce,
     ...utf8.encode(identity + authority),
   );
@@ -45,12 +45,29 @@ export function proveOpen(
 }
 
 /**
+ * Returns the statement a `renew` signs: its purpose and the nonce of the
+ * session's last `welcome` or `renewed`.
+ */
+export function renewStatement(nonce: Bytes): Bytes {
+  return Uint8Array.of(...utf8.encode("cf-row/renew-v2\0"), ...nonce);
+}
+
+/**
+ * Signs the statement of a `renew`.
+ *
+ * @returns The signature alone, which the `renew` carries.
+ */
+export function proveRenewal(key: SigningKey, nonce: Bytes): Bytes {
+  return key.signBare(renewStatement(nonce));
+}
+
+/**
  * Returns the statement a `welcome` signs: its purpose, the client's nonce,
  * and the session's principal.
  */
 export function welcomeStatement(clientNonce: Bytes, principal: string): Bytes {
   return Uint8Array.of(
-    ...utf8.encode("cf-row/welcome\0"),
+    ...utf8.encode("cf-row/welcome-v2\0"),
     ...clientNonce,
     ...utf8.encode(principal),
   );
@@ -100,7 +117,8 @@ export function verifyDescription(
   const signer = verifySignature(
     Uint8Array.fromHex(key),
     utf8.encode(
-      "cf-row/description\0" + authority + "\0" + JSON.stringify(description),
+      "cf-row/description-v2\0" + authority + "\0" +
+        JSON.stringify(description),
     ),
     Uint8Array.fromHex(signature),
   );

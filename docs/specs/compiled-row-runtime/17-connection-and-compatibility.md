@@ -70,7 +70,7 @@ named features.
   | Server build | An identifier of the server's own build, for diagnosis. No client compares it (CONN-5) |
   | Valid for | How long a client may keep the description |
   | Key | The deployment's public key, which its identity is derived from. The signature does not cover it |
-  | Signature | By that key, alone, over the authority and every part but the key |
+  | Signature | By that key, alone, over the purpose `cf-row/description-v2`, the authority, and every part but the key |
 
 - **CONN-4.** The description depends only on the deployment's identity, build
   and configuration. It reveals no user space or member information: no count, no name, no position, and no time other than its
@@ -155,7 +155,7 @@ reads them only after it has sent `welcome`.
 | `open` | Client to server | See CONN-8 |
 | `welcome` | Server to client | See CONN-9 |
 | `refused` | Server to client | A reason (CONN-11), the features it concerns, and a time to wait where one applies |
-| `renew` | Client to server | A signature over the nonce of the last `welcome` or `renewed`, made with the session's signing key and sent without it |
+| `renew` | Client to server | A signature over the purpose `cf-row/renew-v2` and the nonce of the last `welcome` or `renewed`, made with the session's signing key and sent without it |
 | `renewed` | Server to client | The session's new expiry and a new nonce |
 | `closing` | Server to client | A reason (CONN-17) and a time to wait before a new connection |
 | `further` | Client to server | A request for a `challenge` for one more session on this connection (CONN-24) |
@@ -178,7 +178,7 @@ reads them only after it has sent `welcome`.
   it. The signature field holds a `COSE_Sign1` of RFC 9052: tagged, with an
   empty unprotected header and a detached payload. Its protected header
   holds the algorithm alone, ML-DSA-65 as RFC 9964 numbers it. The payload
-  is the statement: the purpose `cf-row/open`, the server's nonce, the
+  is the statement: the purpose `cf-row/open-v2`, the server's nonce, the
   deployment's identity, and the authority. The signature is 3,309 bytes
   in the encoding FIPS 204 gives it, and covers the `Sig_structure` of that
   header and payload with no external data, under the empty ML-DSA
@@ -221,7 +221,8 @@ reads them only after it has sent `welcome`.
   the session's key slot and transport key material for zero-round-trip
   signed interactions (CONN-26), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
-  deployment's key over the client's nonce and the session's principal.
+  deployment's key over the purpose `cf-row/welcome-v2`, the client's
+  nonce and the session's principal.
   The signature is a field of its own, with no key ahead of it. A
   connection's first `welcome` carries the deployment's public key in
   another field, and a later `welcome` on that connection does not. A
@@ -510,8 +511,9 @@ struct Welcome {
   a protected header that names the signer. Each decodes, and refuses to
   verify, one that carries another key, one whose signature covers a
   statement of another purpose, one whose signature covers the statement
-  without the `Sig_structure`, and one whose signature was made in the
-  ML-DSA context of the signer's identifier.
+  under the purpose `cf-row/open`, one whose signature covers the
+  statement without the `Sig_structure`, and one whose signature was made
+  in the ML-DSA context of the signer's identifier.
 - **T-CONN-5. Reconnection.** The connection is cut with subscriptions
   open and events unsettled, with and without a restart of the server.
   On the new session the client receives the changes since its positions

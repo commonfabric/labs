@@ -99,7 +99,7 @@ function deployment(tamper = false) {
   };
   const signature = key.signBare(
     encoder.encode(
-      "cf-row/description\0" + origin.host + "\0" + JSON.stringify(body),
+      "cf-row/description-v2\0" + origin.host + "\0" + JSON.stringify(body),
     ),
   ).toHex();
   const data = new Map<string, Bytes>([[path, bytes], [
@@ -647,7 +647,7 @@ describe("Compiled-row shell", () => {
     expect(
       verifySignature(
         device.publicKey,
-        Uint8Array.of(...encoder.encode("cf-row/renew\0"), ...nonce),
+        Uint8Array.of(...encoder.encode("cf-row/renew-v2\0"), ...nonce),
         restored.renew(nonce).signature,
       ),
     ).toBe(device.did);

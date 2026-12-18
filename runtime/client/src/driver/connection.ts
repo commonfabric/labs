@@ -7,6 +7,7 @@ import {
   encodeDetachedDelegation,
   encodeScope,
   proveOpen,
+  proveRenewal,
   type Scope,
   type SigningKey,
   verifyChain,
@@ -85,16 +86,6 @@ function decodeDelivery(bytes: Bytes) {
     default:
       return decodeServerMessage(bytes);
   }
-}
-
-/** Builds the domain-separated CONN-8, CONN-9 and CONN-14 proof inputs. */
-function signed(domain: string, nonce: Bytes, suffix = "") {
-  const utf8 = new TextEncoder();
-  return Uint8Array.of(
-    ...utf8.encode("cf-row/" + domain + "\0"),
-    ...nonce,
-    ...utf8.encode(suffix),
-  );
 }
 
 /** A challenge has one outstanding proof until the server assigns a number. */
@@ -417,7 +408,7 @@ export class Connection {
         this.#socket.send(encodeControl({
           kind: "renew",
           session,
-          signature: proof.key.sign(signed("renew", nonce)).subarray(1952),
+          signature: proveRenewal(proof.key, nonce),
         }));
       }
       const wait = lease.renewing ? left : left - renewAt;
