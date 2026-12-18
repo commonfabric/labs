@@ -107,6 +107,16 @@ or replaces.
   presence entry (CLIENT-96), and a streamed value are never written to the
   replica (CLIENT-42). The visible state is the replica's rows with pending
   writes applied in memory (CLIENT-43).
+- **REPLICA-51.** Nothing a person sees waits for a write to the replica.
+  The core applies a message to its memory image and returns the change
+  list first, and runs a prediction against the memory image. The write to
+  SQLite follows and may be many messages behind. The replica is read when
+  a client starts and when a hold that is not in memory is opened, and at
+  no other time on the path of a gesture or a frame. The one write a send
+  waits for is the event's own record (REPLICA-33), and its prediction is
+  shown before that write. T-REPLICA-13 runs with the file layer slowed
+  and measures that the time from a gesture to its change list does not
+  change.
 
 ### Holds
 
@@ -472,20 +482,19 @@ client hold anything.
   digest after the first load, so a start from the replica transfers none
   of them.
 
-## Comparison with Zero and Convex
+## Comparison with Zero
 
-This section records where the design follows two existing systems and
-where it differs. It describes them as their public documentation does at
-the time of writing.
+This section records where the design follows Zero and where it differs.
+It describes Zero as its public documentation does at the time of writing.
 
-| | Zero (Rocicorp) | Convex | This design |
-| --- | --- | --- | --- |
-| Rows kept across a reload | Yes: IndexedDB in a browser, SQLite in React Native. A query restarts as `cached` and becomes `complete` | No. Query results are in memory | Yes: SQLite on every platform. A view restarts as `stored` and becomes `current` |
-| Queries over kept rows in the client | Yes, by its own query engine over the kept rows | No | Yes for an input hold, by the server's executor over the server's table layout |
-| What the server keeps per client | A client view record per client group, which names the rows the client has | Its subscriptions while connected | Nothing between sessions. Positions come from the client, and the changes come from the store's history |
-| Holding ahead | `preload`, and a time each query stays synced after its last use, up to ten minutes | None | Extents, held subscriptions, and input holds, bounded per session, shed first under load, dormant at no cost |
-| Writes with no connection | Rejected | Held in memory, and not across a reload | Predicted, kept across a restart, bounded, and each ends in an outcome or in a list the person reads |
-| Labels on kept rows | Row permissions decide what is synced | Functions decide what is returned | Each kept row has its label, a reader has its own replica, and a revocation removes rows |
+| | Zero (Rocicorp) | This design |
+| --- | --- | --- |
+| Rows kept across a reload | Yes: IndexedDB in a browser, SQLite in React Native. A query restarts as `cached` and becomes `complete` | Yes: SQLite on every platform. A view restarts as `stored` and becomes `current` |
+| Queries over kept rows in the client | Yes, by its own query engine over the kept rows | Yes for an input hold, by the server's executor over the server's table layout |
+| What the server keeps per client | A client view record per client group, which names the rows the client has | Nothing between sessions. Positions come from the client, and the changes come from the store's history |
+| Holding ahead | `preload`, and a time each query stays synced after its last use, up to ten minutes | Extents, held subscriptions, and input holds, bounded per session, shed first under load, dormant at no cost |
+| Writes with no connection | Rejected | Predicted, kept across a restart, bounded, and each ends in an outcome or in a list the person reads |
+| Labels on kept rows | Row permissions decide what is synced | Each kept row has its label, a reader has its own replica, and a revocation removes rows |
 
 The design departs from Zero in three places. It keeps no record of each
 client on the server, because CONN-15 restores nothing of an earlier
@@ -615,7 +624,9 @@ process.
   client starts as a new one. On each platform that has a key store, the
   file read without the key yields no row. The time from start to a drawn
   screen from the replica, and the WebAssembly build's size with SQLite,
-  are reported.
+  are reported. With every write to the file delayed, the time from a
+  gesture to its change list and from a frame to its change list is what
+  it is with no delay (REPLICA-51).
 
 ## Interfaces to other modules
 
