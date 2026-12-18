@@ -41,24 +41,11 @@ export interface DirectoryPort {
   invoke(name: string, args: Bytes, eventId?: string): Promise<EventOutcome>;
 }
 
-/** Resolves the relation ID of a reference field from the described verb. */
-function verbReferenceRelation(
-  description: Described,
-  verbName: string,
-  fieldName: string,
-): number {
-  const verb = description.exports.find((e) =>
-    e.kind === "verb" && e.name === verbName
-  );
-  if (!verb || verb.kind !== "verb" || verb.event.kind !== "record") {
-    throw new Error("Missing directory verb " + verbName);
-  }
-  const ref = verb.event.fields.find((f) => f.name === fieldName);
-  if (ref?.type.kind !== "reference") {
-    throw new Error(`Missing reference field ${fieldName} on ${verbName}`);
-  }
-  return ref.type.rowType;
-}
+// Permanent row relation IDs declared by Home's compiled plan (`describe`
+// exposes each reference field's TypeId, not its RelationId). Structural event
+// and projected record fields follow the compiler's lexical order.
+const runs = 2201290825;
+const offers = 2105535614;
 
 /** Encodes the browser ABI's text, boolean and typed row reference arguments. */
 function payload(
@@ -107,11 +94,6 @@ function senderDid(value: ResultValue | undefined): string {
 
 /** Binds durable list reads and atomic completion to the same root. */
 export function personalDirectory(port: DirectoryPort) {
-  const runs = () =>
-    verbReferenceRelation(port.description, "recordSpace", "run");
-  const offers = () =>
-    verbReferenceRelation(port.description, "acceptOffer", "delivery");
-
   async function list(name: string) {
     const view = port.description.exports.find((e) =>
       e.kind !== "verb" && e.name === name
@@ -231,9 +213,9 @@ export function personalDirectory(port: DirectoryPort) {
       eventId?: string,
     ) => begin("leave", payload(did, instance, membershipId), eventId),
     accept: (id: string) =>
-      begin("acceptOffer", payload({ relation: offers(), id })),
+      begin("acceptOffer", payload({ relation: offers, id })),
     dismiss: (id: string) =>
-      write("dismissOffer", payload({ relation: offers(), id })),
+      write("dismissOffer", payload({ relation: offers, id })),
 
     /** Sends this home an offer of `did`, which replaces an earlier one. */
     offer: (
@@ -253,7 +235,7 @@ export function personalDirectory(port: DirectoryPort) {
       write(
         "recordSpace",
         payload(entry.membershipId, entry.role, {
-          relation: runs(),
+          relation: runs,
           id: run.id,
         }),
         id,
@@ -261,7 +243,7 @@ export function personalDirectory(port: DirectoryPort) {
     remove: (run: Run, id: string) =>
       write(
         "removeMembership",
-        payload(run.membershipId, { relation: runs(), id: run.id }),
+        payload(run.membershipId, { relation: runs, id: run.id }),
         id,
       ),
   };
