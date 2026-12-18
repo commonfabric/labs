@@ -20,7 +20,8 @@ const RETIRE_SEGMENTS: u64 = 1792;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum State {
-    Retired,
+    // Both permanent retirement and an interrupted reset require cleanup.
+    Inactive,
     Building,
     Ready,
 }
@@ -103,12 +104,12 @@ impl Store {
             if id < 1 << 31 {
                 w.write_op(|db| crate::binding::register_root_text_site(db, id))?;
             }
-            w.unpublish_text_site(index)
+            w.start_text_reset(index)
         })?;
         self.purge_retired_text(index)?;
         self.write(|w| {
             w.write_op(|db| {
-                db.execute("DELETE FROM search_formats WHERE idx=? AND ready=-1", [id])?;
+                db.execute("DELETE FROM search_formats WHERE idx=? AND ready=-2", [id])?;
                 db.execute("DELETE FROM meta WHERE k=?", [index.cleanup_key()])?;
                 if id < 1 << 31 {
                     db.execute("DELETE FROM root_text_sites WHERE idx=?", [id])?;
@@ -156,7 +157,7 @@ impl Index {
     ) -> Result<bool> {
         db.pragma_update(None, "secure_delete", true)?;
         if !self.has_storage(db)? {
-            if self.format(db)? != Some(State::Retired) {
+            if self.format(db)? != Some(State::Inactive) {
                 return Ok(true);
             }
             return self.reconcile_numbers(db, limit, schemas);
@@ -305,7 +306,7 @@ impl Writer<'_> {
                     params![index.id, index.fields, FORMAT, sqlite_version()],
                 )?;
                 if changed != 1 {
-                    if index.format(connection)? == Some(State::Retired) {
+                    if index.format(connection)? == Some(State::Inactive) {
                         return Err(Error::TextIndexRetired);
                     }
                     return Err(Error::Format(
@@ -328,13 +329,13 @@ impl Writer<'_> {
         // Check the current directory inside the row transaction, even when
         // this site has no turn in the shared maintenance budget.
         let state = self.write_op(|db| db.run(|c| index.state(c)))?;
-        if state == State::Retired
+        if state == State::Inactive
             || matches!(
                 self.write_op(|db| db.run(|c| index.structure(c, RETIRE_SEGMENTS)))?,
                 TextMaintenance::Retire
             )
         {
-            if state != State::Retired {
+            if state != State::Inactive {
                 self.unpublish_text_site(index)?;
             }
             if let Some(row) = old.or(new) {
@@ -445,7 +446,7 @@ impl Index {
     pub(crate) fn maintenance(self, db: &Connection, extra: bool) -> Result<TextMaintenance> {
         match self.format(db)? {
             None => return Ok(TextMaintenance::Idle),
-            Some(State::Retired) => {
+            Some(State::Inactive) => {
                 return Ok(if self.has_storage(db)? || self.cleanup_cursor(db)? != 0 {
                     TextMaintenance::Cleanup
                 } else {
@@ -558,7 +559,7 @@ impl Index {
     pub(super) fn format(self, db: &Connection) -> rusqlite::Result<Option<State>> {
         db.prepare_cached(
             "SELECT ready FROM search_formats
-             WHERE idx = ? AND (ready = -1 OR (fields = ? AND format = ? AND sqlite = ?))",
+             WHERE idx = ? AND (ready IN (-2,-1) OR (fields = ? AND format = ? AND sqlite = ?))",
         )?
         .query_row(
             params![self.id, self.fields, FORMAT, sqlite_version()],
@@ -566,7 +567,7 @@ impl Index {
         )
         .optional()
         .map(|ready| match ready {
-            Some(-1) => Some(State::Retired),
+            Some(-2 | -1) => Some(State::Inactive),
             Some(0) => Some(State::Building),
             Some(1) => Some(State::Ready),
             _ => None,

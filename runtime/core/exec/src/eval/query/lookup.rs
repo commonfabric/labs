@@ -14,12 +14,20 @@ pub(crate) struct LookupCache(BTreeMap<Site, Index>);
 
 impl LookupCache {
     pub(crate) fn estimated_bytes(&self) -> usize {
-        // Each indexed row retains an ID, order and inverse positions, a
-        // group posting and the keys and reverse postings of its inputs.
         self.0
             .values()
             .map(|index| {
-                index.entries.len() * (128 + 256 * index.inputs.len()) + 64 * index.dirty.len()
+                index.ids.capacity() * size_of::<Id>()
+                    + index.positions.capacity() * size_of::<usize>()
+                    + index.entries.capacity() * size_of::<Entry>()
+                    + index.entry_bytes
+                    + index.members.estimated_bytes()
+                    + index.postings.estimated_bytes()
+                    + index.dependents.estimated_bytes()
+                    + index.inputs.len() * size_of::<Input>()
+                    + index.groups.capacity() * size_of::<Trace>()
+                    + index.groups.iter().map(Trace::heap_bytes).sum::<usize>()
+                    + 64 * index.dirty.len()
             })
             .sum()
     }
@@ -37,6 +45,13 @@ struct Entry {
     keys: Vec<(Input, Scalar)>,
     targets: Vec<RowKey>,
     group: usize,
+}
+
+impl Entry {
+    fn heap_bytes(&self) -> usize {
+        self.keys.capacity() * size_of::<(Input, Scalar)>()
+            + self.targets.capacity() * size_of::<RowKey>()
+    }
 }
 
 fn versions(world: &crate::World) -> [Rc<()>; 7] {
@@ -68,6 +83,8 @@ struct Index {
     postings: SecondaryIndex<(Input, Scalar)>,
     dependents: SecondaryIndex<RowKey>,
     entries: Vec<Entry>,
+    // Maintain the total on refresh so cache admission stays independent of row count.
+    entry_bytes: usize,
     dirty: BTreeSet<RowKey>,
 }
 
@@ -153,6 +170,7 @@ impl Index {
             postings: Default::default(),
             dependents: Default::default(),
             entries: Vec::with_capacity(rows.len()),
+            entry_bytes: 0,
             dirty: Default::default(),
         };
         let mut scratch = miss::Scratch::default();
@@ -192,8 +210,10 @@ impl Index {
             targets: miss.targets,
             group,
         };
+        self.entry_bytes += entry.heap_bytes();
         if i < self.entries.len() {
             let old = std::mem::replace(&mut self.entries[i], entry);
+            self.entry_bytes -= old.heap_bytes();
             for key in old.keys {
                 self.postings.remove(&key, i);
             }
@@ -614,4 +634,62 @@ impl Read<'_, '_> {
             .project_row(function, args, &[], true, row, Default::default())?
             .is_some())
     }
+}
+
+#[test]
+fn projection_bytes_charge_repeated_link_buffers_and_reverse_postings() {
+    let mut world = crate::World::default();
+    let relation = RelationId(0);
+    let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
+    let mut index = Index {
+        metadata: versions(&world),
+        version: world.row_order.order_version(relation),
+        sort_cost: 0,
+        ids: vec![],
+        positions: vec![],
+        existence: LabelDictionary::new().public(),
+        order: None,
+        groups: vec![],
+        members: Default::default(),
+        inputs: Default::default(),
+        postings: Default::default(),
+        dependents: Default::default(),
+        entries: vec![],
+        entry_bytes: 0,
+        dirty: Default::default(),
+    };
+    let target = RowKey {
+        relation: RelationId(1),
+        id: Id::from_bytes([1; 32]),
+    };
+    let record = |index: &mut Index, i, reads| {
+        let mut targets = vec![target.clone(); reads];
+        targets.dedup();
+        let miss = miss::Miss {
+            keys: vec![(Input::Argument(0), Scalar::Int(1))],
+            targets,
+        };
+        index.record(i, miss, &mut Trace::default(), true).unwrap();
+    };
+    const ROWS: usize = 2048;
+    for i in 0..ROWS {
+        record(&mut index, i, 0);
+    }
+    world.rows.cache.borrow_mut().0.insert(site, index);
+    let baseline = world.projection_bytes();
+    let mut index = world.rows.cache.borrow_mut().0.remove(&site).unwrap();
+    for i in 0..ROWS {
+        record(&mut index, i, 256);
+    }
+    let buffers = ROWS * 256 * size_of::<RowKey>();
+    assert!(buffers > 16 * 1024 * 1024);
+    assert_eq!(index.dependents.positions(&target).len(), ROWS);
+    world.rows.cache.borrow_mut().0.insert(site, index);
+    assert!(world.projection_bytes() >= baseline + buffers + ROWS * size_of::<usize>());
+    let mut index = world.rows.cache.borrow_mut().0.remove(&site).unwrap();
+    for i in 0..ROWS {
+        record(&mut index, i, 0);
+    }
+    world.rows.cache.borrow_mut().0.insert(site, index);
+    assert_eq!(world.projection_bytes(), baseline);
 }

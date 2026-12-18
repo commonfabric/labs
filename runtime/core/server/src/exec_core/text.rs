@@ -297,6 +297,11 @@ fn prepare(store: &mut Store, site: &Site, definition: &[u8]) -> binding::Result
     if store.read(|s| s.text_site(definition))? == Some(site.index.id) {
         return Ok(false);
     }
+    // Resume even if the remaining postings would now fit a fast reset.
+    // The bounded purge also finishes reconciling orphaned row numbers.
+    if store.read(|s| s.text_site_reset_pending(site.index.id))? {
+        store.clear_text_site(site.index.id)?;
+    }
     let prepare = |w: &Writer| w.prepare_text_site(site.index, definition);
     match store.write(prepare) {
         Err(Error::WalBudgetExceeded) => {
@@ -1248,6 +1253,55 @@ mod tests {
             assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
             assert_matches_scan(&store, &plan, &sites[&plan.header.lineage], Some(1000));
         }
+    }
+
+    #[test]
+    fn interrupted_root_reset_resumes_teardown_and_publishes_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let site = large_backfill(&mut store, &plan, 1024);
+        store
+            .write(|w| w.publish_text_site(site.index, b"previous"))
+            .unwrap();
+
+        // Abort the first purge transaction after unpublication commits.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER interrupt_reset BEFORE DELETE ON search_00000000_data
+             BEGIN SELECT RAISE(ABORT, 'interrupted reset'); END;",
+        )
+        .unwrap();
+        let error = store.clear_text_site(site.index.id).unwrap_err();
+        assert!(error.to_string().contains("interrupted reset"), "{error}");
+        assert_eq!(store.read(|s| s.text_site(b"previous")).unwrap(), None);
+        drop(store);
+        db.execute_batch("DROP TRIGGER interrupt_reset").unwrap();
+        drop(db);
+
+        let mut store = Store::open(&path).unwrap();
+        let mut sites = Sites::new();
+        install(&mut store, &assets, &mut sites, None).unwrap();
+        install(
+            &mut store,
+            &assets,
+            &mut sites,
+            Some((hash, &[QUERY].into())),
+        )
+        .unwrap();
+        let replacement = definition(plan.header.lineage, hash, QUERY);
+        assert_eq!(
+            store.read(|s| s.text_site(&replacement)).unwrap(),
+            Some(site.index.id)
+        );
+        assert!(!sites[&plan.header.lineage][&QUERY].scan_only);
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+        assert_matches_scan(&store, &plan, &sites[&plan.header.lineage], Some(1000));
     }
 
     #[test]

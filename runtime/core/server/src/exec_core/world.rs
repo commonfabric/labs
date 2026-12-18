@@ -178,6 +178,7 @@ pub(super) fn promote_with(
         if let (Some((projection, output)), Some(h)) = (prepared, hydration.as_mut()) {
             let p = h.query.actor.principal;
             h.worlds.retain_projection(
+                plan,
                 (plan.header.lineage, h.query.policy.instance, p.0),
                 Box::new(projection),
             );
@@ -315,6 +316,7 @@ pub(super) fn rows(
 /// building its secondary indexes.
 pub(super) struct Projected<'a> {
     cache: &'a mut Worlds,
+    plan: &'a ExecutablePlan,
     key: Viewer,
     projection: Option<Box<Projection>>,
 }
@@ -335,13 +337,22 @@ impl std::ops::DerefMut for Projected<'_> {
 
 impl Drop for Projected<'_> {
     fn drop(&mut self) {
-        self.cache
-            .retain_projection(self.key, self.projection.take().expect("live projection"));
+        self.cache.retain_projection(
+            self.plan,
+            self.key,
+            self.projection.take().expect("live projection"),
+        );
     }
 }
 
 impl Worlds {
-    fn retain_projection(&mut self, key: Viewer, mut projection: Box<Projection>) {
+    fn retain_projection(
+        &mut self,
+        plan: &ExecutablePlan,
+        key: Viewer,
+        mut projection: Box<Projection>,
+    ) {
+        roots::Roots::detach(plan, &mut projection.world);
         self.entries.remove(&key);
         let mut rows = projection.world.rows.len();
         projection.retained_bytes = projection.world.projection_bytes()
@@ -427,15 +438,15 @@ impl Worlds {
         self.touched.clear();
     }
 
-    pub(super) fn project(
-        &mut self,
-        verified: &commonfabric_core_exec::VerifiedPlan,
+    pub(super) fn project<'a>(
+        &'a mut self,
+        verified: &commonfabric_core_exec::VerifiedPlan<'a>,
         p: PrincipalId,
         policy: &BrowserPolicy,
         labels: &LabelStore,
         root: &image::Root,
         overlay: Option<&OverlayView>,
-    ) -> HostResult<Projected<'_>> {
+    ) -> HostResult<Projected<'a>> {
         let plan = verified.executable();
         let loaded = loaded_relations(plan, root);
         let viewer = (plan.header.lineage, policy.instance, p.0);
@@ -527,6 +538,7 @@ impl Worlds {
         }
         Ok(Projected {
             cache: self,
+            plan,
             key: viewer,
             projection: Some(projection),
         })
@@ -1237,7 +1249,11 @@ mod tests {
                 .push(Edit::new(change.to, vec![change.clone()]).unwrap());
         }
         let mut cache = Worlds::default();
-        cache.retain_projection((LineageId([1; 32]), [0; 32], [1; 32]), Box::new(projection));
+        cache.retain_projection(
+            &fixture::fixture(),
+            (LineageId([1; 32]), [0; 32], [1; 32]),
+            Box::new(projection),
+        );
         assert!(cache.entries.is_empty());
     }
 
@@ -1252,7 +1268,11 @@ mod tests {
         }
         assert!(projection.world.rows.is_empty());
         let mut cache = Worlds::default();
-        cache.retain_projection((LineageId([1; 32]), [0; 32], [1; 32]), Box::new(projection));
+        cache.retain_projection(
+            &fixture::fixture(),
+            (LineageId([1; 32]), [0; 32], [1; 32]),
+            Box::new(projection),
+        );
         assert!(cache.entries.is_empty());
     }
 
@@ -1326,6 +1346,7 @@ mod tests {
         .unwrap();
         let mut cache = Worlds::default();
         cache.retain_projection(
+            &plan,
             (plan.header.lineage, first.policy.instance, [1; 32]),
             Box::new(projection),
         );
@@ -1354,6 +1375,7 @@ mod tests {
                 .update(&plan, &policy, &labels, rows, false)
                 .unwrap();
             cache.retain_projection(
+                &plan,
                 (plan.header.lineage, policy.instance, [viewer; 32]),
                 Box::new(projection),
             );
