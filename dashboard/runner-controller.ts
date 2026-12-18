@@ -2,11 +2,12 @@
  * Follows the status stream of the controller that sizes the `cf-spot` fleet
  * of CI runners. The controller writes a report of each of its passes to
  * every TCP connection open to its status port: first one of its last pass
- * that succeeded, then one for each pass as it ends. A pass starts a minute
- * after the last at most, or four minutes for a controller that only
- * observes, and takes 90 seconds at most. It reads nothing from a
- * connection. The controller is described in `tofu/ci-runners/README.md`
- * in the infra repository, and its stream in
+ * that succeeded, then one for each pass as it ends, and one for each VM as
+ * soon as it deletes it, by a pass or as the VM's job completes. A pass
+ * starts a minute after the last at most, or four minutes for a controller
+ * that only observes, and takes 90 seconds at most. It reads nothing from a
+ * connection. The controller is described in `tofu/ci-runners/README.md` in
+ * the infra repository, and its stream in
  * `tofu/ci-runners/controller/status.md` there.
  *
  * A report is a head of five bytes (its kind, the controller's role, the
@@ -47,14 +48,31 @@ export const MAX_REPORT_BYTES = 1024 * 1024;
 const DECODER = new TextDecoder();
 
 /**
- * Reads the controller's next report from `frames`, and returns it, `null`
- * for a report of a kind the dashboard does not know, or `undefined` when the
- * stream ends before a whole report has arrived. Throws for a report longer
- * than `MAX_REPORT_BYTES`.
+ * What a report is: a pass that succeeded; a pass that failed; or the last
+ * pass that succeeded restated, with the VMs deleted since left out, as a
+ * connection opens with it (kind 1 on the stream) and as a VM is deleted
+ * (kind 4).
+ */
+export type ReportKind = "pass" | "failure" | "restated";
+
+/** The kinds, by their number on the stream. */
+const KINDS: ReadonlyMap<number, ReportKind> = new Map([[1, "restated"], [2, "pass"], [3, "failure"], [4, "restated"]]);
+
+/** A report and its kind. */
+export interface ControllerRecord {
+  readonly kind: ReportKind;
+  readonly report: ControllerReport;
+}
+
+/**
+ * Reads the controller's next report from `frames`, and returns it with its
+ * kind, `null` for a report of a kind the dashboard does not know, or
+ * `undefined` when the stream ends before a whole report has arrived. Throws
+ * for a report longer than `MAX_REPORT_BYTES`.
  */
 export async function readReport(
   frames: FrameReader,
-): Promise<ControllerReport | null | undefined> {
+): Promise<ControllerRecord | null | undefined> {
   let left = MAX_REPORT_BYTES;
   const read = (length: number) => {
     left -= length;
@@ -85,10 +103,8 @@ export async function readReport(
     }
     lists.push(strings);
   }
-  // A report of a pass that failed is of kind 3, and of one that succeeded,
-  // of kind 1 when it is the last before the connection opened, and of kind 2
-  // otherwise.
-  if (kind < 1 || kind > 3) return null;
+  const reportKind = KINDS.get(kind);
+  if (reportKind === undefined) return null;
   const fixed = new DataView(rest.buffer, rest.byteOffset, length);
   // The fixed section holds the time the pass ended, in eight bytes, then
   // numbers of four bytes each, the `index`th of them here.
@@ -114,9 +130,10 @@ export async function readReport(
     : busy === null || idle === null || booting === null || have === null
     ? null
     : Math.max(0, have - busy - idle - booting + grown);
-  return {
+  const failed = reportKind === "failure";
+  const report: ControllerReport = {
     at,
-    failure: kind === 3 ? errors[0] ?? "failed, with no reason given" : null,
+    failure: failed ? errors[0] ?? "failed, with no reason given" : null,
     observing: role === 1,
     relay: relay === 2 ? true : relay === 1 ? false : null,
     idleVms,
@@ -125,8 +142,9 @@ export async function readReport(
     requested,
     rogue: number(15),
     requestsLeft: number(10),
-    notes: kind === 3 ? [] : errors,
+    notes: failed ? [] : errors,
   };
+  return { kind: reportKind, report };
 }
 
 /** The controller's status stream, and what it reported last. */
@@ -137,8 +155,8 @@ export class RunnerController {
   #opening: Promise<void> | undefined;
   #refused = false;
   #readAt = -Infinity;
-  #latest: ControllerReport | null = null;
   #pass: ControllerReport | null = null;
+  #failure: ControllerReport | null = null;
 
   /**
    * Constructs an instance which opens its connections through `connect`, or
@@ -169,6 +187,11 @@ export class RunnerController {
       latest: this.#latest,
       pass: recent(this.#pass) ? this.#pass : null,
     };
+  }
+
+  /** Helper for `state` and `#quietMs`, which returns the latest report: a failure since the pass held, or that pass. */
+  get #latest(): ControllerReport | null {
+    return this.#failure ?? this.#pass;
   }
 
   /**
@@ -225,29 +248,41 @@ export class RunnerController {
 
   /**
    * Helper for `connect()`, which reads `connection` until it ends, holds
-   * each report, and tells the listeners of each, and of the connection's
-   * end. The report a connection opens with, the controller's last pass that
-   * succeeded, is held only if that pass ended after the one held, so that a
-   * failure since is kept; when either does not say when it ended, the one
-   * held is kept. The latest report of a pass that succeeded is held as well.
+   * what each report says, and tells the listeners of each change, and of the
+   * connection's end. It holds the last pass that succeeded, and a failure
+   * since, if any. A pass replaces the pass held and ends the failure; a
+   * failure replaces the failure held. The last pass that succeeded again,
+   * with the VMs deleted since left out, as a connection opens with it and
+   * as a VM is deleted, replaces the pass held and ends the failure held,
+   * each only if it ended no earlier than that report, so that what happened
+   * since is kept; when either does not say when it ended, the one held is
+   * kept.
    */
   async #read(connection: RelayConnection): Promise<void> {
     const frames = new FrameReader(connection.readable);
     this.#frames = frames;
     this.#readAt = Date.now();
-    let first = true;
+    const notBefore = (report: ControllerReport, held: ControllerReport | null) =>
+      held === null || (report.at !== null && held.at !== null && report.at >= held.at);
     try {
       for (;;) {
-        const report = await readReport(frames);
-        if (report === undefined) break;
+        const record = await readReport(frames);
+        if (record === undefined) break;
         this.#readAt = Date.now();
-        const held = this.#latest;
-        const at = report?.at ?? null;
-        const older = first && held !== null && (at === null || held.at === null || at < held.at);
-        first = false;
-        if (report === null || older) continue;
-        this.#latest = report;
-        if (report.failure === null) this.#pass = report;
+        if (record === null) continue;
+        const { kind, report } = record;
+        if (kind === "restated") {
+          const pass = notBefore(report, this.#pass);
+          const ended = this.#failure !== null && notBefore(report, this.#failure);
+          if (!pass && !ended) continue;
+          if (pass) this.#pass = report;
+          if (ended) this.#failure = null;
+        } else if (kind === "failure") {
+          this.#failure = report;
+        } else {
+          this.#pass = report;
+          this.#failure = null;
+        }
         this.#tell();
       }
     } catch (error) {
