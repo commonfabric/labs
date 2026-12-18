@@ -3060,7 +3060,15 @@ impl<'a> Lower<'a, '_> {
             .graph
             .checked(&f.file, arg.get_inner_expression().span())?
             .clone();
+        let permitted = checked
+            .fields()
+            .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?;
         for (index, key) in names.iter().enumerate() {
+            // A narrowed alias keeps the original slot indices, but only
+            // fields visible at the push site were checked for creation.
+            let Some(source) = permitted.get(key) else {
+                continue;
+            };
             let (field, ty, default) = self.row_field(f, relation, key, span)?;
             let value = match (&record, &entries) {
                 (_, Some(entries)) => {
@@ -3078,10 +3086,6 @@ impl<'a> Lower<'a, '_> {
                 (Some(record), None) => self.member(f, record.clone(), key, span)?,
                 (None, None) => self.event_field(f, key, span)?,
             };
-            let source = checked
-                .fields()
-                .and_then(|fields| fields.get(key))
-                .map(|field| &field.ty);
             let use_default = default.is_some()
                 && matches!(
                     self.plan.types[value.ty.0 as usize],
@@ -3089,7 +3093,7 @@ impl<'a> Lower<'a, '_> {
                 );
             let target = if use_default { self.optional(ty) } else { ty };
             let value = self
-                .convert_checked_value(f, value, target, source)
+                .convert_checked_value(f, value, target, Some(&source.ty))
                 .map_err(|error| self.locate(&f.file, span, error))?;
             let value = if use_default {
                 self.present_or(f, value, default)?

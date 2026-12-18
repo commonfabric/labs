@@ -1767,6 +1767,7 @@ impl<'a> Lower<'a, '_> {
         let mut result = result.unwrap_or(init);
         if matches!(name, "find" | "findLast") {
             result.allocations = f.project(&source.allocations, Element);
+            f.refresh(&mut result);
         }
         Ok(result)
     }

@@ -5988,6 +5988,54 @@ fn undefined_in_an_inferred_record_omits_the_optional_column() {
 }
 
 #[test]
+fn narrowed_record_uses_the_readonly_row_default() {
+    use commonfabric_core_ir::plan::{Constant, Literal, Number, ValueId};
+
+    let source = LIST
+        .replace("priority:Default", "readonly priority:Default")
+        .replace(
+            "s.items.push({title});",
+            "const raw = { title, priority: 42 };
+  const next: { title: string } = raw;
+  s.items.push(next);",
+        );
+    let (compiled, plan) = accepted(&request(&source));
+    let write = compiled
+        .flows
+        .iter()
+        .find(|v| v.sink == "write to items")
+        .unwrap();
+    let block = &plan.functions[write.function as usize].body;
+    let definition = |id: ValueId| {
+        &block
+            .instructions
+            .iter()
+            .filter(|i| i.result.is_some())
+            .nth(id.0 as usize - block.parameters.len())
+            .unwrap()
+            .operation
+    };
+    let Operation::RowCreate {
+        relation, record, ..
+    } = block.instructions[write.instruction as usize].operation
+    else {
+        panic!("expected row creation");
+    };
+    let Operation::RecordNew { fields } = definition(record) else {
+        panic!("expected a row initializer");
+    };
+    let priority = compiled.updated_lock.fields[&relation.0].active["priority"];
+    let entry = fields.iter().find(|e| e.field == priority).unwrap();
+    let Operation::Constant { constant } = definition(entry.value) else {
+        panic!("expected a constant priority");
+    };
+    assert!(matches!(
+        plan.constants[constant.0 as usize],
+        Constant::Value { value: Literal::Number { value }, .. } if value == Number::new(1.)
+    ));
+}
+
+#[test]
 fn pushes_a_local_record_with_a_default_and_an_optional_field() {
     let source = LIST
         .replace("priority:Default", "note?:string;priority:Default")
@@ -6514,6 +6562,30 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     assert!(compiled.flows.iter().any(|flow| {
         flow.sink == "write to found" && flow.value.iter().any(|input| input.read == "mode")
     }));
+}
+
+#[test]
+fn collection_flow_find_keeps_predicate_writes_to_the_match() {
+    check_predicate_write("find");
+}
+
+#[test]
+fn collection_flow_find_last_keeps_predicate_writes_to_the_match() {
+    check_predicate_write("findLast");
+}
+
+fn check_predicate_write(method: &str) {
+    check_collection_write(
+        &["mode"],
+        &r#"let titles: string[] = [];
+  const chosen = [titles].METHOD(x => {
+    x.push(mode);
+    return true;
+  }) ?? ["fallback"];
+  const active = [...chosen].includes("open");
+  s.found.push({ active });"#
+            .replace("METHOD", method),
+    );
 }
 
 #[test]
