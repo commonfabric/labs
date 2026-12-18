@@ -2294,7 +2294,7 @@ impl<'a> Lower<'a, '_> {
                 });
                 sources.insert(i, QueryEdge { node, row_type: ty });
             }
-            if prefix == 0 && !indexed && template.is_none() {
+            if prefix == 0 && !indexed && template.is_none() && !f.mutates_collection() {
                 self.select_sources(
                     &base,
                     output,

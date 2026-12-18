@@ -4999,6 +4999,23 @@ fn projection_keeps_an_unused_call_that_writes_to_a_set() {
 }
 
 #[test]
+fn keyed_lists_reject_replaying_a_filter_after_a_captured_set_changes() {
+    let source = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{ items: { title: string }[] }>) => {
+        const seen = new Set<string>();
+        const alias = seen;
+        const matches = (title: string) => alias.has(title);
+        const page = s.items.filter(r => PREDICATE).slice(0, 1);
+        seen.add("x");
+        return { [UI]: <ul>{page.map(r => <li>{r.title}</li>)}</ul> };
+    });"#;
+    for predicate in ["seen.has(r.title)", "matches(r.title)"] {
+        let error = refused(&request(&source.replace("PREDICATE", predicate)), "PLAN-61");
+        assert!(error.message.contains("collection mutation"), "{error:?}");
+    }
+}
+
+#[test]
 fn projection_keeps_a_faulting_guard_through_helper_calls() {
     let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
     export default pattern((s: PatternState<{bad: boolean}>) => {

@@ -38,6 +38,8 @@ pub(super) enum Projection {
 struct Allocation {
     contents: Map<Projection, Allocations>,
     writes: Trace,
+    // A write of a constant can have an empty trace.
+    mutated: bool,
 }
 
 #[derive(Clone)]
@@ -99,6 +101,7 @@ pub(super) struct Frame {
     pub(super) return_allocations: Allocations,
     pub inline_callback: bool,
     pub in_loop: bool,
+    unknown_collection_write: bool,
     // Snapshot-backed mappers must leave their source collections unchanged.
     pub(super) array_from_sources: Set<usize>,
     // Sibling blocks reuse value slots, so collection identities span the function.
@@ -139,6 +142,7 @@ impl Frame {
             return_allocations: Allocations::empty(),
             inline_callback: false,
             in_loop: false,
+            unknown_collection_write: false,
             array_from_sources: Set::new(),
             ready: Set::new(),
             next_allocation: Rc::default(),
@@ -177,6 +181,7 @@ impl Frame {
     }
 
     pub(super) fn restore_call_heap(&mut self, caller: &mut Frame) {
+        caller.unknown_collection_write |= self.unknown_collection_write;
         for binding in caller.env.values_mut() {
             if let Binding::Local(value) | Binding::Mutable(_, value) = binding {
                 self.refresh(value);
@@ -267,9 +272,29 @@ impl Frame {
         }
     }
 
+    /// Includes authored writes to fresh locals. Internal pushes that build
+    /// the result of a map or filter leave the allocation unmarked.
+    pub(super) fn mutates_collection(&self) -> bool {
+        self.unknown_collection_write || self.heap.values().any(|site| site.mutated)
+    }
+
+    pub(super) fn may_have_mutated(&self, key: &Key) -> bool {
+        self.unknown_collection_write
+            || match self.env.get(key) {
+                Some(Binding::Local(value) | Binding::Mutable(_, value)) => value
+                    .allocations
+                    .ids
+                    .iter()
+                    .any(|id| self.heap.get(id).is_some_and(|site| site.mutated)),
+                _ => false,
+            }
+    }
+
     // Only the receiver and its transitive containers observe the write.
     // Following incoming edges keeps sibling fields independent.
     pub(super) fn collection_write(&mut self, collection: &mut Value) {
+        self.unknown_collection_write |=
+            !collection.allocations.all_local || collection.allocations.ids.is_empty();
         collection.trace.extend(self.branch.iter().cloned());
         let local = match self.definition(collection.id) {
             Some(Operation::LocalGet { local }) => Some(*local),
@@ -289,11 +314,9 @@ impl Frame {
             }
         }
         for &id in &affected {
-            self.heap
-                .entry(id)
-                .or_default()
-                .writes
-                .extend(collection.trace.iter().cloned());
+            let site = self.heap.entry(id).or_default();
+            site.mutated = true;
+            site.writes.extend(collection.trace.iter().cloned());
         }
         for binding in self.env.values_mut() {
             // Parameters can have a local slot without a known allocation.
@@ -314,9 +337,11 @@ impl Frame {
     // Join captured bindings without exporting child-local value slots.
     // Loops repeat the transfer while the entry facts grow.
     pub(super) fn merge_bindings(&mut self, inner: &Frame) -> bool {
+        self.unknown_collection_write |= inner.unknown_collection_write;
         let mut changed = self.return_allocations.merge(&inner.return_allocations);
         for (&id, site) in &inner.heap {
             let target = self.heap.entry(id).or_default();
+            target.mutated |= site.mutated;
             let before = target.writes.len();
             target.writes.extend(site.writes.iter().cloned());
             changed |= before != target.writes.len();
@@ -1693,6 +1718,7 @@ impl<'a> Lower<'a, '_> {
             return_allocations: Allocations::empty(),
             inline_callback: f.inline_callback,
             in_loop: f.in_loop,
+            unknown_collection_write: f.unknown_collection_write,
             array_from_sources: f.array_from_sources.clone(),
             ready: f.ready.clone(),
             next_allocation: f.next_allocation.clone(),
@@ -2258,7 +2284,7 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<Option<Value>> {
         inner.take_call_heap(f);
         let mut arguments = vec![];
-        let captures = self.graph.captures(&key, body)?;
+        let captures = self.graph.captures(&key, body.body.span)?;
         let mut capture = |inner: &mut Frame, v: &Value| {
             let mut param = inner.param(v.ty);
             arguments.push(v.id);

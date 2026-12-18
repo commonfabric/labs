@@ -1886,6 +1886,35 @@ export const check = test("guard a page", t => {
 }
 
 #[test]
+fn a_filtered_page_reads_a_captured_set_before_a_later_add() {
+    let pattern = r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+interface State { items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  const seen = new Set<string>();
+  const page = s.items.filter(r => seen.has(r.title)).slice(0, 1);
+  MUTATION
+  return { page };
+});"#;
+    let scenario = r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("filter before adding the title", t => {
+  const ada = t.owner("Ada");
+  const app = App({ items: [{ title: "x" }] });
+  return [ada.sees(app.page, [])];
+});"#;
+    for mutation in [
+        r#"seen.add("x");"#,
+        r#"const mark = (): void => { seen.add("x"); };
+  if (s.items.length > 0) mark();"#,
+    ] {
+        let plan = compile_scenario(&pattern.replace("MUTATION", mutation), scenario);
+        let test = &plan.tests[0];
+        let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+        runner.step(&test.steps[0].action).unwrap();
+    }
+}
+
+#[test]
 fn both_engines_visit_appended_items_in_for_of() {
     check_created_titles(
         r#"const xs = [1];

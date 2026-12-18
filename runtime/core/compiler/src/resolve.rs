@@ -113,21 +113,20 @@ impl<'a> Graph<'a, '_> {
 
     /// Finds captured bindings by symbol, including those reached through
     /// nested helper calls. The caller selects only values in its environment.
-    pub fn captures(&mut self, key: &Key, body: Body<'a>) -> Result<BTreeSet<Key>> {
+    pub fn captures(&mut self, key: &Key, span: Span) -> Result<BTreeSet<Key>> {
         let mut seen = BTreeSet::new();
         let mut free = BTreeSet::new();
-        let mut todo = vec![(key.clone(), body)];
-        while let Some((key, body)) = todo.pop() {
+        let mut todo = vec![(key.clone(), span)];
+        while let Some((key, span)) = todo.pop() {
             if !seen.insert(key.clone()) {
                 continue;
             }
-            let span = body.body.span;
             let src = &self.sources[key.0.as_str()];
             for &s in src.refs.range(span.start..span.end).map(|(_, s)| s) {
                 self.budget.charge(&key.0, key.0.len() + 1)?;
                 let k = (key.0.clone(), s);
                 if let Some(f) = self.helper(&k) {
-                    todo.push((k.clone(), f))
+                    todo.push((k.clone(), f.body.span))
                 }
                 free.insert(k);
             }

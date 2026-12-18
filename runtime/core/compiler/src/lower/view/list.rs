@@ -1258,11 +1258,12 @@ impl<'a> Lower<'a, '_> {
         if self.projection.is_none() {
             return Ok(None);
         }
-        // The pipeline replaces the enclosing frame. Keep ordinary lowering
-        // when that would discard a guard or a write to a shared collection.
-        if ProjectionEffects::new(&self.plan.functions)
-            .block(&f.block, Set::new())
-            .is_break()
+        // Rebuilding callbacks from the final frame can expose a later
+        // write even when the captured collection is private to the frame.
+        if f.mutates_collection()
+            || ProjectionEffects::new(&self.plan.functions)
+                .block(&f.block, Set::new())
+                .is_break()
         {
             return Ok(None);
         }
@@ -1694,6 +1695,27 @@ impl<'a> Lower<'a, '_> {
         Ok(pipe.add(ty, Operator::Union { sources }))
     }
 
+    // Keyed lists need row identity, so an array snapshot cannot replace
+    // a source whose callbacks would replay across a collection write.
+    fn check_list_replay(&mut self, key: &Key, source: Span) -> Result<()> {
+        let (base, _) = self.projection.as_ref().unwrap();
+        if base.mutates_collection()
+            && (base.may_have_mutated(key)
+                || self
+                    .graph
+                    .captures(key, source)?
+                    .iter()
+                    .any(|capture| base.may_have_mutated(capture)))
+        {
+            return Err(self.plan_error(
+                &key.0,
+                source,
+                "A keyed JSX list cannot replay a source across a collection mutation.",
+            ));
+        }
+        Ok(())
+    }
+
     // Keep the query site through aliases. A constant can be declared far
     // from the map that needs row identity.
     fn list_source(
@@ -1706,7 +1728,10 @@ impl<'a> Lower<'a, '_> {
         self.graph
             .budget
             .charge(&self.projection.as_ref().unwrap().0.file, 64)?;
-        if let Some(edge) = self.vector_window(pipe, e)? {
+        // Follow aliases through the replay check before recognizing a window.
+        if matches!(e.get_inner_expression(), Expression::CallExpression(_))
+            && let Some(edge) = self.vector_window(pipe, e)?
+        {
             return Ok(edge);
         }
         let (base, _) = self.projection.as_ref().unwrap();
@@ -1764,6 +1789,7 @@ impl<'a> Lower<'a, '_> {
             && let Some(key) = self.graph.symbol(&file, id)
             && let Some(init) = self.graph.initializer(&key)
         {
+            self.check_list_replay(&key, init.span())?;
             return self.list_source(pipe, init, site, depth + 1);
         }
         if let Expression::ArrayExpression(a) = e.get_inner_expression() {
@@ -2130,6 +2156,11 @@ impl<'a> Lower<'a, '_> {
             .object();
         let choice = self.list_initializer(&f.file, source);
         if matches!(choice, Expression::ConditionalExpression(_)) {
+            if let Expression::Identifier(id) = source.get_inner_expression()
+                && let Some(key) = self.graph.symbol(&f.file, id)
+            {
+                self.check_list_replay(&key, choice.span())?;
+            }
             return self.list_arm(f, p, c, choice, &path);
         }
         self.list_arm(f, p, c, source, &path)
