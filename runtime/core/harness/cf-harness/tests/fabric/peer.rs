@@ -1,15 +1,19 @@
 //! Signed loopback peer for cases a production bakery cannot force, such
 //! as a disconnect between a commit and the delivery of its receipt.
 
+#[path = "../support/peer_session.rs"]
+mod peer_session;
+
 use super::*;
 use commonfabric_core_address::{Address, Authority, Entity, parse_strict};
 use commonfabric_core_identity::{Delegation, Kind, Scope, SigningKey};
 use commonfabric_core_ir::plan::{LineageId, PlanHash, WorkCounts};
 use commonfabric_core_protocol::{
     describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
-    lifecycle::{PROTOCOL, WRITE_BOUND, description_bytes, welcome_bytes},
+    interaction::{Action, Authority as EventAuthority, Signed},
+    lifecycle::{D52_COMPACT, PROTOCOL, WRITE_BOUND, description_bytes, welcome_bytes},
     outcome::{self, Disposition, ObservationLabel, Shown, Value as Data},
-    outcome_query::{OutcomeQuery, Settled, SettledState},
+    outcome_query::{OutcomeQuery, Settled, SettledState, installation_target},
     payload::{evidence, server},
     protocol::{
         ClientMessage, EventMessage, EventOutcome, FirstMessage, FrameMessage, Outcome,
@@ -134,8 +138,8 @@ impl Peer {
         .unwrap();
     }
 
-    fn open(&self, case: Case) -> Socket {
-        self.discover(&["base", WRITE_BOUND]);
+    fn open(&self, case: Case) -> (Socket, Id) {
+        self.discover(&peer_session::OFFERS);
         let (stream, _) = self.listener.accept().unwrap();
         stream.set_read_timeout(Some(LIMIT)).unwrap();
         let mut ws = tungstenite::accept_hdr(stream, |_: &Request, mut r: Response| {
@@ -144,11 +148,11 @@ impl Peer {
             Ok(r)
         })
         .unwrap();
-        let mut offers = vec!["base".into(), WRITE_BOUND.into()];
+        let mut offers = peer_session::OFFERS.map(String::from).to_vec();
         send(
             &mut ws,
             Control::Challenge {
-                nonce: [1; 16],
+                nonce: peer_session::CHALLENGE,
                 identity: self.server.did().to_string(),
                 time: now(),
                 offers: offers.clone(),
@@ -162,7 +166,9 @@ impl Peer {
         };
         assert_eq!(open.signing_key, self.agent.did().as_str());
         assert_eq!(open.chain.len(), 1);
-        assert!(open.requires.iter().any(|s| s == WRITE_BOUND));
+        for feature in peer_session::OFFERS {
+            assert!(open.requires.iter().any(|s| s == feature));
+        }
         assert_eq!(
             Scope::decode(open.scope.as_ref().unwrap()).unwrap().reads,
             Some(if matches!(case, Case::Parent | Case::Paired) {
@@ -171,6 +177,7 @@ impl Peer {
                 vec![]
             })
         );
+        let binding = peer_session::binding(&self.server, &self.agent, &open.client_nonce);
         if case == Case::Refused {
             send(
                 &mut ws,
@@ -182,7 +189,7 @@ impl Peer {
                 .encode()
                 .unwrap(),
             );
-            return ws;
+            return (ws, binding.session_anchor);
         }
         if case == Case::MissingWelcome {
             offers.retain(|name| name != WRITE_BOUND);
@@ -192,45 +199,63 @@ impl Peer {
             .server
             .try_sign(&welcome_bytes(&open.client_nonce, &principal))
             .unwrap();
-        send(
-            &mut ws,
-            Control::Welcome {
-                offers,
-                principal,
-                expires: now() + 300000,
-                renewal_nonce: [3; 16],
-                retry_window_ms: if case == Case::RecoverExpired {
-                    0
-                } else {
-                    60000
-                },
-                limits: Limits {
-                    message: 65536,
-                    max_event_bytes: None,
-                    max_value_bytes: None,
-                    window: 100,
-                    events_per_second: 10,
-                },
-                token: [1; 32],
-                server_signature: signature.to_vec(),
-            }
-            .encode()
-            .unwrap(),
-        );
-        ws
+        let welcome = Control::Welcome {
+            offers,
+            principal,
+            expires: now() + 300000,
+            renewal_nonce: [3; 16],
+            retry_window_ms: if case == Case::RecoverExpired {
+                0
+            } else {
+                60000
+            },
+            limits: Limits {
+                message: 65536,
+                max_event_bytes: None,
+                max_value_bytes: None,
+                window: 100,
+                events_per_second: 10,
+            },
+            token: [1; 32],
+            server_signature: signature.to_vec(),
+        }
+        .encode()
+        .unwrap();
+        send(&mut ws, binding.attach(&welcome).unwrap());
+        (ws, binding.session_anchor)
     }
 
     fn run(&self, case: Case) {
-        let mut ws = self.open(case);
+        let (mut ws, mut anchor) = self.open(case);
         let mut seq = 0;
         let mut calls = vec![];
         let mut queries = vec![];
-        let mut saves = 0;
+        let mut saves = Vec::<Id>::new();
         let mut orders = Vec::new();
         let mut plan = PLAN;
         while let Ok(Message::Binary(bytes)) = ws.read() {
             seq += 1;
             let reply = if let Some(r) = Resolve::decode(&bytes) {
+                if Resolve::requests_coordinates(&bytes) {
+                    let space = self.owner.did().digest();
+                    let reply = ResolvedMessage {
+                        seq,
+                        request_id: r.request_id,
+                        result: Resolved::Found {
+                            kind: resolve::Kind::Space,
+                            space,
+                            entity: space,
+                            canonical: r.address,
+                        },
+                    }
+                    .encode()
+                    .unwrap();
+                    send(
+                        &mut ws,
+                        peer_session::with_key(&reply, &self.owner, Some(&plan.0)),
+                    );
+                    continue;
+                }
                 let entity = match parse_strict(&r.address).unwrap().entity().unwrap() {
                     Entity::SpaceInstance => ADMIN,
                     Entity::Row(id) => *id,
@@ -252,7 +277,7 @@ impl Peer {
                 .encode()
                 .unwrap()
             } else if let Some(d) = Describe::decode(&bytes) {
-                Described {
+                let description = Described {
                     seq,
                     request_id: d.request_id,
                     lineage: lineage(d.instance),
@@ -269,7 +294,8 @@ impl Peer {
                     indexes: vec![],
                 }
                 .encode()
-                .unwrap()
+                .unwrap();
+                peer_session::with_key(&description, &self.owner, None)
             } else if let Some(q) = OutcomeQuery::decode(&bytes) {
                 queries.push(q.client_event_id);
                 let state = match case {
@@ -295,11 +321,12 @@ impl Peer {
                     Case::Trimmed | Case::RecoverTrimmed => SettledState::NotRecorded {
                         trimmed_before_ms: now() as i64 + 1,
                     },
-                    Case::Missing | Case::RecoverMissing | Case::RecoverExpired => {
-                        SettledState::NotRecorded {
-                            trimmed_before_ms: 0,
-                        }
-                    }
+                    Case::Missing
+                    | Case::RecoverMissing
+                    | Case::RecoverExpired
+                    | Case::RecoverSave => SettledState::NotRecorded {
+                        trimmed_before_ms: 0,
+                    },
                     Case::Lost | Case::RecoverAdmitted if queries.len() == 1 => {
                         SettledState::Admitted
                     }
@@ -308,6 +335,9 @@ impl Peer {
                 if q.client_event_id == ACTION {
                     assert!(case.approved());
                     assert_eq!(q.target, EventMessage::target_for(SHOP, 3, None));
+                } else if case == Case::RecoverSave {
+                    assert_eq!(q.target, installation_target(None));
+                    assert_eq!(Some(&q.client_event_id), saves.first());
                 } else {
                     assert_eq!(Some(&q.client_event_id), calls.first());
                 }
@@ -318,41 +348,51 @@ impl Peer {
                 }
                 .encode()
                 .unwrap()
-            } else if let Some((
-                SourceMessage::SavePattern {
-                    request_id, bundle, ..
-                },
-                _,
-            )) = SourceMessage::decode_with(&bytes)
-            {
-                saves += 1;
-                if case == Case::RecoverSave && saves == 1 {
-                    self.cancel.cancel();
-                    seq -= 1;
-                    continue;
-                }
-                assert_eq!(bundle.modules["bad.tsx"], "invalid source");
-                SourceMessage::SavePatternResult {
-                    seq,
-                    request_id,
-                    result: SaveResult::Rejected {
-                        diagnostics: vec![Diagnostic {
-                            file: "bad.tsx".into(),
-                            line: 1,
-                            column: 2,
-                            severity: Severity::Error,
-                            rule: "syntax".into(),
-                            message: "Bakery compiler diagnostic".into(),
-                        }],
-                    },
-                    outcome: None,
-                }
-                .encode()
-                .unwrap()
-            } else {
-                match ClientMessage::decode(&bytes).unwrap() {
-                    ClientMessage::Event(e) => {
-                        assert!(e.evidence.is_none());
+            } else if let Ok(signed) = Signed::decode(&bytes) {
+                let request_id = signed.request_id;
+                let invocation = peer_session::verify(signed, anchor, &self.agent, &self.owner);
+                match invocation.action {
+                    Action::Save(save) => {
+                        saves.push(invocation.client_event_id.try_into().unwrap());
+                        // Decode the signed bundle through the source protocol.
+                        let mut w = Writer::message(8);
+                        w.u32(request_id).unwrap();
+                        w.len(32).unwrap();
+                        w.bytes(&self.owner.did().digest()).unwrap();
+                        w.bytes(&save.bundle).unwrap();
+                        w.byte(save.compile_options[0]).unwrap();
+                        w.byte(0).unwrap();
+                        let Some(SourceMessage::SavePattern { bundle, .. }) =
+                            SourceMessage::decode(&w.finish_message().unwrap())
+                        else {
+                            panic!("Expected a source bundle")
+                        };
+                        assert_eq!(bundle.modules["bad.tsx"], "invalid source");
+                        if case == Case::RecoverSave && saves.len() == 1 {
+                            self.cancel.cancel();
+                            seq -= 1;
+                            continue;
+                        }
+                        SourceMessage::SavePatternResult {
+                            seq,
+                            request_id,
+                            result: SaveResult::Rejected {
+                                diagnostics: vec![Diagnostic {
+                                    file: "bad.tsx".into(),
+                                    line: 1,
+                                    column: 2,
+                                    severity: Severity::Error,
+                                    rule: "syntax".into(),
+                                    message: "Bakery compiler diagnostic".into(),
+                                }],
+                            },
+                            outcome: None,
+                        }
+                        .encode()
+                        .unwrap()
+                    }
+                    Action::Event(e) => {
+                        assert_eq!(e.authority, EventAuthority::Ordinary);
                         if case == Case::Paired {
                             use commonfabric_core_protocol::argument::{
                                 Argument, encode_arguments,
@@ -360,8 +400,8 @@ impl Peer {
                             let args = [(0, Argument::Text("spelt".into()))].into();
                             assert_eq!(e.arguments, encode_arguments(&args).unwrap());
                         }
-                        assert_eq!(e.plan, Some(plan.0));
-                        let id: Id = e.client_event_id.try_into().unwrap();
+                        assert_eq!(e.plan_hash, plan.0);
+                        let id: Id = invocation.client_event_id.try_into().unwrap();
                         calls.push(id);
                         if case == Case::Instances {
                             let (instance, handler) = [
@@ -372,11 +412,11 @@ impl Peer {
                                 (SECOND, 1),
                                 (ADMIN, 11),
                             ][calls.len() - 1];
-                            assert_eq!((e.instance, e.handler), (instance.to_vec(), handler));
+                            assert_eq!((e.target.instance, e.target.handler), (instance, handler));
                         } else if case.approved() || case == Case::Decline {
-                            assert_eq!((e.instance, e.handler), (INBOX.to_vec(), 5));
+                            assert_eq!((e.target.instance, e.target.handler), (INBOX, 5));
                         } else {
-                            assert_eq!((e.instance, e.handler), (SHOP.to_vec(), 1));
+                            assert_eq!((e.target.instance, e.target.handler), (SHOP, 1));
                         }
                         if matches!(
                             case,
@@ -410,7 +450,7 @@ impl Peer {
                             && calls.len() == 1
                         {
                             drop(ws);
-                            ws = self.open(case);
+                            (ws, anchor) = self.open(case);
                             seq = 0;
                             continue;
                         }
@@ -419,7 +459,7 @@ impl Peer {
                             changed(id)
                         } else if case == Case::Instances && calls.len() == 5 {
                             changed(id)
-                        } else if case == Case::Instances && e.handler == 9 {
+                        } else if case == Case::Instances && e.target.handler == 9 {
                             Outcome::Receipt(Box::new(committed(id, Data::Bytes(SECOND.to_vec()))))
                         } else if let Case::Handler(detail) = case {
                             let reason = outcome::Reason::detailed(outcome::Detail::Handler(
@@ -466,6 +506,9 @@ impl Peer {
                         .encode_batch(1, &[])
                         .unwrap()
                     }
+                }
+            } else {
+                match ClientMessage::decode(&bytes).unwrap() {
                     ClientMessage::Subscribe(sub) => {
                         let fields = match sub.view {
                             4 if matches!(case, Case::Instances | Case::PrivateRead) => vec![
@@ -539,7 +582,14 @@ impl Peer {
             Case::Replace => assert_eq!(calls.len(), 2),
             Case::Disconnect | Case::Expire | Case::Refused => panic!("Expected a disconnect"),
             Case::MissingWelcome | Case::PrivateRead => assert!(calls.is_empty()),
-            Case::Save | Case::RecoverSave => assert_eq!((saves, calls.len()), (1, 0)),
+            Case::Save | Case::RecoverSave => {
+                assert_eq!((saves.len(), calls.len()), (1, 0));
+                if case == Case::RecoverSave {
+                    assert_eq!(queries, saves);
+                } else {
+                    assert!(queries.is_empty());
+                }
+            }
             Case::Read => assert!(calls.is_empty()),
             Case::Responses => {
                 assert_eq!(calls.len(), responses(SHOP).len());
@@ -858,7 +908,7 @@ fn t_tool_14_only_the_person_places_an_order() {
 #[test]
 fn t_tool_13_16_missing_write_bound_stops_at_discovery() {
     let (peer, profile) = Peer::start(&["order"]);
-    let worker = thread::spawn(move || peer.discover(&["base"]));
+    let worker = thread::spawn(move || peer.discover(&["base", D52_COMPACT]));
     let world = World::new(vec![], profile);
     assert!(world.serve().client.open(None).is_err());
     worker.join().unwrap();
@@ -944,7 +994,7 @@ fn t_tool_13_a_different_deployment_cannot_open_the_session() {
     let (peer, mut profile) = Peer::start(&["order"]);
     profile["providers"][0]["source"]["built_in"]["settings"]["deployment"] =
         json!(peer.owner.did().as_str());
-    let worker = thread::spawn(move || peer.discover(&["base", WRITE_BOUND]));
+    let worker = thread::spawn(move || peer.discover(&peer_session::OFFERS));
     let world = World::new(vec![], profile);
     assert!(world.serve().client.open(None).is_err());
     worker.join().unwrap();

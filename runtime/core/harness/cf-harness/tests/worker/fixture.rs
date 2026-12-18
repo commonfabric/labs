@@ -1,6 +1,9 @@
 //! A signed engine peer with the HarnessRequests record and guards of
 //! t_effect_19. Each test controls the release of receipts and deltas.
 
+#[path = "../support/peer_session.rs"]
+mod peer_session;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -17,7 +20,7 @@ use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
     interaction,
-    lifecycle::{PROTOCOL, WRITE_BOUND, description_bytes, welcome_bytes},
+    lifecycle::{PROTOCOL, description_bytes, welcome_bytes},
     outcome::{self, Disposition, ObservationLabel, Shown, Value as Data},
     outcome_query::{OutcomeQuery, Settled, SettledState},
     payload::{evidence, server},
@@ -395,7 +398,7 @@ impl Pattern {
     }
 
     fn open(&self, signer: u8) -> (Socket, bool, [u8; 32]) {
-        self.discover(&["base", WRITE_BOUND]);
+        self.discover(&peer_session::OFFERS);
         let (stream, _) = self.listener.accept().unwrap();
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(15)))
@@ -406,11 +409,11 @@ impl Pattern {
             Ok(r)
         })
         .unwrap();
-        let offers = vec!["base".into(), WRITE_BOUND.into()];
+        let offers = peer_session::OFFERS.map(String::from).to_vec();
         send(
             &mut ws,
             Control::Challenge {
-                nonce: [1; 16],
+                nonce: peer_session::CHALLENGE,
                 identity: key(99).did().to_string(),
                 time: now(),
                 offers: offers.clone(),
@@ -424,7 +427,9 @@ impl Pattern {
         };
         assert_eq!(open.signing_key, did(signer));
         assert_eq!(open.chain.len(), 1);
-        assert!(open.requires.iter().any(|s| s == WRITE_BOUND));
+        for feature in peer_session::OFFERS {
+            assert!(open.requires.iter().any(|s| s == feature));
+        }
         let scope = Scope::decode(open.scope.as_ref().unwrap()).unwrap();
         let chain = Delegation::decode(&open.chain[0]).unwrap();
         assert_eq!(chain.issuer, *key(1).did());
@@ -435,24 +440,7 @@ impl Pattern {
         let signature = key(99)
             .try_sign(&welcome_bytes(&open.client_nonce, &principal))
             .unwrap();
-        let anchor = commonfabric_core_identity::session_anchor(
-            key(99).did().as_str(),
-            &[1; 16],
-            &open.client_nonce,
-            key(signer).public_key(),
-        );
-        let binding = interaction::Session {
-            session_slot: 0,
-            session_anchor: anchor,
-            welcome: Some(interaction::Limits {
-                micro_mac_key: [7; 32],
-                seal_age_ms: 500,
-                max_unsealed_frames: 2,
-                max_unsealed_bytes: 1024,
-                seal_deadline_ms: 1000,
-                render_validity_ms: 60000,
-            }),
-        };
+        let binding = peer_session::binding(&key(99), &key(signer), &open.client_nonce);
         let welcome = Control::Welcome {
             offers,
             principal,
@@ -472,7 +460,7 @@ impl Pattern {
         .encode()
         .unwrap();
         send(&mut ws, binding.attach(&welcome).unwrap());
-        (ws, elevated, anchor)
+        (ws, elevated, binding.session_anchor)
     }
 }
 type Socket = WebSocket<TcpStream>;
@@ -621,7 +609,7 @@ impl Worker {
                 .encode()
                 .unwrap()
             } else if let Some(d) = Describe::decode(&bytes) {
-                let mut description = Described {
+                let description = Described {
                     seq,
                     request_id: d.request_id,
                     lineage: LineageId(INSTANCE),
@@ -635,17 +623,7 @@ impl Worker {
                 }
                 .encode()
                 .unwrap();
-                // The server supplies the space signing key as extension 16.
-                let count = u32::from_le_bytes(description[18..22].try_into().unwrap());
-                description[18..22].copy_from_slice(&(count + 1).to_le_bytes());
-                description.push(16);
-                let owner = key(1);
-                let public = owner.public_key();
-                description.extend((public.len() as u32).to_le_bytes());
-                description.extend(public);
-                let size = (description.len() - 10) as u32;
-                description[6..10].copy_from_slice(&size.to_le_bytes());
-                description
+                peer_session::with_key(&description, &key(1), None)
             } else if let Some(q) = OutcomeQuery::decode(&bytes) {
                 Settled {
                     seq,
@@ -661,21 +639,8 @@ impl Worker {
                 .encode()
                 .unwrap()
             } else if let Ok(signed) = interaction::Signed::decode(&bytes) {
-                let payload = signed
-                    .payload(self.anchor, None, commonfabric_core_identity::sha256)
-                    .unwrap();
-                commonfabric_core_identity::verify_indexed(
-                    key(self.signer).public_key(),
-                    0,
-                    signed.session_slot,
-                    &payload,
-                    &signed.signature,
-                )
-                .unwrap();
-                assert_eq!(signed.space, key(1).public_key().as_slice());
-                let interaction::Body::Invoke(invocation) = signed.body else {
-                    panic!("Expected invocation")
-                };
+                let invocation =
+                    peer_session::verify(signed, self.anchor, &key(self.signer), &key(1));
                 let interaction::Action::Event(event) = invocation.action else {
                     panic!("Expected event")
                 };

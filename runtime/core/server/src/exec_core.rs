@@ -156,6 +156,7 @@ struct Peer {
 /// One installed instance per lineage, with independent session release history.
 pub struct BrowserBindings {
     directory_image: Option<MemoryImage>,
+    directory_instances: Option<BTreeSet<Id>>,
     links: Option<Arc<dyn LinkResolver>>,
     directory_links: BTreeMap<SessionId, Box<dyn DirectoryLinks>>,
     publication: engine::Publication,
@@ -395,6 +396,7 @@ impl BrowserBindings {
             assets,
             seed,
             directory_image: None,
+            directory_instances: None,
             links: None,
             directory_links: BTreeMap::new(),
             publication: Default::default(),
@@ -2926,6 +2928,16 @@ impl ExecSpaceCore {
             self.bindings.register_principals(store, labels, &[actor])?;
         }
         Ok(())
+    }
+
+    /// Captures live providers for the queue's lifetime. The directory
+    /// retires the queue when top-level instance membership changes.
+    pub(crate) fn bind_directory_instances(
+        &mut self,
+        space: &commonfabric_core_exec::space_instance::SpaceInstance,
+    ) {
+        self.bindings.directory_instances = (!self.bindings.seed.members.is_empty())
+            .then(|| space.rule_instances().map(|i| i.instance_id).collect());
     }
 
     pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {

@@ -464,11 +464,16 @@ impl<'a> Provider<'a> {
                             .check_local(read.actor, read.labels, std::iter::once(id))
                     },
                     |collection, order, dictionary| {
-                        snapshot.projected_interfaces(
+                        snapshot.projected_interfaces_where(
                             collection,
                             order,
                             None,
-                            &[],
+                            |instance| {
+                                read.host
+                                    .directory_instances
+                                    .as_ref()
+                                    .is_none_or(|live| live.contains(&Id::from_bytes(*instance)))
+                            },
                             |source, row| {
                                 commonfabric_core_exec::members::Projection::stored(
                                     evaluator,

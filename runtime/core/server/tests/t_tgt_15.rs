@@ -2418,6 +2418,85 @@ fn text_ordered_board() -> String {
 }
 
 #[tokio::test]
+async fn space_engine_skips_removed_providers_in_a_fresh_window() -> HostResult<()> {
+    use commonfabric_core_ir::{
+        identity::Id,
+        plan::{FieldId, LineageId},
+    };
+    use commonfabric_core_store::{
+        instances::{InterfaceCell, InterfaceRow, Labeled},
+        schema::{Value, key::Kind},
+    };
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    // Keep the configured consumer on the engine route, with no reviewed
+    // writes, uploads or role reads.
+    let mut source = BOARD.split_once("type State=").unwrap().0.to_owned();
+    source.push_str(
+        r#"
+export default pattern((s:PatternState<{cards:Members<Card>}>)=>({
+ [UI]:<div>{s.cards.slice(0,1).map(card=><span>{card.title}</span>)}</div>
+}));
+"#,
+    );
+    let (lock, plan, _) = board::seed_members(dir, 7, &source, &[1], 2);
+    fs::write(dir.join("creation.json"), "{}")?;
+    let instance = installed::root(dir, 7, &key(1), &plan);
+    let mut db = Store::open(installed::path(dir, 7))?;
+    let space = *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes();
+    let contract = plan.interface.requires.first_key_value().unwrap().1;
+    let field = contract.outputs.first_key_value().unwrap().0.0;
+    for (n, title) in [(10, "Alpha"), (11, "Zulu")] {
+        let lineage = LineageId([n; 32]);
+        let member = db.configured_instance(lineage)?;
+        let row = InterfaceRow {
+            instance: *member.as_bytes(),
+            plan: db.active_plan(lineage)?.unwrap().0,
+            existence: 0,
+            allow_skip: false,
+            fields: [(
+                field,
+                InterfaceCell::Value(Labeled {
+                    value: Value::text(&title.into()),
+                    label: 0,
+                }),
+            )]
+            .into(),
+        };
+        db.write(|w| {
+            w.put_interface(
+                Id::from_bytes([8; 32]),
+                member,
+                &row,
+                &[(FieldId(field), Kind::Text)].into(),
+                &[],
+            )
+        })?;
+    }
+    let removed = *db.configured_instance(LineageId([10; 32]))?.as_bytes();
+    db.park()?;
+    let server = Server::start(dir, 99).await;
+    let first_titles = async || {
+        let (_reader, first) = socket::subscription(
+            socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await,
+            id(7).to_vec(),
+            instance.to_vec(),
+            false,
+            lock.views.active["entry#default.[UI]"],
+        )
+        .await;
+        titles(&first.rows, false)
+    };
+    assert_eq!(first_titles().await, ["Alpha"]);
+    let mut admin = server.connect(1).await;
+    remove_provider(&mut admin, (id(7), space), removed).await;
+    assert_eq!(first_titles().await, ["Zulu"]);
+    drop(admin);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn configured_text_reorders_the_consumer_after_a_direct_provider_edit() -> HostResult<()> {
     use commonfabric_core_ir::plan::{LineageId, decode_executable};
     let tmp = tempfile::tempdir()?;
