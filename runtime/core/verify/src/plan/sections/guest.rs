@@ -106,10 +106,11 @@ impl Schema<'_> {
                     InvalidTemplate,
                 )?;
                 let hole = b.hole.ok_or(InvalidTemplate)?;
-                collections
-                    .entry(id.ty)
-                    .and_modify(|source| *source = None)
-                    .or_insert(Some(template.holes[&hole].field));
+                if let Some(source) = collections.get_mut(&id.ty) {
+                    *source = None;
+                } else {
+                    collections.insert(id.ty, Some(template.holes[&hole].field));
+                }
                 self.guest_shape(&b.shape, self.ty(data.ty)?, 0)?;
                 continue;
             }
