@@ -5797,6 +5797,57 @@ fn guest_collection_retains_row_identity_and_projects_only_requested_fields() {
 }
 
 #[test]
+fn guest_row_argument_requires_a_matching_collection_in_the_frame() {
+    use commonfabric_core_ir::plan::{EventArgument, FieldId, TemplateNode};
+
+    let mut req = guest_request();
+    req.modules.remove("assets/a.png");
+    req.modules.insert(req.entry.clone(), r#"
+import { guest, handler, pattern, type Default, type PatternState, UI } from "@commonfabric/pattern-language";
+import type { Contract, Item } from "./contract.ts";
+interface State { items: Default<Item[], []> }
+const Pad = guest<Contract>({document:"./index.html", script:"./guest.js"});
+const bump = handler<{item: Item}, State>(({item},s) => {
+  if (s.items.includes(item)) item.count = item.count + 1;
+});
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <Pad onBump={bump(s)} items={s.items} />
+}));
+"#.into());
+    req.modules.insert(
+        "contract.ts".into(),
+        r#"
+export interface Item { count: number }
+export interface Contract { inputs: {items: Item[]}; verbs: {bump: {item: Item}} }
+"#
+        .into(),
+    );
+    let (_, mut plan) = accepted(&req);
+    let template = plan.templates.values_mut().next().unwrap();
+    let TemplateNode::Guest { frame, events } = &mut template.root else {
+        panic!()
+    };
+    let arg = events
+        .values_mut()
+        .next()
+        .unwrap()
+        .arguments
+        .values_mut()
+        .next()
+        .unwrap();
+    let EventArgument::GuestRow { name, collection } = arg else {
+        panic!()
+    };
+    assert_eq!(name.index_key(), b"item");
+    assert_eq!(
+        *collection,
+        template.holes[&frame.bindings[1].hole.unwrap()].field
+    );
+    *collection = FieldId(u32::MAX);
+    assert!(verify_plan(&plan).is_err());
+}
+
+#[test]
 fn guest_arrow_captures_its_arguments_in_the_template() {
     let mut req = guest_request();
     req.modules.insert(

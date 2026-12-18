@@ -109,6 +109,7 @@ function guestType(shape: GuestShape): GuestType {
     case "bigint":
     case "blob":
     case "bytes":
+    case "ref":
     case "principal":
     case "undefined":
       return shape.kind;
@@ -197,6 +198,7 @@ export function bindGuest(
 ) {
   let lifetime = new AbortController();
   const values = new Map<number, unknown>();
+  const references = new Map<string, unknown>();
   const bindings: GuestBindings = {
     version: node.version,
     inputs: Object.create(null),
@@ -238,12 +240,21 @@ export function bindGuest(
   }
   const names = [...node.events.keys()];
   function send(name: string, args: unknown) {
+    const handles: Record<string, unknown> = Object.create(null);
     const payload: Record<string, EventValue> = Object.create(null);
     const binding = node.bindings.find((b) => b.name === name);
     const input = binding?.kind !== "scalar" && isPlainObject(args)
       ? args
       : { value: args };
     for (const arg of node.events.get(name)!.arguments.values()) {
+      if (arg.kind === "Handle") {
+        const key = input[arg.name];
+        if (typeof key !== "string" || !references.has(key)) {
+          throw new TypeError("Expected a visible guest row");
+        }
+        handles[arg.name] = references.get(key);
+        continue;
+      }
       if (arg.kind !== "Payload") continue;
       const shape = binding?.kind === "presence"
         ? binding.shape.fields[0].fields.find((f) => f.name === "value")
@@ -258,7 +269,7 @@ export function bindGuest(
       instance,
       bindingIndex: index + names.indexOf(name),
       eventType: name,
-      handles: {},
+      handles,
       payload,
     }, lifetime.signal);
   }
@@ -298,6 +309,7 @@ export function bindGuest(
       }
     },
     read(windows) {
+      references.clear();
       const snapshot: GuestSnapshot<Public> = {
         inputs: Object.create(null),
         presence: Object.create(null),
@@ -317,6 +329,7 @@ export function bindGuest(
                 !isPlainObject(item) || !isPlainObject(item[0]) ||
                 typeof item[0].id !== "string"
               ) throw new TypeError("Invalid guest row");
+              references.set(item[0].id, item[0]);
               const data = project(shape, item[1]);
               if (!isPlainObject(data)) {
                 throw new TypeError("Expected guest row fields");

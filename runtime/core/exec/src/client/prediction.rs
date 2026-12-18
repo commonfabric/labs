@@ -40,6 +40,34 @@ pub(super) fn arguments(
                 observed,
             )?,
             EventArgument::Constant { value } => evaluator.constant(*value, labels)?,
+            EventArgument::GuestRow { name, collection } => {
+                let Some(Reference::Row(key)) = gesture.handles.get(name) else {
+                    return Err(Refusal::Refused);
+                };
+                let mounted = row.ok_or(Refusal::Refused)?;
+                let column = mounted.field(*collection)?;
+                let Value::Array(items) = &*column.value else {
+                    return Err(Refusal::Refused);
+                };
+                let mut label = crate::cfc::join(labels, &mounted.record.label, &column.label)?;
+                let mut found = None;
+                for item in items {
+                    let Value::Record(record) = &*item.value else {
+                        return Err(Refusal::Refused);
+                    };
+                    let reference = record.get(&0).ok_or(Refusal::Refused)?;
+                    label = crate::cfc::join(labels, &label, &item.label)?;
+                    label = crate::cfc::join(labels, &label, &reference.label)?;
+                    if matches!(&*reference.value, Value::Reference(Reference::Row(row)) if row == key)
+                    {
+                        found = Some(reference.clone());
+                        break;
+                    }
+                }
+                let mut reference = found.ok_or(Refusal::Refused)?;
+                reference.label = label;
+                reference
+            }
             EventArgument::Handle { name } => {
                 let reference = gesture.handles.get(name).ok_or(Refusal::Refused)?;
                 let mounted = row.ok_or(Refusal::Refused)?;

@@ -64,6 +64,8 @@ impl Schema<'_> {
                 InvalidTemplate,
             )?;
         }
+        let mut collections = PlanTable::new();
+        let mut row_arguments = Vec::new();
         let mut keys = PlanKeys::new();
         let mut count = 0;
         for b in &frame.bindings {
@@ -94,7 +96,6 @@ impl Schema<'_> {
                     fields.len() == 2
                         && !id.optional
                         && !data.optional
-                        && b.hole.is_some()
                         && matches!(
                             self.ty(id.ty)?,
                             TypeDef::Reference {
@@ -104,6 +105,8 @@ impl Schema<'_> {
                         && matches!(self.ty(data.ty)?, TypeDef::Record { .. }),
                     InvalidTemplate,
                 )?;
+                let hole = b.hole.ok_or(InvalidTemplate)?;
+                collections.insert(template.holes[&hole].field, id.ty);
                 self.guest_shape(&b.shape, self.ty(data.ty)?, 0)?;
                 continue;
             }
@@ -161,7 +164,10 @@ impl Schema<'_> {
                                     EventArgument::Column { .. } | EventArgument::Constant { .. }
                                 )
                             } else {
-                                matches!(v, EventArgument::Payload { .. })
+                                matches!(
+                                    v,
+                                    EventArgument::Payload { .. } | EventArgument::GuestRow { .. }
+                                )
                             }
                         }),
                         InvalidEventBinding,
@@ -239,15 +245,33 @@ impl Schema<'_> {
                         } else {
                             b"value"
                         };
-                        require(
-                            matches!(event.arguments.get(&id),Some(EventArgument::Payload{name:key}) if key.index_key()==name),
-                            InvalidEventBinding,
-                        )?;
-                        self.guest_shape(arg, self.ty(def.ty)?, 0)?;
+                        match event.arguments.get(&id) {
+                            Some(EventArgument::GuestRow {
+                                name: key,
+                                collection,
+                            }) => {
+                                require(
+                                    kind == b"verb"
+                                        && key.index_key() == name
+                                        && arg.kind.index_key() == b"ref",
+                                    InvalidEventBinding,
+                                )?;
+                                row_arguments.push((*collection, def.ty));
+                            }
+                            Some(EventArgument::Payload { name: key })
+                                if key.index_key() == name =>
+                            {
+                                self.guest_shape(arg, self.ty(def.ty)?, 0)?;
+                            }
+                            _ => return Err(InvalidEventBinding),
+                        }
                     }
                 }
                 _ => return Err(InvalidTemplate),
             }
+        }
+        for (column, ty) in row_arguments {
+            require(collections.get(&column) == Some(&ty), InvalidEventBinding)?;
         }
         require(count == events.len(), InvalidEventBinding)
     }
@@ -320,7 +344,19 @@ impl Schema<'_> {
             TypeDef::Row { fields } => {
                 require(fields.len() == children.len(), InvalidTemplate)?;
                 for (child, field) in children.iter().zip(fields.values()) {
-                    self.guest_shape(child, self.ty(field.ty)?, depth + 1)?;
+                    if matches!(
+                        self.ty(field.ty)?,
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { .. }
+                        }
+                    ) {
+                        require(
+                            child.kind.index_key() == b"ref" && child.fields.is_empty(),
+                            InvalidTemplate,
+                        )?;
+                    } else {
+                        self.guest_shape(child, self.ty(field.ty)?, depth + 1)?;
+                    }
                 }
                 "record"
             }
