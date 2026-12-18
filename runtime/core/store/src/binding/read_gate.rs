@@ -19,6 +19,8 @@ struct State {
     paused: bool,
     closed: bool,
     running: usize,
+    #[cfg(feature = "test-support")]
+    waiter: Option<Box<dyn FnOnce() + Send>>,
 }
 
 pub(super) struct Request<'a>(&'a ReadGate);
@@ -26,11 +28,24 @@ pub(super) struct Request<'a>(&'a ReadGate);
 pub(super) struct Pause<'a>(&'a ReadGate);
 
 impl ReadGate {
+    #[cfg(feature = "test-support")]
+    pub(super) fn notify_waiter(&self, blocked: impl FnOnce() + Send + 'static) {
+        self.state.lock().expect("read gate").waiter = Some(Box::new(blocked));
+    }
+
     pub(super) fn enter(&self) -> Result<Request<'_>> {
         let state = self.state.lock().expect("read gate");
         let mut state = self
             .changed
-            .wait_while(state, |state| state.paused && !state.closed)
+            .wait_while(state, |state| {
+                #[cfg(feature = "test-support")]
+                if state.paused
+                    && let Some(signal) = state.waiter.take()
+                {
+                    signal();
+                }
+                state.paused && !state.closed
+            })
             .expect("read gate");
         if state.closed {
             return Err(Error::Format("The reader's space has closed"));

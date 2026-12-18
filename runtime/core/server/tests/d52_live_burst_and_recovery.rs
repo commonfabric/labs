@@ -895,6 +895,33 @@ async fn instantiate(owner: &mut Socket, target: Space, lock: &[u8]) -> [u8; 32]
     id.as_slice().try_into().unwrap()
 }
 
+async fn fork_at(owner: &mut Socket, target: Space, position: u64) -> u64 {
+    use commonfabric_core_abi::space::arguments;
+    let one = |value| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
+    let fork = invoke(
+        owner,
+        event(
+            target,
+            51,
+            SpaceVerbId::Branch,
+            one(position.to_le_bytes().to_vec()),
+            None,
+        ),
+    )
+    .await;
+    let Outcome::Receipt(receipt) = &fork.replies[0].kind else {
+        panic!("{fork:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(call::Value::Bytes(branch)),
+        ..
+    } = &receipt.disposition
+    else {
+        panic!("{receipt:?}")
+    };
+    u64::from_le_bytes(branch.as_slice().try_into().unwrap())
+}
+
 #[tokio::test]
 async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_window() {
     use commonfabric_core_abi::{
@@ -920,29 +947,7 @@ async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_windo
         panic!("Expected installation")
     };
     let instance = instantiate(&mut owner, target, &lock).await;
-    let one = |value| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
-    let fork = invoke(
-        &mut owner,
-        event(
-            target,
-            51,
-            SpaceVerbId::Branch,
-            one(2u64.to_le_bytes().to_vec()),
-            None,
-        ),
-    )
-    .await;
-    let Outcome::Receipt(receipt) = &fork.replies[0].kind else {
-        panic!("{fork:?}")
-    };
-    let Disposition::Committed {
-        result: Shown::Value(call::Value::Bytes(branch)),
-        ..
-    } = &receipt.disposition
-    else {
-        panic!("{receipt:?}")
-    };
-    let branch = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
+    let branch = fork_at(&mut owner, target, 2).await;
     commit(
         &mut owner,
         target,
@@ -1036,6 +1041,7 @@ async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_windo
             .to_vec();
         signed.encode().unwrap()
     };
+    let one = |value| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
     let remove = sign(2, Some(branch), SpaceVerbId::Remove, one(instance.to_vec()));
     let newer = sign(
         300,
@@ -1121,21 +1127,65 @@ struct LiveSetter {
     ui: u32,
 }
 
+const REVIEWED_SETTER: &str = r#"
+import { pattern, handler, UI, type PatternState, type Default } from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title,[UI]:<div>{s.title}</div>}));
+"#;
+
 async fn install_live_setter(server: &Server) -> LiveSetter {
+    let (mut owner, target) = setup(server).await;
+    let (instance, handlers, view, ui, hash) =
+        install_setters_with_ui(&mut owner, target, REVIEWED_SETTER).await;
+    LiveSetter {
+        target,
+        instance,
+        hash,
+        handler: handlers["save"],
+        view,
+        ui: ui.expect("reviewed setter UI view"),
+    }
+}
+
+async fn install_setter(owner: &mut Socket, target: Space) -> ([u8; 32], u32, u32, [u8; 32]) {
+    let (instance, handlers, view, hash) = install_setters(owner, target, REVIEWED_SETTER).await;
+    (instance, handlers["save"], view, hash)
+}
+
+async fn install_setters(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+) -> (
+    [u8; 32],
+    std::collections::BTreeMap<String, u32>,
+    u32,
+    [u8; 32],
+) {
+    let (instance, handlers, view, _, hash) = install_setters_with_ui(owner, target, source).await;
+    (instance, handlers, view, hash)
+}
+
+async fn install_setters_with_ui(
+    owner: &mut Socket,
+    target: Space,
+    source: &str,
+) -> (
+    [u8; 32],
+    std::collections::BTreeMap<String, u32>,
+    u32,
+    Option<u32>,
+    [u8; 32],
+) {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         source::{LockMode, SaveResult, SourceBundle, SourceMessage},
     };
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
     use commonfabric_core_ir::plan::decode_executable;
-    const REVIEWED: &str = r#"
-import { pattern, handler, UI, type PatternState, type Default } from "@commonfabric/pattern-language";
-type State = {title: Default<string, "Room">};
-const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
-export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title,[UI]:<div>{s.title}</div>}));
-"#;
     let entry = "main.tsx".to_owned();
-    let modules = std::collections::BTreeMap::from([(entry.clone(), REVIEWED.to_owned())]);
+    let modules = std::collections::BTreeMap::from([(entry.clone(), source.to_owned())]);
     let CompileResponse::Analyzed {
         executable: Some(compiled),
         ..
@@ -1151,17 +1201,31 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title,[U
         panic!("Expected an executable")
     };
     let hash = compiled.plan_hash;
-    // Pin the lineage before startup so the saved plan has the configured hash.
+    // Pin the lineage before installation so the saved plan has the configured hash.
     let bundle = SourceBundle {
         entry,
         modules,
         lock: Some(compiled.updated_lock.to_json().unwrap().into_bytes()),
     };
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
-    let handler = plan.interface.verbs.first_key_value().unwrap().0.0;
-    let view = compiled.updated_lock.views.active[&format!("{}.title", compiled.root)];
-    let ui = compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)];
-    let (mut owner, target) = setup(server).await;
+    let handlers = plan
+        .interface
+        .verbs
+        .iter()
+        .map(|(id, v)| {
+            (
+                String::from_utf16(&v.name.current.to_utf16()).unwrap(),
+                id.0,
+            )
+        })
+        .collect();
+    let view = plan.interface.outputs.first_key_value().unwrap().0.0;
+    let ui = compiled
+        .updated_lock
+        .views
+        .active
+        .get(&format!("{}.[UI]", compiled.root))
+        .copied();
     let instance: [u8; 32] = {
         let save = SourceMessage::SavePattern {
             request_id: 4,
@@ -1175,7 +1239,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title,[U
             client_event_id: Some(vec![1; 32]),
             ..Default::default()
         };
-        let reply = exchange(&mut owner, save.encode_with(&options).unwrap()).await;
+        let reply = exchange(owner, save.encode_with(&options).unwrap()).await;
         let (response, _) = SourceMessage::decode_with(&reply).unwrap();
         let SourceMessage::SavePatternResult {
             result: SaveResult::Accepted {
@@ -1187,17 +1251,10 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title,[U
             panic!("{response:?}")
         };
         assert_eq!(plan_hash, hash);
-        instantiate(&mut owner, target, &lock).await
+        instantiate(owner, target, &lock).await
     };
 
-    LiveSetter {
-        target,
-        instance,
-        hash,
-        handler,
-        view,
-        ui,
-    }
+    (instance, handlers, view, ui, hash)
 }
 
 #[tokio::test]
@@ -1292,19 +1349,548 @@ async fn mixed_live_frame_keeps_the_binding_only_for_the_confirmed_export() {
     server.stop().await;
 }
 
+async fn pause_reads(
+    path: std::path::PathBuf,
+) -> (
+    oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let (blocked, waiting) = oneshot::channel();
+    let (paused, ready) = oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let maintenance = std::thread::spawn(move || {
+        commonfabric_core_store::binding::pause_space_reads_for_test(
+            &path,
+            move || {
+                let _ = blocked.send(());
+            },
+            || {
+                paused.send(()).unwrap();
+                wait.recv_timeout(LIMIT).unwrap();
+            },
+        )
+        .unwrap()
+    });
+    timeout(LIMIT, ready).await.unwrap().unwrap();
+    (waiting, resume, maintenance)
+}
+
+fn preview_setter(
+    session: &wire::Session,
+    instance: [u8; 32],
+    handler: u32,
+    hash: [u8; 32],
+) -> Setter {
+    Setter::new(
+        session.clone(),
+        key(10).public_key(),
+        wire::Target {
+            instance,
+            handler,
+            owning_row: None,
+        },
+        hash,
+    )
+    .unwrap()
+}
+
+async fn preview(
+    browser: &mut Socket,
+    setter: &mut Setter,
+    t: u64,
+    slot: u16,
+    value: &str,
+) -> LiveChange {
+    use commonfabric_core_abi::space::arguments;
+    let args = arguments(&[(0, call::Value::text(&value.into()))].into()).unwrap();
+    let signer = key(1);
+    // An unsent predecessor lets a seal wait for a snapshot without committing.
+    setter
+        .edit(&signer, t, [slot as u8 + 10; 16], slot, 1, args.clone())
+        .unwrap();
+    let micro = setter
+        .edit(&signer, t + 1, [slot as u8; 16], slot, 2, args)
+        .unwrap();
+    let (_, mut changes) =
+        FrameMessage::decode_live(&exchange(browser, micro[0].clone()).await).unwrap();
+    assert_eq!(changes[0].kind, LiveKind::Provisional);
+    changes.remove(0)
+}
+
+#[tokio::test]
+async fn preview_reverts_for_another_viewer_when_the_writer_socket_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (instance, handler, view, hash) = install_setter(&mut owner, target).await;
+    let (writer, session) = signed_socket(&server).await;
+    let (mut writer, _) =
+        socket::subscription(writer, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let (viewer, _) = signed_socket(&server).await;
+    let (mut viewer, _) =
+        socket::subscription(viewer, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let mut setter = preview_setter(&session, instance, handler, hash);
+    preview(&mut writer, &mut setter, now(), 1, "draft").await;
+    let (_, first) = FrameMessage::decode_live(&receive(&mut viewer).await).unwrap();
+    assert_eq!(first[0].kind, LiveKind::Provisional);
+    drop(writer);
+    let (frame, changes) = FrameMessage::decode_live(&receive(&mut viewer).await).unwrap();
+    assert!(frame.deltas.is_empty());
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, LiveKind::Reverted);
+    assert_eq!(changes[0].positions, first[0].positions);
+    assert!(changes[0].revision > first[0].revision);
+    drop((owner, viewer));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn expiration_reveals_the_surviving_setter_during_maintenance() {
+    check_surviving_setter(false).await;
+}
+
+#[tokio::test]
+async fn expiration_keeps_the_survivor_after_an_unrelated_durable_edit() {
+    check_surviving_setter(true).await;
+}
+
+async fn check_surviving_setter(durable_edit: bool) {
+    use commonfabric_core_abi::space::arguments;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (instance, handlers, view, hash) = install_setters(
+        &mut owner,
+        target,
+        r#"
+import { pattern, handler, type PatternState, type Default } from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">, body: Default<string, "Empty">, items: Default<{text:string}[], []>};
+const title = handler<{value:string},State>(({value},s)=>{s.title=value;});
+const body = handler<{value:string},State>(({value},s)=>{s.body=value;});
+export default pattern((s: PatternState<State>)=>({
+  title:title(s), body:body(s), note:s.title + String(s.items.length)
+}));
+"#,
+    )
+    .await;
+    let handler = handlers["title"];
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, _) =
+        socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let mut first = preview_setter(&session, instance, handler, hash);
+    let mut second = preview_setter(&session, instance, handler, hash);
+    let t = now();
+    preview(&mut browser, &mut first, t, 1, "First").await;
+    let survivor = preview(&mut browser, &mut second, t, 2, "Survivor").await;
+    assert!(survivor.positions.space > 0);
+    // The earliest deadline belongs to the writer whose step is now visible.
+    let args = arguments(&[(0, call::Value::text(&"Cover".into()))].into()).unwrap();
+    let step = first.edit(&key(1), t + 2, [1; 16], 1, 3, args).unwrap();
+    let (_, cover) =
+        FrameMessage::decode_live(&exchange(&mut browser, step[0].clone()).await).unwrap();
+    assert_ne!(cover[0].delta, survivor.delta);
+    if durable_edit {
+        let frame = invoke(
+            &mut owner,
+            EventMessage {
+                space: target.0.to_vec(),
+                instance: instance.to_vec(),
+                handler: handlers["body"],
+                client_event_id: vec![42; 32],
+                plan: Some(hash),
+                created_at_ms: now() as f64,
+                arguments: arguments(&[(0, call::Value::text(&"Hidden".into()))].into()).unwrap(),
+                evidence: None,
+                session_values: vec![],
+                owning_row: None,
+                dependencies: vec![],
+            },
+        )
+        .await;
+        assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+    }
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("directory/data"),
+        target.0,
+    )
+    .join("space.sqlite");
+    let (waiting, resume, maintenance) = pause_reads(path).await;
+    browser
+        .send(Message::Binary(second.seal(&key(1), now()).unwrap().into()))
+        .await
+        .unwrap();
+    tokio::select! {
+        biased;
+        _ = receive(&mut browser) => panic!("Received a reply before the seal blocked"),
+        signal = waiting => signal.unwrap(),
+    }
+    let packets = [receive(&mut browser).await, receive(&mut browser).await];
+    assert!(packets.iter().any(|b| {
+        wire::Failure::decode(b).is_ok_and(|f| f.reason == wire::Reason::ExpiredBurst([1; 16]))
+    }));
+    let revealed = packets
+        .iter()
+        .find_map(|b| FrameMessage::decode_live(b).ok())
+        .expect("Missing preview after expiration")
+        .1;
+    assert_eq!(revealed[0].kind, LiveKind::Provisional);
+    assert_eq!(revealed[0].sub_id, survivor.sub_id);
+    assert!(revealed[0].revision > cover[0].revision);
+    assert_eq!(revealed[0].delta, survivor.delta);
+    resume.send(()).unwrap();
+    maintenance.join().unwrap();
+    let (reply, _) = FrameMessage::decode_batch(&receive(&mut browser).await).unwrap();
+    assert!(matches!(reply.outcomes[0].kind, Outcome::Busy { .. }));
+    drop((owner, browser));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn middle_burst_expires_while_the_first_seal_waits_for_maintenance() {
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (instance, handlers, view, hash) = install_setters(
+        &mut owner,
+        target,
+        r#"
+import { pattern, handler, type PatternState, type Default } from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">, body: Default<string, "Empty">};
+const title = handler<{value:string},State>(({value},s)=>{s.title=value;});
+const body = handler<{value:string},State>(({value},s)=>{s.body=value;});
+export default pattern((s: PatternState<State>)=>({
+  title:title(s), body:body(s), note:s.title + "/" + s.body
+}));
+"#,
+    )
+    .await;
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, _) =
+        socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let mut first = preview_setter(&session, instance, handlers["title"], hash);
+    let mut second = preview_setter(&session, instance, handlers["title"], hash);
+    let mut third = preview_setter(&session, instance, handlers["body"], hash);
+    let t = now();
+    preview(&mut browser, &mut first, t, 1, "A").await;
+    preview(&mut browser, &mut second, t, 2, "B").await;
+    let before = preview(&mut browser, &mut third, t, 3, "C").await;
+    let assert_note = |change: &LiveChange, expected: &str| {
+        assert_eq!(change.kind, LiveKind::Provisional);
+        let projection = decode_projection(&change.delta, true).unwrap();
+        let expected = call::Value::text(&expected.into());
+        assert!(
+            projection.values().flatten().any(|edit| {
+                let Edit::Update { fields, .. } = edit else {
+                    return false;
+                };
+                fields
+                    .values()
+                    .flatten()
+                    .any(|field| field.value.as_ref() == Some(&expected))
+            }),
+            "{projection:?}"
+        );
+    };
+    assert_note(&before, "B/C");
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("directory/data"),
+        target.0,
+    )
+    .join("space.sqlite");
+    let (waiting, resume, maintenance) = pause_reads(path).await;
+    browser
+        .send(Message::Binary(first.seal(&key(1), now()).unwrap().into()))
+        .await
+        .unwrap();
+    timeout(LIMIT, waiting).await.unwrap().unwrap();
+    // Expiration notices can overtake a queued live frame on the same socket.
+    let mut expired = false;
+    let revealed = loop {
+        let packet = receive(&mut browser).await;
+        if let Ok(failure) = wire::Failure::decode(&packet) {
+            expired |= failure.reason == wire::Reason::ExpiredBurst([2; 16]);
+        } else {
+            break FrameMessage::decode_live(&packet).unwrap().1;
+        }
+    };
+    assert!(expired);
+    assert_eq!(revealed[0].sub_id, before.sub_id);
+    assert!(revealed[0].revision > before.revision);
+    assert_note(&revealed[0], "A/C");
+    resume.send(()).unwrap();
+    maintenance.join().unwrap();
+    drop((owner, browser));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn missing_branch_and_application_outcomes_leave_the_preview_deadline_live() {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_protocol::outcome_query::{
+        OutcomeQuery, Settled, branch_target, installation_target,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (instance, handler, view, hash) = install_setter(&mut owner, target).await;
+    let position = subscribe(&mut server.connect(1).await, target, 9)
+        .await
+        .positions
+        .space;
+    let branch = fork_at(&mut owner, target, position).await;
+    let draft = ClientMessage::Event(EventMessage {
+        space: target.0.to_vec(),
+        instance: instance.to_vec(),
+        handler,
+        client_event_id: vec![42; 32],
+        plan: Some(hash),
+        created_at_ms: now() as f64,
+        arguments: arguments(&[(0, call::Value::text(&"Draft".into()))].into()).unwrap(),
+        evidence: None,
+        session_values: vec![],
+        owning_row: None,
+        dependencies: vec![],
+    });
+    let reply = exchange(&mut owner, draft.encode_scoped(Some(branch)).unwrap()).await;
+    let (original, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert!(
+        matches!(original.outcomes[0].kind, Outcome::Committed { .. }),
+        "{original:?}"
+    );
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, _) =
+        socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let mut setter = preview_setter(&session, instance, handler, hash);
+    let pending = preview(&mut browser, &mut setter, now(), 1, "Temporary").await;
+    let query = |request_id, digest| {
+        OutcomeQuery {
+            request_id,
+            space_id: target.0,
+            target: digest,
+            client_event_id: [42; 32],
+        }
+        .encode()
+        .unwrap()
+    };
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("directory/data"),
+        target.0,
+    )
+    .join("space.sqlite");
+    let (waiting, resume, maintenance) = pause_reads(path).await;
+    let missing = exchange(
+        &mut browser,
+        query(8, installation_target(Some(branch + 1))),
+    )
+    .await;
+    assert!(matches!(
+        Settled::decode(&missing).unwrap().state,
+        SettledState::Found(call::Outcome {
+            disposition: Disposition::Undisclosed,
+            ..
+        })
+    ));
+    let digest = branch_target(EventMessage::target_for(instance, handler, None), branch);
+    browser
+        .send(Message::Binary(query(9, digest).into()))
+        .await
+        .unwrap();
+    timeout(LIMIT, waiting).await.unwrap().unwrap();
+    let packets = [receive(&mut browser).await, receive(&mut browser).await];
+    assert!(packets.iter().any(|b| {
+        wire::Failure::decode(b).is_ok_and(|f| f.reason == wire::Reason::ExpiredBurst([1; 16]))
+    }));
+    assert!(
+        packets.iter().any(
+            |b| FrameMessage::decode_live(b).is_ok_and(|(_, changes)| changes
+                .iter()
+                .any(|c| c.kind == LiveKind::Reverted && c.sub_id == pending.sub_id))
+        )
+    );
+    resume.send(()).unwrap();
+    maintenance.join().unwrap();
+    let settled = Settled::decode(&receive(&mut browser).await).unwrap();
+    assert_eq!(settled.request_id, 9);
+    let SettledState::Found(receipt) = settled.state else {
+        panic!("{settled:?}")
+    };
+    assert_eq!(
+        Outcome::Receipt(Box::new(receipt)),
+        original.replies[0].kind
+    );
+    drop((owner, browser));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn branch_installation_outcome_keeps_the_preview_deadline_live() {
+    use commonfabric_core_abi::source::{SaveResult, SourceMessage};
+    use commonfabric_core_protocol::outcome_query::{OutcomeQuery, Settled, installation_target};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (instance, handler, view, hash) = install_setter(&mut owner, target).await;
+    let branch = fork_at(&mut owner, target, 2).await;
+    let (mut browser, session) = signed_socket(&server).await;
+    let (_, install) = signed_install(&session, 1, Some(branch));
+    let saved = exchange(&mut browser, install.encode().unwrap()).await;
+    let Some(SourceMessage::SavePatternResult {
+        result: original @ SaveResult::Accepted { .. },
+        ..
+    }) = SourceMessage::decode(&saved)
+    else {
+        panic!("Expected a branch installation")
+    };
+    let (mut browser, _) =
+        socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let mut setter = preview_setter(&session, instance, handler, hash);
+    let pending = preview(&mut browser, &mut setter, now(), 1, "Temporary").await;
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: target.0,
+        target: installation_target(Some(branch)),
+        client_event_id: [7; 32],
+    }
+    .encode()
+    .unwrap();
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("directory/data"),
+        target.0,
+    )
+    .join("space.sqlite");
+    let (waiting, resume, maintenance) = pause_reads(path).await;
+    browser.send(Message::Binary(query.into())).await.unwrap();
+    tokio::select! {
+        biased;
+        _ = receive(&mut browser) => panic!("Received a reply before the branch read blocked"),
+        signal = waiting => signal.unwrap(),
+    }
+    let packets = [receive(&mut browser).await, receive(&mut browser).await];
+    assert!(packets.iter().any(|b| {
+        wire::Failure::decode(b).is_ok_and(|f| f.reason == wire::Reason::ExpiredBurst([1; 16]))
+    }));
+    assert!(
+        packets.iter().any(
+            |b| FrameMessage::decode_live(b).is_ok_and(|(_, changes)| changes
+                .iter()
+                .any(|c| c.kind == LiveKind::Reverted && c.sub_id == pending.sub_id))
+        )
+    );
+    resume.send(()).unwrap();
+    maintenance.join().unwrap();
+    let settled = Settled::decode(&receive(&mut browser).await).unwrap();
+    assert_eq!(settled.request_id, 9);
+    let SettledState::Found(call::Outcome {
+        disposition:
+            Disposition::Committed {
+                result: Shown::Value(call::Value::Bytes(bytes)),
+                ..
+            },
+        ..
+    }) = settled.state
+    else {
+        panic!("{settled:?}")
+    };
+    let Some(SourceMessage::SavePatternResult { result, .. }) = SourceMessage::decode(&bytes)
+    else {
+        panic!("Expected a recovered installation")
+    };
+    assert_eq!(result, original);
+    drop((owner, browser));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn blocked_seal_keeps_another_spaces_burst_deadline_live() {
+    use commonfabric_core_abi::space::arguments;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, first) = setup(&server).await;
+    let second = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let a = install_setter(&mut owner, first).await;
+    let b = install_setter(&mut owner, second).await;
+    let (mut browser, session) = signed_socket(&server).await;
+    let signer = key(1);
+    let mut previews = Vec::new();
+    for (slot, space_key, (space, _), (instance, handler, view, hash)) in
+        [(1u16, 10, first, a), (2, 11, second, b)]
+    {
+        let mut request = subscription(space, instance, view);
+        let ClientMessage::Subscribe(mut sub) = ClientMessage::decode(&request).unwrap() else {
+            unreachable!()
+        };
+        sub.sub_id = u32::from(slot);
+        request = ClientMessage::Subscribe(sub).encode().unwrap();
+        assert!(matches!(
+            ServerMessage::decode(&exchange(&mut browser, request).await),
+            Ok(ServerMessage::First(_))
+        ));
+        let mut setter = Setter::new(
+            session.clone(),
+            key(space_key).public_key(),
+            wire::Target {
+                instance,
+                handler,
+                owning_row: None,
+            },
+            hash,
+        )
+        .unwrap();
+        let args = arguments(&[(0, call::Value::text(&"Preview".into()))].into()).unwrap();
+        let t = now();
+        // Keep the first edit unsent so the seal has a missing predecessor.
+        setter
+            .edit(&signer, t, [20; 16], slot, 1, args.clone())
+            .unwrap();
+        let micro = setter
+            .edit(&signer, t + 1, [slot as u8; 16], slot, 2, args)
+            .unwrap();
+        let (_, changes) =
+            FrameMessage::decode_live(&exchange(&mut browser, micro[0].clone()).await).unwrap();
+        assert_eq!(changes[0].kind, LiveKind::Provisional);
+        previews.push(setter);
+    }
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("directory/data"),
+        first.0,
+    )
+    .join("space.sqlite");
+    let (waiting, resume, maintenance) = pause_reads(path).await;
+    browser
+        .send(Message::Binary(
+            previews[0].seal(&signer, now()).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    timeout(LIMIT, waiting).await.unwrap().unwrap();
+    let packets = [receive(&mut browser).await, receive(&mut browser).await];
+    assert!(packets.iter().any(|b| {
+        wire::Failure::decode(b).is_ok_and(|f| f.reason == wire::Reason::ExpiredBurst([2; 16]))
+    }));
+    assert!(packets.iter().any(|b| {
+        FrameMessage::decode_live(b).is_ok_and(|(_, changes)| {
+            changes
+                .iter()
+                .any(|c| c.sub_id == 2 && c.kind == LiveKind::Reverted)
+        })
+    }));
+    resume.send(()).unwrap();
+    maintenance.join().unwrap();
+    let (reply, _) = FrameMessage::decode_batch(&receive(&mut browser).await).unwrap();
+    assert!(matches!(reply.outcomes[0].kind, Outcome::Busy { .. }));
+    drop((owner, browser));
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
     use commonfabric_core_abi::space::arguments;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
-    let LiveSetter {
-        target,
-        instance,
-        hash,
-        handler,
-        view,
-        ..
-    } = install_live_setter(&server).await;
+    let (mut owner, target) = setup(&server).await;
+    let (instance, handler, view, hash) = install_setter(&mut owner, target).await;
     let (browser, session) = signed_socket(&server).await;
     let (mut browser, first) =
         socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
@@ -1315,7 +1901,7 @@ async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
     let (mut second, _) =
         socket::subscription(second, target.0.to_vec(), instance.to_vec(), false, view).await;
     let mut setter = Setter::new(
-        session,
+        session.clone(),
         key(10).public_key(),
         wire::Target {
             instance,
@@ -1328,7 +1914,7 @@ async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
     let signer = key(1);
     let args = |text: &str| arguments(&[(0, call::Value::text(&text.into()))].into()).unwrap();
     let t = now();
-    setter
+    let initial = setter
         .edit(&signer, t, [10; 16], 2, 1, args("Initial"))
         .unwrap();
     setter.settled([10; 16]);
@@ -1350,7 +1936,7 @@ async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
     )
     .join("space.sqlite");
     let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
     let recorded = |id: u8| {
         db.query_row(
@@ -1404,12 +1990,49 @@ async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
     assert_eq!(pending[0].kind, LiveKind::Provisional);
     let (_, pending) = FrameMessage::decode_live(&receive(&mut second).await).unwrap();
     assert_eq!(pending[0].kind, LiveKind::Provisional);
+    // Hold a real signed invocation at snapshot admission on the same
+    // session. Its missing predecessor will produce Busy after maintenance.
+    let mut lookup = wire::Signed::decode(&initial[0]).unwrap();
+    let wire::Body::Invoke(call) = &mut lookup.body else {
+        unreachable!()
+    };
+    let wire::Action::Event(event) = &mut call.action else {
+        unreachable!()
+    };
+    event.after_burst_id = Some([99; 16]);
+    lookup.signature = signer
+        .try_sign(
+            &lookup
+                .payload(session.session_anchor, None, sha256)
+                .unwrap(),
+        )
+        .unwrap()[1952..]
+        .to_vec();
+    let (waiting, resume, maintenance) = pause_reads(path).await;
+    browser
+        .send(Message::Binary(lookup.encode().unwrap().into()))
+        .await
+        .unwrap();
+    tokio::select! {
+        biased;
+        _ = receive(&mut browser) => panic!("Sender received a reply before the lookup blocked"),
+        _ = receive(&mut second) => panic!("Preview reverted before the lookup blocked"),
+        signal = waiting => signal.unwrap(),
+    }
     let (_, rollback) = FrameMessage::decode_live(&receive(&mut second).await).unwrap();
     assert_eq!(rollback[0].kind, LiveKind::Reverted);
     let packets = [receive(&mut browser).await, receive(&mut browser).await];
     assert!(packets.iter().any(|b| {
         wire::Failure::decode(b).is_ok_and(|f| f.reason == wire::Reason::ExpiredBurst([12; 16]))
     }));
+    assert!(packets.iter().any(|b| {
+        FrameMessage::decode_live(b)
+            .is_ok_and(|(_, changes)| changes.iter().any(|c| c.kind == LiveKind::Reverted))
+    }));
+    resume.send(()).unwrap();
+    maintenance.join().unwrap();
+    let (reply, _) = FrameMessage::decode_batch(&receive(&mut browser).await).unwrap();
+    assert!(matches!(reply.outcomes[0].kind, Outcome::Busy { .. }));
     assert_eq!(recorded(12), 0);
     // The newer writer remains visible when the older burst commits.
     let mut other = Setter::new(

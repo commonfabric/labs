@@ -1204,12 +1204,24 @@ type Lookup = Box<dyn FnOnce() + Send>;
 /// native threads independently of the number of spaces waking together.
 pub(crate) struct LookupPool {
     send: Option<tokio::sync::mpsc::Sender<Lookup>>,
+    queue: Arc<Mutex<LookupQueue>>,
     workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+// Keep requests in FIFO order, but wake the most recently idle worker.
+// Rotating a serial workload through the pool spreads its working set
+// across every allocator arena.
+struct LookupQueue {
+    receive: tokio::sync::mpsc::Receiver<Lookup>,
+    idle: Vec<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl Drop for LookupPool {
     fn drop(&mut self) {
         self.send.take();
+        for worker in self.queue.lock().expect("lookup queue").idle.drain(..) {
+            let _ = worker.try_send(());
+        }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -1219,30 +1231,48 @@ impl Drop for LookupPool {
 pub(crate) fn lookup_pool() -> HostResult<LookupPool> {
     let count = crate::launch::directory_workers()?;
     let (send, receive) = tokio::sync::mpsc::channel::<Lookup>(count.saturating_mul(4).max(32));
-    let receive = Arc::new(Mutex::new(receive));
-    let mut workers = Vec::with_capacity(count);
+    let mut pool = LookupPool {
+        send: Some(send),
+        queue: Arc::new(Mutex::new(LookupQueue {
+            receive,
+            idle: Vec::with_capacity(count),
+        })),
+        workers: Vec::with_capacity(count),
+    };
     for _ in 0..count {
-        let queue = receive.clone();
+        let queue = pool.queue.clone();
         let runtime = tokio::runtime::Handle::current();
-        workers.push(
+        pool.workers.push(
             std::thread::Builder::new()
                 .name("row-directory".into())
                 .spawn(move || {
+                    use tokio::sync::mpsc::error::TryRecvError;
                     let _guard = runtime.enter();
+                    let (wake, wait) = std::sync::mpsc::sync_channel(1);
                     loop {
-                        let next = queue.lock().expect("lookup queue").blocking_recv();
-                        let Some(run) = next else { break };
-                        // Dropping this job's reply reports the fault to its caller.
-                        // Other spaces still need the worker.
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+                        let mut jobs = queue.lock().expect("lookup queue");
+                        match jobs.receive.try_recv() {
+                            Ok(run) => {
+                                drop(jobs);
+                                // A panic drops the reply. Keep serving other spaces.
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+                            }
+                            Err(TryRecvError::Empty) => {
+                                // Register under the same lock the sender takes
+                                // after enqueueing so a wake cannot be lost.
+                                jobs.idle.push(wake.clone());
+                                drop(jobs);
+                                if wait.recv().is_err() {
+                                    break;
+                                }
+                            }
+                            Err(TryRecvError::Disconnected) => break,
+                        }
                     }
                 })?,
         );
     }
-    Ok(LookupPool {
-        send: Some(send),
-        workers,
-    })
+    Ok(pool)
 }
 
 #[tokio::test]
@@ -1305,6 +1335,9 @@ impl LookupPool {
             }))
             .await
             .map_err(|_| "Directory stopped")?;
+        if let Some(worker) = self.queue.lock().expect("lookup queue").idle.pop() {
+            let _ = worker.try_send(());
+        }
         Ok(result.await?)
     }
 }

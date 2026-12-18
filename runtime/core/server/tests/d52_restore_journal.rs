@@ -61,6 +61,26 @@ async fn t_call_11_restore_replays_authority_and_receipts_without_another_ingres
         .unwrap()
         .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
         .unwrap();
+    {
+        // A historical backup can contain more scan pages than one
+        // secure-delete transaction is allowed to dirty on first wake.
+        let legacy = rusqlite::Connection::open(&backup).unwrap();
+        let pages = || {
+            legacy
+                .query_row("PRAGMA page_count", [], |r| r.get::<_, i32>(0))
+                .unwrap()
+        };
+        let before = pages();
+        legacy
+            .execute_batch(
+                "CREATE TABLE issue_scans(principal BLOB, instance BLOB, source INTEGER,
+              PRIMARY KEY(principal, instance, source));
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<30000)
+             INSERT INTO issue_scans SELECT zeroblob(32),zeroblob(32),i FROM ids;",
+            )
+            .unwrap();
+        assert!(pages() - before > commonfabric_core_store::binding::WAL_BATCH_FRAMES);
+    }
     let grant = event(
         target,
         2,
@@ -132,6 +152,16 @@ async fn t_call_11_restore_replays_authority_and_receipts_without_another_ingres
     let mut owner = server.connect(1).await;
     let mut reader = server.connect(2).await;
     subscribe(&mut reader, target, 2).await;
+    assert!(
+        !rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='issue_scans')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+    );
     let result = Settled::decode(&exchange(&mut owner, query.encode().unwrap()).await).unwrap();
     assert!(
         matches!(result.state,SettledState::Found(ref receipt) if receipt.generation==generation),
@@ -472,6 +502,131 @@ async fn check_rule_origins(deferred: bool) {
     }
 }
 
+async fn fork_branch(owner: &mut Socket, target: Space, batch: u64) -> u64 {
+    use call::Value;
+    use commonfabric_core_abi::space::arguments;
+    let fork = invoke(
+        owner,
+        event(
+            target,
+            32,
+            SpaceVerbId::Branch,
+            arguments(&[(1, Value::Bytes(batch.to_le_bytes().to_vec()))].into()).unwrap(),
+            None,
+        ),
+    )
+    .await;
+    let Outcome::Receipt(receipt) = &fork.replies[0].kind else {
+        panic!("{fork:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(Value::Bytes(branch)),
+        ..
+    } = &receipt.disposition
+    else {
+        panic!("{receipt:?}")
+    };
+    u64::from_le_bytes(branch.as_slice().try_into().unwrap())
+}
+
+async fn restore_with_branch() -> (tempfile::TempDir, Space, u64) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("directory");
+    let server = Server::start(temp.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    fork_branch(&mut owner, target, 0).await;
+    // Checkpoint the restore journal after the fork.
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    drop(owner);
+    server.stop().await;
+
+    let db = sharded_path(&root.join("data"), target.0).join("space.sqlite");
+    let backup = temp.path().join("backup");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+        .unwrap();
+    let generation = Directory::restore_backup(&root, target.0, &backup, false).unwrap();
+    (temp, target, generation)
+}
+
+#[tokio::test]
+async fn unrelated_outcome_misses_after_restoring_a_backup_with_a_branch() {
+    use commonfabric_core_protocol::outcome_query::{OutcomeQuery, Settled};
+    let (temp, target, generation) = restore_with_branch().await;
+    let server = Server::start(temp.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let query = OutcomeQuery {
+        request_id: 5,
+        space_id: target.0,
+        target: EventMessage::target_for([42; 32], 1, None),
+        client_event_id: [7; 32],
+    };
+    let response = Settled::decode(&exchange(&mut owner, query.encode().unwrap()).await)
+        .expect("Expected a settled outcome for the unrelated query");
+    assert!(
+        matches!(response.state, SettledState::NotRecordedWithRestore { restore, .. }
+            if restore.generation == generation && restore.journal_gap_gen.is_none()),
+        "{response:?}"
+    );
+    drop(owner);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn aged_restore_with_a_branch_allows_space_outcome_misses_and_writes() {
+    use commonfabric_core_protocol::outcome_query::{OutcomeQuery, Settled};
+    use commonfabric_core_store::log::BatchRecord;
+
+    let (temp, target, generation) = restore_with_branch().await;
+    let db = sharded_path(&temp.path().join("directory/data"), target.0).join("space.sqlite");
+    {
+        // Age the floor but keep its admission fresh so both requests check pins.
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let bytes: Vec<u8> = conn
+            .query_row("SELECT record FROM batch_log WHERE batch = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut batch = BatchRecord::decode(&bytes).unwrap();
+        batch.header.coarse_time_ms = 0;
+        conn.execute(
+            "UPDATE batch_log SET record = ? WHERE batch = 1",
+            [batch.encode().unwrap()],
+        )
+        .unwrap();
+    }
+    let server = Server::start(temp.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let query = OutcomeQuery {
+        request_id: 5,
+        space_id: target.0,
+        target: EventMessage::target_for(target.1, SpaceVerbId::Grant as u32, None),
+        client_event_id: [7; 32],
+    };
+    let response = Settled::decode(&exchange(&mut owner, query.encode().unwrap()).await).unwrap();
+    assert!(
+        matches!(response.state, SettledState::NotRecordedWithRestore { restore, .. }
+            if restore.generation == generation && restore.journal_gap_gen.is_none()),
+        "{response:?}"
+    );
+    commit(
+        &mut owner,
+        target,
+        8,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    drop(owner);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn save_recovery_returns_the_install_and_ordinary_batches_leave_the_journal_unchanged() {
     use commonfabric_core_client::{Condition, Save, SourceBundle, parse_lenient};
@@ -533,28 +688,7 @@ export const Counter = pattern((s: PatternState<State>) => ({increment: incremen
     }
     use call::Value;
     use commonfabric_core_abi::space::arguments;
-    let fork = invoke(
-        &mut owner,
-        event(
-            target,
-            32,
-            SpaceVerbId::Branch,
-            arguments(&[(1, Value::Bytes(1u64.to_le_bytes().to_vec()))].into()).unwrap(),
-            None,
-        ),
-    )
-    .await;
-    let Outcome::Receipt(receipt) = &fork.replies[0].kind else {
-        panic!("{fork:?}")
-    };
-    let Disposition::Committed {
-        result: Shown::Value(Value::Bytes(branch)),
-        ..
-    } = &receipt.disposition
-    else {
-        panic!("{receipt:?}")
-    };
-    let branch = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
+    let branch = fork_branch(&mut owner, target, 1).await;
     let mut private = connect_client(&server, temp.path(), 1, Some(branch), vec![]).await;
     let installed = private
         .send_save(

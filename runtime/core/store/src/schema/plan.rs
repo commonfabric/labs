@@ -712,6 +712,7 @@ pub(crate) fn install_outbox(db: &crate::binding::Database) -> crate::binding::R
         )?
         .is_empty()
     {
+        crate::outbox::ensure_queue(db)?;
         db.batch(crate::outbox::SCHEMA)?;
         db.batch(crate::outbox::EXTEND_QUEUE)?;
     }

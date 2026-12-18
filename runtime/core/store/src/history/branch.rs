@@ -227,13 +227,38 @@ impl Branch {
 
     /// Loads a branch in this space and restore generation.
     pub fn open(store: &Store, actor: PrincipalId, id: u64) -> Result<Self> {
+        Self::open_current(store, actor, id)?.ok_or(Error::StaleBranch)
+    }
+
+    /// Returns no branch for a journal retained from an earlier restore generation.
+    pub fn open_current(store: &Store, actor: PrincipalId, id: u64) -> Result<Option<Self>> {
         authorize(store, actor, Role::Writer)?;
-        let entries = store.db().query(
+        let Some((batch, entries)) = Self::entries(store.db(), id)? else {
+            return Ok(None);
+        };
+        let mut branch = Self::base(store, id, batch)?;
+        branch.next = 1;
+        for entry in entries {
+            branch.apply(store, entry?)?;
+        }
+        Ok(Some(branch))
+    }
+
+    // A restore retains the journal but advances the space generation.
+    // Only a prior generation has a base that is present yet unusable.
+    fn entries(
+        db: binding::ReadOnlyDb<'_>,
+        id: u64,
+    ) -> Result<Option<(u64, impl Iterator<Item = Result<Entry>> + use<>)>> {
+        let entries = db.query(
             "SELECT k,v FROM meta WHERE k BETWEEN ? AND ? ORDER BY k",
             params![key(id, 0), key(id, u64::MAX)],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
-        let mut entries = entries.into_iter().enumerate().map(|(i, (k, v))| {
+        if entries.is_empty() {
+            return Err(Error::StaleBranch);
+        }
+        let mut entries = entries.into_iter().enumerate().map(move |(i, (k, v))| {
             if k != key(id, i as u64) {
                 return Err(Error::InvalidBranch);
             }
@@ -242,15 +267,45 @@ impl Branch {
         let Some(Entry::Base { generation, batch }) = entries.next().transpose()? else {
             return Err(Error::InvalidBranch);
         };
-        if store.db().identity()?.generation != generation {
+        let current = db.identity()?.generation;
+        if generation > current {
             return Err(Error::StaleBranch);
         }
-        let mut branch = Self::base(store, id, batch)?;
-        branch.next = 1;
-        for entry in entries {
-            branch.apply(store, entry?)?;
+        Ok((generation == current).then_some((batch, entries)))
+    }
+
+    /// Reads the private journal for receipt matching without rebuilding
+    /// the branch overlay. A prior generation has no eligible receipts.
+    /// Returns `None` if the selected owner or branch disappeared.
+    pub fn receipt_events(
+        snapshot: &binding::Snapshot<'_>,
+        actor: PrincipalId,
+        id: u64,
+    ) -> binding::Result<Option<Vec<BranchEvent>>> {
+        if !snapshot
+            .me(actor)?
+            .and_then(|m| m.personal)
+            .is_some_and(|e| e.member.role.is_owner())
+        {
+            return Ok(None);
         }
-        Ok(branch)
+        let invalid = binding::Error::Format("Invalid branch journal");
+        let (_, entries) = match Self::entries(snapshot.db().read_only(), id) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => return Ok(Some(Vec::new())),
+            Err(Error::StaleBranch) => return Ok(None),
+            Err(Error::Store(error)) => return Err(error),
+            Err(_) => return Err(invalid),
+        };
+        let mut events = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(Entry::Event { event, .. }) => events.push(*event),
+                Ok(Entry::Policy(_)) => {}
+                _ => return Err(invalid),
+            }
+        }
+        Ok(Some(events))
     }
 
     fn current(&self, store: &Store) -> Result<()> {

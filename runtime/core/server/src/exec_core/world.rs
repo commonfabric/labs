@@ -5,6 +5,28 @@ use commonfabric_core_exec::{RowKey, World};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXPIRED_PER_BATCH: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    static DECODER_THREADS: Arc<DecoderThreads> = Default::default();
+    static READER_THREADS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
+
+#[cfg(test)]
+type DecoderThreads = std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>;
+
+#[cfg(test)]
+fn observe_decoder(
+    ids: &DecoderThreads,
+    loader: std::thread::ThreadId,
+    batch: &binding::ScanBatch<'_>,
+) {
+    let current = std::thread::current().id();
+    if current != loader && matches!(batch, binding::ScanBatch::Rows(_)) {
+        ids.lock().unwrap().insert(current);
+    }
+}
+
 // A dormant reader can outlive any number of inserts and deletes.
 const MAX_DIRTY_ROWS: usize = 1024;
 const MAX_CACHED_PROJECTION_ROWS: usize = 4096;
@@ -100,69 +122,148 @@ pub(super) fn promote_with(
     }
     let arena = image.accounting();
 
-    let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let mut account = |work| {
+        if let Some(target) = record.as_deref_mut() {
+            *target += work;
+        } else {
+            store.add_work(work);
+        }
+    };
+    let parallel = if relations.len() > 1 {
+        let (parallel, work) = store.read_counted(|s| {
+            for &r in &relations {
+                if !s.multiple_ranges(key(plan, r))? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?;
+        account(work);
+        parallel
+    } else {
+        false
+    };
+    let width = if parallel {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    } else {
+        1
+    };
     let pending = relations.into_iter().collect::<Vec<_>>();
-    // Only a complete, durable read can feed a new projection. Larger
-    // requests use the regular image path to bound concurrent readers.
-    let mut hydration = hydration.filter(|h| pending.len() <= width && h.worlds.touched.is_empty());
-    for batch in pending.chunks(width) {
-        let principal = hydration.as_ref().map(|h| h.query.actor.principal);
-        let (loaded, prepared) = std::thread::scope(|scope| -> HostResult<_> {
-            let mut tasks = Vec::new();
-            // Bound the backlog when the writer decodes visible values
-            // more slowly than the snapshot readers produce them.
-            let (tx, rx) = std::sync::mpsc::sync_channel(width);
+    let mut hydration =
+        hydration.filter(|h| h.worlds.touched.is_empty() && (width == 1 || pending.len() <= width));
+    let principal = hydration.as_ref().map(|h| h.query.actor.principal);
+    let batch_size = if width == 1 && hydration.is_some() {
+        pending.len()
+    } else {
+        width
+    };
+    for batch in pending.chunks(batch_size) {
+        let mut scan = hydration
+            .as_ref()
+            .map(|h| h.begin(plan, image.sequenced(), batch.len()))
+            .transpose()?;
+        let loaded = if width == 1 || batch.len() == 1 {
+            let mut relations = Vec::with_capacity(batch.len());
             for &r in batch {
                 let relation = key(plan, r);
                 let mut columns = checked(client::storage_columns(plan, r))?;
                 columns.indexes = store.image_indexes(relation)?;
-                let mut reader = store.relation_reader()?;
-                let tx = tx.clone();
-                let arena = &arena;
-                let visibility = plan.relations[&r].scope;
-                tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let refs = std::sync::Mutex::new(Vec::new());
-                    let loaded = reader.load_relation(arena, relation, &columns, |batch| {
-                        if let binding::ScanBatch::Rows(rows) = &batch {
-                            let mut refs = refs.lock().expect("load handles");
-                            for row in *rows {
-                                let targets = engine::targets(&row.fields);
-                                if !targets.is_empty() {
-                                    refs.push((row.id, targets));
-                                }
+                let refs = std::sync::Mutex::new(Vec::new());
+                #[cfg(test)]
+                let loader = std::thread::current().id();
+                #[cfg(test)]
+                let decoders = DECODER_THREADS.with(Arc::clone);
+                let mut accepted = Ok(());
+                let (loaded, work) = store.read_counted(|s| {
+                    s.load_inline(&arena, relation, &columns, |batch| {
+                        #[cfg(test)]
+                        observe_decoder(&decoders, loader, &batch);
+                        collect_targets(&refs, &batch);
+                        #[cfg(test)]
+                        if matches!(batch, binding::ScanBatch::Rows(_)) {
+                            EXPIRED_PER_BATCH.with_borrow_mut(|counts| counts.push(0));
+                        }
+                        if let Some(scan) = &mut scan
+                            && accepted.is_ok()
+                        {
+                            let p = scan.query.actor.principal;
+                            accepted =
+                                scan.accept(Batch::visible(r, plan.relations[&r].scope, p, batch));
+                        }
+                    })
+                })?;
+                accepted?;
+                relations.push((
+                    relation,
+                    loaded,
+                    refs.into_inner().expect("load handles"),
+                    work,
+                ));
+            }
+            relations
+        } else {
+            std::thread::scope(|scope| -> HostResult<_> {
+                let mut tasks = Vec::new();
+                // Bound the backlog when the writer decodes visible values
+                // more slowly than the snapshot readers produce them.
+                let (tx, rx) = std::sync::mpsc::sync_channel(width);
+                for &r in batch {
+                    let relation = key(plan, r);
+                    let mut columns = checked(client::storage_columns(plan, r))?;
+                    columns.indexes = store.image_indexes(relation)?;
+                    let mut reader = store.relation_reader()?;
+                    let tx = tx.clone();
+                    let arena = &arena;
+                    let visibility = plan.relations[&r].scope;
+                    #[cfg(test)]
+                    READER_THREADS.set(READER_THREADS.get() + 1);
+                    #[cfg(test)]
+                    let decoders = DECODER_THREADS.with(Arc::clone);
+                    tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let refs = std::sync::Mutex::new(Vec::new());
+                        #[cfg(test)]
+                        let loader = std::thread::current().id();
+                        let loaded = reader.load_relation(arena, relation, &columns, |batch| {
+                            #[cfg(test)]
+                            observe_decoder(&decoders, loader, &batch);
+                            collect_targets(&refs, &batch);
+                            if let Some(p) = principal {
+                                let message = Batch::visible(r, visibility, p, batch);
+                                let _ = tx.send(message);
                             }
-                        }
-                        if let Some(p) = principal {
-                            let message = Batch::visible(r, visibility, p, batch);
-                            let _ = tx.send(message);
-                        }
-                    })?;
-                    Ok::<_, binding::Error>((
-                        relation,
-                        loaded,
-                        refs.into_inner().expect("load handles"),
-                        reader.take_work(),
-                    ))
-                })?);
+                        })?;
+                        Ok::<_, binding::Error>((
+                            relation,
+                            loaded,
+                            refs.into_inner().expect("load handles"),
+                            reader.take_work(),
+                        ))
+                    })?);
+                }
+                drop(tx);
+                let accepted = scan
+                    .as_mut()
+                    .map(|scan| rx.into_iter().try_for_each(|b| scan.accept(b)));
+                let mut loaded = Vec::with_capacity(batch.len());
+                for task in tasks {
+                    loaded.push(task.join().map_err(|_| "Relation loader failed")??);
+                }
+                accepted.transpose()?;
+                Ok(loaded)
+            })?
+        };
+        let prepared = match (scan, hydration.as_mut()) {
+            (Some(scan), Some(h)) => {
+                let mut projection = scan.finish()?;
+                let output = h.query.evaluate(h.verified, h.demand, &mut projection)?;
+                Some((projection, output))
             }
-            drop(tx);
-            let prepared = hydration
-                .as_mut()
-                .map(|h| h.collect(plan, image.sequenced(), batch.len(), rx));
-            let mut loaded = Vec::with_capacity(batch.len());
-            for task in tasks {
-                loaded.push(task.join().map_err(|_| "Relation loader failed")??);
-            }
-            Ok((loaded, prepared.transpose()?))
-        })?;
+            _ => None,
+        };
         // Only publish the projection after ordered installation validates
         // every reader against the sequenced position.
         for (key, relation, refs, work) in loaded {
-            if let Some(target) = record.as_deref_mut() {
-                *target += work;
-            } else {
-                store.add_work(work);
-            }
+            account(work);
             image.install_loaded_relation(relation, &[])?;
             let mut handles = dependencies.lock().expect("handle table");
             for (id, targets) in refs {
@@ -179,6 +280,20 @@ pub(super) fn promote_with(
         }
     }
     Ok(None)
+}
+
+type RowTargets = Vec<([u8; 32], BTreeSet<Target>)>;
+
+fn collect_targets(refs: &std::sync::Mutex<RowTargets>, batch: &binding::ScanBatch<'_>) {
+    if let binding::ScanBatch::Rows(rows) = batch {
+        let mut refs = refs.lock().expect("load handles");
+        for row in *rows {
+            let targets = engine::targets(&row.fields);
+            if !targets.is_empty() {
+                refs.push((row.id, targets));
+            }
+        }
+    }
 }
 
 enum Batch {
@@ -210,14 +325,22 @@ impl Batch {
     }
 }
 
-impl Hydration<'_, '_> {
-    fn collect(
-        &mut self,
-        plan: &ExecutablePlan,
+struct ProjectionScan<'a> {
+    plan: &'a ExecutablePlan,
+    query: &'a projection::Read<'a>,
+    projection: Projection,
+    pending: usize,
+    remaining: usize,
+    queued: Vec<Vec<ConfirmedRow>>,
+}
+
+impl<'a> Hydration<'a, '_> {
+    fn begin(
+        &self,
+        plan: &'a ExecutablePlan,
         root: &image::Root,
-        mut pending: usize,
-        rx: std::sync::mpsc::Receiver<Batch>,
-    ) -> HostResult<(Projection, Output)> {
+        pending: usize,
+    ) -> HostResult<ProjectionScan<'a>> {
         let loaded = loaded_relations(plan, root);
         let mut projection = Projection {
             loaded,
@@ -236,42 +359,78 @@ impl Hydration<'_, '_> {
             vec![],
         )?;
         projection.mark_current(self.verified.hash(), self.query.policy);
-        // A row can refer to a later range or another relation. Register
-        // every visible target before decoding the first reference. The
-        // writer alone owns the dictionary and the non-Send World.
-        let mut queued = Vec::new();
-        let mut remaining = 0usize;
-        while pending != 0 {
-            match rx.recv()? {
-                Batch::Ids(relation, ids) => {
-                    pending -= 1;
-                    projection.loaded.insert(relation);
-                    remaining += ids.len();
-                    let expected = projection.references.len() + ids.len();
-                    projection
-                        .references
-                        .extend(ids.into_iter().map(|id| (id, relation)));
-                    if projection.references.len() != expected {
-                        return Err("Duplicate row identity".into());
+        Ok(ProjectionScan {
+            plan,
+            query: self.query,
+            projection,
+            pending,
+            remaining: 0,
+            queued: Vec::new(),
+        })
+    }
+}
+
+impl ProjectionScan<'_> {
+    // References can name later ranges or other relations. Once the final
+    // header arrives, each batch can be applied and dropped on the writer.
+    fn accept(&mut self, batch: Batch) -> HostResult<()> {
+        match batch {
+            Batch::Ids(relation, ids) => {
+                self.pending = self
+                    .pending
+                    .checked_sub(1)
+                    .ok_or("Unexpected relation headers")?;
+                self.projection.loaded.insert(relation);
+                self.remaining += ids.len();
+                let references = &mut self.projection.references;
+                let expected = references.len() + ids.len();
+                references.extend(ids.into_iter().map(|id| (id, relation)));
+                if references.len() != expected {
+                    return Err("Duplicate row identity".into());
+                }
+                if self.pending == 0 {
+                    for rows in std::mem::take(&mut self.queued) {
+                        self.apply(rows)?;
                     }
                 }
-                batch => queued.push(batch),
             }
+            Batch::Rows(mut rows) if self.pending != 0 => {
+                // Expired rows still count against the headers, but the
+                // executor skips their fields before resolving references.
+                let time = self.query.policy.time;
+                let expired = rows
+                    .extract_if(.., |r| {
+                        r.row
+                            .expiry
+                            .is_some_and(|end| end < 0 || (end as u64) < time)
+                    })
+                    .collect::<Vec<_>>();
+                if !expired.is_empty() {
+                    self.apply(expired)?;
+                }
+                if !rows.is_empty() {
+                    self.queued.push(rows);
+                }
+            }
+            Batch::Rows(rows) => self.apply(rows)?,
         }
-        let mut batches = queued.into_iter().chain(rx);
-        while remaining != 0 {
-            let Some(Batch::Rows(rows)) = batches.next() else {
-                return Err("Incomplete relation".into());
-            };
-            remaining = remaining
-                .checked_sub(rows.len())
-                .ok_or("Unexpected row count")?;
-            projection.update(plan, self.query.policy, self.query.labels, rows, true)?;
+        Ok(())
+    }
+
+    fn apply(&mut self, rows: Vec<ConfirmedRow>) -> HostResult<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(rows.len())
+            .ok_or("Unexpected row count")?;
+        self.projection
+            .update(self.plan, self.query.policy, self.query.labels, rows, true)
+    }
+
+    fn finish(self) -> HostResult<Projection> {
+        if self.pending != 0 || self.remaining != 0 {
+            return Err("Incomplete relation".into());
         }
-        let output = self
-            .query
-            .evaluate(self.verified, self.demand, &mut projection)?;
-        Ok((projection, output))
+        Ok(self.projection)
     }
 }
 
@@ -486,8 +645,11 @@ impl Worlds {
             entry.update(plan, policy, labels, changed, true)?;
         }
         entry.mark_current(verified.hash(), policy);
-        if overlay.is_some() && collaborative::enabled(plan) {
-            self.batch.project(entry, plan, labels)?;
+        if let Some(overlay) = overlay
+            && collaborative::enabled(plan)
+        {
+            self.batch
+                .project(entry, plan, labels, overlay.durable_snapshot())?;
         }
         Ok(self.retain_projection(viewer, projection))
     }
@@ -598,6 +760,12 @@ impl Projection {
                 if t >= policy.time as i64 {
                     self.expiry = Some(self.expiry.map_or(t, |old| old.min(t)));
                 } else {
+                    #[cfg(test)]
+                    EXPIRED_PER_BATCH.with_borrow_mut(|counts| {
+                        if let Some(count) = counts.last_mut() {
+                            *count += 1;
+                        }
+                    });
                     self.expired.insert(row.relation);
                 }
             }
@@ -633,6 +801,142 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_io_budget_one_relation_hydrates_on_the_caller() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let plan = fixture::fixture();
+        store.install_plan(&plan)?;
+        let mut image = load(&store)?;
+        let before = binding::thread_io();
+        let workers = READER_THREADS.get();
+        promote(
+            &Default::default(),
+            &mut image,
+            &store,
+            &plan,
+            [fixture::REL].into(),
+        )?;
+        assert!(
+            image
+                .sequenced()
+                .relation(key(&plan, fixture::REL))
+                .is_some()
+        );
+        assert_eq!(READER_THREADS.get(), workers);
+        assert_eq!(binding::thread_io().opens, before.opens);
+        Ok(())
+    }
+
+    #[test]
+    fn hydration_counts_probes_and_preserves_blobs_and_reference_labels() -> HostResult<()> {
+        for sizes in [&[512usize][..], &[1025], &[1025, 1], &[1025, 513]] {
+            let dir = tempfile::tempdir()?;
+            let mut store = Store::open(dir.path().join("db"))?;
+            let mut plan = fixture::fixture();
+            let text = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::String);
+            let mut def = plan.relations[&fixture::REL].clone();
+            let mut field = def.fields[&fixture::KEY].clone();
+            field.ty = fixture::field(text);
+            def.fields.insert(FieldId(1), field.clone());
+            field.ty = fixture::field(fixture::REF);
+            def.fields.insert(FieldId(2), field);
+            plan.types[fixture::ROW.0 as usize] = TypeDef::Row {
+                fields: def.fields.iter().map(|(&k, v)| (k, v.ty.clone())).collect(),
+            };
+            // A labeled row reference names a single target relation.
+            plan.relations.insert(fixture::REL, def.clone());
+            if sizes.len() == 2 {
+                def.row_type = TypeId(plan.types.len() as u32);
+                plan.types.push(plan.types[fixture::ROW.0 as usize].clone());
+                plan.relations.insert(RelationId(1), def);
+            }
+            store.install_plan(&plan)?;
+            let blob = Stored::Text(vec![b'x'; 2048]);
+            let target = [9; 32];
+            for (&r, &size) in plan.relations.keys().zip(sizes) {
+                let indexes = store.indexes(key(&plan, r))?;
+                let mut row = Row {
+                    version: 1,
+                    fields: [
+                        (0, Stored::Int(7)),
+                        (1, blob.clone()),
+                        (2, Stored::Ref(target)),
+                    ]
+                    .into(),
+                    reference_labels: [(
+                        2,
+                        binding::ReferenceLabels {
+                            link: 3,
+                            supplier: 4,
+                            requirement: 5,
+                        },
+                    )]
+                    .into(),
+                    ..empty([0; 32], [0; 32], 0, &indexes)
+                };
+                for start in (0..size).step_by(128) {
+                    store.write(|w| {
+                        for i in start..(start + 128).min(size) {
+                            row.id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                            w.upsert(key(&plan, r), &row)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            let mut image = load(&store)?;
+            let deps = engine::Dependencies::default();
+            let readers = READER_THREADS.get();
+            DECODER_THREADS.with(|ids| ids.lock().unwrap().clear());
+            let before = binding::thread_io();
+            let work = promote_counted(
+                &deps,
+                &mut image,
+                &store,
+                &plan,
+                plan.relations.keys().copied().collect(),
+            )?;
+            let parallel = sizes.len() > 1
+                && sizes.iter().all(|&n| n > 512)
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+            assert_eq!(READER_THREADS.get() - readers, if parallel { 2 } else { 0 });
+            assert_eq!(
+                DECODER_THREADS.with(|ids| ids.lock().unwrap().len()),
+                if parallel { 3 } else { 0 }
+            );
+            let total = sizes.iter().sum::<usize>();
+            assert_eq!(work.rows_decoded, total as u64);
+            if !parallel {
+                let after = binding::thread_io();
+                assert_eq!(after.opens, before.opens);
+                assert_eq!(work.bytes_read, after.bytes_read - before.bytes_read);
+            }
+            assert_eq!(deps.lock().unwrap().count(&Target::Handle(target)), total);
+            for (&r, &size) in plan.relations.keys().zip(sizes) {
+                let loaded = image.sequenced().relation(key(&plan, r)).unwrap();
+                assert_eq!(loaded.slots().count(), size);
+                for slot in loaded.slots() {
+                    assert_eq!(
+                        loaded.reference_labels(slot, 2),
+                        Some(image::ReferenceLabels {
+                            link: 3,
+                            supplier: 4,
+                            requirement: 5
+                        })
+                    );
+                    assert_eq!(loaded.field(slot, 2), Some(Stored::Ref(target)));
+                }
+                assert_eq!(
+                    loaded.field(loaded.slots().last().unwrap(), 1),
+                    Some(blob.clone())
+                );
+            }
+        }
+        Ok(())
+    }
 
     impl Worlds {
         pub(crate) fn mark_projection(&mut self) -> Option<bool> {

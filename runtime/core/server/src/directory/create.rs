@@ -189,6 +189,7 @@ impl Live {
 }
 
 pub(super) struct ReadLane {
+    pub receipts: crate::exec_core::Receipts,
     pub reader: commonfabric_core_store::binding::Reader,
     pub generation: u64,
     pub journal_gap_gen: u64,
@@ -325,7 +326,7 @@ struct Resident {
 
 /// Every queued caller owns a lease, including while waiting for the writer.
 /// The last lease drops after its guard, even on cancellation.
-struct Lease {
+pub(super) struct Lease {
     id: SpaceId,
     slot: Slot,
     registry: Arc<Mutex<Registry>>,
@@ -356,6 +357,7 @@ impl Drop for Turn {
                 && let Ok(reader) = live.core.store().reader()
             {
                 *readers = Some(ReadLane {
+                    receipts: live.application.receipts.for_reader(),
                     reader,
                     generation: live.generation,
                     journal_gap_gen: live.journal_gap_gen,
@@ -431,6 +433,8 @@ impl Sweeper {
             .name("directory-parking".into())
             .spawn(move || {
                 let mut swept = Instant::now();
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                let mut trimmed = swept;
                 let mut signaled = false;
                 if let Err(error) = shared.collect_files() {
                     eprintln!("File collection failed: {error}");
@@ -444,6 +448,13 @@ impl Sweeper {
                         shared.collected.notify_one();
                         if let Err(error) = shared.sweep(idle) {
                             eprintln!("Directory parking failed: {error}");
+                        }
+                        // A subscriber can pin a space long after a large import.
+                        // Return unused pages outside the registry and space locks.
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        if trimmed.elapsed() >= Duration::from_secs(1) {
+                            commonfabric_core_store::allocator::trim();
+                            trimmed = Instant::now();
                         }
                         if let Err(error) = shared.cold.lock().unwrap().idle(&shared)
                             && !super::catchup::projection_busy(&*error)
@@ -582,6 +593,7 @@ pub(crate) struct Shared {
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
     pub(super) root: PathBuf,
     pub(crate) policy: CreationPolicy,
+    pub(super) preview_bytes: Arc<tokio::sync::Semaphore>,
     pub(super) previews: Mutex<space_instance::SenderQueueQuota>,
     pub(super) pending: Mutex<BTreeMap<SpaceId, super::routing::Pending>>,
     pub(super) ingress: Mutex<BTreeMap<SpaceId, super::routing::Ingress>>,
@@ -592,6 +604,8 @@ pub(crate) struct Shared {
 }
 
 pub(super) fn replace(path: &Path, bytes: &[u8]) -> HostResult<()> {
+    #[cfg(test)]
+    super::restore::AUXILIARY_IO.set(super::restore::AUXILIARY_IO.get() + 1);
     persist(path, bytes)?.sync_all()?;
     Ok(())
 }
@@ -752,6 +766,7 @@ impl Directory {
             worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
+            preview_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,
             policy,
@@ -1027,7 +1042,7 @@ impl SpaceSlot {
         } else if current.len() > records.len() {
             checkpoint(root, id, &store)?;
         }
-        super::restore::install_origins(store.path())?;
+        store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, policy)?;
         let effects = effects.select(id);
         application.effects = effects.clone();
@@ -1051,9 +1066,8 @@ impl SpaceSlot {
         let mut live = Live::new(core, application, reader, instance, generation);
         live.journal_gap_gen = journal_gap_gen;
         live.position = live
-            .core
-            .store()
-            .reader()?
+            .reader
+            .borrow_mut()
             .read(|s| Ok(s.image_positions()?.space_position + 1))?;
         Ok(Some(live))
     }
@@ -1127,7 +1141,7 @@ impl Shared {
         (slot.open && !slot.fenced).then(|| slot.readers.clone())
     }
 
-    fn lease(&self, id: SpaceId) -> Lease {
+    pub(super) fn lease(&self, id: SpaceId) -> Lease {
         let mut registry = self.registry.lock().expect("directory registry");
         let slot = registry.slots.entry(id).or_insert_with(|| {
             let slot = SpaceSlot::new(Registration::Unknown);
@@ -1223,6 +1237,11 @@ impl Shared {
             let Some(mut turn) = self.lease(id).try_turn() else {
                 continue;
             };
+            // A caller can acquire a reader lease after the candidate scan
+            // and release the writer before the sweeper takes its turn.
+            if self.registry.lock().unwrap().slots[&id].callers != 1 {
+                continue;
+            }
             match turn.slot.park_idle(idle, &self.catalog, &self.homes, id) {
                 Ok(false) => continue,
                 Ok(true) => parked += 1,
@@ -1407,7 +1426,7 @@ impl Shared {
         let instance = *space_instance(&store)?.as_bytes();
 
         let reader = store.reader()?;
-        super::restore::install_origins(store.path())?;
+        store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, &self.policy)?;
         application.effects = self.effects.select(id);
         let mut core = SpaceInstance::create(

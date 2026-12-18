@@ -97,7 +97,6 @@ pub(crate) fn record_bound(database: &Path, bound: u64) -> binding::Result<()> {
     let mut state =
         checkpoint_state(&path).map_err(|_| Error::Format("Missing restore journal"))?;
     if bound > state.ingress {
-        install_origins(database).map_err(|_| Error::CommitOutcomeIndeterminate)?;
         append_bound(&path, bound).map_err(|_| Error::CommitOutcomeIndeterminate)?;
         state.ingress = bound;
         let bytes =
@@ -130,7 +129,7 @@ pub(crate) fn first_dispatch(store: &binding::Store) -> HostResult<bool> {
 pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool) -> HostResult<()> {
     let path = journal(outbox)?;
     if location(outbox.store().path())?.is_some() {
-        install_origins(outbox.store().path())?;
+        outbox.store_mut().install_origins()?;
     }
     let ready = outbox.ready()?;
     if !path.try_exists()? {
@@ -213,26 +212,16 @@ pub(crate) fn mirror(outbox: &Outbox, id: RequestId, number: u32) -> HostResult<
 use commonfabric_core_store::log::EventOutcome;
 use rusqlite::{Connection, OptionalExtension, params};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static AUXILIARY_IO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn entries(path: &Path) -> HostResult<Connection> {
+    #[cfg(test)]
+    AUXILIARY_IO.set(AUXILIARY_IO.get() + 1);
     let db = Connection::open(path.with_extension("entries"))?;
-    db.execute_batch("PRAGMA synchronous=FULL;
-        CREATE TABLE IF NOT EXISTS origin(singleton INTEGER PRIMARY KEY CHECK(singleton=1),identity BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS history(position INTEGER PRIMARY KEY,record BLOB NOT NULL);
-        CREATE TABLE IF NOT EXISTS statements(kind TEXT,issuer BLOB,id BLOB,statement BLOB NOT NULL,
-        PRIMARY KEY(kind,issuer,id));
-        CREATE TABLE IF NOT EXISTS consumed(nonce BLOB PRIMARY KEY,space BLOB,principal BLOB,verb INTEGER,
-        expires INTEGER,consumed INTEGER,evidence BLOB,surface INTEGER);
-        CREATE TABLE IF NOT EXISTS retries(ingress INTEGER PRIMARY KEY,principal BLOB NOT NULL,
-        target BLOB NOT NULL,retry_key BLOB NOT NULL,batch INTEGER NOT NULL,outcome BLOB NOT NULL,
-        UNIQUE(principal,target,retry_key));
-        CREATE TABLE IF NOT EXISTS lookup_keys(principal BLOB,target BLOB,event BLOB,ingress INTEGER,
-        PRIMARY KEY(principal,target,event));
-        CREATE TABLE IF NOT EXISTS bounds(bound INTEGER PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS gaps(generation INTEGER PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS dispatch(id BLOB NOT NULL,attempt INTEGER NOT NULL,
-        terminal INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(id,attempt,terminal));
-        CREATE TABLE IF NOT EXISTS plane(kind TEXT NOT NULL,id INTEGER NOT NULL,record BLOB NOT NULL,
-        PRIMARY KEY(kind,id));")?;
+    db.execute_batch(include_str!("entries.sql"))?;
     Ok(db)
 }
 
@@ -242,6 +231,8 @@ fn append_bound(path: &Path, bound: u64) -> HostResult<()> {
 }
 
 fn reader(path: &Path) -> HostResult<Connection> {
+    #[cfg(test)]
+    AUXILIARY_IO.set(AUXILIARY_IO.get() + 1);
     Ok(Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -559,6 +550,8 @@ pub(super) fn capture(store: &binding::Store, instance: [u8; 32]) -> HostResult<
 // The open store registers this VFS. All writers must truncate the old WAL
 // frames when starting a new cycle or the store can reject the next open.
 pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
+    #[cfg(test)]
+    AUXILIARY_IO.set(AUXILIARY_IO.get() + 1);
     let db = Connection::open_with_flags_and_vfs(
         database,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -570,86 +563,6 @@ pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
          PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
     )?;
     Ok(db)
-}
-
-// A rule firing changes the pending event's batch when it settles. Preserve
-// its source before that update, then bind the retries to the outbox request
-// in the same transaction as the effect. Ordinary batches never open the log.
-pub(super) fn install_origins(database: &Path) -> HostResult<()> {
-    let mut connection = space_writer(database)?;
-    let db = connection.transaction()?;
-    db.execute_batch("
-      CREATE TABLE IF NOT EXISTS engine_intent(
-        slot INTEGER PRIMARY KEY CHECK(slot=1),generation INTEGER,position INTEGER,
-        writer BLOB NOT NULL, targets BLOB NOT NULL);
-      CREATE TABLE IF NOT EXISTS rule_sources(batch INTEGER,source INTEGER,PRIMARY KEY(batch,source));
-      CREATE TABLE IF NOT EXISTS rule_origins(
-        source INTEGER,ingress INTEGER,principal BLOB,target BLOB,retry_key BLOB,
-        batch INTEGER,outcome BLOB,PRIMARY KEY(source,ingress));
-      CREATE TRIGGER IF NOT EXISTS retain_rule_origins AFTER INSERT ON events
-      WHEN NEW.retry_key IS NULL AND NEW.outcome IS NULL
-      BEGIN
-        INSERT OR IGNORE INTO rule_origins
-        SELECT NEW.batch,ingress,principal,target,retry_key,batch,outcome
-        FROM events WHERE batch=NEW.batch AND retry_key IS NOT NULL AND outcome IS NOT NULL;
-        INSERT OR IGNORE INTO rule_origins
-        SELECT NEW.batch,ingress,principal,target,retry_key,o.batch,outcome
-        FROM rule_sources s JOIN rule_origins o USING(source) WHERE s.batch=NEW.batch;
-      END;
-      CREATE TABLE IF NOT EXISTS outbox_origins(request BLOB,ingress INTEGER,principal BLOB,target BLOB,retry_key BLOB,batch INTEGER,outcome BLOB,PRIMARY KEY(request,ingress));
-      CREATE TRIGGER IF NOT EXISTS remember_rule_source BEFORE UPDATE OF outcome ON events
-      WHEN OLD.retry_key IS NULL AND OLD.outcome IS NULL AND NEW.batch>OLD.batch
-      BEGIN
-        INSERT OR IGNORE INTO rule_sources VALUES(NEW.batch,OLD.batch);
-      END;
-      DROP TRIGGER IF EXISTS remember_issue_scan;
-      DROP TRIGGER IF EXISTS remember_deferred_issue_source;
-      DROP TRIGGER IF EXISTS remember_issue_source;
-      DROP TABLE IF EXISTS issue_scans;
-      CREATE TABLE IF NOT EXISTS deferred_issue_scans(ingress INTEGER PRIMARY KEY, scan BLOB NOT NULL);
-      CREATE TRIGGER IF NOT EXISTS finish_deferred_scan AFTER UPDATE OF outcome ON events
-      WHEN OLD.outcome IS NULL AND NEW.outcome IS NOT NULL AND OLD.retry_key IS NULL
-      BEGIN DELETE FROM deferred_issue_scans WHERE ingress=NEW.ingress; END;
-      CREATE TABLE IF NOT EXISTS issue_writers(target BLOB PRIMARY KEY,writer BLOB NOT NULL);
-      DROP TRIGGER IF EXISTS consume_issue_writer;
-      CREATE TABLE IF NOT EXISTS queued_issues(
-        target BLOB PRIMARY KEY, cause INTEGER NOT NULL, instance BLOB, handler INTEGER, marker BLOB);
-      CREATE INDEX IF NOT EXISTS issue_cause ON queued_issues(cause);
-      CREATE TRIGGER IF NOT EXISTS consume_queued_issue AFTER INSERT ON events
-      WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
-      BEGIN DELETE FROM queued_issues WHERE target=NEW.target; END;
-      CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
-      CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
-      WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
-      BEGIN
-        INSERT OR IGNORE INTO rule_sources SELECT NEW.batch,source FROM issue_sources
-        WHERE target=NEW.target;
-        DELETE FROM issue_sources WHERE target=NEW.target;
-      END;
-    ")?;
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        db.commit()?;
-        return Ok(());
-    }
-    db.execute_batch(
-        "
-      CREATE TRIGGER IF NOT EXISTS remember_effect_origins AFTER INSERT ON outbox
-      BEGIN
-        INSERT OR IGNORE INTO outbox_origins
-        SELECT NEW.idempotency_key,ingress,principal,target,retry_key,batch,outcome
-        FROM events WHERE batch=NEW.batch AND retry_key IS NOT NULL AND outcome IS NOT NULL;
-        INSERT OR IGNORE INTO outbox_origins
-        SELECT NEW.idempotency_key,ingress,principal,target,retry_key,o.batch,outcome
-        FROM rule_sources s JOIN rule_origins o USING(source) WHERE s.batch=NEW.batch;
-      END;
-    ",
-    )?;
-    db.commit()?;
-    Ok(())
 }
 
 // One engine write owns the space turn. Record its starting cut before
@@ -678,23 +591,11 @@ pub(super) fn transfer_engine_intent(
     source: super::SpaceId,
     catalog: &super::catalog::Catalog,
 ) -> HostResult<Option<super::catalog::RuleCut>> {
-    let Some((generation, before, writer, targets)) = reader(store.path())?
-        .query_row(
-            "SELECT generation,position,writer,targets FROM engine_intent WHERE slot=1",
-            [],
-            |r| {
-                Ok((
-                    r.get::<_, u64>(0)?,
-                    r.get::<_, u64>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                ))
-            },
-        )
-        .optional()?
-    else {
+    let Some(intent) = store.engine_intent()? else {
         return Ok(None);
     };
+    let generation = intent.generation;
+    let before = intent.position;
     let head = store.read(|s| s.image_positions())?;
     let position = head.space_position;
     let mut cut = None;
@@ -702,8 +603,8 @@ pub(super) fn transfer_engine_intent(
         catalog.queue_rules(
             source,
             (generation, position),
-            &rmp_serde::from_slice(&writer)?,
-            &rmp_serde::from_slice(&targets)?,
+            &rmp_serde::from_slice(&intent.writer)?,
+            &rmp_serde::from_slice(&intent.targets)?,
         )?;
         cut = Some(super::catalog::RuleCut {
             source,
@@ -754,6 +655,7 @@ pub(super) fn defer_scan(database: &Path, ingress: u64, scan: &DeferredScan) -> 
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn deferred_scan(database: &Path, ingress: u64) -> HostResult<Option<DeferredScan>> {
     use rusqlite::OptionalExtension;
     let bytes: Option<Vec<u8>> = reader(database)?
@@ -813,22 +715,6 @@ pub(super) fn issue_writers(
     }
     tx.commit()?;
     Ok(writers)
-}
-
-pub(super) fn queued_issues(database: &Path, cause: i64) -> HostResult<Vec<EventTarget>> {
-    let db = reader(database)?;
-    let mut stmt = db.prepare(
-        "SELECT instance,handler,marker FROM queued_issues WHERE cause=? ORDER BY target",
-    )?;
-    Ok(stmt
-        .query_map([cause], |row| {
-            Ok(EventTarget {
-                instance: row.get(0)?,
-                handler: row.get(1)?,
-                owning_row: row.get(2)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()?)
 }
 
 // A refused commit has no materialized marker. Keep the writer pin so
@@ -1048,18 +934,14 @@ impl super::Directory {
 
     /// A refused predecessor also satisfies CLIENT-116 ordering. The query
     /// is scoped to this acting principal and this exact invocation site.
-    pub(crate) fn predecessor_settled(
+    pub(crate) async fn predecessor_settled(
         &self,
+        pool: &crate::http::LookupPool,
         actor: commonfabric_core_exec::space_instance::PrincipalId,
         event: &crate::protocol::EventMessage,
         prior: &[u8],
     ) -> HostResult<bool> {
         let space = event.space.as_slice().try_into()?;
-        let file =
-            super::layout::locate(&self.shared.root.join("data"), space)?.join("space.sqlite");
-        if !file.try_exists()? {
-            return Ok(false);
-        }
         let target = commonfabric_core_store::events::EventTarget {
             instance: event.instance.as_slice().try_into()?,
             handler: event.handler,
@@ -1069,8 +951,31 @@ impl super::Directory {
                 .map(TryInto::try_into)
                 .transpose()?,
         };
-        Ok(reader(&file)?.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE principal=? AND target=? AND retry_key=? AND outcome IS NOT NULL)",
-          params![actor.0,target.encode(),prior],|r|r.get(0))?)
+        // Both the live lane and the parked fallback can block. In
+        // particular, WAL maintenance pauses admission to new snapshots.
+        let shared = self.shared.clone();
+        let prior = prior.to_vec();
+        pool.lookup(move || -> HostResult<bool> {
+            if let Some(readers) = shared.readers(space)
+                && let Some(lane) = readers.lock().unwrap().as_mut()
+            {
+                return Ok(lane
+                    .reader
+                    .read(|s| s.predecessor_settled(actor, target, &prior))?);
+            }
+            let file =
+                super::layout::locate(&shared.root.join("data"), space)?.join("space.sqlite");
+            if !file.try_exists()? {
+                return Ok(false);
+            }
+            Ok(reader(&file)?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE principal=? AND target=?
+                 AND retry_key=? AND outcome IS NOT NULL)",
+                params![actor.0, target.encode(), prior],
+                |r| r.get(0),
+            )?)
+        })
+        .await?
     }
 
     /// Restores an offline directory space from a consistent SQLite backup.
@@ -1287,8 +1192,8 @@ mod tests {
     fn deferred_markers_inherit_only_their_first_scan_across_writers() -> HostResult<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("space.sqlite");
-        let store = binding::Store::open(&path)?;
-        install_origins(store.path())?;
+        let mut store = binding::Store::open(&path)?;
+        store.install_origins()?;
         let db = space_writer(&path)?;
         let actor = [1u8; 32];
         let target = |marker| EventTarget {
@@ -1344,7 +1249,7 @@ mod tests {
             db.execute("DELETE FROM events WHERE batch=?", [batch])?;
         }
         drop(db);
-        install_origins(store.path())?;
+        store.install_origins()?;
         let db = space_writer(&path)?;
         for (marker, writer, expected) in [(6, actor, 20), (7, [2; 32], 20), (5, actor, 10)] {
             let batch = 30 + marker;

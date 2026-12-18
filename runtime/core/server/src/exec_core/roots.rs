@@ -855,10 +855,10 @@ impl BrowserBindings {
 
     pub(super) fn resolve_root(&self, store: &Store, bytes: &[u8]) -> HostResult<Instance> {
         let row = if bytes.is_empty() {
-            store.read(|s| s.root_instance())?
+            store.read_accounted(|s| s.root_instance())?
         } else {
             let id = Id::from_bytes(bytes.try_into()?);
-            store.read(|s| s.instance(id))?
+            store.read_accounted(|s| s.instance(id))?
         };
         row.filter(|row| {
             row.owner.is_none()

@@ -109,7 +109,12 @@ impl Live {
             {
                 continue;
             }
-            let retained = restore::deferred_scan(self.core.store().path(), ingress)?;
+            let retained = self
+                .core
+                .store()
+                .deferred_scan(ingress)?
+                .map(|bytes| rmp_serde::from_slice::<restore::DeferredScan>(&bytes))
+                .transpose()?;
             if let Some(scan) = &retained
                 && retry.is_none()
             {
@@ -231,8 +236,7 @@ impl Live {
                 !p.access(&self).is_some_and(Role::can_write) || p.verified.live(now()).is_err()
             })
         {
-            let mut targets =
-                crate::directory::restore::queued_issues(self.core.store().path(), cause.id)?;
+            let mut targets = self.core.store().queued_issues(cause.id)?;
             if targets.is_empty() {
                 targets.push(EventTarget {
                     instance: self.instance,
@@ -283,8 +287,7 @@ impl Live {
         }
         if retry.is_none() {
             // A newer projection may have withdrawn a deferred candidate.
-            let remaining =
-                crate::directory::restore::queued_issues(self.core.store().path(), cause.id)?;
+            let remaining = self.core.store().queued_issues(cause.id)?;
             self = self.refuse_issues(writer, remaining, settings)?;
         }
         Ok((self, retry))

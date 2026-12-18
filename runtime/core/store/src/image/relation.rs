@@ -743,6 +743,7 @@ impl RelationImage {
         &mut self,
         path: &str,
         schema: &crate::schema::Schema,
+        db: &crate::binding::Database,
     ) -> Result<()> {
         for (&id, def) in &schema.fields {
             if def.kind.external_column()
@@ -757,7 +758,7 @@ impl RelationImage {
                     .edit(id, &self.arena, || unreachable!())
                     .external = true;
                 if self.blobs.is_none() {
-                    self.blobs = Some(self.arena.blob_source(path)?);
+                    self.blobs = Some(self.arena.blob_source(path, db)?);
                 }
             }
         }

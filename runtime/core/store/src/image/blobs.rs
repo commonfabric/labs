@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, sync::Mutex};
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::OpenFlags;
 
 use super::{
     Error, MemoryAccounting, Result, Value,
@@ -26,7 +26,7 @@ struct Entry {
 
 #[derive(Default)]
 struct Cache {
-    reader: Option<Connection>,
+    reader: Option<binding::Database>,
     slots: Vec<Option<Entry>>,
     free: Vec<usize>,
     index: HashMap<Hash, usize>,
@@ -112,15 +112,17 @@ impl Cache {
 pub(super) struct Blobs {
     pub(super) path: String,
     cache: Mutex<Cache>,
+    work: std::sync::Arc<Mutex<binding::Work>>,
     _charge: Charge,
 }
 
 impl Blobs {
-    pub(super) fn new(path: &str, arena: &MemoryAccounting) -> Self {
+    pub(super) fn new(path: &str, arena: &MemoryAccounting, db: &binding::Database) -> Self {
         let bytes = arc_bytes::<Self>() + path.len();
         Self {
             path: path.into(),
             cache: Mutex::new(Cache::default()),
+            work: db.blob_work.clone(),
             _charge: Charge::new(arena, bytes),
         }
     }
@@ -151,22 +153,21 @@ impl Blobs {
 
         let failure = |_| Error::Format("Cannot read external image value");
         if cache.reader.is_none() {
-            let reader = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(failure)?;
-            reader
-                .pragma_update(None, "cache_size", -256)
-                .map_err(failure)?;
+            let reader =
+                binding::Database::connect(self.path.as_ref(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(failure)?;
+            let configured = reader.batch("PRAGMA cache_size = -256");
+            *self.work.lock().expect("Blob work") += reader.take_work();
+            configured.map_err(failure)?;
             cache.reader = Some(reader);
         }
         let reader = cache.reader.as_ref().expect("Open blob reader");
-        let bytes: Vec<u8> = reader
-            .prepare_cached("SELECT bytes FROM blobs WHERE hash = ?")
+        let bytes = binding::fetch_blob(reader, &hash);
+        *self.work.lock().expect("Blob work") += reader.take_work();
+        let bytes = bytes
             .map_err(failure)?
-            .query_row([hash], |r| r.get(0))
-            .map_err(failure)?;
-        if binding::external_hash(&bytes) != Some(hash) {
-            return Err(Error::Format("Invalid external image value"));
-        }
+            .filter(|v| v.len() > binding::BLOB_THRESHOLD)
+            .ok_or(Error::Format("Invalid external image value"))?;
         let value = kind.load(&bytes)?;
         let len = bytes.len();
         let limit = arena.budget_bytes();

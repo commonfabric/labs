@@ -23,6 +23,7 @@ use crate::{
 use super::{Catalog, Error, Result, Snapshot, Writer, connection::Database};
 
 pub(crate) const BLOB_THRESHOLD: usize = 512;
+const RANGE: usize = 512;
 const PRESENT: u8 = 0;
 const EXTERNAL: u8 = 1;
 const EXTERNAL_PREFIX_LEN: usize = 1 + BLOB_THRESHOLD + 1;
@@ -141,6 +142,12 @@ pub enum ScanBatch<'a> {
 /// Row identity, partition, and owner, before decoding field values.
 pub type ScanHeader = ([u8; 32], u32, [u8; 32]);
 
+#[derive(Clone, Copy)]
+pub(super) enum Observer<'a> {
+    Inline(&'a dyn Fn(ScanBatch<'_>)),
+    Parallel(&'a (dyn Fn(ScanBatch<'_>) + Sync)),
+}
+
 impl super::Reader {
     /// Builds an image and exposes the scan to a concurrent consumer.
     /// Observations are provisional until the load and installation succeed.
@@ -159,7 +166,7 @@ impl super::Reader {
                 db: s.db,
                 catalog: s.catalog,
                 combined: s.combined,
-                observe: Some(&observe),
+                observe: Some(Observer::Parallel(&observe)),
             };
             arena.load_relation_from_snapshot(&snapshot, relation, columns)
         })
@@ -167,6 +174,35 @@ impl super::Reader {
 }
 
 impl Snapshot<'_> {
+    /// Stops after one decoder range when deciding whether to share a scan.
+    pub fn multiple_ranges(&self, relation: RelationKey) -> Result<bool> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        Ok(!self
+            .db
+            .query(
+                &format!("SELECT 1 FROM {table} LIMIT 1 OFFSET {RANGE}"),
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty())
+    }
+
+    /// Hydrates on the caller's snapshot without parallel reader or decoder tasks.
+    pub fn load_inline(
+        &self,
+        arena: &crate::image::MemoryAccounting,
+        relation: RelationKey,
+        columns: &crate::image::RelationColumnSpec,
+        observe: impl FnMut(ScanBatch<'_>),
+    ) -> Result<(crate::image::Positions, Arc<crate::image::RelationImage>)> {
+        let observe = std::cell::RefCell::new(observe);
+        let snapshot = Snapshot {
+            observe: Some(Observer::Inline(&|batch| observe.borrow_mut()(batch))),
+            ..*self
+        };
+        arena.load_relation_from_snapshot(&snapshot, relation, columns)
+    }
+
     /// Returns one row by primary identifier if present.
     pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
         let schema = self.catalog.schema(relation)?;
@@ -214,7 +250,7 @@ impl Snapshot<'_> {
             "SELECT {} FROM {table} ORDER BY id",
             schema.value_columns().join(", ")
         );
-        const RANGE: usize = 512;
+
         let mut ranges = Vec::<Vec<RawRow>>::new();
         self.db.scan(&select, [], |raw| {
             if ranges.last().is_none_or(|rows| rows.len() == RANGE) {
@@ -223,8 +259,13 @@ impl Snapshot<'_> {
             ranges.last_mut().unwrap().push(read_row(raw, schema)?);
             Ok(true)
         })?;
-        if let Some(observe) = self.observe {
-            observe(ScanBatch::Headers(
+        let (inline, parallel) = match self.observe {
+            Some(Observer::Inline(visit)) => (Some(visit), None),
+            Some(Observer::Parallel(visit)) => (None, Some(visit)),
+            None => (None, None),
+        };
+        if let Some(visit) = inline.or(parallel.map(|visit| visit as &dyn Fn(ScanBatch<'_>))) {
+            visit(ScanBatch::Headers(
                 &mut ranges
                     .iter()
                     .flatten()
@@ -233,7 +274,6 @@ impl Snapshot<'_> {
         }
         let catalog = self.catalog;
         let table = table.as_str();
-        let observe = self.observe;
         // Only blobs needed again must survive a range. Keep a single
         // seek per distinct hash without pinning all payloads until EOF.
         let mut last = HashMap::new();
@@ -251,7 +291,11 @@ impl Snapshot<'_> {
         let mut fetched = HashMap::new();
         let count = ranges.len();
         let mut attempts = vec![0; count];
-        let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let width = if count <= 1 || inline.is_some() {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+        };
         let result = std::thread::scope(|scope| -> Result<()> {
             let mut tasks = VecDeque::<std::thread::ScopedJoinHandle<'_, Result<Vec<Row>>>>::new();
             for (i, ((part, keys), attempted)) in ranges
@@ -284,11 +328,19 @@ impl Snapshot<'_> {
                             row.decode_with_blobs(None, catalog, table, schema, &mut blobs)
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    if let Some(observe) = observe {
-                        observe(ScanBatch::Rows(&decoded));
+                    if let Some(visit) = parallel {
+                        visit(ScanBatch::Rows(&decoded));
                     }
                     Ok(decoded)
                 };
+                if width == 1 {
+                    let decoded = decode()?;
+                    if let Some(visit) = inline {
+                        visit(ScanBatch::Rows(&decoded));
+                    }
+                    consume(decoded)?;
+                    continue;
+                }
                 if i + 1 == count {
                     let last = decode();
                     for task in tasks {

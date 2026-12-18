@@ -2,20 +2,6 @@
 
 #![deny(unsafe_code)]
 
-/// Limits per-thread arena retention before any runtime workers start.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[allow(unsafe_code)]
-fn configure_allocator() {
-    use commonfabric_core_store::allocator as libc;
-    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-        // SAFETY: glibc receives a supported option and a positive arena count
-        // while the process is still single-threaded.
-        unsafe {
-            libc::mallopt(libc::M_ARENA_MAX, 2);
-        }
-    }
-}
-
 #[cfg(target_arch = "wasm32")]
 fn main() {}
 
@@ -78,8 +64,13 @@ mod native {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> commonfabric_core_server::HostResult<()> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    configure_allocator();
+    #[allow(unsafe_code)]
+    // SAFETY: startup is single-threaded, before SQLite or Tokio starts.
+    unsafe {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        commonfabric_core_store::allocator::configure();
+        commonfabric_core_store::binding::configure_sqlite()?;
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

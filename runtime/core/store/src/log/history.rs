@@ -218,6 +218,12 @@ fn read_batch_from(db: &Database, batch: u64, materialize: bool) -> Result<Optio
         .transpose()
 }
 
+/// Reads the retention clock without materializing the replay payload.
+/// Trimming still decodes and validates the full batch before deleting it.
+pub fn batch_time(snapshot: &Snapshot<'_>, batch: u64) -> Result<i64> {
+    Ok(read_batch_header(snapshot.db(), batch)?.coarse_time_ms)
+}
+
 /// Reads only a batch header, without decoding its changes or inputs.
 pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
     let header = db.run(|connection| {

@@ -51,7 +51,7 @@ impl ParkedRead {
         &self.head
     }
     pub fn take_work(&self) -> Work {
-        self.db.take_work()
+        self.db.take_with_blobs()
     }
 
     /// Identify the file and the last writer that claimed it. A maintenance

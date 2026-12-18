@@ -345,11 +345,187 @@ pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
     }
 }
 
+fn external_text_plan() -> ExecutablePlan {
+    let mut plan = fixture();
+    let text = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::String);
+    let mut column = plan.relations[&REL].fields[&KEY].clone();
+    column.ty = field(text);
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .insert(FieldId(1), column);
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(1), field(text));
+    scan_template(&mut plan, REL, ROW)
+        .arguments
+        .insert(FieldId(1), EventArgument::Column { field: FieldId(1) });
+    plan
+}
+
+#[test]
+fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> HostResult<()> {
+    use crate::{
+        protocol::ClientMessage,
+        queue::{Running, SpaceConfig},
+    };
+    use commonfabric_core_store::members::Subject;
+    for bound in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let mut plan = external_text_plan();
+        let mut seed: Bootstrap = serde_json::from_value(serde_json::json!({
+            "rows":[{"relation":0,"fields":{"0":42,"1":"x".repeat(8192)}}]
+        }))?;
+        if bound {
+            plan.inputs.insert(
+                InputId(0),
+                InputDef {
+                    ty: plan.relations[&REL].fields[&FieldId(1)].ty.ty,
+                    kind: InputKind::Value,
+                    default: None,
+                    requires_integrity: None,
+                    wish: None,
+                    scope: None,
+                },
+            );
+            seed.inputs.push([0, REL.0, 1]);
+        }
+        let hash = write(dir.path(), &plan);
+        let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[])?);
+        let actor = ActingSession {
+            id: SessionId(1),
+            principal: PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest()),
+        };
+        let config = SpaceConfig {
+            id: vec![1; 32],
+            database: dir.path().join("db"),
+            limits: Default::default(),
+        };
+        let mut core = ExecSpaceCore::new(plans, vec![actor.principal], seed);
+        core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+        let mut store = Store::open(&config.database)?;
+        store.set_member(Subject::Principal(actor.principal), Some(Role::Owner))?;
+        let queue = config.queue(true)?;
+        let running = Running::from_store(store, &config, &mut core, &queue, None)?;
+        let (mut store, _paused) = running.pause()?;
+        let instance = store.configured_instance(plan.header.lineage)?;
+        let labels = LabelStore::open(&store)?;
+        let batch = if bound {
+            None
+        } else {
+            let (session, _output) = queue.connect(actor.principal, actor.principal).unwrap();
+            let event = EventMessage {
+                space: config.id.clone(),
+                instance: instance.as_bytes().to_vec(),
+                handler: HANDLER.0,
+                owning_row: None,
+                plan: Some(hash.0),
+                arguments: commonfabric_core_abi::space::arguments(
+                    &[
+                        (0, call::Value::Int(7)),
+                        (1, call::Value::text(&"new".into())),
+                    ]
+                    .into(),
+                )
+                .unwrap(),
+                client_event_id: vec![9; 32],
+                created_at_ms: crate::lifecycle::now() as f64,
+                evidence: None,
+                dependencies: vec![],
+                session_values: vec![],
+            };
+            queue.request(session, ClientMessage::Event(event), 1)?;
+            Some(queue.take_step().unwrap().batch().unwrap())
+        };
+        store.take_work();
+        let before = binding::thread_io();
+        if let Some(batch) = batch {
+            core.bindings
+                .prepare_events(core.image.as_mut().unwrap(), &store, &batch.events)?;
+        } else {
+            core.prepare_view(&mut store, &labels, actor, &scan_request(instance))?;
+        }
+        let verified = core.assets.root(hash).unwrap().installed.verified();
+        let policy = core.bindings.policy(&plan, &labels, actor, 0)?;
+        let mut worlds = Worlds::default();
+        let image = core.image.as_ref().unwrap();
+        let projection = worlds.project(
+            &verified,
+            actor.principal,
+            &policy,
+            &labels,
+            image.sequenced(),
+            None,
+        )?;
+        assert_eq!(projection.world.rows.len(), 1);
+        let work = store.take_work();
+        let after = binding::thread_io();
+        assert_eq!(work.rows_decoded, 1);
+        assert!(work.bytes_read >= 2 * 8192, "{work:?}");
+        assert_eq!(
+            work.bytes_read,
+            after.bytes_read - before.bytes_read,
+            "bound={bound} {work:?}"
+        );
+        assert!(image.accounting().blob_cache_bytes() >= 8192);
+    }
+    Ok(())
+}
+
 #[test]
 fn cold_scan_and_installed_image_deliver_the_same_rows() {
+    check_cold_scan(external_text_plan(), 0);
+}
+
+#[test]
+fn cold_projection_drops_expired_external_values_between_batches() {
+    check_expired_batches(external_text_plan());
+}
+
+#[test]
+fn cold_projection_drops_expired_external_values_before_the_target_header() {
+    let mut plan = external_text_plan();
+    let mut source = fixture();
+    let mut target = source.relations.remove(&REL).unwrap();
+    target.row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(source.types[ROW.0 as usize].clone());
+    let reference = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::RowRef {
+            row_type: target.row_type,
+        },
+    });
+    plan.relations.insert(RelationId(1), target);
+    let mut column = plan.relations[&REL].fields[&KEY].clone();
+    column.ty = field(reference);
+    column.ty.optional = true;
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(2), column.ty.clone());
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .insert(FieldId(2), column);
+    check_expired_batches(plan);
+}
+
+fn check_expired_batches(plan: ExecutablePlan) {
+    let counts = check_cold_scan(plan, 1025);
+    assert!(counts.len() > 1);
+    assert_eq!(counts.iter().sum::<usize>(), 1025);
+    assert!(
+        counts[..counts.len() - 1].iter().all(|&n| n > 0),
+        "{counts:?}"
+    );
+}
+
+fn check_cold_scan(plan: ExecutablePlan, expired: usize) -> Vec<usize> {
     let dir = tempfile::tempdir().unwrap();
-    let mut plan = fixture();
-    scan_template(&mut plan, REL, ROW);
     let hash = write(dir.path(), &plan);
     let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[]).unwrap());
     let actor = ActingSession {
@@ -361,10 +537,7 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
                 .to_bytes(),
         ),
     };
-    let seed =
-        serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}}]}))
-            .unwrap();
-    let mut core = ExecSpaceCore::new(plans, vec![actor.principal], seed);
+    let mut core = ExecSpaceCore::new(plans, vec![actor.principal], Default::default());
     core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
     let mut store = Store::open(dir.path().join("db")).unwrap();
     store
@@ -374,6 +547,37 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
         )
         .unwrap();
     core.open(&mut store).unwrap();
+    let relation = key(&plan, REL);
+    let indexes = store.indexes(relation).unwrap();
+    store
+        .write(|w| {
+            for id in [1, 2] {
+                let mut row = empty([id; 32], actor.principal.0, 0, &indexes);
+                row.version = 1;
+                row.fields.insert(0, Stored::Int(42));
+                row.fields.insert(1, Stored::Text(vec![b'a' + id; 8192]));
+                w.upsert(relation, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for start in (0..expired).step_by(128) {
+        store
+            .write(|w| {
+                for i in start..(start + 128).min(expired) {
+                    let mut id = [0; 32];
+                    id[24..].copy_from_slice(&(i as u64).to_be_bytes());
+                    let mut row = empty(id, actor.principal.0, 0, &indexes);
+                    row.version = 1;
+                    row.expiry = Some(commonfabric_core_store::TimestampSecs(1));
+                    row.fields.insert(0, Stored::Int(42));
+                    row.fields.insert(1, Stored::Text(vec![b'x'; 8192]));
+                    w.upsert(relation, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
     let mut labels = LabelStore::open(&store).unwrap();
     let mut subscribe = |sub_id| {
         let mut request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
@@ -387,14 +591,31 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
             sequencer: &sequencer,
             labels: &mut labels,
         };
+        sequencer.store().take_work();
+        let before = binding::thread_io();
         let ViewReply::Delivery(first) = core.subscribe(read, actor, request).unwrap() else {
             panic!("Missing delivery")
         };
+        if sub_id == 1 {
+            let work = sequencer.store().take_work();
+            let after = binding::thread_io();
+            assert_eq!(work.rows_decoded, 2 + expired as u64);
+            assert!(work.bytes_read >= 2 * 8192, "{work:?}");
+            assert_eq!(work.bytes_read, after.bytes_read - before.bytes_read);
+            assert_eq!(after.opens, before.opens);
+            assert_eq!(
+                core.image.as_ref().unwrap().accounting().blob_cache_bytes(),
+                0
+            );
+        }
         first.rows
     };
+    world::EXPIRED_PER_BATCH.take();
     let cold = subscribe(1);
+    let counts = world::EXPIRED_PER_BATCH.take();
     assert!(cold.len() > 4);
     assert_eq!(cold, subscribe(2));
+    counts
 }
 
 #[test]

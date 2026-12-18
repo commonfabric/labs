@@ -657,7 +657,8 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
         )
         .unwrap();
         let mut worlds = Worlds::default();
-        worlds.batch.begin(&store).unwrap();
+        let before = commonfabric_core_store::binding::thread_io();
+        worlds.batch.begin();
         let events = [alice, bob, bob]
             .into_iter()
             .enumerate()
@@ -674,6 +675,10 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             })
             .collect();
         let mut target = None;
+        assert_eq!(
+            commonfabric_core_store::binding::thread_io().opens,
+            before.opens
+        );
         let report = Sequencer::open(&mut store, Default::default())
             .unwrap()
             .submit(
@@ -684,6 +689,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                         principal: PrincipalId(event.principal),
                     };
                     let policy = host.policy(plan, &labels, actor, 0).unwrap();
+                    let before = commonfabric_core_store::binding::thread_io();
                     let projection = &mut *worlds
                         .project(
                             &verified,
@@ -694,6 +700,10 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                             Some(overlay),
                         )
                         .unwrap();
+                    assert_eq!(
+                        commonfabric_core_store::binding::thread_io().opens,
+                        before.opens
+                    );
                     let world = &mut projection.world;
                     let address = &world.inputs[&input];
                     target = Some(collaborative::field(plan, address));

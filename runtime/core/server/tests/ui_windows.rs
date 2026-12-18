@@ -81,16 +81,18 @@ fn a_browser_decodes_only_the_sorted_window() {
                 }
             );
         }
-        // The global occurrence order is promoted once into the shared
-        // image. The request readers decode one shared public window and
-        // a point read for the second event's update.
-        // Checked publications compare a full load for every tab.
+        // The first event pays for loading the shared image on its request
+        // snapshot (TGT-5). Both events decode one shared public window.
+        // The second event also reads the updated row. Checked publications
+        // compare a full load for every tab.
         for (request, writer) in requests[4..].iter().zip([size, size + 2]) {
             assert_eq!(request["request"], "event");
             let decoded = if checked {
                 2 * writer + 4 * (size + 1 + 20)
+            } else if writer == size {
+                size + 20
             } else {
-                20 + u64::from(writer != size)
+                21
             };
             assert_eq!(request["rows_decoded"], decoded);
         }

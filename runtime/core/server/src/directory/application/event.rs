@@ -63,7 +63,40 @@ pub(super) enum Input<'a> {
     Response(&'a ResponseEvent),
 }
 
-pub(in crate::directory) type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
+type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
+
+pub(in crate::directory) struct Setter {
+    pub(in crate::directory) relation: RelationId,
+    id: [u8; 32],
+    field: u32,
+    value: Option<commonfabric_core_store::schema::Value>,
+    label: Option<commonfabric_core_store::LabelClassId>,
+}
+
+impl Setter {
+    pub(in crate::directory) fn payload_bytes(&self) -> usize {
+        self.value.as_ref().map_or(0, super::read::payload_bytes)
+    }
+
+    // Apply replacements in burst order to the viewer's checked singleton.
+    pub(super) fn apply(&self, rows: &mut [client::ConfirmedRow]) -> Option<()> {
+        let row = &mut rows
+            .iter_mut()
+            .find(|r| r.relation == self.relation && r.row.id == self.id)?
+            .row;
+        if let Some(value) = &self.value {
+            row.fields.insert(self.field, value.clone());
+        } else {
+            row.fields.remove(&self.field);
+        }
+        if let Some(label) = self.label {
+            row.field_labels.insert(self.field, label);
+        } else {
+            row.field_labels.remove(&self.field);
+        }
+        Some(())
+    }
+}
 
 impl super::Worker {
     fn filter_receipt(
@@ -144,8 +177,7 @@ impl Live {
         peer: &Peer,
         m: &EventMessage,
         settings: &CreationPolicy,
-        prefix: &Prefix,
-    ) -> Option<(RelationKey, Row)> {
+    ) -> Option<Setter> {
         let (instance, installed, handler, role) = self.authorize(peer, m, None)?;
         let actor = peer.session.principal;
         let plan = &installed.plan;
@@ -226,7 +258,7 @@ impl Live {
                     &queued,
                     &self.application.effects,
                     true,
-                    Some(prefix),
+                    Some(&Prefix::new()),
                 )
             })
             .ok()?
@@ -236,7 +268,32 @@ impl Live {
         {
             return None;
         }
-        overlay.upserts.pop()
+        let (key, mut row) = overlay.upserts.pop()?;
+        let definition = &plan.handlers[&handler];
+        let body = &plan.functions[definition.function.0 as usize].body;
+        let field = body
+            .instructions
+            .iter()
+            .find_map(|inst| match inst.operation {
+                Operation::RowSet { field, .. } => Some(field),
+                Operation::FieldSet { reference, .. } => {
+                    let input = definition.state.get(&ParameterId(reference.0))?;
+                    match plan.types[plan.inputs[input].ty.0 as usize] {
+                        TypeDef::Reference {
+                            kind: RefKind::Writable { field, .. },
+                        } => Some(field),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })?;
+        Some(Setter {
+            relation: key.relation,
+            id: row.id,
+            field: field.0,
+            value: row.fields.remove(&field.0),
+            label: row.field_labels.remove(&field.0),
+        })
     }
 
     /// Installs the net row keys only after the sequencer has synced the batch.
@@ -473,7 +530,7 @@ impl Live {
             }
             return Ok((self, replies, false));
         }
-        let mut store = self.core.into_store()?;
+        let (mut store, resume) = self.core.pause_rows()?;
         let sequencing = &mut self.application.sequencing;
         let state = match sequencing.state.take() {
             Some(state) if state.holds(&store)? => state,
@@ -537,8 +594,7 @@ impl Live {
             }
         }
         self.application.replenish(&mut store)?;
-        self.core = SpaceInstance::open(store, settings.sender_role)?;
-        settings.configure(&mut self.core);
+        self.core = resume(store)?;
         for ((peer, message), reply) in calls.iter().zip(&mut replies) {
             self.application
                 .filter_receipt(self.core.store(), peer, message, reply)?;
@@ -737,7 +793,7 @@ impl Live {
         if branch.is_none()
             && (home || direct_prompt || !certificates.is_empty() || bound.is_some())
         {
-            let mut store = self.core.into_store()?;
+            let (mut store, resume) = self.core.pause_rows()?;
             if home {
                 self.application.homes.prepare_labels(
                     actor,
@@ -765,8 +821,7 @@ impl Live {
             if bound.is_some() || direct_prompt {
                 argument_class = ids.pop().ok_or("Missing argument label")?;
             }
-            self.core = SpaceInstance::open(store, settings.sender_role)?;
-            settings.configure(&mut self.core);
+            self.core = resume(store)?;
         }
         self = self.with_ingress(settings)?;
         let Some(decision) = self.application.reserved()?.admit(
@@ -952,6 +1007,7 @@ impl Live {
                     matches!(disposition, Disposition::Committed { .. })
                         || branch.is_some() && matches!(disposition, Disposition::Undisclosed)
                 };
+                let mut resume_rows = None;
                 let (mut store, outcome, applied) = match (prepared, installed.branch.take()) {
                     (Err(class), _) => (self.core.into_store()?, rejected(class), false),
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => (
@@ -1041,7 +1097,14 @@ impl Live {
                                 &mut overlay.0,
                             )?;
                         }
-                        let mut store = self.core.into_store()?;
+                        let (mut store, resume) = self.core.pause_rows()?;
+                        if overlay.2.child.is_none()
+                            && overlay.2.removed_owners.is_empty()
+                            && overlay.2.external.is_empty()
+                            && overlay.2.patterns.is_empty()
+                        {
+                            resume_rows = Some(resume);
+                        }
                         let caller = Some(Caller {
                             peer,
                             message: Some(message),
@@ -1101,8 +1164,12 @@ impl Live {
                     }
                 };
                 self.application.replenish(&mut store)?;
-                self.core = SpaceInstance::open(store, settings.sender_role)?;
-                settings.configure(&mut self.core);
+                if let Some(resume) = resume_rows {
+                    self.core = resume(store)?;
+                } else {
+                    self.core = SpaceInstance::open(store, settings.sender_role)?;
+                    settings.configure(&mut self.core);
+                }
                 if applied {
                     if let (Some(ui), Some(controls)) = (ui, controls) {
                         let edits = ui.edits.take();
@@ -1204,17 +1271,20 @@ impl Live {
         };
         let ids = peer.ids.lock().unwrap();
         message.handler = handler.0;
-        let input = if ids.contains(
+        let installed = !ids.contains(
             resolver.space,
             m.instance
                 .as_slice()
                 .try_into()
                 .map_err(|_| ReasonClass::Invalid)?,
-        ) {
-            resolver.event_arguments(store, &ids, &message)?
-        } else {
-            resolver.checked_arguments(store, &ids, &message, true)?
-        };
+        );
+        let input = resolver.checked_arguments(
+            store,
+            &ids,
+            &message,
+            installed,
+            Some((p.hash, &p.plan)),
+        )?;
         drop(ids);
         let Value::Record(fields) = &*input.value else {
             return Err(ReasonClass::Invalid);
@@ -3881,7 +3951,7 @@ impl super::Worker {
         );
         let execution = Execution {
             windows: None,
-            capture_provider: false,
+            capture: None,
             request: None,
             live: None,
             core: None,

@@ -31,6 +31,10 @@ typedef struct {
     sqlite3_file file;
     const sqlite3_io_methods *methods;
     int is_wal;
+#if CF_TEST_IO
+    int entries;
+    unsigned dirty_pages;
+#endif
     int wal_frame_size;
     sqlite3_int64 wal_limit_bytes;
     sqlite3_int64 wal_first_frame;
@@ -45,8 +49,61 @@ typedef struct {
 #endif
 } ObservedFile;
 
+static sqlite3_file *underlying(sqlite3_file *file);
+
+#if CF_TEST_IO
+#include <stdatomic.h>
+static sqlite3_vfs test_vfs;
+static sqlite3_io_methods test_methods_v1, test_methods_v2;
+static _Atomic uint64_t process_syncs, entry_syncs, process_opens, process_reads;
+
+// A test can identify two restore tables by the offsets of their root pages.
+static _Atomic int64_t watched_pages[2];
+static _Atomic uint64_t page_syncs[2];
+
+void cf_store_watch_pages(int64_t first, int64_t second) {
+    watched_pages[0] = first;
+    watched_pages[1] = second;
+}
+
+void cf_store_page_syncs(uint64_t *counts) {
+    counts[0] = page_syncs[0];
+    counts[1] = page_syncs[1];
+}
+
+// The default VFS keeps SQLite's own write and sync semantics. Count the
+// SERVER-48 database separately from its rollback journal and the space WAL.
+static int TestWrite(sqlite3_file *file, const void *buffer, int size, sqlite3_int64 offset) {
+    ObservedFile *observed = (ObservedFile *)file;
+    int result = observed->methods->xWrite(underlying(file), buffer, size, offset);
+    if (result == SQLITE_OK && observed->entries && offset > 0) {
+        for (int i = 0; i < 2; i++) {
+            if (offset == watched_pages[i]) observed->dirty_pages |= 1u << i;
+        }
+    }
+    return result;
+}
+
+static int TestSync(sqlite3_file *file, int flags) {
+    ObservedFile *observed = (ObservedFile *)file;
+    int result = observed->methods->xSync(underlying(file), flags);
+    if (result == SQLITE_OK) {
+        process_syncs++;
+        if (observed->entries) {
+            uint64_t sync = ++entry_syncs;
+            for (int i = 0; i < 2; i++) {
+                if (observed->dirty_pages & (1u << i)) page_syncs[i] = sync;
+            }
+            observed->dirty_pages = 0;
+        }
+    }
+    return result;
+}
+#endif
+
 static sqlite3_vfs vfs;
 static sqlite3_vfs *original_vfs;
+static _Thread_local uint64_t database_opens;
 static _Thread_local uint64_t bytes_read;
 static _Thread_local uint64_t bytes_written;
 static _Thread_local uint64_t syncs;
@@ -95,7 +152,12 @@ static void ShmBarrier(sqlite3_file *file) {
 
 static int Read(sqlite3_file *file, void *buffer, int size, sqlite3_int64 offset) {
     int result = ((ObservedFile *)file)->methods->xRead(underlying(file), buffer, size, offset);
-    if (result == SQLITE_OK) bytes_read += (uint64_t)size;
+    if (result == SQLITE_OK) {
+        bytes_read += (uint64_t)size;
+#if CF_TEST_IO
+        process_reads += (uint64_t)size;
+#endif
+    }
     return result;
 }
 
@@ -218,6 +280,9 @@ static int Sync(sqlite3_file *file, int flags) {
     ObservedFile *observed = (ObservedFile *)file;
     int full = (flags & 0x0f) == SQLITE_SYNC_FULL;
     syncs++;
+#if CF_TEST_IO
+    process_syncs++;
+#endif
 #if defined(__APPLE__) || defined(__linux__)
     // SQLite can request SQLITE_SYNC_NORMAL for a FULL synchronous WAL.
     if (full || observed->is_wal) {
@@ -274,7 +339,12 @@ static const sqlite3_io_methods methods_v2 = {
  * successful mappings just like reads. SQLite falls back to xRead on NULL. */
 static int Fetch(sqlite3_file *file, sqlite3_int64 offset, int size, void **page) {
     int result = ((ObservedFile *)file)->methods->xFetch(underlying(file), offset, size, page);
-    if (result == SQLITE_OK && *page != NULL) bytes_read += (uint64_t)size;
+    if (result == SQLITE_OK && *page != NULL) {
+        bytes_read += (uint64_t)size;
+#if CF_TEST_IO
+        process_reads += (uint64_t)size;
+#endif
+    }
     return result;
 }
 
@@ -288,8 +358,19 @@ static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int 
     memset(file, 0, sizeof(ObservedFile));
     sqlite3_file *inner = underlying(file);
     int result = original_vfs->xOpen(original_vfs, path, inner, flags, actual);
+    if (result == SQLITE_OK && (flags & SQLITE_OPEN_MAIN_DB)) database_opens++;
     if (inner->pMethods != NULL) {
         ((ObservedFile *)file)->methods = inner->pMethods;
+#if CF_TEST_IO
+        if (result == SQLITE_OK && (flags & SQLITE_OPEN_MAIN_DB)) process_opens++;
+        if (wrapper == &test_vfs) {
+            const char *suffix = path ? strrchr(path, '.') : NULL;
+            ((ObservedFile *)file)->dirty_pages = 0;
+            ((ObservedFile *)file)->entries = suffix && strcmp(suffix, ".entries") == 0;
+            file->pMethods = inner->pMethods->iVersion >= 2 ? &test_methods_v2 : &test_methods_v1;
+            return result;
+        }
+#endif
         ((ObservedFile *)file)->is_wal = (flags & SQLITE_OPEN_WAL) != 0;
         file->pMethods = inner->pMethods->iVersion >= 2 ? &methods_v2 : &methods_v1;
         if ((flags & SQLITE_OPEN_READONLY) && (flags & SQLITE_OPEN_MAIN_DB) &&
@@ -305,11 +386,6 @@ static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int 
 }
 
 int cf_store_install_probe(void) {
-    // VFS lookup initializes SQLite. Disable process-wide allocation counters
-    // first so independent spaces avoid a shared mutex on every allocation.
-    // If another user initialized SQLite, keep its configuration.
-    int rc = sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0);
-    if (rc != SQLITE_OK && rc != SQLITE_MISUSE) return rc;
 #if defined(__APPLE__) || defined(__linux__)
     if (sqlite3_libversion_number() != SQLITE_VERSION_NUMBER) return SQLITE_ERROR;
     original_vfs = sqlite3_vfs_find("unix");
@@ -331,6 +407,31 @@ int cf_store_install_probe(void) {
     vfs.szOsFile += sizeof(ObservedFile);
     vfs.xOpen = Open;
     return sqlite3_vfs_register(&vfs, 0);
+}
+
+#if CF_TEST_IO
+// Called once before opening any databases in an isolated test binary.
+int cf_store_observe_process(void) {
+    test_methods_v1 = methods_v1;
+    test_methods_v2 = methods_v2;
+    test_methods_v1.xWrite = test_methods_v2.xWrite = TestWrite;
+    test_methods_v1.xSync = test_methods_v2.xSync = TestSync;
+    test_vfs = vfs;
+    test_vfs.zName = "cf_test_observed";
+    test_vfs.pNext = NULL;
+    return sqlite3_vfs_register(&test_vfs, 1);
+}
+
+void cf_store_process_io(uint64_t *counts) {
+    counts[0] = process_opens;
+    counts[1] = process_syncs;
+    counts[2] = entry_syncs;
+    counts[3] = process_reads;
+}
+#endif
+
+uint64_t cf_store_database_opens(void) {
+    return database_opens;
 }
 
 void cf_store_probe_counts(uint64_t counts[4]) {

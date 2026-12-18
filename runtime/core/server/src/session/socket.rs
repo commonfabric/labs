@@ -18,7 +18,10 @@ use commonfabric_core_abi::space::{
 };
 use commonfabric_core_address::{Address, parse_strict};
 use commonfabric_core_exec::space_instance::Session as SpaceSession;
-use futures_util::SinkExt;
+use futures_util::{
+    SinkExt,
+    future::{BoxFuture, MaybeDone, maybe_done},
+};
 use tokio::sync::mpsc;
 pub(super) async fn alive() -> Response {
     Json(serde_json::json!({"status":"ready"})).into_response()
@@ -373,40 +376,81 @@ impl Drop for Routing {
     }
 }
 
+struct SignedLookup {
+    verified: crate::lifecycle::interaction::VerifiedEvent,
+    recorded: bool,
+    ready: bool,
+}
+
+async fn signed_lookup(
+    state: &HttpState,
+    peer: &Arc<Peer>,
+    verified: crate::lifecycle::interaction::VerifiedEvent,
+) -> Result<SignedLookup, End> {
+    use crate::lifecycle::interaction::Invocation;
+    let directory = &state.directory;
+    let options = &verified.options;
+    let pool = &state.lookups;
+    let actor = peer.session.principal;
+    let recorded = match &verified.message {
+        Invocation::Save(SourceMessage::SavePattern { space, .. }) => {
+            directory
+                .save_recorded(
+                    pool,
+                    peer,
+                    options.branch,
+                    space.as_slice().try_into().map_err(|_| End::Protocol)?,
+                    options.client_event_id.as_deref().ok_or(End::Protocol)?,
+                )
+                .await
+        }
+        Invocation::Save(_) => return Err(End::Protocol),
+        Invocation::Event(event, _) => match options.branch {
+            Some(branch) => directory.branch_recorded(pool, peer, branch, event).await,
+            None => {
+                directory
+                    .predecessor_settled(pool, actor, event, &event.client_event_id)
+                    .await
+            }
+        },
+    }
+    .map_err(|_| Closing::Restart)?;
+    let ready = if !recorded && let Invocation::Event(event, Some(after)) = &verified.message {
+        directory
+            .predecessor_settled(pool, actor, event, after)
+            .await
+            .map_err(|_| Closing::Restart)?
+    } else {
+        true
+    };
+    Ok(SignedLookup {
+        verified,
+        recorded,
+        ready,
+    })
+}
+
 impl Routing {
     /// Check retry identity before spending a sequence number. An unsettled
     /// predecessor or an expired render leaves the sequence available.
     async fn signed_request(
         &self,
-        verified: crate::lifecycle::interaction::VerifiedEvent,
+        lookup: SignedLookup,
         sequences: &mut crate::lifecycle::interaction::Sequences,
         number: u32,
         seq: &mut u64,
         outgoing: &mpsc::Sender<Packet>,
     ) -> Result<Option<(Request, Options)>, End> {
         use crate::lifecycle::interaction::{Evidence, Invocation, InvocationProof};
+        let SignedLookup {
+            verified,
+            recorded,
+            ready,
+        } = lookup;
         let options = verified.options;
         Ok(match verified.message {
             Invocation::Save(save) => {
-                let commonfabric_core_abi::source::SourceMessage::SavePattern {
-                    request_id,
-                    ref space,
-                    ..
-                } = save
-                else {
-                    return Err(End::Protocol);
-                };
-                let recorded = self
-                    .state
-                    .directory
-                    .save_recorded(
-                        &self.peer,
-                        options.branch,
-                        space.as_slice().try_into().map_err(|_| End::Protocol)?,
-                        options.client_event_id.as_deref().ok_or(End::Protocol)?,
-                    )
-                    .await
-                    .map_err(|_| Closing::Restart)?;
+                let request_id = verified.request_id;
                 if !recorded && !sequences.reserve(verified.ticket, None, request_id) {
                     return Err(End::Protocol);
                 }
@@ -421,14 +465,7 @@ impl Routing {
                 ));
                 Some((Request::Source(save), options))
             }
-            Invocation::Event(event, after) => {
-                let actor = self.peer.session.principal;
-                let directory = &self.state.directory;
-                let recorded = match options.branch {
-                    Some(branch) => directory.branch_recorded(&self.peer, branch, &event).await,
-                    None => directory.predecessor_settled(actor, &event, &event.client_event_id),
-                }
-                .map_err(|_| Closing::Restart)?;
+            Invocation::Event(event, _) => {
                 let auth = &self.peer.verified;
                 let now = crate::lifecycle::now();
                 let render = verified.review.as_ref().and_then(|r| {
@@ -465,14 +502,7 @@ impl Routing {
                         .map_err(|_| Closing::Restart)?;
                     return Ok(None);
                 }
-                if !recorded
-                    && let Some(after) = after
-                    && !self
-                        .state
-                        .directory
-                        .predecessor_settled(actor, &event, &after)
-                        .map_err(|_| Closing::Restart)?
-                {
+                if !ready {
                     *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
                     let mut bytes =
                         event_reply(&event.client_event_id, Outcome::Busy { retry_after_ms: 50 })
@@ -510,16 +540,16 @@ impl Routing {
     }
 
     async fn dispatch(
-        &self,
+        peer: &Arc<Peer>,
         state: &Arc<HttpState>,
-        lease: &Lease,
+        token: [u8; 32],
         request: Request,
         extensions: Options,
     ) -> Result<(), Closing> {
         let directory = state.directory.shared.clone();
-        let peer = self.peer.clone();
+        let peer = peer.clone();
         let mut request = request;
-        let Some(admission) = directory.admit(&peer, &mut request, true) else {
+        let Some(mut admission) = directory.admit(&peer, &mut request, true) else {
             return Ok(());
         };
         let prepare = matches!(
@@ -579,9 +609,18 @@ impl Routing {
         } else {
             request
         };
-        let turn = directory.route(&peer, &request).await;
+        let turn = if let Request::Outcome(query) = &request {
+            Some(
+                state
+                    .directory
+                    .outcome_turn(&state.lookups, &peer, query, &mut admission)
+                    .await
+                    .map_err(|_| Closing::Restart)?,
+            )
+        } else {
+            directory.route(&peer, &request).await
+        };
         let sessions = state.auth.sessions();
-        let token = lease.token;
         state
             .lookup(move || {
                 if sessions.principal(&token)
@@ -775,6 +814,7 @@ use commonfabric_core_protocol::interaction::{Body, Failure, Micro, Opening, Rea
 #[derive(Default)]
 struct Edits {
     chains: Bursts,
+    sealing: Option<u16>,
     events: BTreeMap<u16, EventMessage>,
 }
 
@@ -870,40 +910,28 @@ impl Edits {
     }
 
     async fn expired(&mut self) -> Vec<(Opening, EventMessage)> {
-        let due = self.chains.expired().await;
-        due.into_iter()
-            .filter_map(|o| {
-                let slot = *self
-                    .events
-                    .iter()
-                    .find(|(slot, event)| {
-                        self.chains.opening(**slot).is_none()
-                            && event.client_event_id == o.burst_id
-                            && event.instance == o.target.instance
-                    })?
-                    .0;
-                Some((o, self.events.remove(&slot)?))
-            })
+        self.chains
+            .expired_except(self.sealing)
+            .await
+            .into_iter()
+            .filter_map(|(slot, open)| Some((open, self.events.remove(&slot)?)))
             .collect()
     }
 
-    async fn seal(
-        &mut self,
-        routing: &Routing,
+    fn check_seal(
+        &self,
+        peer: &Peer,
         lease: &Lease,
         seal: &Signed,
-    ) -> Result<(), BurstError> {
+    ) -> Result<EventMessage, BurstError> {
         let Body::Seal { burst, .. } = &seal.body else {
             return Err(BurstError::Invalid);
         };
         let slot = burst.burst_slot;
         let event = self.events.get(&slot).ok_or(BurstError::Expired)?.clone();
-        let actor = routing.peer.session.principal;
-        let state = &routing.state;
-        let auth = &routing.peer.verified;
         self.chains.check_seal(
             &lease.interaction,
-            &auth.public_key,
+            &peer.verified.public_key,
             seal,
             tokio::time::Instant::now(),
             |open, steps| {
@@ -912,46 +940,79 @@ impl Edits {
                 {
                     return Err(BurstError::Invalid);
                 }
-                if let Some(prior) = open.after_burst_id
-                    && !state
-                        .directory
-                        .predecessor_settled(actor, &event, &prior)
-                        .map_err(|_| BurstError::Invalid)?
-                {
-                    return Err(BurstError::Busy);
-                }
                 Ok(())
             },
         )?;
+        Ok(event)
+    }
+
+    async fn seal(
+        state: &Arc<HttpState>,
+        peer: &Arc<Peer>,
+        token: [u8; 32],
+        seal: Signed,
+        event: EventMessage,
+    ) -> Result<bool, BurstError> {
+        let Body::Seal { burst, .. } = seal.body else {
+            return Err(BurstError::Invalid);
+        };
+        let actor = peer.session.principal;
+        let auth = &peer.verified;
+        if let Some(prior) = burst.after_burst_id
+            && !state
+                .directory
+                .predecessor_settled(&state.lookups, actor, &event, &prior)
+                .await
+                .map_err(|_| BurstError::Invalid)?
+        {
+            return Err(BurstError::Busy);
+        }
         *auth.invocation.lock().unwrap() = Some(crate::lifecycle::interaction::Evidence::Event(
             Box::new(event.clone()),
             crate::lifecycle::interaction::InvocationProof {
-                signature: seal.signature.clone(),
+                signature: seal.signature,
                 seal: true,
                 render_deadline: None,
             },
         ));
-        let result = routing
-            .dispatch(
-                state,
-                lease,
-                Request::View(ClientMessage::Event(event.clone()), Default::default()),
-                Default::default(),
-            )
-            .await;
+        let result = Routing::dispatch(
+            peer,
+            state,
+            token,
+            Request::View(ClientMessage::Event(event.clone()), Default::default()),
+            Default::default(),
+        )
+        .await;
         auth.invocation.lock().unwrap().take();
         result.map_err(|_| BurstError::Protocol)?;
-        if state
+        state
             .directory
-            .predecessor_settled(actor, &event, &burst.burst_id)
-            .map_err(|_| BurstError::Protocol)?
-        {
-            self.chains.committed(slot);
-            self.events.remove(&slot);
-            Self::clear(routing, &event).await;
-        }
-        Ok(())
+            .predecessor_settled(&state.lookups, actor, &event, &burst.burst_id)
+            .await
+            .map_err(|_| BurstError::Protocol)
     }
+}
+
+enum Lookup {
+    Outcome(Result<(), Closing>),
+    Invocation(Result<Box<SignedLookup>, End>),
+    Seal(Result<bool, BurstError>),
+}
+
+// The lookup may already be ahead of cleanup in the space mutex FIFO.
+// Keep polling it and save its result for ordered request handling.
+pub(crate) async fn during_lookup<F: Future + Unpin>(
+    pending: &mut Option<MaybeDone<F>>,
+    cleanup: impl Future<Output = ()>,
+) {
+    tokio::pin!(cleanup);
+    if let Some(lookup) = pending {
+        tokio::select! {
+            _ = &mut cleanup => return,
+            _ = lookup => {}
+        }
+    }
+    cleanup.await;
 }
 
 async fn run(
@@ -968,6 +1029,10 @@ async fn run(
     let mut resolutions = BTreeMap::<u32, (_, Option<[u8; 32]>)>::new();
     let mut burst_slots = BTreeMap::new();
     let mut edits = Edits::default();
+    // Keep one request in flight. Delivery and burst deadlines stay live
+    // while maintenance holds the snapshot needed for its receipt.
+    let peer = routing.peer.clone();
+    let mut pending: Option<MaybeDone<BoxFuture<'_, (Bytes, Lookup)>>> = None;
     let mut signed_session = lease.signed;
     let mut sequences = crate::lifecycle::interaction::Sequences::default();
     let mut ended = lease.ended.clone();
@@ -985,6 +1050,15 @@ async fn run(
                 biased;
                 _ = tokio::time::sleep(lease.remaining()) => return Err(End::Session(Closing::Expired)),
                 _ = ended.changed() => return Err(ended.borrow().unwrap_or(Closing::Authority).into()),
+                expired=edits.expired()=> {
+                    for (open,event) in expired {
+                        during_lookup(&mut pending, Edits::clear(&routing,&event)).await;
+                        seq=seq.checked_add(1).ok_or(Closing::Restart)?;
+                        let bytes=Failure{session:number,seq,request_id:0,client_event_id:event.client_event_id,reason:Reason::ExpiredBurst(open.burst_id)}.encode().map_err(|_|End::Protocol)?;
+                        outgoing.send(Packet{number,bytes,closing:false}).await.map_err(|_|Closing::Restart)?;
+                    }
+                    continue;
+                }
                 packet=routing.next_packet()=> {
                     let mut bytes = packet.map_err(|reason| lease.live().err().unwrap_or(reason))?;
                     sequences.delivered(&bytes);
@@ -1028,17 +1102,22 @@ async fn run(
                     }
                     bytes
                 }
-                expired=edits.expired()=> {
-                    for (open,event) in expired {
-                        Edits::clear(&routing,&event).await;
-                        seq=seq.checked_add(1).ok_or(Closing::Restart)?;
-                        let bytes=Failure{session:number,seq,request_id:0,client_event_id:event.client_event_id,reason:Reason::ExpiredBurst(open.burst_id)}.encode().map_err(|_|End::Protocol)?;
-                        outgoing.send(Packet{number,bytes,closing:false}).await.map_err(|_|Closing::Restart)?;
+                msg=async {
+                    if let Some(lookup) = &mut pending {
+                        let mut lookup = std::pin::Pin::new(lookup);
+                        lookup.as_mut().await;
+                        let (bytes, result) = lookup.take_output().expect("completed lookup");
+                        Some((bytes, Some(result)))
+                    } else {
+                        incoming.recv().await.map(|bytes| (bytes, None))
                     }
-                    continue;
-                }
-                msg=incoming.recv()=> {
-                    let Some(bytes) = msg else {return Ok(())};
+                }=> {
+                    let Some((bytes, lookup)) = msg else {return Ok(())};
+                    pending = None;
+                    if let Some(Lookup::Outcome(result)) = lookup {
+                        result?;
+                        continue;
+                    }
                     if bytes[5] == commonfabric_core_protocol::presence::PRESENT {
                         lease.live()?;
                         if let Some(relay) = &relay {
@@ -1066,7 +1145,31 @@ async fn run(
                         } else {
                             let seal=Signed::decode(&bytes).map_err(|_|End::Protocol)?;
                             let Body::Seal{burst,..}=&seal.body else {return Err(End::Protocol)};
-                            let result=edits.seal(&routing,&lease,&seal).await;
+                            let slot = burst.burst_slot;
+                            let result = match lookup {
+                                Some(Lookup::Invocation(_) | Lookup::Outcome(_)) => return Err(End::Protocol),
+                                Some(Lookup::Seal(result)) => {
+                                    edits.sealing = None;
+                                    if matches!(result, Ok(true)) {
+                                        edits.chains.committed(slot);
+                                        if let Some(event) = edits.events.remove(&slot) {
+                                            Edits::clear(&routing, &event).await;
+                                        }
+                                    }
+                                    result
+                                }
+                                None => match edits.check_seal(&peer, &lease, &seal) {
+                                    Err(error) => Err(error),
+                                    Ok(event) => {
+                                        edits.sealing = Some(slot);
+                                        let work = Edits::seal(&state, &peer, lease.token, seal, event);
+                                        pending = Some(maybe_done(Box::pin(async move {
+                                            (bytes, Lookup::Seal(work.await))
+                                        }) as BoxFuture<'_, _>));
+                                        continue;
+                                    }
+                                }
+                            };
                             if result.is_ok() {continue}
                             seq=seq.checked_add(1).ok_or(Closing::Restart)?;
                             if result==Err(BurstError::Expired) {
@@ -1089,8 +1192,15 @@ async fn run(
                         let decoded = if matches!(bytes[5],41|42) {
                             signed_session=true;
                             lease.live()?;
-                            let verified=sequences.event(&lease,&state.directory,&bytes).ok_or(End::Protocol)?;
-                            routing.signed_request(verified, &mut sequences, number, &mut seq, &outgoing).await?
+                            let Some(Lookup::Invocation(result)) = lookup else {
+                                let verified=sequences.event(&lease,&state.directory,&bytes).ok_or(End::Protocol)?;
+                                let lookup = signed_lookup(&state, &peer, verified);
+                                pending = Some(maybe_done(Box::pin(async move {
+                                    (bytes, Lookup::Invocation(lookup.await.map(Box::new)))
+                                }) as BoxFuture<'_, _>));
+                                continue;
+                            };
+                            routing.signed_request(*result?, &mut sequences, number, &mut seq, &outgoing).await?
                         } else {
                             let decoded=request(&bytes,&lease.authority)?;
                             if signed_session && matches!(&decoded,
@@ -1130,7 +1240,14 @@ async fn run(
                                 }
                                 _=>()
                             };
-                            routing.dispatch(&state, &lease, request, extensions).await?;
+                            let dispatch = Routing::dispatch(&peer, &state, lease.token, request, extensions);
+                            if bytes[5] == OUTCOME {
+                                pending = Some(maybe_done(Box::pin(async move {
+                                    (bytes, Lookup::Outcome(dispatch.await))
+                                }) as BoxFuture<'_, _>));
+                                continue;
+                            }
+                            dispatch.await?;
                             routing.peer.verified.invocation.lock().map_err(|_|Closing::Restart)?.take();
 
                             waiting = None;
@@ -1160,6 +1277,7 @@ async fn run(
         }
     };
     let result = exchange.await;
+    drop(pending);
     for event in edits.events.values() {
         Edits::clear(&routing, event).await
     }

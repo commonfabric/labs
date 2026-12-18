@@ -182,7 +182,7 @@ impl Read<'_> {
             // only the text row changed in the ordinary image.
             demand.cache.park();
             self.store
-                .read(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
+                .read_accounted(|snapshot| projection.restore_text(plan, self.labels, snapshot))?;
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
@@ -238,7 +238,7 @@ impl Read<'_> {
             let mut applied = BTreeMap::new();
             let mut view_id = request.view;
             let mut step = "provider";
-            let walk = self.store.read(|snapshot| {
+            let walk = self.store.read_accounted(|snapshot| {
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
                 let lineage = plan.header.lineage;

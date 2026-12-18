@@ -769,7 +769,11 @@ impl MemoryAccounting {
     }
 
     /// Relations own the cache so an external meter cannot keep it alive.
-    pub(super) fn blob_source(&self, path: &str) -> super::Result<Arc<super::blobs::Blobs>> {
+    pub(super) fn blob_source(
+        &self,
+        path: &str,
+        db: &crate::binding::Database,
+    ) -> super::Result<Arc<super::blobs::Blobs>> {
         let mut weak = self.0.blobs.lock().expect("Blob source");
         if let Some(source) = weak.upgrade() {
             if source.path != path {
@@ -777,7 +781,7 @@ impl MemoryAccounting {
             }
             return Ok(source);
         }
-        let source = Arc::new(super::blobs::Blobs::new(path, self));
+        let source = Arc::new(super::blobs::Blobs::new(path, self, db));
         *weak = Arc::downgrade(&source);
         Ok(source)
     }

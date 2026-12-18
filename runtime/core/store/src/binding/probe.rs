@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use rusqlite::{Connection, ffi};
 
 unsafe extern "C" {
+    fn cf_store_database_opens() -> u64;
     fn cf_store_install_probe() -> i32;
     fn cf_store_probe_counts(counts: *mut u64);
     fn cf_store_budget_begin(db: *mut ffi::sqlite3, page_size: i32, frames: i32) -> i32;
@@ -15,10 +16,100 @@ unsafe extern "C" {
 
 pub(super) const VFS: &str = "cf_store_observed";
 
+/// Disables SQLite allocation counters so independent spaces avoid a shared
+/// mutex on each allocation.
+///
+/// # Safety
+/// Call only at single-threaded startup, before any use of SQLite, including
+/// VFS registration or opening a directory catalog.
+pub unsafe fn configure_sqlite() -> rusqlite::Result<()> {
+    static RESULT: OnceLock<i32> = OnceLock::new();
+    // SAFETY: the caller guarantees exclusive access before initialization.
+    check(
+        *RESULT.get_or_init(|| unsafe { ffi::sqlite3_config(ffi::SQLITE_CONFIG_MEMSTATUS, 0i32) }),
+    )
+}
+
 pub(super) fn register() -> rusqlite::Result<()> {
     static RESULT: OnceLock<i32> = OnceLock::new();
     // The wrapper is registered once, with process-lifetime storage in C.
     check(*RESULT.get_or_init(|| unsafe { cf_store_install_probe() }))
+}
+
+/// Includes connections using SQLite's default VFS in an isolated test process.
+#[cfg(feature = "test-support")]
+pub fn observe_process_io() -> rusqlite::Result<()> {
+    unsafe extern "C" {
+        fn cf_store_observe_process() -> i32;
+    }
+    static RESULT: OnceLock<i32> = OnceLock::new();
+    register()?;
+    // SAFETY: both wrappers have process lifetime and are initialized once.
+    check(*RESULT.get_or_init(|| unsafe { cf_store_observe_process() }))
+}
+
+/// Tracks the last successful restore database sync covering each page offset
+/// in an isolated server test.
+#[cfg(feature = "test-support")]
+pub fn watch_entry_pages(first: i64, second: i64) -> impl Fn() -> [u64; 2] {
+    unsafe extern "C" {
+        fn cf_store_watch_pages(first: i64, second: i64);
+        fn cf_store_page_syncs(counts: *mut u64);
+    }
+    // SAFETY: the probe stores atomic offsets and writes two counter values.
+    unsafe { cf_store_watch_pages(first, second) };
+    || {
+        let mut counts = [0; 2];
+        unsafe { cf_store_page_syncs(counts.as_mut_ptr()) };
+        counts
+    }
+}
+
+/// Process-wide SQLite counters for isolated server tests.
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+pub struct ProcessIo {
+    pub opens: u64,
+    pub syncs: u64,
+    pub entry_syncs: u64,
+    pub bytes_read: u64,
+}
+
+/// Includes catalog, journal and space connections across all workers.
+#[cfg(feature = "test-support")]
+pub fn process_io() -> ProcessIo {
+    unsafe extern "C" {
+        fn cf_store_process_io(counts: *mut u64);
+    }
+    let mut counts = [0; 4];
+    // SAFETY: the probe writes four atomic counter values into this array.
+    unsafe { cf_store_process_io(counts.as_mut_ptr()) };
+    let [opens, syncs, entry_syncs, bytes_read] = counts;
+    ProcessIo {
+        opens,
+        syncs,
+        entry_syncs,
+        bytes_read,
+    }
+}
+
+/// Cumulative observed VFS traffic on this thread, including transient
+/// connections whose individual work counters are no longer available.
+pub fn thread_io() -> ThreadIo {
+    let [bytes_read, _, syncs, _] = io_counts();
+    // SAFETY: this accessor reads a thread-local integer and takes no pointers.
+    ThreadIo {
+        opens: unsafe { cf_store_database_opens() },
+        bytes_read,
+        syncs,
+    }
+}
+
+#[derive(Debug)]
+pub struct ThreadIo {
+    pub opens: u64,
+    pub bytes_read: u64,
+    pub syncs: u64,
 }
 
 pub(super) fn io_counts() -> [u64; 4] {

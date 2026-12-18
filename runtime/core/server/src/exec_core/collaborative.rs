@@ -46,15 +46,14 @@ impl History {
 
 #[derive(Default)]
 pub(super) struct Batch {
-    reader: Option<binding::Reader>,
+    active: bool,
     history: History,
     accepted: usize,
 }
 
 impl Batch {
-    pub(super) fn begin(&mut self, store: &Store) -> HostResult<()> {
-        self.reader = Some(store.reader()?);
-        Ok(())
+    pub(super) fn begin(&mut self) {
+        self.active = true;
     }
 
     pub(super) fn decide(&mut self, applied: bool) {
@@ -66,7 +65,7 @@ impl Batch {
     }
 
     pub(super) fn finish(&mut self) {
-        self.reader = None;
+        self.active = false;
         self.history.0.borrow_mut().clear();
         self.accepted = 0;
     }
@@ -76,12 +75,13 @@ impl Batch {
         projection: &mut world::Projection,
         plan: &ExecutablePlan,
         labels: &LabelStore,
+        snapshot: &Snapshot<'_>,
     ) -> HostResult<()> {
-        let Some(reader) = &mut self.reader else {
+        if !self.active {
             return Ok(());
-        };
+        }
         projection.history = self.history.clone();
-        reader.read(|s| projection.restore_text(plan, labels, s))?;
+        projection.restore_text(plan, labels, snapshot)?;
         for (lineage, entry) in self.history.0.borrow().iter().take(self.accepted) {
             if *lineage == plan.header.lineage {
                 durable::replay(&mut projection.world, entry);

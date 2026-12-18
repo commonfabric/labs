@@ -173,11 +173,31 @@ impl Bursts {
 
     /// Waits for the earliest deadline. Cancellation before the deadline preserves every slot.
     pub async fn expired(&mut self) -> Vec<Opening> {
-        let Some(deadline) = self.0.values().map(|c| c.deadline).min() else {
+        self.expired_except(None)
+            .await
+            .into_iter()
+            .map(|(_, open)| open)
+            .collect()
+    }
+
+    /// A verified seal received on time keeps its own slot while the
+    /// sequencer checks ordering and confirms the durable outcome.
+    pub(crate) async fn expired_except(&mut self, sealing: Option<u16>) -> Vec<(u16, Opening)> {
+        let Some(deadline) = self
+            .0
+            .iter()
+            .filter(|(slot, _)| Some(**slot) != sealing)
+            .map(|(_, c)| c.deadline)
+            .min()
+        else {
             return std::future::pending().await;
         };
         tokio::time::sleep_until(deadline).await;
-        self.drop_due(Some(Instant::now()))
+        let now = Instant::now();
+        self.0
+            .extract_if(.., |slot, c| Some(*slot) != sealing && now >= c.deadline)
+            .map(|(slot, c)| (slot, c.opening))
+            .collect()
     }
 
     /// Passing no clock drains the session on disconnect.

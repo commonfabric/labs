@@ -277,32 +277,30 @@ impl SpaceInstance {
     /// Advances a bounded amount of history on a writer turn. A branch pins
     /// its base and clock skew extends the lifetime of every retry key.
     pub fn retain_outcomes(&mut self, now_ms: i64, lead: u64) -> binding::Result<()> {
-        use commonfabric_core_store::{binding::Retention, log};
+        use commonfabric_core_store::{binding::Retention, history::Branch, log};
         let window = AdmissionConfig::default()
             .retry_window_ms
             .saturating_add(lead);
-        let keep = self.store.reader()?.read(|s| {
+        let keep = self.store.read(|s| {
             let head = s.image_positions()?;
             let floor = log::history_floor(s)?.max(1);
             if floor >= head.batch {
                 return Ok(None);
             }
-            let record = log::read_batch(s, head.generation, floor)?
-                .ok_or(Error::Format("Missing history floor"))?;
-            Ok(
-                (record.header.coarse_time_ms < now_ms.saturating_sub_unsigned(window))
-                    .then_some(head.batch),
-            )
+            let time = log::batch_time(s, floor)?;
+            Ok((time < now_ms.saturating_sub_unsigned(window)).then_some(head.batch))
         })?;
         let Some(mut keep_from) = keep else {
             return Ok(());
         };
         if let Some(owner) = self.owners().next() {
-            for branch in self
-                .branches(owner)
-                .map_err(|_| Error::Format("Cannot read retention pins"))?
-            {
-                keep_from = keep_from.min(branch.base_batch);
+            const INVALID_PIN: Error = Error::Format("Cannot read retention pins");
+            for id in self.branch_ids(owner).map_err(|_| INVALID_PIN)? {
+                if let Some(branch) =
+                    Branch::open_current(&self.store, owner, id).map_err(|_| INVALID_PIN)?
+                {
+                    keep_from = keep_from.min(branch.base_batch());
+                }
             }
         }
         for _ in 0..2 {
@@ -312,6 +310,7 @@ impl SpaceInstance {
                 retry_window_ms: window,
                 vacuum_pages: 4,
             })?;
+            self.admin.retain_receipts(progress.history_floor);
             if progress.retry_pending || progress.history_floor >= keep_from {
                 break;
             }

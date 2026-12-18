@@ -59,6 +59,7 @@ pub struct Active {
 
 impl Catalog {
     pub fn open(root: &Path, import: bool) -> HostResult<Self> {
+        commonfabric_core_store::binding::initialize_sqlite()?;
         let mut db = Connection::open(root.join("catalog.sqlite"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
         if !db

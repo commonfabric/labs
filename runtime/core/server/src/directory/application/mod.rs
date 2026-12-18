@@ -47,10 +47,10 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
-pub(super) use event::Prefix;
+pub(super) use event::Setter;
 pub(super) use read::Read;
 pub(crate) use read::delivered_file;
-pub(super) use read::{Fanout, Released};
+pub(super) use read::{Fanout, Preview, Released};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 pub(crate) use ui::Controls;
 
@@ -239,8 +239,11 @@ impl Worker {
         let core = Self::engine(policy)?;
         let mut receipts = Receipts::detached(store, &core)?;
         receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);
-        let public =
-            LabelStore::open(store)?.write(store, |tx| tx.intern_class(Default::default()))?;
+        let mut labels = LabelStore::open(store)?;
+        let public = match labels.class_shape(0) {
+            Some(_) => 0,
+            None => labels.write(store, |tx| tx.intern_class(Default::default()))?,
+        };
         // Reconcile both durable bounds before exposing the space. A read
         // needs no new ingress, and other writers may advance the bound.
         reservations(store)?;
@@ -302,7 +305,13 @@ impl ProviderExpiry {
     }
 }
 
+enum Capture {
+    Provider,
+    Preview,
+}
+
 struct Projection {
+    preview_rows: Option<read::PreviewRows>,
     provider_rows: Option<Vec<ConfirmedRow>>,
     provider_expiry: ProviderExpiry,
     narrowed: bool,
@@ -342,7 +351,7 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
-    capture_provider: bool,
+    capture: Option<Capture>,
     request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
@@ -443,15 +452,11 @@ impl Live {
 
     /// Reserves application ingress under the exclusive space turn when the
     /// next admission needs it.
-    fn with_ingress(mut self, settings: &CreationPolicy) -> HostResult<Self> {
+    fn with_ingress(mut self, _settings: &CreationPolicy) -> HostResult<Self> {
         if self.application.needs_ingress(self.core.store())? {
-            let mut store = self.core.into_store()?;
+            let (mut store, resume) = self.core.pause_rows()?;
             self.application.admission = Some(admission(&mut store)?);
-            self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
-                store,
-                settings.sender_role,
-            )?;
-            settings.configure(&mut self.core);
+            self.core = resume(store)?;
         }
         Ok(self)
     }
@@ -459,7 +464,7 @@ impl Live {
     fn execution(&self) -> Execution<'_> {
         Execution {
             windows: None,
-            capture_provider: false,
+            capture: None,
             request: None,
             live: Some(self),
             core: Some(&self.core),
@@ -1457,14 +1462,28 @@ impl Execution<'_> {
                 }
             }
         }
-        let provider_rows = (self.capture_provider
+        let mut provider_rows = None;
+        let mut preview_rows = None;
+        if let Some(capture) = &self.capture
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
             && plan.interface.requires.is_empty()
             && plan.rules.is_empty()
-            && plan.inputs.values().all(|d| d.wish.is_none()))
-        .then(|| rows.clone());
+            && plan.inputs.values().all(|d| d.wish.is_none())
+        {
+            match capture {
+                Capture::Provider => provider_rows = Some(rows.clone()),
+                Capture::Preview => {
+                    let directory = self.application.directory.upgrade()?;
+                    preview_rows = Some(read::PreviewRows::capture(
+                        &rows,
+                        &policy,
+                        &directory.preview_bytes,
+                    )?);
+                }
+            }
+        }
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         world.issue_instance = Some(Id::from_bytes(instance));
         for (relation, id) in grouped_labels {
@@ -1656,6 +1675,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
+            preview_rows,
             provider_rows,
             provider_expiry,
             narrowed: loaded.is_some(),

@@ -256,6 +256,14 @@ impl Administration {
         })
     }
 
+    // Replay keeps refused guards but drops successful save keys below the floor.
+    pub(super) fn retain_receipts(&mut self, floor: u64) {
+        self.receipts.retain(|_, result| match result {
+            Ok(saved) => saved.position >= floor,
+            Err(_) => true,
+        });
+    }
+
     fn apply(&mut self, p: Pending) -> binding::Result<()> {
         let actor = p.actor;
         match p.change {
@@ -750,10 +758,7 @@ impl SpaceInstance {
     ) -> Result<Option<Installation>> {
         self.owner(actor)?;
         let branch = self.open_branch(actor, id)?;
-        let Some((index, event)) = branch_save(&branch, actor, key) else {
-            return Ok(None);
-        };
-        Ok(Some(rehearsal_details(event, index)?.0))
+        Ok(branch_installation_receipt(branch.events(), actor, key)?)
     }
 
     /// The compile hook runs once for a fresh request. A check never opens
@@ -820,7 +825,9 @@ impl SpaceInstance {
             .transpose()?;
         if !request.check {
             if let Some(branch) = &branch {
-                if let Some((index, event)) = branch_save(branch, actor, request.client_event_id) {
+                if let Some((index, event)) =
+                    branch_save(branch.events(), actor, request.client_event_id)
+                {
                     return Ok(SaveResult::Saved(rehearsal(event, index)?.0));
                 }
             } else if let Some(saved) = self.saved_receipt(actor, request.client_event_id)? {
@@ -1117,16 +1124,48 @@ pub struct Installation {
     pub imports: Vec<Hash>,
 }
 
-fn branch_save<'a>(
-    branch: &'a Branch,
+/// Matches a branch invocation against its exact target, actor and retry key.
+pub fn branch_invocation<'a>(
+    events: &'a [BranchEvent],
+    actor: PrincipalId,
+    target: &[u8],
+    key: &[u8],
+) -> Option<&'a commonfabric_core_store::schema::outcome::Outcome> {
+    events.iter().find_map(|event| {
+        if event.principal == actor.0
+            && event.target == target
+            && let EventOutcome::Invocation { receipt, .. } = &event.logged.outcome
+            && receipt.event.as_deref() == Some(key)
+        {
+            Some(receipt.as_ref())
+        } else {
+            None
+        }
+    })
+}
+
+/// Matches a private installation by its original actor and retry key.
+pub fn branch_save<'a>(
+    events: &'a [BranchEvent],
     actor: PrincipalId,
     key: &[u8],
 ) -> Option<(usize, &'a BranchEvent)> {
-    branch.events().iter().enumerate().find(|(_, e)| {
+    events.iter().enumerate().find(|(_, e)| {
         e.target == REHEARSAL
             && e.principal == actor.0
             && e.arguments.get(3).is_some_and(|arg| arg.value == key)
     })
+}
+
+/// Recovers the original lock and imports from an authorized branch journal.
+pub fn branch_installation_receipt(
+    events: &[BranchEvent],
+    actor: PrincipalId,
+    key: &[u8],
+) -> binding::Result<Option<Installation>> {
+    branch_save(events, actor, key)
+        .map(|(index, event)| rehearsal_details(event, index).map(|(receipt, _)| receipt))
+        .transpose()
 }
 
 pub fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, ExecutablePlan)> {
@@ -1141,7 +1180,7 @@ fn rehearsal_details(
     let [plan, bundle, _, _] = event.arguments.as_slice() else {
         return Err(INVALID);
     };
-    let EventOutcome::Accepted(bytes) = &event.outcome else {
+    let EventOutcome::Accepted(bytes) = &event.logged.outcome else {
         return Err(INVALID);
     };
     let plan = decode_executable(&plan.value)?;
@@ -1856,18 +1895,11 @@ impl SpaceInstance {
         key: &[u8],
     ) -> Result<Option<Box<commonfabric_core_store::schema::outcome::Outcome>>> {
         let branch = self.open_branch(actor, id)?;
-        let target = target.encode();
-        Ok(branch.events().iter().find_map(|event| {
-            if event.principal == actor.0
-                && event.target == target
-                && let EventOutcome::Invocation { receipt, .. } = &event.outcome
-                && receipt.event.as_deref() == Some(key)
-            {
-                Some(receipt.clone())
-            } else {
-                None
-            }
-        }))
+        Ok(
+            branch_invocation(branch.events(), actor, &target.encode(), key)
+                .cloned()
+                .map(Box::new),
+        )
     }
 
     /// Records a trusted executor decision. Only the executor may build

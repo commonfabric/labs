@@ -99,28 +99,21 @@ fn installation(
 pub(crate) fn bindings(store: &Store, plan: &ExecutablePlan) -> HostResult<Bootstrap> {
     let lineage = plan.header.lineage;
     let mut seed = Bootstrap::default();
-    let lineages: BTreeSet<_> = store
-        .retained_plans()?
-        .into_iter()
-        .map(|p| p.header.lineage)
-        .collect();
-    for installed in lineages {
-        if let Some(bytes) = store.installation(installed)? {
-            let Installation {
-                bindings,
-                rows,
-                members,
-                ..
-            } = if installed == lineage {
-                installation(store, &bytes, plan)?.0
-            } else {
-                crate::persistence::decode(&bytes)?
-            };
-            seed.inputs.extend(bindings);
-            seed.members.extend(members);
-            if installed == lineage {
-                seed.rows = rows;
-            }
+    for (current, bytes) in store.installation_descriptors(lineage)? {
+        let Installation {
+            bindings,
+            rows,
+            members,
+            ..
+        } = if current {
+            installation(store, &bytes, plan)?.0
+        } else {
+            crate::persistence::decode(&bytes)?
+        };
+        seed.inputs.extend(bindings);
+        seed.members.extend(members);
+        if current {
+            seed.rows = rows;
         }
     }
     Ok(seed)

@@ -76,6 +76,8 @@ pub(crate) struct Database {
     pub(super) db: Connection,
     pub(super) memory: bool,
     work: Cell<Work>,
+    // File-backed images can outlive the scan connection that installed them.
+    pub(crate) blob_work: Arc<std::sync::Mutex<Work>>,
     authorizing_read: Arc<AtomicBool>,
 }
 
@@ -139,7 +141,7 @@ impl Database {
         Self::open(path, flags)
     }
 
-    pub(super) fn connect(path: &Path, flags: OpenFlags) -> Result<Self> {
+    pub(crate) fn connect(path: &Path, flags: OpenFlags) -> Result<Self> {
         probe::register()?;
         let before = probe::io_counts()[0];
         let db = Connection::open_with_flags_and_vfs(path, flags, probe::VFS)?;
@@ -166,6 +168,7 @@ impl Database {
             changed_groups: Default::default(),
             db,
             memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
+            blob_work: Default::default(),
             work: Cell::new(Work {
                 pages_read,
                 bytes_read,
@@ -197,8 +200,14 @@ impl Database {
         Ok(())
     }
 
-    pub(super) fn take_work(&self) -> Work {
+    pub(crate) fn take_work(&self) -> Work {
         self.work.take()
+    }
+
+    pub(super) fn take_with_blobs(&self) -> Work {
+        let mut work = self.take_work();
+        work += std::mem::take(&mut *self.blob_work.lock().expect("Blob work"));
+        work
     }
 
     pub(super) fn add_work(&self, other: Work) {

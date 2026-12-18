@@ -118,7 +118,9 @@ impl Scan {
         // A private memory database has no path for an independent reader.
         let detached = path.is_empty() || positions.batch < arena.batch();
         if !detached {
-            loaded.attach_blobs(&path, &self.schema).map_err(convert)?;
+            loaded
+                .attach_blobs(&path, &self.schema, snapshot.db())
+                .map_err(convert)?;
         }
         arena.check_room(0).map_err(convert)?;
         let mut ids = Vec::new();

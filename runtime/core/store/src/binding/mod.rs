@@ -5,8 +5,19 @@ mod backfill;
 mod checkpoint;
 mod connection;
 pub(crate) mod files;
+mod origins;
+pub(crate) use origins::EFFECT_ORIGINS;
+pub use origins::EngineIntent;
 mod parked;
 mod probe;
+#[cfg(feature = "test-support")]
+pub use probe::{ProcessIo, observe_process_io, process_io, watch_entry_pages};
+pub use probe::{ThreadIo, configure_sqlite, thread_io};
+
+/// Registers the shared store VFS once, including for concurrent opens.
+pub fn initialize_sqlite() -> Result<()> {
+    Ok(probe::register()?)
+}
 pub use parked::ParkedRead;
 mod read_gate;
 mod release;
@@ -451,6 +462,29 @@ fn active_plan_key(lineage: LineageId) -> String {
     format!("active/{}", installation_key(lineage))
 }
 
+#[cfg(feature = "test-support")]
+static TEST_GATES: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Pauses the running server's space until the test releases maintenance.
+#[cfg(feature = "test-support")]
+pub fn pause_space_reads_for_test(
+    path: &Path,
+    blocked: impl FnOnce() + Send + 'static,
+    paused: impl FnOnce(),
+) -> Result<()> {
+    let gate = TEST_GATES
+        .lock()
+        .unwrap()
+        .get(&path.canonicalize()?)
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or(Error::Format("Missing live space"))?;
+    let _pause = gate.pause()?;
+    gate.notify_waiter(blocked);
+    paused();
+    Ok(())
+}
+
 impl Store {
     /// The executable selected by this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
@@ -621,6 +655,11 @@ impl Store {
             store.ensure_projection_indexes()?;
         }
         store.open_members()?;
+        #[cfg(feature = "test-support")]
+        TEST_GATES
+            .lock()
+            .unwrap()
+            .insert(store.path.clone(), Arc::downgrade(&store.readers));
         Ok((store, head))
     }
 
@@ -750,7 +789,8 @@ impl Store {
         if self.lock.is_some() && self.checkpointer.is_none() {
             // SQLite shares the WAL index by inode. Release the lease before
             // the first pragma on the replacement attaches a writable index.
-            let db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let mut db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.blob_work = self.db.blob_work.clone();
             db.keep_wal_on_close()?;
             db.include_work(self.db.take_work());
             self.db = db;
@@ -826,6 +866,16 @@ impl Store {
             .into_iter()
             .map(|(_, bytes)| Ok(commonfabric_core_ir::plan::decode_executable(&bytes)?))
             .collect()
+    }
+
+    /// Reads each installation descriptor in lineage order, marking the
+    /// requested lineage without decoding historical executable revisions.
+    pub fn installation_descriptors(&self, lineage: LineageId) -> Result<Vec<(bool, Vec<u8>)>> {
+        self.db.query(
+            "SELECT k=?,v FROM meta WHERE k GLOB 'installation/*' ORDER BY k",
+            [installation_key(lineage)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     /// Returns the stored keys and complete frames for comparison with verified plans.
@@ -1144,9 +1194,39 @@ impl Store {
         Ok(value)
     }
 
+    /// Identifies this open writer across a handoff to another thread.
+    pub fn same_writer(&self) -> impl FnOnce(&Self) -> bool + use<> {
+        let readers = Arc::downgrade(&self.readers);
+        move |store| readers.ptr_eq(&Arc::downgrade(&store.readers))
+    }
+
+    /// Detects intervening writes, including changes outside the sequencer,
+    /// without opening a snapshot behind the maintenance barrier.
+    pub fn unchanged(&self) -> impl FnOnce(&Self) -> bool + use<> {
+        let same_writer = self.same_writer();
+        let epoch = self.readers.combined.epoch();
+        move |store| same_writer(store) && store.readers.combined.epoch() == epoch
+    }
+
     /// Runs a fresh read transaction on a connection local to this store.
     /// A nested read opens its own snapshot. Only one idle connection survives.
     pub fn read<T>(&self, query: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        Ok(self.read_counted(query)?.0)
+    }
+
+    /// Includes the snapshot in this store's request counters.
+    pub fn read_accounted<T>(&self, query: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        let (value, work) = self.read_counted(query)?;
+        self.add_work(work);
+        Ok(value)
+    }
+
+    /// Measures the complete snapshot, including opening a cold connection,
+    /// validating its catalog and releasing its mapping.
+    pub fn read_counted<T>(
+        &self,
+        query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
+    ) -> Result<(T, Work)> {
         let mut reader = match self.idle_reader.take() {
             Some(reader) => reader,
             None => self.reader()?,
@@ -1160,13 +1240,16 @@ impl Store {
                 Ok(())
             })?;
         }
+        let work = reader.take_work();
         self.idle_reader.replace(Some(reader));
-        Ok(value)
+        Ok((value, work))
     }
 
     /// Opens a separate read-only connection to the same space.
     pub fn reader(&self) -> Result<Reader> {
-        Reader::open(&self.path, self.readers.clone(), self.lock.is_none())
+        let mut reader = Reader::open(&self.path, self.readers.clone(), self.lock.is_none())?;
+        reader.db.blob_work = self.db.blob_work.clone();
+        Ok(reader)
     }
 
     /// Opens a read-only connection for a bulk load at a durable position.
@@ -1179,9 +1262,9 @@ impl Store {
         Ok(reader)
     }
 
-    /// Returns work observed on the writer connection and resets its counters.
+    /// Returns and resets work from the writer and its image blob reader.
     pub fn take_work(&self) -> Work {
-        self.db.take_work()
+        self.db.take_with_blobs()
     }
 
     /// Attributes work from an auxiliary read connection to this store.
@@ -1386,6 +1469,8 @@ impl Drop for Store {
         self.members.close();
         self.idle_reader.take();
         self.readers.close();
+        #[cfg(feature = "test-support")]
+        TEST_GATES.lock().unwrap().remove(&self.path);
     }
 }
 
@@ -1730,6 +1815,19 @@ impl Reader {
         Ok(result)
     }
 
+    /// Holds the same admission barrier as WAL maintenance for a server test.
+    #[cfg(feature = "test-support")]
+    pub fn pause_reads_for_test(
+        &self,
+        blocked: impl FnOnce() + Send + 'static,
+        paused: impl FnOnce(),
+    ) -> Result<()> {
+        let _pause = self.gate.pause()?;
+        self.gate.notify_waiter(blocked);
+        paused();
+        Ok(())
+    }
+
     /// The time used for expiry throughout the current request.
     pub fn snapshot_time(&self) -> Option<u64> {
         self.pinned.map(|(time, _)| time)
@@ -1800,7 +1898,7 @@ impl Reader {
 /// The catalog and rows visible inside one read transaction.
 pub struct Snapshot<'a> {
     combined: Option<(&'a aggregate::Combined, u64, u64)>,
-    observe: Option<&'a (dyn Fn(ScanBatch<'_>) + Sync)>,
+    observe: Option<rows::Observer<'a>>,
     db: &'a Database,
     catalog: &'a Catalog,
 }

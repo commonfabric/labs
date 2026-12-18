@@ -75,6 +75,12 @@ pub struct OverlayView<'a> {
 }
 
 impl OverlayView<'_> {
+    /// Restores collaborative metadata at the verified head of this batch.
+    /// The caller must replay accepted predecessors before exposing the text.
+    pub fn durable_snapshot(&self) -> &Snapshot<'_> {
+        self.base.snapshot
+    }
+
     /// Resolves an unambiguous client event within this principal and instance,
     /// including decisions already made in the current turn.
     pub fn predecessor(

@@ -37,13 +37,41 @@ pub fn has_pending(store: &Store) -> Result<bool> {
         .is_empty())
 }
 
-pub(crate) const SCHEMA: &str = "
+// A queue can first appear during an epoch claim or a dispatcher upgrade.
+// Install its provenance trigger in that transaction, before the first effect.
+pub(crate) fn ensure_queue(db: &crate::binding::Database) -> Result<()> {
+    if db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.batch(QUEUE)?;
+        if !db
+            .query(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox_origins'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            db.batch(crate::binding::EFFECT_ORIGINS)?;
+        }
+    }
+    Ok(())
+}
+
+const QUEUE: &str = "
 CREATE TABLE IF NOT EXISTS outbox (
     idempotency_key BLOB PRIMARY KEY, batch INTEGER NOT NULL, sink BLOB NOT NULL,
     payload BLOB NOT NULL, digest BLOB NOT NULL, label INTEGER NOT NULL,
     principal BLOB NOT NULL, expires_at_ms INTEGER NOT NULL,
     state INTEGER NOT NULL DEFAULT 0
-) WITHOUT ROWID;
+) WITHOUT ROWID;";
+
+pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS outbox_attempts (
     request_id BLOB NOT NULL, attempt INTEGER NOT NULL, reservation BLOB NOT NULL,
     PRIMARY KEY(request_id, attempt)

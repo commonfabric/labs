@@ -128,7 +128,7 @@ impl Resolver<'_> {
         ids: &SessionIds,
         event: &EventMessage,
     ) -> Result<Datum, ReasonClass> {
-        self.checked_arguments(store, ids, event, false)
+        self.checked_arguments(store, ids, event, false, None)
     }
     pub(crate) fn checked_arguments(
         &self,
@@ -136,6 +136,7 @@ impl Resolver<'_> {
         ids: &SessionIds,
         event: &EventMessage,
         installed: bool,
+        verified: Option<(PlanHash, &ExecutablePlan)>,
     ) -> Result<Datum, ReasonClass> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
         if self.access(store).is_none()
@@ -152,16 +153,26 @@ impl Resolver<'_> {
         if event.plan.is_some_and(|hash| hash != instance.plan.0) {
             return Err(Invalid);
         }
-        let plan = super::Declarations::load(store, instance.plan).map_err(|_| Unavailable)?;
+        // The directory has already verified these exact installed bytes.
+        // Session identity, target visibility and reference checks still run.
+        let declarations;
+        let plan = match verified {
+            Some((hash, plan)) if hash == instance.plan => plan,
+            Some(_) => return Err(Invalid),
+            None => {
+                declarations =
+                    super::Declarations::load(store, instance.plan).map_err(|_| Unavailable)?;
+                &declarations.plan
+            }
+        };
         let ty = plan
-            .plan
             .handlers
             .get(&HandlerId(event.handler))
             .ok_or(NotFound)?
             .argument_row_type;
         let value = Core::pending_arguments(&event.arguments, &LabelDictionary::new().public())
             .ok_or(Invalid)?;
-        self.argument(store, &plan.plan, ty, &value)
+        self.argument(store, plan, ty, &value)
     }
 
     /// Resolves strings only where the verified handler declares a reference.

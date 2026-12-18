@@ -217,6 +217,27 @@ impl Store {
 
     /// Installs the space's composition tables before opening readers.
     pub fn prepare_instances(&mut self) -> Result<()> {
+        // Wake can reuse the current schema. A legacy root journal still
+        // needs its founder migration even when every object is present.
+        if self.db().query(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN (
+                'pattern_refs','pattern_gestures','pattern_installs',
+                'external_instances','instance_labels','pattern_versions',
+                'root_events','space_root','instances',
+                'instances_lineage','linked_instances','upgrade_instances',
+                'instances_owner','bindings','captured_verbs',
+                'captured_children','owner_state','overrides',
+                'override_marks','interface_rows','interface_inputs',
+                'interface_keys','interface_asc','interface_desc',
+                'interface_classes','interface_add','interface_remove')
+             AND (name!='root_events' OR instr(lower(sql),'actor blob')>0)
+             AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pattern_references')",
+            [],
+            |r| r.get::<_, usize>(0),
+        )? == [27]
+        {
+            return Ok(());
+        }
         self.write(|writer| writer.write_op(|db| {
             if !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pattern_references'", [], |_| Ok(()))?.is_empty() {
                 db.batch("ALTER TABLE pattern_references RENAME TO pattern_refs")?;

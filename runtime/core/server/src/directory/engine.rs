@@ -765,8 +765,9 @@ impl Live {
         let writing =
             matches!(&message, ClientMessage::Event(m) if !crate::exec_core::is_refresh(m));
         self.retire_replaced_root(Some(root))?;
-        let mut store = self.core.into_store()?;
-        if self.engine.is_none() {
+        let (mut store, resume) = self.core.pause_rows()?;
+        let opening = self.engine.is_none();
+        if opening {
             let directory = self
                 .application
                 .directory
@@ -879,7 +880,13 @@ impl Live {
                 .ok_or("Directory stopped")?;
             engine.publication = directory.stage_engine_rules(&store, id, peer)?;
         }
-        self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
+        let store = Self::pump(&mut self.engine, store, self.generation)?;
+        if opening {
+            self.core = SpaceInstance::open(store, policy.sender_role)?;
+            policy.configure(&mut self.core);
+        } else {
+            self.core = resume(store)?;
+        }
         if writing {
             self.publish_response(*root.id.as_bytes())?;
         }
@@ -889,7 +896,7 @@ impl Live {
     pub(super) fn refresh_home(
         mut self,
         homes: std::collections::BTreeSet<SpaceId>,
-        policy: &CreationPolicy,
+        _policy: &CreationPolicy,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
             for c in engine.clients.values() {
@@ -910,10 +917,10 @@ impl Live {
                     engine.queue.source_changed(c.session.acting.id);
                 }
             }
-            let store = self.core.into_store()?;
+            let (store, resume) = self.core.pause_rows()?;
             engine.link_reads.lock().unwrap().reserved =
                 std::mem::take(self.application.sources.get_mut());
-            self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
+            self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
             *self.application.sources.get_mut() = std::mem::take(
                 &mut self
                     .engine
@@ -932,15 +939,12 @@ impl Live {
     fn pump(
         slot: &mut Option<Engine>,
         store: commonfabric_core_store::binding::Store,
-        policy: &CreationPolicy,
         generation: u64,
-    ) -> HostResult<SpaceInstance> {
+    ) -> HostResult<Store> {
         let engine = slot.take().expect("active engine");
         let (engine, store) = engine.pump(store, generation)?;
         *slot = Some(engine);
-        let mut core = SpaceInstance::open(store, policy.sender_role)?;
-        policy.configure(&mut core);
-        Ok(core)
+        Ok(store)
     }
 }
 
@@ -1400,7 +1404,7 @@ impl Live {
         mut self,
         peer: &Peer,
         control: commonfabric_core_abi::collaborative::Request,
-        policy: &CreationPolicy,
+        _policy: &CreationPolicy,
     ) -> HostResult<Self> {
         let Some((engine, session)) = self.engine.as_mut().and_then(|engine| {
             let session = engine.clients.get(&peer.id)?.session.clone();
@@ -1409,11 +1413,8 @@ impl Live {
             peer.send(control.refusal().encode().ok_or("Invalid editor denial")?);
             return Ok(self);
         };
-        let mut running = engine
-            .paused
-            .take()
-            .unwrap()
-            .resume(self.core.into_store()?);
+        let (store, resume) = self.core.pause_rows()?;
+        let mut running = engine.paused.take().unwrap().resume(store);
         let editor = control.editor;
         if running.editor(engine.core.get_mut(), &session, control)? {
             peer.rooms.lock().unwrap().insert(editor);
@@ -1422,11 +1423,11 @@ impl Live {
         }
         let (store, paused) = running.pause()?;
         engine.paused = Some(paused);
-        self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
+        self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
         Ok(self)
     }
 
-    fn disconnect(mut self, id: SpaceId, policy: &CreationPolicy) -> HostResult<Self> {
+    fn disconnect(mut self, id: SpaceId, _policy: &CreationPolicy) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine
             && let Some(client) = engine.clients.remove(&id)
         {
@@ -1441,12 +1442,8 @@ impl Live {
                 .directory_links()
                 .remove(&client.session.acting.id);
             engine.queue.disconnect(&client.session);
-            self.core = Self::pump(
-                &mut self.engine,
-                self.core.into_store()?,
-                policy,
-                self.generation,
-            )?;
+            let (store, resume) = self.core.pause_rows()?;
+            self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
         }
         Ok(self)
     }
@@ -1487,7 +1484,7 @@ impl Peer {
                     .lookup(move || {
                         turn.slot.update(|live| {
                             let mut live = live.disconnect(id, &directory.policy)?;
-                            live.subscribers.remove(&id);
+                            live.remove_subscriber(id);
                             directory.finish_sources(&mut live)?;
                             Ok(live)
                         })
@@ -1792,7 +1789,126 @@ mod recovery {
         exercise(Case::LinkList)
     }
 
+    #[test]
+    fn write_io_budget_note_edits_reuse_the_open_writer() -> HostResult<()> {
+        isolated_budget(Case::NoteIo)
+    }
+
+    #[test]
+    fn write_io_budget_engine_edits_reuse_the_open_writer() -> HostResult<()> {
+        isolated_budget(Case::EngineIo)
+    }
+
+    // The process counters include every worker and the default SQLite VFS
+    // used by the catalog. Only this request may be active during a sample.
+    fn isolated_budget(case: Case) -> HostResult<()> {
+        const CHILD: &str = "CF_TEST_ISOLATED_WRITE_BUDGET";
+        if std::env::var_os(CHILD).is_some() {
+            commonfabric_core_store::binding::observe_process_io()?;
+            return exercise(case);
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &name, "--nocapture"])
+            .env_remove("CF_WORK_LOG")
+            .env(CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    async fn expire_during_maintenance(
+        directory: &super::super::Directory,
+        pool: &crate::http::LookupPool,
+        lease: &crate::lifecycle::Lease,
+        key: &SigningKey,
+        instance: [u8; 32],
+    ) -> HostResult<()> {
+        use crate::lifecycle::{
+            burst::Bursts,
+            interaction::{Invocation, Sequences},
+        };
+        use commonfabric_core_client::burst::Setter;
+        let actor = PrincipalId(key.did().digest());
+        let mut session = lease.interaction.clone();
+        session.welcome.as_mut().unwrap().seal_deadline_ms = 1;
+        let mut setter = Setter::new(
+            session.clone(),
+            key.public_key(),
+            commonfabric_core_protocol::interaction::Target {
+                instance,
+                handler: 1,
+                owning_row: None,
+            },
+            [3; 32],
+        )?;
+        let bytes = setter.edit(key, 1, [7; 16], 0, 1, vec![1])?;
+        let verified = Sequences::default()
+            .event(lease, directory, &bytes[0])
+            .unwrap();
+        let Invocation::Event(event, _) = verified.message else {
+            unreachable!()
+        };
+        setter.settled([7; 16]);
+        let micro = setter.edit(key, 2, [8; 16], 0, 2, vec![2])?;
+        let reader = directory
+            .shared
+            .available(actor.0)
+            .unwrap()
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .core
+            .store()
+            .reader()?;
+        let (blocked, waiting) = tokio::sync::oneshot::channel();
+        let (paused, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let maintenance = std::thread::spawn(move || {
+            reader.pause_reads_for_test(
+                move || {
+                    let _ = blocked.send(());
+                },
+                || {
+                    paused.send(()).unwrap();
+                    wait.recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                },
+            )
+        });
+        ready.await?;
+        let check = || directory.predecessor_settled(pool, actor, &event, &event.client_event_id);
+        let checks = async { tokio::join!(check(), check()) };
+        tokio::pin!(checks);
+        tokio::select! {
+            biased;
+            _ = &mut checks => panic!("readers crossed the maintenance barrier"),
+            signal = waiting => signal?,
+        }
+        let mut bursts = Bursts::default();
+        bursts
+            .micro(&session, &micro[0], tokio::time::Instant::now(), |_, _| {
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(bursts.expired().await[0].burst_id, [8; 16]);
+        resume.send(())?;
+        let (first, retry) = checks.await;
+        assert!(!first? && !retry?);
+        maintenance.join().unwrap()?;
+        Ok(())
+    }
+
     enum Case {
+        NoteIo,
+        EngineIo,
         LinkList,
         Links,
         TwoBatches,
@@ -1808,7 +1924,16 @@ mod recovery {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        let source = if matches!(case, Case::LinkList) {
+        let source = if matches!(case, Case::NoteIo | Case::EngineIo) {
+            r#"
+            import {type Default, type PatternState, handler, pattern, UI} from "@commonfabric/pattern-language";
+            interface Note { entries: Default<{body:string}[],[]> }
+            const stamp = handler<void, Note>((_, s) => { s.entries.push({body:"edit"}); });
+            export default pattern((s: PatternState<Note>) => ({
+                entries:s.entries.map(e=>e.body), stamp:stamp(s), [UI]:<div>{s.entries.map(e=><p>{e.body}</p>)}</div>
+            }));
+            "#
+        } else if matches!(case, Case::LinkList) {
             r#"
             import {pattern, handler, UI, TITLE, type Default, type PatternState} from "@commonfabric/pattern-language";
             type State = { entries: Default<{name: string}[], []> };
@@ -1958,8 +2083,9 @@ mod recovery {
         let key = SigningKey::from_seed(&[1; 32]);
         let id = key.did().digest();
         let principal = PrincipalId(id);
+        let budget = matches!(case, Case::NoteIo | Case::EngineIo);
         let links = matches!(case, Case::Links | Case::LinkList);
-        let plan = if links || matches!(case, Case::Edits) {
+        let plan = if budget || links || matches!(case, Case::Edits) {
             note(&case)
         } else {
             let mut plan = fixture();
@@ -2096,7 +2222,7 @@ mod recovery {
                         .authority()
                         .clone(),
                 ),
-                true,
+                !matches!(case, Case::NoteIo),
                 Default::default(),
                 SpaceSession {
                     principal,
@@ -2115,7 +2241,15 @@ mod recovery {
                 request_id: 1,
                 space: id.to_vec(),
                 instance: root.id.as_bytes().to_vec(),
-                view: if links {
+                view: if matches!(case, Case::NoteIo) {
+                    plan.interface
+                        .outputs
+                        .iter()
+                        .find(|(_, v)| v.name.current.index_key() == b"entries")
+                        .unwrap()
+                        .0
+                        .0
+                } else if links || budget {
                     crate::http::root_view(&plan).unwrap().0
                 } else {
                     editor.map_or(VIEW.0, |e| e.view)
@@ -2138,7 +2272,7 @@ mod recovery {
                     space: id.to_vec(),
                     instance: root.id.as_bytes().to_vec(),
                     plan: hash,
-                    handler: if links || editor.is_some() {
+                    handler: if budget || links || editor.is_some() {
                         *plan.handlers.keys().next().unwrap()
                     } else {
                         HANDLER
@@ -2148,7 +2282,7 @@ mod recovery {
                     session_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
-                    arguments: if links || editor.is_some() {
+                    arguments: if budget || links || editor.is_some() {
                         Default::default()
                     } else {
                         [(
@@ -2165,6 +2299,15 @@ mod recovery {
                 .unwrap(),
             )
             .unwrap();
+            if matches!(case, Case::NoteIo) {
+                let ClientMessage::Event(event) = &mut message else {
+                    unreachable!()
+                };
+                event.handler = plan.interface.verbs.keys().next().unwrap().0;
+                event.arguments =
+                    commonfabric_core_protocol::argument::encode_arguments(&Default::default())
+                        .unwrap();
+            }
             if let Some(editor) = editor
                 && n != 2
             {
@@ -2207,6 +2350,71 @@ mod recovery {
                 ServerMessage::decode(&output.try_recv()?.0)?,
                 ServerMessage::First(_)
             ));
+        }
+        if budget {
+            use super::super::restore::AUXILIARY_IO;
+            use commonfabric_core_store::binding::process_io;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            let pool = runtime.block_on(async { crate::http::lookup_pool() })?;
+            if matches!(case, Case::EngineIo) {
+                runtime.block_on(expire_during_maintenance(
+                    &directory,
+                    &pool,
+                    &_a,
+                    &key,
+                    *root.id.as_bytes(),
+                ))?;
+            }
+            // First admission durably reserves a block and claims an epoch.
+            for n in 1..=4 {
+                let take = || {
+                    let turn = shared.available(id).unwrap();
+                    let live = turn.slot.live.as_ref().unwrap();
+                    assert_eq!(live.engine.is_some(), matches!(case, Case::EngineIo));
+                    let mut auxiliary = AUXILIARY_IO.get();
+                    if let Some(engine) = &live.engine {
+                        auxiliary += engine.worlds.run(|_| Ok(AUXILIARY_IO.get())).unwrap();
+                    }
+                    (live.core.store().take_work(), process_io(), auxiliary)
+                };
+                let (_, before, prior) = take();
+                let message = event(n);
+                let ClientMessage::Event(ref request) = message else {
+                    unreachable!()
+                };
+                assert!(!runtime.block_on(directory.predecessor_settled(
+                    &pool,
+                    principal,
+                    request,
+                    &request.client_event_id
+                ))?);
+                dispatch(&writer, message)?;
+                let (work, after, auxiliary) = take();
+                let reply = ServerMessage::decode(&first.try_recv()?.0)?;
+                assert!(
+                    matches!(&reply, ServerMessage::Frame(frame) if !frame.deltas.is_empty()),
+                    "{reply:?}"
+                );
+                assert!(
+                    matches!(ServerMessage::decode(&second.try_recv()?.0)?,ServerMessage::Frame(frame) if !frame.deltas.is_empty())
+                );
+                if n > 1 {
+                    assert_eq!(auxiliary, prior);
+                    assert_eq!(after.opens, before.opens);
+                    assert_eq!(after.syncs - before.syncs, 1);
+                    assert!(
+                        after.bytes_read - before.bytes_read <= 256 * 1024,
+                        "{before:?} {after:?}"
+                    );
+                    assert_eq!(work.syncs, 1, "{work:?}");
+                    assert_eq!(work.full_syncs, 1, "{work:?}");
+                    assert_eq!(work.transactions, 1, "{work:?}");
+                    assert!(work.bytes_read <= 128 * 1024, "{work:?}");
+                }
+            }
+            return Ok(());
         }
         if links {
             use commonfabric_core_ir::plan::{SinkClass, TypeDef};
