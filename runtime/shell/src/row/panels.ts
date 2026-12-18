@@ -352,16 +352,27 @@ export async function displayPanels(
       return;
     }
     const history = state.panel === "history";
-    let view = description.exports.find((e) =>
-      designation.kind === "export"
-        ? e.id === designation.export && e.kind === designation.what
-        : e.kind === "view" && (!history || !e.parameters.length)
-    );
-    // Interface patterns can release outputs without declaring a directory view.
-    if (!view && history && designation.kind !== "export") {
-      view = description.exports.find((e) =>
-        e.kind === "output" && !e.parameters.length
-      );
+    const requested = designation.kind === "export"
+      ? description.exports.find((e) =>
+        e.id === designation.export && e.kind === designation.what
+      )
+      : undefined;
+    let view = requested;
+    if (history) {
+      // Keep explicitly addressed projections editable on a rehearsal branch.
+      if (
+        !view || view.parameters.length ||
+        (view.kind !== "view" && view.kind !== "output")
+      ) {
+        view = description.exports.find((e) =>
+          e.kind === "view" && !e.parameters.length
+        ) ??
+          description.exports.find((e) =>
+            e.kind === "output" && !e.parameters.length
+          );
+      }
+    } else if (designation.kind !== "export") {
+      view = description.exports.find((e) => e.kind === "view");
     }
     if (!view || view.kind === "verb") {
       if (history) {
@@ -375,7 +386,7 @@ export async function displayPanels(
       } else inspect(app, driver, description);
       return;
     }
-    const output = history && view.kind === "output";
+    const output = history && view.kind === "output" && view !== requested;
     const rows = output ? element("div") : app;
     if (output) {
       rows.className = "history-output";

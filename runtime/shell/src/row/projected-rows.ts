@@ -9,8 +9,28 @@ import {
 import type { HistoryDelivery } from "./history-scrubber.ts";
 
 /** Uses the field names from the description at the selected position. */
-function outputText(type: StructuralType, value: ResultValue): string {
+export function outputText(type: StructuralType, value: ResultValue): string {
   if (type.kind === "optional") return outputText(type.element, value);
+  if (
+    type.kind === "union" && (value.kind === "enum" || value.kind === "union")
+  ) {
+    const tag = value.kind === "enum" ? value.value : value.tag;
+    const variant = type.fields.find((field) => field.id === tag);
+    if (!variant) return "—";
+    return value.kind === "union" && value.value
+      ? variant.name + " · " + outputText(variant.type, value.value)
+      : variant.name;
+  }
+  if (value.kind === "decimal") {
+    const { coefficient, scale } = value;
+    if (!scale) return String(coefficient);
+    // Bound padding even when the wire scale exceeds the width of an i64.
+    if (scale > 19) return coefficient + "e-" + scale;
+    const sign = coefficient < 0n ? "-" : "";
+    const digits = String(coefficient < 0n ? -coefficient : coefficient)
+      .padStart(scale + 1, "0");
+    return sign + digits.slice(0, -scale) + "." + digits.slice(-scale);
+  }
   if (type.kind === "array" && value.kind === "array") {
     return value.items.map((item) =>
       item ? outputText(type.element, item) : "—"

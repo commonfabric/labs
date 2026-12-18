@@ -11,12 +11,14 @@ Select the title to return to the current space's root. Members, History and
 Inspector stay in the header.
 
 History lets owners preview retained positions in the space and return to Live.
-It shows the first view that needs no arguments. If the pattern has no such
-view, History shows a read-only preview of the first output that needs no
-arguments. The preview shows released data and does not replay the pattern's
-interface or personal controls. Inspector lists the plan hash and exported
-interfaces. Show source history requests the entry module and any earlier
-versions available for restoration.
+When opened from the header, it shows the first view that needs no arguments. If
+there is no such view, History shows a read-only preview of the first output
+that needs no arguments. A direct link to a view or output that needs no
+arguments keeps that projection and its available actions. Actions in a preview
+apply to its private branch. The preview shows released data and does not replay
+the pattern's interface or personal controls. Inspector lists the plan hash and
+exported interfaces. Show source history requests the entry module and any
+earlier versions available for restoration.
 
 When you open a pattern in another space, the shell starts the pattern's
 subscription before loading My Spaces. If an address is missing, the shell

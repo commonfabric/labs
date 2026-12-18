@@ -10,7 +10,7 @@ const paths = {
   history: "M3 5v5h5 M3.5 10a9 9 0 1 1 2 8 M12 7v5l3 2",
   inspector:
     "M9 4H5a1 1 0 0 0-1 1v4 M15 4h4a1 1 0 0 1 1 1v4 M4 15v4a1 1 0 0 0 1 1h4 M15 20h4a1 1 0 0 0 1-1v-4 M8 8l5 11 1.5-4.5L19 13z",
-  home: "m3 10 9-7 9 7v10H3z M9 20v-7h6v7",
+  house: "m3 10 9-7 9 7v10H3z M9 20v-7h6v7",
   plus: "M12 5v14 M5 12h14",
 };
 
@@ -61,7 +61,7 @@ export function spaceNavigation(
 
   const space = element("a");
   space.href = href();
-  const name = element("span", personal ? "Home" : "Space");
+  const name = element("span", personal ? "Personal space" : "Space");
   const title = element("bdi");
   space.append(name, title);
   if (!panel) space.setAttribute("aria-current", "page");
@@ -77,7 +77,7 @@ export function spaceNavigation(
   }
   const personalLink = element("a", "Personal space");
   personalLink.href = home;
-  personalLink.prepend(icon("home"));
+  personalLink.prepend(icon("house"));
   if (personal) personalLink.setAttribute("aria-current", "location");
   const list = element("div");
   menu.append(element("h2", "My Spaces"), personalLink);
