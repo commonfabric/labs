@@ -2048,13 +2048,7 @@ impl Shared {
                     }
                 }
             }
-            // A fence in a later rank also quarantines already completed
-            // turns on that branch until recovery can replay their causes.
-            for (&id, upstream) in &ancestors {
-                if directory.projection_fenced(id, upstream) {
-                    blocked.insert(id);
-                }
-            }
+            let blocked = directory.settlement_blocked(blocked, ancestors);
             let deadline = {
                 let deferred = deferred.lock().unwrap();
                 let complete = pending

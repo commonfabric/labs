@@ -344,6 +344,14 @@ struct Registry {
     signal: Option<mpsc::SyncSender<()>>,
 }
 
+impl Registry {
+    fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
+        std::iter::once(&id)
+            .chain(inputs)
+            .any(|space| self.slots.get(space).is_some_and(|slot| slot.fenced))
+    }
+}
+
 struct Resident {
     readers: Readers,
     slot: Slot,
@@ -1271,11 +1279,28 @@ impl Shared {
     }
 
     pub(super) fn projection_fenced(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> bool {
-        self.registry.lock().map_or(true, |registry| {
-            std::iter::once(&id)
-                .chain(inputs)
-                .any(|space| registry.slots.get(space).is_some_and(|slot| slot.fenced))
-        })
+        self.registry
+            .lock()
+            .map_or(true, |registry| registry.projection_fenced(id, inputs))
+    }
+
+    /// Uses one fence snapshot for cause settlement and effect delivery.
+    /// A consumer can sort before an ancestor fenced after its turn.
+    pub(super) fn settlement_blocked(
+        &self,
+        mut blocked: BTreeSet<SpaceId>,
+        ancestors: impl IntoIterator<Item = (SpaceId, Arc<BTreeSet<SpaceId>>)>,
+    ) -> BTreeSet<SpaceId> {
+        let registry = self.registry.lock();
+        for (id, upstream) in ancestors {
+            if registry
+                .as_ref()
+                .map_or(true, |r| r.projection_fenced(id, &upstream))
+            {
+                blocked.insert(id);
+            }
+        }
+        blocked
     }
 
     pub(super) fn projection_changed(&self) -> Arc<tokio::sync::Notify> {
@@ -1664,4 +1689,37 @@ fn requeued_maintenance_waits_for_every_other_pending_space() {
         assert!(pending.insert([expected; 32]));
         assert!(!pending.insert([expected; 32]));
     }
+}
+
+#[tokio::test]
+async fn settlement_keeps_an_earlier_sorting_subscriber_with_its_hub() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let directory = Directory::open(dir.path(), Default::default())?;
+    let shared = &directory.shared;
+    let subscriber = [1; 32];
+    let hub = [2; 32];
+    let sibling = [3; 32];
+    let source = [4; 32];
+    let ancestors = BTreeMap::from([
+        (hub, Arc::new([source].into())),
+        (subscriber, Arc::new([source, hub].into())),
+        (sibling, Arc::new([source].into())),
+    ]);
+    let mut turn = shared.turn(hub).await;
+    turn.slot.fence();
+    let mut pending = Some(turn);
+    // Dropping the turn publishes the fence. Try between the subscriber
+    // and the hub, then finish publication once the scan releases the lock.
+    let scan = ancestors.clone().into_iter().inspect(|(id, _)| {
+        if *id == hub && shared.registry.try_lock().is_ok() {
+            drop(pending.take());
+        }
+    });
+    assert!(shared.settlement_blocked(BTreeSet::new(), scan).is_empty());
+    drop(pending);
+    assert_eq!(
+        shared.settlement_blocked(BTreeSet::new(), ancestors),
+        [subscriber, hub].into()
+    );
+    Ok(())
 }
