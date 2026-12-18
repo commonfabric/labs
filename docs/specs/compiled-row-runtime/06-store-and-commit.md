@@ -1094,3 +1094,19 @@ after the database is closed and reopened.
   row's columns, which STORE-7 rules out, multiplies the count. The bytes
   and the wake time per installed relation are not measured, and whether
   the small relations of one plan should share a table is not decided.
+  Convex keeps every table and index of a deployment in two tables, one
+  of document versions and one of index entries keyed by index identifier
+  and key bytes ([Lessons from Convex](lessons-from-convex.md#storage)).
+  That is a working instance of the shared layout, with the cost that no
+  field is a column and every read goes through the one generic index.
+- **A declared index led by the owner.** Instances of one lineage in a
+  space share the lineage's tables (D8, LIFE-15). STORE-6 gives a declared
+  index the key of visibility class, order key, and row identifier, so a
+  window of one instance would pass over the index entries of every other
+  instance of the lineage. The implementation builds a second form of
+  each declared index, led by the visibility class and then the owner,
+  for rows of the space partition. That form is not specified. It also
+  decides what a registered key range holds (VIEW-35): a range on the
+  owner-led form names its instance, and a range on the other form is
+  matched by writes to every instance. Which forms a plan declares, and
+  for which partitions, is to be stated in STORE-6 and PLAN-101.
