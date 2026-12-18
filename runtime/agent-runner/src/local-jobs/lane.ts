@@ -1025,8 +1025,9 @@ export class LocalJobLane {
     if (this.#stopping && signal.aborted) return;
     await this.#removeOutbox(job.id, narrowed.profile.outboxes);
     // The passages the result cites are kept with the job, with their labels
-    // and their pages' addresses, for the person's display, and for a later
-    // job of theirs whose ceiling admits a passage's label. Each says whether
+    // and their pages' addresses, for the person's display, and so that a
+    // later job of theirs whose ceiling admits a passage's label may read it,
+    // which nothing here does yet. Each says whether
     // its label is assumed, `true` or `false`, so that one without the field
     // was stored before it.
     if (result.outcome === "completed") {

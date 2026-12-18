@@ -103,6 +103,7 @@ export const createToolsSmallContext = (
   let cfcSequence = 0;
   return {
     runId: "run-1",
+    cfcLabelAssumed: () => false,
     cfcEnforcementMode: "observe",
     skillScriptExecutionTarget: "sandbox",
     workspaceHostPath,

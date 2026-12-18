@@ -1566,7 +1566,9 @@ of a page's content (a snapshot, or a `get` of its text or title) showed the
 agent, on a page of one site with no frame of another; the harness finds the
 latest such read and mints a passage reference holding the text as that read
 showed it, line breaks included, that page's site, and the label of what the
-agent had read joined with that read's. Text no such read showed it, such as
+agent had read joined with that read's. Where the read's white space would take
+the text past 500 characters, it holds the text as compared, each run of white
+space one space. Text no such read showed it, such as
 a script's result or an address, is refused.
 
 From its record of that read, and never from a model, the harness also gives
@@ -1630,7 +1632,7 @@ cited and at most 50 of them, as `passage` events
 `BrowserObserved` atom where the passage has one and `address` is
 `{ url, label }` where it has one, and the job's record lists them as
 `passages`, so the address is kept at rest with the job's record under its
-label. A passage without `label.integrity`, because the run wrote into its
+label. Nothing in this runtime reads a stored passage in a later job yet. A passage without `label.integrity`, because the run wrote into its
 session or because it was stored before passages carried the atom, is read
 by its label alone, with no claim of where it came from. A browsing run's answer is its
 text, since such a run has no result schema.

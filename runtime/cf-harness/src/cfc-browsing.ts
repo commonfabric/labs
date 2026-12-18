@@ -26,7 +26,9 @@ import {
   clausesEqual,
   type IFCLabel,
 } from "@commonfabric/runner/cfc";
+import { sha256 } from "@commonfabric/content-hash";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { encodeHex } from "@std/encoding/hex";
 
 import type { BrowsingAgentRole } from "./contracts/browsing-receipt.ts";
 
@@ -172,15 +174,8 @@ export type BrowserObservedPassageAtom = {
  * The digest a passage's atom names `text` by: `sha256:` and the hex of the
  * SHA-256 of its UTF-8 bytes.
  */
-export const browsingTextDigest = async (text: string): Promise<string> =>
-  `sha256:${
-    Array.from(
-      new Uint8Array(
-        await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
-      ),
-      (byte) => byte.toString(16).padStart(2, "0"),
-    ).join("")
-  }`;
+export const browsingTextDigest = (text: string): string =>
+  `sha256:${encodeHex(sha256(new TextEncoder().encode(text)))}`;
 
 /** The alternative that releases a hit of the person's data to `site`. */
 export const releasedToSiteAtom = (

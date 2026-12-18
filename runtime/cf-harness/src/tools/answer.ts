@@ -193,7 +193,7 @@ const answerResolvers = (
     // is marked where what the agent had read was labelled by assumption.
     // What it claims of the page is the harness's record of the read, and it
     // claims nothing where the run may have put the text there itself.
-    passage: async (text) => {
+    passage: (text) => {
       const source = answer.passageSource(text);
       if (source === undefined) return undefined;
       const confidentiality = [...read, ...source.confidentiality];
@@ -202,15 +202,13 @@ const answerResolvers = (
         text: source.passage,
         site: source.site,
         confidentiality,
-        ...(context.cfcLabelAssumed?.() === true
-          ? { labelAssumed: true as const }
-          : {}),
+        ...(context.cfcLabelAssumed() ? { labelAssumed: true as const } : {}),
         ...(!source.written
           ? {
             observed: {
               type: BROWSER_OBSERVED_ATOM_TYPE,
               view: "passage",
-              viewDigest: await browsingTextDigest(source.spaced),
+              viewDigest: browsingTextDigest(source.spaced),
               site: source.site,
               credentialed: source.credentialed,
               ...(source.secure === true ? { secure: true } : {}),

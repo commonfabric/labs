@@ -382,9 +382,11 @@ export interface HarnessJobOptions {
  * address, without its fragment or any user name or password, under its own
  * label, which only the person's display admits (CFC BD24, BD34), so that it
  * can link to the page; it is absent where the host reported the page by its
- * origin alone or the harness could not parse it. A later job of the same person reads the text where its ceiling
- * admits its label (CFC BD35), and the atom, which names neither the address
- * nor a digest of it.
+ * origin alone or the harness could not parse it. The runner keeps these
+ * with the job. CFC BD35 lets a later job of the same person read the text
+ * where its ceiling admits its label, and the atom, which names neither the
+ * address nor a digest of it; nothing in this runtime reads a stored passage
+ * in a later job yet.
  */
 export interface HarnessJobPassage {
   ref: string;
@@ -422,8 +424,9 @@ export type HarnessJobResult =
 
       /**
        * The passages the result cites, in the order first cited, for the
-       * person's display and for a later job of theirs whose ceiling admits
-       * each one's label (CFC BD34, BD35).
+       * person's display, and kept so that a later job of theirs whose
+       * ceiling admits each one's label may read it (CFC BD34, BD35), which
+       * nothing here does yet.
        */
       passages?: HarnessJobPassage[];
 

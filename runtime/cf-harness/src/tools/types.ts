@@ -224,7 +224,7 @@ export interface HarnessToolContext {
    * (`harnessCfcModelContextLabelAssumed`), so that `toolInputCfcLabel` is
    * only what is known of the label of what the run's calls carry.
    */
-  cfcLabelAssumed?(): boolean;
+  cfcLabelAssumed(): boolean;
 
   /** Pattern attachments resolved by the host before the first model turn. */
   patternRefs?: readonly HarnessPatternRef[];

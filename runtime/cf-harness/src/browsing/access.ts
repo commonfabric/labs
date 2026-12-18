@@ -16,7 +16,7 @@ import type { Need, NeedSchema } from "./needs.ts";
 import type { ReadingSlot } from "./reading.ts";
 import type { BrowsingScopeRecord } from "./scope-record.ts";
 import { BrowsingSessions } from "./sessions.ts";
-import type { TypedAnswerSchema } from "./typed-answer.ts";
+import { MAX_PASSAGE_LENGTH, type TypedAnswerSchema } from "./typed-answer.ts";
 
 /**
  * The answer a browsing subagent owes, and what it has seen that its answer
@@ -105,7 +105,9 @@ export class BrowsingAnswerSlot {
    * Where the agent was shown `passage`: the latest read whose text holds
    * it, white space aside, with the passage as that read shows it, its line
    * breaks included, and as it is compared, each run of white space one
-   * space, or `undefined` when no read showed it.
+   * space, or `undefined` when no read showed it. Where the read's white
+   * space takes the passage as shown past {@link MAX_PASSAGE_LENGTH}, it is
+   * kept as compared, which the agent's own text bounds.
    */
   passageSource(
     passage: string,
@@ -117,7 +119,12 @@ export class BrowsingAnswerSlot {
     );
     if (read === undefined) return undefined;
     const { text, ...facts } = read;
-    return { ...facts, passage: asShown(text, wanted), spaced: wanted };
+    const shown = asShown(text, wanted);
+    return {
+      ...facts,
+      passage: [...shown].length <= MAX_PASSAGE_LENGTH ? shown : wanted,
+      spaced: wanted,
+    };
   }
 
   /** Records that the agent was given the URL reference `token`. */

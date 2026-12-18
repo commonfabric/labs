@@ -98,9 +98,10 @@ const ASSUMED_CONTEXT: HarnessCfcModelContext = {
 };
 
 /**
- * Whether the run whose first observation `toolId` made, among the runs
- * whose state is kept under `artifactRoot`, holds an assumed label;
- * `undefined` where no such run was kept.
+ * Whether the first observation of the run it was made by `toolId`, among
+ * the runs whose state is kept under `artifactRoot`, carries the assumed
+ * mark: the run's start, not what it observed later; `undefined` where no
+ * such run was kept.
  */
 const assumedRunStartedBy = async (
   artifactRoot: string,
@@ -111,9 +112,8 @@ const assumedRunStartedBy = async (
   ) {
     const state = JSON.parse(await Deno.readTextFile(entry.path));
     const context = state.cfcModelContext as HarnessCfcModelContext | undefined;
-    if (context?.observations[0]?.toolId === toolId) {
-      return harnessCfcModelContextLabelAssumed(context);
-    }
+    const first = context?.observations[0];
+    if (first?.toolId === toolId) return first.labelAssumed === true;
   }
   return undefined;
 };
