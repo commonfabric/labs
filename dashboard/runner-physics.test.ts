@@ -16,6 +16,9 @@ import {
 
 const FRAME = 1 / 60;
 
+/** When the heaps here are made, in seconds: early enough that their balls may grow from time 0 on. */
+const MADE = -REGROWING;
+
 /** Advances `world` a frame at a time until it rests, and returns how many frames that took, or `limit` if it never did. */
 function runToRest(world: HeapWorld, limit = 2000): number {
   let frames = 0;
@@ -25,7 +28,7 @@ function runToRest(world: HeapWorld, limit = 2000): number {
 
 /** Returns a heap `width` by `height` of `count` balls `diameter` across, poured in rows from above the box. */
 function poured(width: number, height: number, diameter: number, count: number): HeapWorld {
-  const world = new HeapWorld(width, height, diameter);
+  const world = new HeapWorld(width, height, diameter, MADE);
   const across = Math.max(1, Math.floor(width / (diameter * 1.2)));
   for (let i = 0; i < count; i++) {
     world.add(
@@ -94,7 +97,7 @@ function hanging(world: HeapWorld, height: number): number[] {
 
 /** Returns a heap of three balls ten across, at rest in a pyramid on the floor of a box 200 by 100. */
 function pyramid(): HeapWorld {
-  const world = new HeapWorld(200, 100, 10);
+  const world = new HeapWorld(200, 100, 10, MADE);
   world.add(1, 45, 95);
   world.add(2, 55, 95);
   world.add(3, 50, 95 - Math.sqrt(10 ** 2 - 5 ** 2));
@@ -131,7 +134,7 @@ function perched(world: HeapWorld, width: number, height: number): number[] {
 
 /** Returns a heap of `count` balls ten across, at rest in a row along the floor of a box a hundred square. */
 function row(count: number): HeapWorld {
-  const world = new HeapWorld(100, 100, 10);
+  const world = new HeapWorld(100, 100, 10, MADE);
   for (let i = 0; i < count; i++) world.add(i, 5 + i * 10, 95);
   world.settle();
   return world;
@@ -236,7 +239,7 @@ describe("runner-physics", () => {
   describe("HeapWorld", () => {
     describe("constructor()", () => {
       it("makes an empty heap at rest with balls of the given size", () => {
-        const world = new HeapWorld(100, 100, 10);
+        const world = new HeapWorld(100, 100, 10, MADE);
         expect(world.count).toBe(0);
         expect(world.resting).toBe(true);
         expect(world.diameter).toBe(10);
@@ -255,7 +258,7 @@ describe("runner-physics", () => {
         const d = 6;
         let width = 80;
         let height = 120;
-        const world = new HeapWorld(width, height, d);
+        const world = new HeapWorld(width, height, d, MADE);
         let next = 0;
         for (; next < 200; next++) world.add(next, d / 2 + random() * (width - d), -d - random() * 3 * height);
         runToRest(world);
@@ -355,12 +358,12 @@ describe("runner-physics", () => {
           // Three balls on three, side by side between the walls, each held
           // in place by its neighbors or a wall; and a ball on another in a box
           // too narrow for it to roll off, which rolls against a side.
-          const rows = new HeapWorld(30, 100, 10);
+          const rows = new HeapWorld(30, 100, 10, MADE);
           for (let i = 0; i < 3; i++) rows.add(i, 5 + 10 * i, 95);
           for (let i = 0; i < 3; i++) rows.add(10 + i, 5 + 10 * i, 85);
           expect(runToRest(rows)).toBeLessThan(30);
           for (let i = 0; i < 3; i++) expect(positions(rows).get(10 + i)?.y).toBeCloseTo(85, 1);
-          const narrow = new HeapWorld(15, 100, 10);
+          const narrow = new HeapWorld(15, 100, 10, MADE);
           narrow.add(1, 7.5, 95);
           narrow.add(2, 7.6, 80);
           expect(runToRest(narrow)).toBeLessThan(60);
@@ -380,7 +383,7 @@ describe("runner-physics", () => {
         });
 
         it("holds the ball and wakes the heap", () => {
-          const world = new HeapWorld(100, 100, 10);
+          const world = new HeapWorld(100, 100, 10, MADE);
           world.add(7, 50, 10);
           expect(world.count).toBe(1);
           expect(world.has(7)).toBe(true);
@@ -393,7 +396,7 @@ describe("runner-physics", () => {
 
         it("sets a ball added to a moving heap moving as fast as it says", () => {
           const moving = (vx: number) => {
-            const world = new HeapWorld(1000, 1000, 10);
+            const world = new HeapWorld(1000, 1000, 10, MADE);
             world.add(1, 900, 100);
             world.add(2, 100, 100, vx, 0);
             for (let frame = 0; frame < 6; frame++) world.advance(FRAME);
@@ -406,7 +409,7 @@ describe("runner-physics", () => {
 
         it("sets a ball added to a heap at rest moving as fast as it says, and leaves the balls at rest where they are", () => {
           const added = (vx: number) => {
-            const world = new HeapWorld(1000, 1000, 10);
+            const world = new HeapWorld(1000, 1000, 10, MADE);
             world.add(1, 900, 995);
             runToRest(world);
             const resting = positions(world).get(1);
@@ -423,7 +426,7 @@ describe("runner-physics", () => {
 
         it("sets the first ball added to an empty heap moving as fast as it says", () => {
           const added = (vy: number) => {
-            const world = new HeapWorld(1000, 1000, 10);
+            const world = new HeapWorld(1000, 1000, 10, MADE);
             world.add(1, 500, 100, 0, vy);
             for (let frame = 0; frame < 6; frame++) world.advance(FRAME);
             return world.yAt(0);
@@ -485,7 +488,7 @@ describe("runner-physics", () => {
 
         it("puts a heap at rest after ten seconds while a ball outside is still falling, half a second more while the balls grow", () => {
           for (const growing of [false, true]) {
-            const world = new HeapWorld(100, 100, 10);
+            const world = new HeapWorld(100, 100, 10, MADE);
             for (let i = 0; i < 5; i++) world.add(i, 10 + i * 20, 95);
             // Far above the slope, the ball takes over a minute to reach it.
             world.add(99, -5000, -50_000);
@@ -506,7 +509,7 @@ describe("runner-physics", () => {
           const height = 46;
           const planned = heapDiameter(80, width, height, 16);
           expect(planned).toBe(8.5);
-          const world = new HeapWorld(width, height, planned);
+          const world = new HeapWorld(width, height, planned, MADE);
           const across = Math.floor(width / (planned * 1.1));
           const pileWidth = across * planned * 1.1;
           const pileHeight = Math.ceil(80 / across) * planned * 1.2;
@@ -542,7 +545,7 @@ describe("runner-physics", () => {
         });
 
         it("moves nothing in less time than a step takes", () => {
-          const world = new HeapWorld(100, 100, 10);
+          const world = new HeapWorld(100, 100, 10, MADE);
           world.add(1, 50, 10);
           world.advance(1 / 10_000);
           expect(world.yAt(0)).toBe(10);
@@ -551,7 +554,7 @@ describe("runner-physics", () => {
         });
 
         it("rolls balls dropped far to the left down the slope into the box", () => {
-          const world = new HeapWorld(100, 100, 10);
+          const world = new HeapWorld(100, 100, 10, MADE);
           for (let i = 0; i < 5; i++) world.add(i, -200 - i * 15, -250 - i * 15);
           expect(runToRest(world)).toBeLessThan(600);
           expectInside(world, 100, 100);
@@ -559,7 +562,7 @@ describe("runner-physics", () => {
 
         it("parts two balls dropped in one spot, whichever is added first", () => {
           for (const ids of [[1, 2], [2, 1]]) {
-            const world = new HeapWorld(50, 50, 10);
+            const world = new HeapWorld(50, 50, 10, MADE);
             for (const id of ids) world.add(id, 25, 25);
             runToRest(world);
             expectInside(world, 50, 50);
@@ -568,7 +571,7 @@ describe("runner-physics", () => {
         });
 
         it("rolls a ball dropped right on top of another off it", () => {
-          const world = new HeapWorld(200, 100, 10);
+          const world = new HeapWorld(200, 100, 10, MADE);
           world.add(1, 60, 95);
           runToRest(world);
           world.add(2, 60, 50);
@@ -669,7 +672,7 @@ describe("runner-physics", () => {
         });
 
         it("returns how a falling ball was moving", () => {
-          const world = new HeapWorld(100, 1000, 10);
+          const world = new HeapWorld(100, 1000, 10, MADE);
           world.add(1, 50, 10);
           for (let frame = 0; frame < 10; frame++) world.advance(FRAME);
           const state = world.remove(1);
@@ -678,7 +681,7 @@ describe("runner-physics", () => {
         });
 
         it("wakes the heap so that the balls above fall into the ball's place", () => {
-          const world = new HeapWorld(15, 100, 10);
+          const world = new HeapWorld(15, 100, 10, MADE);
           for (let i = 0; i < 3; i++) world.add(i, 7.5, 90 - i * 20);
           runToRest(world);
           const before = positions(world);
@@ -725,7 +728,7 @@ describe("runner-physics", () => {
         });
 
         it("leaves an emptied heap at rest", () => {
-          const world = new HeapWorld(100, 100, 10);
+          const world = new HeapWorld(100, 100, 10, MADE);
           world.add(1, 50, 50);
           world.remove(1);
           expect(world.count).toBe(0);
@@ -764,7 +767,7 @@ describe("runner-physics", () => {
           world.plan(12, false, 0);
           expect(world.diameter).toBe(8);
           world.resize(60, 41);
-          world.plan(12, false, 0);
+          world.plan(12, false, REGROWING);
           expect(world.diameter).toBe(12);
         });
       });
@@ -862,7 +865,7 @@ describe("runner-physics", () => {
           runToRest(world);
           world.plan(8, false, 0);
           expect(world.diameter).toBe(8);
-          world.plan(10, false, 0);
+          world.plan(10, false, REGROWING);
           expect(world.diameter).toBe(10);
         });
 
@@ -881,11 +884,11 @@ describe("runner-physics", () => {
           world.plan(fitted - 1, false, 0);
           expect(world.diameter).toBe(fitted - 1);
           world.add(99, 30, -20);
-          world.plan(12, false, 0);
+          world.plan(12, false, REGROWING);
           expect(world.diameter).toBe(fitted);
           world.remove(99);
           world.remove(0);
-          world.plan(12, false, REGROWING);
+          world.plan(12, false, 2 * REGROWING);
           expect(world.diameter).toBe(12);
         });
 
@@ -897,11 +900,11 @@ describe("runner-physics", () => {
           world.plan(6, false, 0);
           expect(world.diameter).toBe(6);
           world.remove(0);
-          world.plan(12, false, 0);
+          world.plan(12, false, REGROWING);
           expect(world.diameter).toBe(12);
         });
 
-        it("grows the balls at most once every `REGROWING` seconds, and shrinks them whenever planned", () => {
+        it("grows the balls only `REGROWING` seconds after they last changed size, and shrinks them whenever planned", () => {
           const world = poured(100, 100, 10, 5);
           runToRest(world);
           world.plan(12, false, 1000);
@@ -909,15 +912,32 @@ describe("runner-physics", () => {
           world.plan(8, false, 1001);
           expect(world.diameter).toBe(8);
           runToRest(world);
-          world.plan(12, false, 1000 + REGROWING - 1);
+          world.plan(12, false, 1001 + REGROWING - 1);
           expect(world.diameter).toBe(8);
           expect(world.resting).toBe(true);
-          world.plan(6, false, 1000 + REGROWING - 1);
+          world.plan(6, false, 2000);
           expect(world.diameter).toBe(6);
-          world.plan(12, false, 1000 + REGROWING);
+          world.plan(12, false, 2000 + REGROWING - 1);
+          expect(world.diameter).toBe(6);
+          world.plan(12, false, 2000 + REGROWING);
           expect(world.diameter).toBe(12);
-          world.plan(14, false, 1000 + REGROWING + 1);
+          world.plan(14, false, 2000 + REGROWING + 1);
           expect(world.diameter).toBe(12);
+        });
+
+        it("grows the balls only `REGROWING` seconds after the heap last had to shrink them to fit", () => {
+          const world = poured(60, 40, 12, 30);
+          world.plan(12, false, 0);
+          expect(runToRest(world, 3000)).toBeLessThan(3000);
+          const fitted = world.targetDiameter;
+          expect(fitted).toBeLessThan(12);
+          world.remove(0);
+          world.plan(12, false, 60);
+          expect(world.targetDiameter).toBe(fitted);
+          world.plan(12, false, 60 + REGROWING - 1);
+          expect(world.targetDiameter).toBe(fitted);
+          world.plan(12, false, 60 + REGROWING);
+          expect(world.targetDiameter).toBe(12);
         });
 
         it("shrinks balls part of the way back from shrinking whenever planned, as that grows nothing", () => {
@@ -933,11 +953,27 @@ describe("runner-physics", () => {
           expect(world.targetDiameter).toBe(10);
         });
 
-        it("lets a heap's balls grow the first time without waiting", () => {
-          const world = poured(100, 100, 10, 5);
-          runToRest(world);
-          world.plan(12, true, 0);
-          expect(world.targetDiameter).toBe(12);
+        it("grows the balls only `REGROWING` seconds after `settle()` last had to shrink them to fit", () => {
+          const world = poured(60, 40, 12, 30);
+          world.plan(12, false, 7200);
+          world.settle();
+          expect(world.diameter).toBe(8);
+          world.remove(0);
+          world.plan(12, false, 7260);
+          expect(world.diameter).toBe(8);
+          world.plan(12, false, 7260 + REGROWING - 1);
+          expect(world.diameter).toBe(8);
+          world.plan(12, false, 7260 + REGROWING);
+          expect(world.diameter).toBe(12);
+        });
+
+        it("counts making the heap as changing its balls' size", () => {
+          const world = new HeapWorld(100, 100, 8, 1000);
+          world.add(0, 50, -10);
+          world.plan(10, false, 1000 + REGROWING - 1);
+          expect(world.diameter).toBe(8);
+          world.plan(10, false, 1000 + REGROWING);
+          expect(world.diameter).toBe(10);
         });
       });
     });

@@ -19,7 +19,7 @@ export const GRAVITY = 1800;
 /** How long a heap's balls take to grow or shrink to a new size, in seconds. */
 export const GROWING = 0.5;
 
-/** How long a heap's balls wait after growing before they may grow again, in seconds. */
+/** How long a heap's balls wait after changing size before they may grow, in seconds. */
 export const REGROWING = 60 * 60;
 
 /**
@@ -82,7 +82,8 @@ export function heapDiameter(
  * all fit. The heap remembers how big it has had to make its balls to fit
  * each number of them in its box, and makes them no bigger than that while it
  * holds as many or more, so that they do not grow only to shrink again. Its
- * balls grow at most once every `REGROWING` seconds.
+ * balls grow only once `REGROWING` seconds have passed since the heap was
+ * made or `plan()` last found that its balls had changed size, either way.
  */
 export class HeapWorld {
   #width: number;
@@ -111,14 +112,21 @@ export class HeapWorld {
   #columns = 0;
   /** How big the heap has had to make its balls to fit, by how many it held. */
   #fitted = new Map<number, number>();
-  /** When the balls last grew, in seconds. */
-  #grewAt = -Infinity;
+  /** How big the balls were becoming when `plan()` last returned. */
+  #targetWhenPlanned: number;
+  /** When the balls were first sized, or `plan()` last found them changing size, in seconds. */
+  #sizedAt: number;
 
-  /** Constructs an instance for a box `width` by `height`, with balls `diameter` across. */
-  constructor(width: number, height: number, diameter: number) {
+  /**
+   * Constructs an instance for a box `width` by `height`, with balls
+   * `diameter` across, first sized at `now`, in seconds.
+   */
+  constructor(width: number, height: number, diameter: number, now: number) {
     this.#width = width;
     this.#height = height;
     this.#from = this.#to = this.#d = diameter;
+    this.#targetWhenPlanned = diameter;
+    this.#sizedAt = now;
   }
 
   /** How many balls the heap holds. */
@@ -180,18 +188,21 @@ export class HeapWorld {
    * `GROWING` seconds from the size they are now, or at once when not
    * `gently`, and wakes the heap; but leaves them as they are when that would
    * make them bigger than they are and are becoming less than `REGROWING`
-   * seconds after they last grew, `now` being the time in seconds.
+   * seconds after they were first sized or last changed size, `now` being
+   * the time in seconds. A change made since the last call, as when the
+   * heap shrinks its balls to fit, counts from this call.
    */
   plan(planned: number, gently: boolean, now: number): void {
+    if (this.#to !== this.#targetWhenPlanned) this.#sizedAt = now;
     let diameter = planned;
     for (const [count, fitted] of this.#fitted) {
       if (count <= this.#ids.length) diameter = Math.min(diameter, fitted);
     }
-    if (diameter > Math.max(this.#d, this.#to)) {
-      if (now < this.#grewAt + REGROWING) return;
-      this.#grewAt = now;
+    if (diameter <= Math.max(this.#d, this.#to) || now >= this.#sizedAt + REGROWING) {
+      if (diameter !== this.#to) this.#sizedAt = now;
+      this.#setDiameter(diameter, gently);
     }
-    this.#setDiameter(diameter, gently);
+    this.#targetWhenPlanned = this.#to;
   }
 
   /** Helper for the methods that size the balls, which makes them `diameter` across as `plan()` says. */

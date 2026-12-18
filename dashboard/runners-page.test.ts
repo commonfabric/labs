@@ -245,7 +245,7 @@ function exercise(use: ScriptCopies) {
   const resteadied = use.steadyBoard(later, memory);
 
   const diameter = use.heapDiameter(12, 120, 90, 16);
-  const heap = new use.HeapWorld(120, 90, diameter);
+  const heap = new use.HeapWorld(120, 90, diameter, 0);
   for (let i = 0; i < 12; i++) heap.add(i, 10 + (i % 6) * 18, -20 - Math.floor(i / 6) * 18);
   let heapSteps = 0;
   while (heap.advance(1 / 60)) heapSteps++;
