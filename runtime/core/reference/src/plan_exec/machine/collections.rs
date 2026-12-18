@@ -519,7 +519,7 @@ impl Machine<'_, '_, '_> {
 
     fn index_key(&mut self, index: &mut CollectionIndex, key: &Datum, position: usize) -> Step<()> {
         // Covers a B-tree slot at minimum occupancy and variable-length keys.
-        self.allocate(192 + key.value.allocation_bytes())?;
+        self.allocate(192 + key.value.key_payload().allocation_bytes())?;
         let key = ScalarKey::new(&key.value).ok_or(RunFault::InvalidValue)?;
         index.positions.entry(key).or_insert(position);
         index.scanned = position + 1;

@@ -1828,6 +1828,25 @@ export const add = test("create a row", t => {
 }
 
 #[test]
+fn both_engines_match_optional_scalar_keys_from_map_get() {
+    check_created_titles(
+        r#"const src = new Map<string, string>();
+  src.set("k", "x");
+  const key = src.get("k");
+  const seen = new Map<string | undefined, boolean>();
+  const set = new Set<string | undefined>();
+  seen.set("x", true);
+  set.add("x");
+  const found = seen.has(key) && set.has(key) && (seen.get(key) ?? false);
+  seen.set(key, false);
+  set.add(key);
+  const updated = !(seen.get("x") ?? true);
+  const removed = seen.delete(key) && set.delete(key) && !seen.has("x") && !set.has("x");
+  s.items.push({ titles: [found && updated && removed ? "open" : "missing"] });"#,
+    );
+}
+
+#[test]
 fn both_engines_preserve_the_array_selected_by_map_get() {
     check_created_titles(
         r#"let titles: string[] = [];

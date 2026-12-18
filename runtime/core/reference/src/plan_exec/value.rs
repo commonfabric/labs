@@ -110,7 +110,7 @@ pub(super) enum ScalarKey {
 
 impl ScalarKey {
     pub fn new(value: &Value) -> Option<Self> {
-        Some(match value {
+        Some(match value.key_payload() {
             Value::Undefined => Self::Undefined,
             Value::Null => Self::Null,
             Value::Bool(v) => Self::Bool(*v),
@@ -335,14 +335,23 @@ pub enum Value {
 }
 
 impl Value {
+    /// Explicit optionals and direct lookup results share one scalar key.
+    pub(super) fn key_payload(&self) -> &Self {
+        let mut value = self;
+        while let Self::Some(inner) = value {
+            value = &inner.value;
+        }
+        value
+    }
+
     /// Compares scalar keys using same-value-zero, including undefined.
     pub(crate) fn same_key(&self, other: &Self) -> bool {
-        match (self, other) {
+        match (self.key_payload(), other.key_payload()) {
             (Self::Number(a), Self::Number(b)) => {
                 let (a, b) = (f64::from_bits(a.bits()), f64::from_bits(b.bits()));
                 commonfabric_core_oplib::collections::number_equal(a, b, true)
             }
-            _ => self == other,
+            (left, right) => left == right,
         }
     }
 
@@ -379,4 +388,17 @@ impl Value {
             },
         }
     }
+}
+
+#[test]
+fn optional_scalar_keys_agree_in_scans_and_indexes() {
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    let some = |value| Value::Some(Datum::new(value, public.clone()));
+    let bare = Value::Number(Number::new(0.0));
+    let wrapped = some(Value::Number(Number::new(-0.0)));
+    assert!(wrapped.same_key(&bare));
+    assert!(bare.same_key(&wrapped));
+    assert!(wrapped.same_key(&some(bare.clone())));
+    assert!(!wrapped.same_key(&Value::Undefined));
+    assert!(ScalarKey::new(&wrapped) == ScalarKey::new(&bare));
 }
