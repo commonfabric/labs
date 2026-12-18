@@ -179,14 +179,15 @@ deno task -q topics follow --agent-name <name> --seen <file> top/42  # in the ba
 
 ## Beyond `deno task -q topics`
 
-`TOPICS_LABS_ROOT` redirects the Topics task only, not `deno task cf` or `cf`.
-When it is set, use the selected checkout's skill for operations outside the
-Topics task.
+With `TOPICS_LABS_ROOT` set, run operations outside the Topics task from the
+selected checkout and follow its Topics skill for the CLI command and board
+settings. A direct `cf` or `deno task cf` invocation does not read
+`TOPICS_LABS_ROOT`.
 
-The verbs the client does not wrap — editing or retracting a comment, numbering
-— are called with `cf piece call`, from the same checkout, in the same
-invocation as these settings, since shell state rarely survives between an
-agent's tool calls:
+For the Estuary board used by this checkout's Topics client, run unwrapped verbs
+such as editing or retracting a comment with `deno task cf piece call` from this
+checkout. Export the settings below in the same shell invocation, since shell
+state rarely survives between an agent's tool calls:
 
 ```bash
 export CF_API_URL='https://estuary.saga-castor.ts.net'
