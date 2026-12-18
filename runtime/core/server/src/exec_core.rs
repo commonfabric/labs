@@ -596,10 +596,12 @@ impl BrowserBindings {
             partition: partition(actor.principal),
             ..Default::default()
         };
-        if let Some(directory) = &state.selection.directory
-            && !directory.readable(actor.principal, labels, policy.time)
-        {
-            return Ok(None);
+        if let Some(directory) = &state.selection.directory {
+            if !directory.readable(actor.principal, labels, policy.time) {
+                return Ok(None);
+            }
+            self.roots
+                .check_shapes(actor, labels, directory.reference_labels().map(Some))?;
         }
         if let Some(directory) = &state.selection.directory
             && !directory.roles.is_empty()
@@ -753,6 +755,10 @@ fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
         return Ok(Label::default());
     }
     let shape = labels.class_shape(id).ok_or("Missing durable class")?;
+    portable_shape(shape)
+}
+
+fn portable_shape(shape: &FactoredLabel) -> HostResult<Label> {
     if !shape.exchange_units().is_empty() {
         return Err("Non-portable label".into());
     }

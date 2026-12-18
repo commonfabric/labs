@@ -812,7 +812,8 @@ impl Projection {
             headers.retain(|r| plan.relations[&r.relation].scope != Scope::PerSession);
         }
         self.update(plan, policy, labels, headers, false)?;
-        if reader.selection.directory.is_some() {
+        if let Some(directory) = &reader.selection.directory {
+            directory.apply_references(plan, &mut self.world, &mut self.dictionary)?;
             crate::directory::application::inputs::attach(plan, policy, &mut self.world)
                 .ok_or("Invalid collection binding")?;
         }

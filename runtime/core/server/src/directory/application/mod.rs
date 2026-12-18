@@ -818,7 +818,7 @@ impl Execution<'_> {
         let mut pending_search = None;
         let mut loaded = None;
 
-        let (mut bindings, positions) = if let Some((view, image)) = &installed.branch {
+        let (bindings, positions) = if let Some((view, image)) = &installed.branch {
             // The store offers checked point reads on a branch. Enumerate
             // candidates from the retained base and the staged overlay keys.
             let mut base = reader
@@ -1148,8 +1148,8 @@ impl Execution<'_> {
             }
             rows = visible;
         }
-        let mut external = std::collections::BTreeSet::new();
-        for (&input, binding) in &mut bindings {
+        let mut references = inputs::References::new();
+        for (&input, binding) in &bindings {
             if let Source::Reference(edge) = &binding.source {
                 let live = self.live?;
                 let peer = peer?;
@@ -1159,24 +1159,25 @@ impl Execution<'_> {
                 {
                     return None;
                 }
-                let (value, expiry) = reader
+                let reference = reader
                     .read(|snapshot| {
                         inputs::reference(snapshot, &mut store, binding, |id| {
                             live.core.live_instance(id)
                         })
                     })
                     .ok()??;
-                if expiry.is_some_and(|t| t < policy.time as i64) {
+                if !reference.readable(&clearance, policy.time) {
                     return None;
                 }
                 dependencies.insert(edge.instance);
-                external.insert(input);
-                binding.source = Source::Value(value);
+                references.insert(input, reference);
+            } else {
+                inputs::readable(binding, &store, &clearance)?;
             }
-            inputs::readable(binding, &store, &clearance)?;
         }
         if !configured && inputs::uses_roles(plan) {
-            inputs::bind_roles(plan, &bindings, &mut policy, &store, actor)?;
+            let roles = inputs::roles_with_references(plan, &bindings, &references)?;
+            inputs::bind_roster(plan, &roles, &mut policy, &store, actor)?;
         } else if let Some(ui) = ui {
             ui.bind(plan, &mut policy, &store, actor)?;
         } else if inputs::uses_principal(plan)
@@ -1194,11 +1195,12 @@ impl Execution<'_> {
             .bind(plan, &mut policy, &store, actor)?;
         }
         if !configured || (!bindings.is_empty() && policy.inputs.is_empty()) {
-            bind_inputs(
+            bind_resolved_inputs(
                 plan,
                 installed.lock.as_deref(),
                 &mut policy,
                 &bindings,
+                &references,
                 &mut rows,
                 &labels.public(),
             )?;
@@ -1214,7 +1216,10 @@ impl Execution<'_> {
             )
             .ok()?;
         }
-        let external_fields = inputs::apply_references(&policy, &bindings, external, &mut rows)?;
+        let external_fields = references
+            .keys()
+            .map(|id| policy.inputs.get(id).cloned())
+            .collect::<Option<std::collections::BTreeSet<_>>>()?;
         let mut search_classes = std::collections::BTreeSet::new();
         if !seeks.is_empty() || pending_search.is_some() {
             let peer = peer?;
@@ -1536,6 +1541,7 @@ impl Execution<'_> {
         let mut provider_rows = None;
         let mut preview_rows = None;
         if let Some(capture) = &self.capture
+            && references.is_empty()
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
@@ -1558,6 +1564,7 @@ impl Execution<'_> {
         #[cfg(feature = "measure")]
         super::measurement::record(super::measurement::Observation::Rows(rows.len()));
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        inputs::apply_references(plan, &references, &mut world, &mut labels)?;
         world.issue_instance = Some(Id::from_bytes(instance));
         for (relation, id) in grouped_labels {
             let value = labels
@@ -1796,6 +1803,27 @@ pub(crate) fn bind_inputs(
     rows: &mut Vec<ConfirmedRow>,
     public: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<()> {
+    bind_resolved_inputs(
+        plan,
+        lock,
+        policy,
+        bindings,
+        &inputs::References::new(),
+        rows,
+        public,
+    )
+}
+
+/// Reserves the singleton slots whose values enter the world after decoding.
+pub(crate) fn bind_resolved_inputs(
+    plan: &ExecutablePlan,
+    lock: Option<&[u8]>,
+    policy: &mut BrowserPolicy,
+    bindings: &BTreeMap<InputId, Binding>,
+    references: &inputs::References,
+    rows: &mut Vec<ConfirmedRow>,
+    public: &commonfabric_core_kernel::TimedLabel,
+) -> Option<()> {
     // Configured plans can expose parameter-only views without a source
     // lock. Leave their singleton inputs unresolved until a use needs them.
     if bindings.is_empty()
@@ -1816,7 +1844,7 @@ pub(crate) fn bind_inputs(
         return Some(());
     }
     let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
-    bind_locked_inputs(plan, &lock, policy, bindings, rows, public)
+    bind_columns(plan, &lock, policy, bindings, references, rows, public)
 }
 
 pub(crate) fn bind_locked_inputs(
@@ -1824,6 +1852,26 @@ pub(crate) fn bind_locked_inputs(
     lock: &PlanLock,
     policy: &mut BrowserPolicy,
     bindings: &BTreeMap<InputId, Binding>,
+    rows: &mut Vec<ConfirmedRow>,
+    public: &commonfabric_core_kernel::TimedLabel,
+) -> Option<()> {
+    bind_columns(
+        plan,
+        lock,
+        policy,
+        bindings,
+        &inputs::References::new(),
+        rows,
+        public,
+    )
+}
+
+fn bind_columns(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    policy: &mut BrowserPolicy,
+    bindings: &BTreeMap<InputId, Binding>,
+    references: &inputs::References,
     rows: &mut Vec<ConfirmedRow>,
     public: &commonfabric_core_kernel::TimedLabel,
 ) -> Option<()> {
@@ -1858,6 +1906,10 @@ pub(crate) fn bind_locked_inputs(
             }
             if let Some(binding) = bindings.get(&input) {
                 let (value, label) = match &binding.source {
+                    Source::Reference(_) if references.contains_key(&input) => {
+                        resolved += 1;
+                        continue;
+                    }
                     Source::Value(value) => (value.value.clone(), value.label),
                     Source::Instance(edge) => (
                         commonfabric_core_store::schema::Value::Ref(edge.instance),

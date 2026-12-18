@@ -77,48 +77,86 @@ pub(super) struct DirectoryInputs {
     pub creator: PrincipalId,
     pub instance: [u8; 32],
     bindings: Option<BTreeMap<InputId, Binding>>,
-    external: BTreeMap<InputId, Binding>,
-    expiry: Option<i64>,
+    plan: PlanHash,
+    references: Option<inputs::References>,
     pub borrowed: BTreeMap<RelationId, [u8; 32]>,
     pub lock: Option<Arc<[u8]>>,
     pub roles: BTreeMap<InputId, Vec<String>>,
 }
 
 impl DirectoryInputs {
+    fn external(&self) -> impl Iterator<Item = (&InputId, &Binding)> {
+        self.bindings
+            .iter()
+            .flat_map(|b| b.iter())
+            .filter(|(_, b)| matches!(b.source, Source::Reference(_)))
+    }
+
+    pub fn reference_labels(&self) -> impl Iterator<Item = &FactoredLabel> {
+        self.references
+            .iter()
+            .flat_map(|refs| refs.values().map(|r| &r.label))
+    }
+
     pub fn available(&self) -> bool {
-        self.bindings.is_some()
+        self.references.is_some()
     }
 
     pub fn readable(&self, principal: PrincipalId, labels: &LabelStore, time: u64) -> bool {
         let clearance = crate::describe::clearance_at(principal, labels, time);
-        self.expiry.is_none_or(|t| t >= time as i64)
-            && self.bindings.as_ref().is_some_and(|bindings| {
-                bindings
-                    .values()
-                    .all(|b| inputs::readable(b, labels, &clearance).is_some())
-            })
+        let (Some(bindings), Some(references)) = (&self.bindings, &self.references) else {
+            return false;
+        };
+        bindings.iter().all(|(id, b)| match &b.source {
+            Source::Reference(_) => references
+                .get(id)
+                .is_some_and(|r| r.readable(&clearance, time)),
+            _ => inputs::readable(b, labels, &clearance).is_some(),
+        })
     }
 
     fn resolve(
-        &mut self,
+        &self,
         snapshot: &binding::Snapshot<'_>,
         labels: &mut LabelStore,
         live: impl Fn(Id) -> bool,
-    ) -> binding::Result<()> {
-        let Some(bindings) = self.bindings.as_mut() else {
-            return Ok(());
-        };
-        self.expiry = None;
-        for (&input, reference) in &self.external {
-            let Some((value, expiry)) = inputs::reference(snapshot, labels, reference, &live)?
-            else {
-                self.bindings = None;
-                break;
+    ) -> binding::Result<Option<inputs::References>> {
+        let mut references = inputs::References::new();
+        for (&input, binding) in self.external() {
+            let Some(reference) = inputs::reference(snapshot, labels, binding, &live)? else {
+                return Ok(None);
             };
-            self.expiry = self.expiry.into_iter().chain(expiry).min();
-            bindings.get_mut(&input).unwrap().source = Source::Value(value);
+            references.insert(input, reference);
         }
-        Ok(())
+        Ok(Some(references))
+    }
+
+    /// Validates a complete snapshot before exposing its roles and input addresses.
+    fn configure(&mut self, plan: &ExecutablePlan) -> BTreeMap<InputId, FieldUse> {
+        let mut policy = BrowserPolicy {
+            instance: self.instance,
+            ..Default::default()
+        };
+        if let (Some(bindings), Some(references)) = (&self.bindings, &self.references)
+            && let Some(roles) = inputs::roles_with_references(plan, bindings, references)
+            && crate::directory::application::bind_resolved_inputs(
+                plan,
+                self.lock.as_deref(),
+                &mut policy,
+                bindings,
+                references,
+                &mut Vec::new(),
+                &commonfabric_core_kernel::LabelDictionary::new().public(),
+            )
+            .is_some()
+        {
+            self.roles = roles;
+            policy.inputs
+        } else {
+            self.references = None;
+            self.roles.clear();
+            BTreeMap::new()
+        }
     }
 
     pub fn bind(
@@ -127,20 +165,41 @@ impl DirectoryInputs {
         policy: &BrowserPolicy,
         rows: &mut Vec<ConfirmedRow>,
     ) -> HostResult<()> {
-        if self.expiry.is_some_and(|t| t < policy.time as i64) {
+        let references = self
+            .references
+            .as_ref()
+            .ok_or("Instance input unavailable")?;
+        if references
+            .values()
+            .any(|r| r.expiry.is_some_and(|t| t < policy.time as i64))
+        {
             return Err("Expired reference input".into());
         }
         let bindings = self.bindings.as_ref().ok_or("Instance input unavailable")?;
-        crate::directory::application::bind_inputs(
+        crate::directory::application::bind_resolved_inputs(
             plan,
             self.lock.as_deref(),
             &mut policy.clone(),
             bindings,
+            references,
             rows,
             &commonfabric_core_kernel::LabelDictionary::new().public(),
         )
         .ok_or("Invalid directory inputs")?;
-        inputs::apply_references(policy, bindings, self.external.keys().copied(), rows)
+        Ok(())
+    }
+
+    pub fn apply_references(
+        &self,
+        plan: &ExecutablePlan,
+        world: &mut commonfabric_core_exec::World,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+    ) -> HostResult<()> {
+        let references = self
+            .references
+            .as_ref()
+            .ok_or("Instance input unavailable")?;
+        inputs::apply_references(plan, references, world, labels)
             .ok_or("Invalid reference input")?;
         Ok(())
     }
@@ -161,9 +220,8 @@ impl State {
     pub fn external(&self, relation: RelationId, field: FieldId) -> bool {
         self.selection.directory.as_ref().is_some_and(|directory| {
             directory
-                .external
-                .keys()
-                .any(|id| self.inputs.get(id) == Some(&FieldUse { relation, field }))
+                .external()
+                .any(|(id, _)| self.inputs.get(id) == Some(&FieldUse { relation, field }))
         })
     }
 }
@@ -317,12 +375,6 @@ impl BrowserBindings {
                     entry.insert(space.lineage_lock(lineage)?.map(Arc::<[u8]>::from))
                 }
             };
-            let external = bindings
-                .iter()
-                .flat_map(|b| b.iter())
-                .filter(|(_, b)| matches!(b.source, Source::Reference(_)))
-                .map(|(&id, b)| (id, b.clone()))
-                .collect();
             let mut directory = DirectoryInputs {
                 roles: Default::default(),
                 instance: owner,
@@ -330,16 +382,17 @@ impl BrowserBindings {
                 bindings,
                 borrowed,
                 lock: lock.clone(),
-                external,
-                expiry: None,
+                plan: instance.plan,
+                references: Some(Default::default()),
             };
-            if !directory.external.is_empty() {
+            if directory.external().next().is_some() {
                 let labels = match &mut labels {
                     Some(labels) => labels,
                     None => labels.insert(LabelStore::open(store)?),
                 };
-                store.read(|s| directory.resolve(s, labels, |id| space.live_instance(id)))?;
-                for binding in directory.external.values() {
+                directory.references =
+                    store.read(|s| directory.resolve(s, labels, |id| space.live_instance(id)))?;
+                for (_, binding) in directory.external() {
                     if let Source::Reference(edge) = &binding.source {
                         self.reference_consumers
                             .entry(edge.row)
@@ -348,33 +401,13 @@ impl BrowserBindings {
                     }
                 }
             }
-            let mut policy = BrowserPolicy {
-                instance: owner,
-                ..Default::default()
-            };
-            if let Some(bindings) = &directory.bindings
-                && let Some(roles) = inputs::roles(&plan, bindings)
-                && crate::directory::application::bind_inputs(
-                    &plan,
-                    directory.lock.as_deref(),
-                    &mut policy,
-                    bindings,
-                    &mut Vec::new(),
-                    &commonfabric_core_kernel::LabelDictionary::new().public(),
-                )
-                .is_some()
-            {
-                directory.roles = roles;
-            } else {
-                directory.bindings = None;
-                policy.inputs.clear();
-            }
+            let inputs = directory.configure(&plan);
             self.installations.insert(
                 owner,
                 State {
                     lineage,
                     owner,
-                    inputs: policy.inputs,
+                    inputs,
                     selection: Arc::new(Selection {
                         directory: Some(directory),
                         ..Default::default()
@@ -417,15 +450,22 @@ impl BrowserBindings {
                 .directory
                 .as_mut()
                 .ok_or("Missing directory inputs")?;
-            store.read(|s| {
+            directory.references = store.read(|s| {
                 directory.resolve(s, labels, |id| {
                     self.directory_instances
                         .as_ref()
                         .is_some_and(|live| live.contains(&id))
                 })
             })?;
-            for input in directory.external.keys() {
-                if let Some(field) = state.inputs.get(input) {
+            let plan = self
+                .assets
+                .root(directory.plan)
+                .ok_or("Missing directory asset")?
+                .installed
+                .verified();
+            let inputs = directory.configure(&plan);
+            for (input, _) in directory.external() {
+                if let Some(field) = inputs.get(input).or_else(|| state.inputs.get(input)) {
                     self.revisions.insert(
                         RelationKey {
                             lineage: state.lineage,
@@ -435,6 +475,7 @@ impl BrowserBindings {
                     );
                 }
             }
+            state.inputs = inputs;
             worlds.invalidate_instance(owner);
         }
         Ok(())

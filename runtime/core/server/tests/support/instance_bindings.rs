@@ -181,27 +181,68 @@ async fn private_space(dir: &Path) -> (Server, Socket, Space, u32) {
     (server, owner, target, class)
 }
 
-#[tokio::test]
-async fn a_read_only_field_preserves_the_reference_label() {
-    let dir = tempfile::tempdir().unwrap();
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
-    commit(
-        &mut owner,
-        target,
-        10,
-        SpaceVerb::Grant(person(2), Role::Reader),
-    )
-    .await;
-    let source = r#"
+const PROVIDER: &str = r#"
 import {pattern,handler,type PatternState,UI} from "@commonfabric/pattern-language";
-type State = {items:{title:string}[]};
+type State = {items:{title?:string}[]};
+const clear = handler<{},State>((_,s)=>{for (const item of s.items) item.title=undefined;});
 const rename = handler<{},State>((_,s)=>{for (const item of s.items) item.title="updated";});
 export const Page = pattern((s:PatternState<State>)=>({
-    [UI]: <button onClick={rename(s)}>Rename</button>
+    [UI]: <div><button onClick={clear(s)}>Clear</button><button onClick={rename(s)}>Rename</button></div>
 }));
 "#;
-    let list = pattern(&mut owner, target, source, 1).await;
+
+struct FieldReference {
+    server: Server,
+    provider: Space,
+    list: PlanLock,
+    plan: [u8; 32],
+    consumer: Space,
+    page: PlanLock,
+}
+
+impl FieldReference {
+    async fn read(&self, viewer: u8) -> ServerMessage {
+        open(&self.server, viewer, self.consumer, &self.page).await
+    }
+
+    async fn writer(&self) -> Socket {
+        let writer = socket::authenticate_url(format!("ws://{}/ws", self.server.addr), 1).await;
+        socket::subscription(
+            writer,
+            self.provider.0.to_vec(),
+            self.provider.1.to_vec(),
+            false,
+            self.list.views.active["entry#Page.[UI]"],
+        )
+        .await
+        .0
+    }
+
+    async fn write(&self, writer: &mut Socket, n: u8, handler: &str) {
+        let mut write = event(self.provider, n, SpaceVerbId::Leave, vec![0; 4], None);
+        write.handler = self.list.handlers.active[handler];
+        write.plan = Some(self.plan);
+        assert_eq!(result(&invoke(writer, write).await), &Value::Unit);
+    }
+}
+
+async fn field_reference(
+    dir: &Path,
+    edge_label: Label,
+    field_label: Option<Label>,
+) -> FieldReference {
+    let server = Server::start(dir, 99).await;
+    let (mut owner, target) = setup(&server).await;
+    for reader in [2, 3] {
+        commit(
+            &mut owner,
+            target,
+            8 + reader,
+            SpaceVerb::Grant(person(reader), Role::Reader),
+        )
+        .await;
+    }
+    let list = pattern(&mut owner, target, PROVIDER, 1).await;
     let a = instance(
         &mut owner,
         target,
@@ -229,23 +270,38 @@ export const Page = pattern((s:PatternState<{title:Text}>)=>({[UI]: <p>{s.title}
             instances::{Binding, Link, Source},
             schema::RelationKey,
         };
-        let database =
-            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
-        let store = Store::open(database).unwrap();
+        let database = sharded_path(&dir.join("directory/data"), target.0).join("space.sqlite");
+        let mut store = Store::open(database).unwrap();
         let lineage =
             |lock: &PlanLock| LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap());
         let key = RelationKey {
             lineage: lineage(&list),
             relation: RelationId(relation),
         };
-        let row = store.read(|s| s.scan_relation(key)).unwrap()[0].id;
+        let mut provider = store.read(|s| s.scan_relation(key)).unwrap().pop().unwrap();
+        let joined = field_label
+            .as_ref()
+            .map(|label| commonfabric_core_kernel::join_labels(&edge_label, label));
+        if let Some(label) = field_label {
+            let class = LabelStore::open(&store)
+                .unwrap()
+                .write(&mut store, |tx| tx.intern_class(label))
+                .unwrap();
+            provider.field_labels.insert(field, class);
+            store.write(|w| w.upsert(key, &provider)).unwrap();
+        }
+        let row = provider.id;
         let local = *page
             .fields
             .values()
             .find_map(|fields| fields.active.get("title"))
             .unwrap();
         let mut space = core::SpaceInstance::open(store, true).unwrap();
-        let class = space.admin_class(alice()).unwrap();
+        let class = space.admin_class(edge_label).unwrap();
+        if let Some(joined) = joined {
+            let labels = LabelStore::open(space.store()).unwrap();
+            assert!(labels.find_class(&joined.try_into().unwrap()).is_none());
+        }
         let link = Binding {
             source: Source::Reference(Link {
                 instance: a.1,
@@ -283,20 +339,34 @@ export const Page = pattern((s:PatternState<{title:Text}>)=>({[UI]: <p>{s.title}
                 .0,
         )
     };
-    let server = Server::start(dir.path(), 99).await;
-    let reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
-    let (mut reader, first) = socket::subscription(
-        reader,
-        b.0.to_vec(),
-        b.1.to_vec(),
-        false,
-        page.views.active["entry#Page.[UI]"],
-    )
-    .await;
-    assert_value(&first.rows, text("bound"));
+    let server = Server::start(dir, 99).await;
+    FieldReference {
+        server,
+        provider: a,
+        list,
+        plan: provider_plan.0,
+        consumer: b,
+        page,
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_field_recovers_after_the_provider_restores_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = field_reference(dir.path(), alice(), None).await;
+    shows(link.read(1).await, "bound");
+    let mut writer = link.writer().await;
+    link.write(&mut writer, 8, "entry#clear").await;
+    assert!(matches!(link.read(1).await, ServerMessage::Refusal(_)));
+    link.write(&mut writer, 9, "entry#rename").await;
+    shows(link.read(1).await, "updated");
+    link.server.stop().await;
+}
+
+fn bound_labels(first: &FirstMessage) -> Vec<Label> {
     use commonfabric_core_protocol::payload::{Edit, decode_projection};
     let projection = decode_projection(&first.rows, false).unwrap();
-    let labels = projection
+    projection
         .values()
         .flatten()
         .find_map(|edit| match edit {
@@ -304,34 +374,54 @@ export const Page = pattern((s:PatternState<{title:Text}>)=>({[UI]: <p>{s.title}
                 .values()
                 .flatten()
                 .find(|f| f.value == Some(text("bound")))
-                .map(|f| &f.labels),
+                .map(|f| f.labels.clone()),
             _ => None,
         })
-        .unwrap();
-    assert_eq!(labels, &[alice()]);
-    let writer = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
-    let (mut writer, _) = socket::subscription(
-        writer,
-        a.0.to_vec(),
-        a.1.to_vec(),
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_read_only_field_requires_both_the_edge_and_provider_clauses() {
+    let dir = tempfile::tempdir().unwrap();
+    let readers = |other| Label {
+        confidentiality: vec![vec![Atom::User(did(&id(1))), Atom::User(did(&id(other)))]],
+        ..Default::default()
+    };
+    let link = field_reference(dir.path(), readers(2), Some(readers(3))).await;
+    let first = shows(link.read(1).await, "bound");
+    let labels = bound_labels(&first);
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].confidentiality.len(), 2);
+    for viewer in [2, 3] {
+        assert!(matches!(link.read(viewer).await, ServerMessage::Refusal(_)));
+    }
+    link.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_read_only_field_preserves_the_reference_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = field_reference(dir.path(), alice(), None).await;
+    let reader = socket::authenticate_url(format!("ws://{}/ws", link.server.addr), 1).await;
+    let (mut reader, first) = socket::subscription(
+        reader,
+        link.consumer.0.to_vec(),
+        link.consumer.1.to_vec(),
         false,
-        list.views.active["entry#Page.[UI]"],
+        link.page.views.active["entry#Page.[UI]"],
     )
     .await;
-    let mut rename = event(a, 8, SpaceVerbId::Leave, vec![0; 4], None);
-    rename.handler = list.handlers.active["entry#rename"];
-    rename.plan = Some(provider_plan.0);
-    assert_eq!(result(&invoke(&mut writer, rename).await), &Value::Unit);
-    shows(open(&server, 1, b, &page).await, "updated");
+    assert_value(&first.rows, text("bound"));
+    assert_eq!(bound_labels(&first), &[alice()]);
+    let mut writer = link.writer().await;
+    link.write(&mut writer, 8, "entry#rename").await;
+    shows(link.read(1).await, "updated");
     let ServerMessage::Frame(update) = socket::receive(&mut reader).await else {
         panic!("Expected a field update")
     };
     assert_value(&update.deltas[0].delta, text("updated"));
-    assert!(matches!(
-        open(&server, 2, b, &page).await,
-        ServerMessage::Refusal(_)
-    ));
-    server.stop().await;
+    assert!(matches!(link.read(2).await, ServerMessage::Refusal(_)));
+    link.server.stop().await;
 }
 
 #[tokio::test]

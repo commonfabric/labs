@@ -29,8 +29,8 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Target};
 pub mod release;
 pub use image::{
-    ConfirmedRow, RowEdit, encode_field, materialize, session_key, storage_columns, update_rows,
-    valid_input,
+    ConfirmedRow, RowEdit, decode_field, encode_field, materialize, session_key, storage_columns,
+    update_rows, valid_input,
 };
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.

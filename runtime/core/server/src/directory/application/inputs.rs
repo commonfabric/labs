@@ -5,6 +5,7 @@ use super::*;
 use crate::{exec_core, protocol::ReasonClass};
 use commonfabric_core_exec::space_instance::{AdminError, InitialState, PrincipalId};
 use commonfabric_core_ir::identity::{Cause, mint};
+use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
     instances::{Instance, InstanceSource},
     schema::Value,
@@ -459,6 +460,14 @@ pub(crate) fn roles(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
+    roles_with_references(plan, bindings, &References::new())
+}
+
+pub(crate) fn roles_with_references(
+    plan: &ExecutablePlan,
+    bindings: &BTreeMap<InputId, Binding>,
+    references: &References,
+) -> Option<BTreeMap<InputId, Vec<String>>> {
     let mut roles = BTreeMap::new();
     let principal = |v: &Value| {
         commonfabric_core_exec::space_instance::binding_principal(v).map(|did| did.to_string())
@@ -467,13 +476,18 @@ pub(crate) fn roles(
         let AtomParameter::Input { input } = p else {
             continue;
         };
-        let Source::Value(v) = &bindings.get(input)?.source else {
-            return None;
+        let value = match &bindings.get(input)?.source {
+            Source::Value(v) if v.label == 0 => &v.value,
+            Source::Reference(_) => {
+                let reference = references.get(input)?;
+                if reference.label != FactoredLabel::default() {
+                    return None;
+                }
+                &reference.value
+            }
+            _ => return None,
         };
-        if v.label != 0 {
-            return None;
-        }
-        let names = match &v.value {
+        let names = match value {
             Value::Array(items) => items
                 .iter()
                 .map(|v| principal(v.as_ref()?))
@@ -485,16 +499,29 @@ pub(crate) fn roles(
     Some(roles)
 }
 
-/// Resolves the source at the reader's snapshot. Each reader checks the
-/// joined class and row expiry before the value enters its projection.
+pub(crate) type References = BTreeMap<InputId, Reference>;
+
+/// The resolved label includes bound deadlines and can cross dictionaries.
+#[derive(Clone)]
+pub(crate) struct Reference {
+    value: Value,
+    pub label: FactoredLabel,
+    pub expiry: Option<i64>,
+}
+
+impl Reference {
+    pub fn readable(&self, clearance: &Clearance, time: u64) -> bool {
+        self.expiry.is_none_or(|t| t >= time as i64) && clearance.allows(&self.label)
+    }
+}
+
+/// Resolves the source at the reader's snapshot.
 pub(crate) fn reference(
     snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
     labels: &mut LabelStore,
     binding: &Binding,
     live: impl Fn(Id) -> bool,
-) -> commonfabric_core_store::binding::Result<
-    Option<(commonfabric_core_store::instances::Labeled, Option<i64>)>,
-> {
+) -> commonfabric_core_store::binding::Result<Option<Reference>> {
     use commonfabric_core_store::labels::LabelPosition;
     let Source::Reference(edge) = &binding.source else {
         return Ok(None);
@@ -537,36 +564,34 @@ pub(crate) fn reference(
             let next = labels.row_label(snapshot, key, &stored, position).ok()?;
             label = labels.join(&label, &next).ok()?;
         }
-        let label = labels.class_id(label.class_id())?;
-        Some((
-            commonfabric_core_store::instances::Labeled {
-                value: value.clone(),
-                label,
-            },
-            stored.expiry.map(|t| t.0),
-        ))
+        let label = labels.dictionary().resolve(&label).ok()?.clone();
+        if !label.exchange_units().is_empty() {
+            return None;
+        }
+        Some(Reference {
+            value: value.clone(),
+            label,
+            expiry: stored.expiry.map(|t| t.0),
+        })
     })())
 }
 
-/// An external value supersedes even a stored singleton field.
+/// An external field supersedes the singleton value in the reader's world.
+/// Its joined label belongs to this snapshot and may have no durable class.
 pub(crate) fn apply_references(
-    policy: &BrowserPolicy,
-    bindings: &BTreeMap<InputId, Binding>,
-    external: impl IntoIterator<Item = InputId>,
-    rows: &mut [ConfirmedRow],
-) -> Option<BTreeSet<FieldUse>> {
-    let mut external_fields = std::collections::BTreeSet::new();
-    for input in external {
-        let address = policy.inputs.get(&input)?;
-        let Source::Value(v) = &bindings[&input].source else {
-            return None;
-        };
-        external_fields.insert(address.clone());
-        let target = rows.iter_mut().find(|r| r.relation == address.relation)?;
-        target.row.fields.insert(address.field.0, v.value.clone());
-        target.row.field_labels.insert(address.field.0, v.label);
+    plan: &ExecutablePlan,
+    references: &References,
+    world: &mut World,
+    labels: &mut LabelDictionary,
+) -> Option<()> {
+    for (input, reference) in references {
+        let (row, field) = world.inputs.get(input)?;
+        let ty = plan.relations.get(&row.relation)?.fields.get(field)?.ty.ty;
+        let label = labels.intern(reference.label.clone()).ok()?;
+        let value = client::decode_field(plan, ty, reference.value.clone(), &label).ok()?;
+        world.rows.get_mut(row)?.fields.insert(*field, value);
     }
-    Some(external_fields)
+    Some(())
 }
 
 pub(crate) fn readable(

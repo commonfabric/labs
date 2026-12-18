@@ -124,8 +124,7 @@ impl Homes {
             .filter(|w| w.source == WishSource::Home)
             .any(|w| own.is_none_or(|s| !s.exports(&w.name)));
         let root = self.get(person.0)?;
-        (fallback && root.classes.values().all(|l| auth.admits_read_label(l)))
-            .then_some((person, root))
+        (fallback && root.admits(|l| auth.admits_read_label(l))).then_some((person, root))
     }
 
     pub fn attach(
@@ -168,7 +167,7 @@ impl Homes {
             };
         }
         if let Some(root) = own
-            && verified.is_none_or(|v| root.classes.values().all(|label| v.admits_label(label)))
+            && verified.is_none_or(|v| root.admits(|label| v.admits_label(label)))
         {
             world.wishes.designate(address, root.clone());
             return WishInputs {
@@ -438,6 +437,18 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    fn admits(&self, allows: impl Fn(&Label) -> bool) -> bool {
+        if let SnapshotRows::Resident { reader, .. } = &self.rows
+            && let Some(directory) = &reader.selection.directory
+            && !directory
+                .reference_labels()
+                .all(|shape| portable_shape(shape).is_ok_and(|l| allows(&l)))
+        {
+            return false;
+        }
+        self.classes.values().all(allows)
+    }
+
     /// Binds the dynamic Home to the same sequenced image as local readers.
     pub(super) fn dynamic(
         core: &commonfabric_core_exec::space_instance::SpaceInstance,
@@ -698,7 +709,15 @@ impl wish::Root for Snapshot {
                 rows
             }
         };
-        client::materialize(&policy, &self.plan(), rows, labels, &classes)
+        let mut world = client::materialize(&policy, &self.plan(), rows, labels, &classes)?;
+        if let SnapshotRows::Resident { reader, .. } = &self.rows
+            && let Some(directory) = &reader.selection.directory
+        {
+            directory
+                .apply_references(&self.plan(), &mut world, labels)
+                .map_err(|_| Refusal::Refused)?;
+        }
+        Ok(world)
     }
 }
 
@@ -772,10 +791,25 @@ impl Roots {
         labels: &LabelStore,
         classes: impl Iterator<Item = u32>,
     ) -> HostResult<()> {
+        self.check_shapes(
+            actor,
+            labels,
+            classes
+                .filter(|&id| id != 0)
+                .map(|id| labels.class_shape(id)),
+        )
+    }
+
+    pub(super) fn check_shapes<'a>(
+        &self,
+        actor: ActingSession,
+        labels: &LabelStore,
+        shapes: impl Iterator<Item = Option<&'a FactoredLabel>>,
+    ) -> HostResult<()> {
         let Some(auth) = self.sessions.get(&actor.id).filter(|v| v.has_read_grant()) else {
             return Ok(());
         };
-        check_local_labels(
+        check_local_shapes(
             auth,
             (auth.covers(&self.space)
                 && auth.cap().can_read()
@@ -784,7 +818,7 @@ impl Roots {
             self.reader(actor),
             labels,
             crate::lifecycle::now() / 1000,
-            classes,
+            shapes,
         )
     }
 
@@ -1115,18 +1149,38 @@ pub(crate) fn check_local_labels(
     time: u64,
     classes: impl Iterator<Item = u32>,
 ) -> HostResult<()> {
+    check_local_shapes(
+        auth,
+        direct,
+        reader,
+        labels,
+        time,
+        classes
+            .filter(|&id| id != 0)
+            .map(|id| labels.class_shape(id)),
+    )
+}
+
+fn check_local_shapes<'a>(
+    auth: &Verified,
+    direct: Option<PrincipalId>,
+    reader: Option<PrincipalId>,
+    labels: &LabelStore,
+    time: u64,
+    shapes: impl Iterator<Item = Option<&'a FactoredLabel>>,
+) -> HostResult<()> {
     if direct.is_none() && reader.is_none() {
         return Err("No local reader".into());
     }
-    let mut classes = classes.filter(|&id| id != 0).peekable();
-    if classes.peek().is_none() {
+    let mut shapes = shapes.peekable();
+    if shapes.peek().is_none() {
         return Ok(());
     }
     let direct = direct.map(|p| crate::describe::clearance_at(p, labels, time));
     let delegated = reader.map(|p| crate::describe::clearance_at(p, labels, time));
-    for id in classes {
-        let shape = labels.class_shape(id).ok_or("Missing label class")?;
-        let label = portable_class(labels, id)?;
+    for shape in shapes {
+        let shape = shape.ok_or("Missing label class")?;
+        let label = portable_shape(shape)?;
         let own = direct.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_label(&label);
         let via_person =
             delegated.as_ref().is_some_and(|c| c.allows(shape)) && auth.admits_read_label(&label);
