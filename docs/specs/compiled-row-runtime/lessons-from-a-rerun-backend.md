@@ -301,18 +301,26 @@ its own.
   the next, and a member can be replaced by one of another plan. For these
   views the scope is taken from what an evaluation read, which is the
   reference system's rule: it stores a result without the identity when the
-  run did not read it. The evaluator already records the rows and ranges a
-  run read (`Observations` in `exec/src/runtime/mod.rs`), and a row's
-  partition is part of its key. A result is stored under the widest scope
-  the run read, and a lookup tries the session's key, then the person's,
-  then the viewer class's. This is sound because a run reads only shared
-  rows until its first read of a user or session row, so whether it makes
-  that read is the same for every viewer of the class. The scope is decided
-  again at each evaluation, so a view can move between shared and per
-  person as the rows it reaches change. The specification has one case of
-  this already: the interface relation of a collection holds, per member,
-  only the fields that are the same for every viewer, and a field that is
-  not is read per viewer for the rows of the window (VIEW-85, VIEW-86).
+  run did not read it. The implementation has part of what this needs.
+  `Observations` in `exec/src/runtime/mod.rs` records the rows, key ranges,
+  and scanned relations a run read, each by relation, and holds no
+  partition. A relation's scope is fixed in its plan
+  (`RelationDef::scope`), so the scope of a read follows from its relation
+  once the plan is known, and an observation does not name the plan. The
+  evaluator fills `Observations` only for a query that a handler calls, to
+  rebase a predicted event, and not when the server evaluates a view for
+  release. Two changes are needed: record observations on the release path,
+  and record with each one the plan its relation belongs to or the scope
+  directly. A result is stored under the widest scope the run read, and a
+  lookup tries the session's key, then the person's, then the viewer
+  class's. This is sound because a run reads only shared rows until its
+  first read of a user or session row, so whether it makes that read is the
+  same for every viewer of the class. The scope is decided again at each
+  evaluation, so a view can move between shared and per person as the rows
+  it reaches change. The specification has one case of this already: the
+  interface relation of a collection holds, per member, only the fields
+  that are the same for every viewer, and a field that is not is read per
+  viewer for the rows of the window (VIEW-85, VIEW-86).
 - **Per-row state beside a shared list.** The common mixed case inside one
   view is a list of shared rows where each item has state of its own per
   user or per session: a read mark, a draft, an expanded flag. That state
