@@ -3,6 +3,7 @@
 
 mod compose;
 pub use compose::Child;
+pub(crate) use compose::{Program, unavailable_instance};
 mod context;
 mod demand;
 pub(crate) mod inputs;

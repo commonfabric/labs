@@ -36,6 +36,34 @@ export const Page = pattern((s:PatternState<State>)=>({
   [UI]: <button onClick={change(s)}>{s.title}</button>
 }));
 "#;
+const ROSTER: &str = r#"
+import {pattern,members,myRole,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{title:string}>)=>({
+ [UI]: <div>{s.title}{myRole()==="owner"?"administrator":"participant"}{members().map(m=><p>{m.role==="writer"?"contributor":m.role==="reader"?"visitor":"other"}</p>)}</div>
+}));
+"#;
+
+const CALL: &str = r#"
+import {pattern,handler,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = { title:string };
+const change = handler<{},State>((_,s)=>{s.title="changed";});
+const rename = handler<{},State>((_,s)=>{s.title="called";return "returned";});
+export const Page = pattern((s:PatternState<State>)=>({
+  rename:rename(s), [UI]: <button onClick={change(s)}>{s.title}</button>
+}));
+"#;
+
+#[tokio::test]
+async fn a_live_roster_tracks_grants_changes_and_departures() -> HostResult<()> {
+    exercise(ROSTER, false).await
+}
+
+#[tokio::test]
+async fn an_unsubscribed_call_returns_its_result_through_the_engine() -> HostResult<()> {
+    exercise(CALL, false).await?;
+    exercise(CALL, true).await
+}
+
 const PRIVATE: &str = r#"
 import {pattern,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
 type State = {team:Principal[]; title:Confidential<string,readonly [UserRole<"team">]>};
@@ -215,8 +243,8 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         assert_eq!(result["status"], "committed", "{result}");
     }
     let view = lock.views.active["entry#Page.[UI]"];
-    let subscribe = async |instance: [u8; 32]| -> HostResult<_> {
-        let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+    let subscribe = async |instance: [u8; 32], viewer| -> HostResult<_> {
+        let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), viewer).await;
         tab.send(Message::Binary(
             ClientMessage::Subscribe(SubscribeMessage {
                 sub_id: 1,
@@ -242,13 +270,16 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
     };
     let mut sockets = vec![];
     for (i, &instance) in instances.iter().enumerate() {
-        let (tab, reply) = subscribe(instance).await?;
+        let (tab, reply) = subscribe(instance, 1).await?;
         if source == PRIVATE && i == 1 {
             assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
         } else {
             let ServerMessage::First(first) = reply else {
                 panic!("{reply:?}")
             };
+            if source == ROSTER {
+                assert!(contains(&first.rows, "administrator"));
+            }
             assert!(contains(&first.rows, ["first-title", "second-title"][i]));
             assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
         }
@@ -292,7 +323,79 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
         }
         row.plan
     };
-    if source != PRIVATE {
+    if source == ROSTER {
+        use commonfabric_core_exec::space_instance::{ReviewSurface, Role};
+        assert!(matches!(
+            subscribe(instances[0], 2).await?.1,
+            ServerMessage::Refusal(_)
+        ));
+        for (n, role, expected) in [
+            (40, Some(Role::Reader), Some("visitor")),
+            (41, Some(Role::Writer), Some("contributor")),
+            (42, None, None),
+        ] {
+            let name = if role.is_some() { "grant" } else { "revoke" };
+            let action = at(&address, Entity::SpaceInstance, vec![name.into()])?;
+            let mut args = json!({"subject":socket::hex(&key(2).did().digest())});
+            if let Some(role) = role {
+                args["role"] = json!(role as u8);
+            }
+            let reply = client
+                .call_reviewed(&action, args, [n; 32], ReviewSurface::Native, &mut |_| {
+                    Ok(true)
+                })
+                .await?;
+            assert_eq!(reply.json["status"], "committed", "{}", reply.json);
+            let (_, reply) = subscribe(instances[0], 2).await?;
+            if role.is_some() {
+                let ServerMessage::First(first) = reply else {
+                    panic!("{reply:?}")
+                };
+                assert!(contains(&first.rows, "participant"));
+                assert!(!contains(&first.rows, "administrator"));
+            } else {
+                assert!(matches!(reply, ServerMessage::Refusal(_)));
+            }
+            let ServerMessage::Frame(frame) = socket::receive(&mut sockets[0]).await else {
+                panic!("Expected membership update")
+            };
+            assert!(!frame.deltas.is_empty());
+            if let Some(word) = expected {
+                assert!(
+                    frame.deltas.iter().any(|d| contains(&d.delta, word)),
+                    "{frame:?}"
+                );
+            }
+        }
+    }
+    if source == CALL {
+        let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = observed.clone();
+        shared
+            .turn(space)
+            .await
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .with_space_engine(|core| {
+                core.observe_commits(move |n, _| {
+                    count.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                });
+                Ok(())
+            })?;
+        let call = at(&address, Entity::Row(instances[1]), vec!["rename".into()])?;
+        let result = client
+            .call(&call, json!({}), [55; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(result["result"], "returned", "{result}");
+        assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let ServerMessage::Frame(frame) = socket::receive(&mut sockets[1]).await else {
+            panic!("Expected rename")
+        };
+        assert!(frame.deltas.iter().any(|d| contains(&d.delta, "called")));
+    }
+    if source != PRIVATE && source != ROSTER {
         let event = ClientMessage::Event(EventMessage {
             space: space.to_vec(),
             instance: instances[1].to_vec(),
@@ -317,7 +420,7 @@ async fn exercise(source: &str, follow: bool) -> HostResult<()> {
             frame.deltas.iter().any(|d| contains(&d.delta, "changed")),
             "{frame:?}"
         );
-        let (_tab, reply) = subscribe(instances[0]).await?;
+        let (_tab, reply) = subscribe(instances[0], 1).await?;
         let ServerMessage::First(first) = reply else {
             panic!("{reply:?}")
         };

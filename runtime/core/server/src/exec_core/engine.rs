@@ -966,6 +966,27 @@ impl ExecSpaceCore {
         Ok(())
     }
 
+    /// Sequences authenticated exports against the same image as UI events.
+    /// The row protocol keeps the original invocation target for redelivery.
+    pub(crate) fn submit_verbs(
+        &mut self,
+        sequencer: &mut Sequencer<'_>,
+        events: Vec<QueuedEvent>,
+        handler: &mut dyn commonfabric_core_store::sequencer::BatchHandler,
+        options: BatchOptions<'_>,
+    ) -> binding::Result<BatchReport> {
+        let image = self
+            .image
+            .as_mut()
+            .ok_or(binding::Error::Format("Missing verb image"))?;
+        let count = events.len();
+        let report = sequencer.submit_with_image(events, handler, options, image)?;
+        if let Some(observer) = &self.observer {
+            observer(count, sequencer.store().take_work());
+        }
+        Ok(report)
+    }
+
     /// Runs the directory's authenticated handler, including the commit
     /// checker and plane writer for reviewed claims, on the open image.
     /// Callers retain the original signed inputs and row-client outcomes.
@@ -976,10 +997,7 @@ impl ExecSpaceCore {
         handler: &mut impl commonfabric_core_store::sequencer::BatchHandler,
         options: BatchOptions<'_>,
     ) -> HostResult<(BatchReport, BatchDelivery)> {
-        let image = self.image.as_mut().ok_or("Missing image")?;
-        let report = resources
-            .sequencer
-            .submit_with_image(events, handler, options, image)?;
+        let report = self.submit_verbs(resources.sequencer, events, handler, options)?;
         let delivery = self.row_committed(resources, &report, Default::default())?;
         Ok((report, delivery))
     }

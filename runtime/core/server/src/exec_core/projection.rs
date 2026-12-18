@@ -11,6 +11,16 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 
+/// A required value disappeared while its provider is unavailable.
+#[derive(Debug)]
+pub(super) struct MissingExport;
+impl std::fmt::Display for MissingExport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Instance export unavailable")
+    }
+}
+impl std::error::Error for MissingExport {}
+
 /// Replaces refused text with an absent value or a blank required string.
 /// Packing checks the original rows first. The replacement goes through the
 /// same projection and release checks as every other field (CLIENT-62).
@@ -142,7 +152,7 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
-        let projection = &mut *worlds.project(
+        let mut projection = worlds.project(
             verified,
             self.host.reader(self.actor.principal, self.policy.instance),
             self.policy,
@@ -150,7 +160,20 @@ impl Read<'_> {
             self.root,
             None,
         )?;
-        self.evaluate_at(verified, demand, projection, historical)
+        if self.host.has_instances(self.policy.instance) {
+            demand.cache.park();
+            self.host.compose_inputs(
+                &mut projection,
+                self.actor,
+                self.session,
+                self.policy,
+                self.labels,
+                None,
+                &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+                0,
+            )?;
+        }
+        self.evaluate_at(verified, demand, &mut projection, historical)
     }
 
     pub(super) fn evaluate(
@@ -442,6 +465,15 @@ impl Read<'_> {
                 }
                 Ok(walk)
             })?;
+            if matches!(walk, Err(Refusal::InvalidInput | Refusal::Missing))
+                && self.host.has_instances(self.policy.instance)
+                && world
+                    .member_unavailable
+                    .values()
+                    .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
+            {
+                return Err(Box::new(MissingExport) as Box<dyn std::error::Error + Send + Sync>);
+            }
             walk.map_err(|e| Failure::new(step, e).at("projection", view_id))?;
             let evaluator = Evaluator::new(
                 verified,
@@ -691,6 +723,8 @@ impl ExecSpaceCore {
         )?;
         // These inputs have no historical representation in the row log.
         if collaborative::enabled(plan)
+            || host.has_instances(policy.instance)
+            || plan.reads_membership()
             || !host.installations[&policy.instance].members.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())
             || !current.controls.is_empty()

@@ -156,12 +156,35 @@ fn compile_board(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> 
 }
 
 fn seed_board() -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
-    let compiled = compile_board(BOARD);
+    seed_export(false)
+}
+
+fn seed_export(collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
+    let mut compiled = compile_board(BOARD);
+    // Source locks reserve IDs across namespaces. A wire plan can use the
+    // same number for two distinct operations.
+    if collide {
+        let (mut plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+        let lock = &compiled.updated_lock;
+        let old = VerbId(lock.exports.active["verb:entry#Topics.file"]);
+        let new = VerbId(lock.handlers.active["entry#close"]);
+        let export = plan.interface.verbs.remove(&old).unwrap();
+        plan.handlers
+            .get_mut(&export.handler)
+            .unwrap()
+            .exported_verb = Some(new);
+        plan.interface.verbs.insert(new, export);
+        compiled.plan_bytes = commonfabric_core_ir::plan::encode_executable(&plan).unwrap();
+    }
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
-    let verb = lock.exports.active["verb:entry#Topics.file"];
+    let verb = if collide {
+        lock.handlers.active["entry#close"]
+    } else {
+        lock.exports.active["verb:entry#Topics.file"]
+    };
     let file_handler = plan.interface.verbs[&VerbId(verb)].handler;
-    assert!(!plan.handlers.contains_key(&HandlerId(verb)));
+    assert_eq!(plan.handlers.contains_key(&HandlerId(verb)), collide);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(format!("{}.plan", socket::hex(&hash.0)));
     fs::write(&path, compiled.plan_bytes).unwrap();
@@ -177,6 +200,49 @@ fn seed_board() -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
         },
     );
     (dir, hash, lock, file_handler)
+}
+
+#[tokio::test]
+async fn a_directory_export_and_mounted_handler_can_share_a_number() {
+    let (dir, hash, lock, _) = seed_export(true);
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (mut browser, _) = socket::connect_view(
+        addr,
+        7,
+        hash,
+        1,
+        false,
+        lock.views.active["entry#Topics.[UI]"],
+    )
+    .await;
+    let (mut caller, token) = socket::open_engine(format!("ws://{addr}/ws"), 2).await;
+    let (status, _) = socket::get_with_bearer(
+        addr,
+        &format!("{}/api/bootstrap", installed::prefix(7)),
+        Some(&socket::hex(&token)),
+    )
+    .await;
+    assert_eq!(status, 200);
+    caller.instance = browser.instance;
+    let event = |tab: &socket::Socket, n| {
+        let mut e = socket::browser_event(tab, 7, hash, &[n; 32]);
+        e.arguments.clear();
+        e.handler = HandlerId(lock.handlers.active["entry#close"]);
+        e
+    };
+    let call = event(&caller, 1);
+    send(&mut caller, &call).await;
+    assert!(matches!(
+        receipt(&mut caller, &call).await,
+        Outcome::Committed { .. }
+    ));
+    expect_update(&mut browser, None, "Filed").await;
+    let click = event(&browser, 2);
+    send(&mut browser, &click).await;
+    expect_update(&mut browser, Some(2), "Closed").await;
+    drop((caller, browser));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

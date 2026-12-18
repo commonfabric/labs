@@ -2311,6 +2311,50 @@ fn assert_value(rows: &[u8], value: Value) {
 }
 
 #[tokio::test]
+async fn sender_and_delegated_exports_keep_their_callers_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let inbox = Inbox::install(&mut owner, target).await;
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let mut sender = server.connect(2).await;
+    assert!(matches!(
+        invoke(&mut sender, inbox.call(4, "record")).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    assert_eq!(
+        result(&invoke(&mut sender, inbox.call(5, "deliver")).await),
+        &Value::Unit
+    );
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut delegate, control) = server.open(3, vec![link.encode().unwrap()]).await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    assert_eq!(
+        result(&invoke(&mut delegate, inbox.call(6, "record")).await),
+        &Value::Unit
+    );
+    inbox
+        .assert_items(&mut owner, None, &["delivered", "recorded"])
+        .await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn bound_owner_receives_offline_delivery_and_rebind_survives_restart() {
     let dir = tempfile::tempdir().unwrap();
     let server = Binary::launch(dir.path(), serde_json::json!({}));

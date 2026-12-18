@@ -537,6 +537,14 @@ impl Snapshot {
         Ok(Some(Arc::new(snapshot)))
     }
 
+    pub(super) fn lineage(&self) -> LineageId {
+        self.assets.entries[&self.hash]
+            .installed
+            .verified()
+            .header
+            .lineage
+    }
+
     pub(super) fn matches(&self, root: &Instance) -> bool {
         self.hash == root.plan && self.policy.instance == *root.id.as_bytes()
     }
@@ -766,7 +774,7 @@ impl Roots {
         let Some(auth) = self.sessions.get(&actor.id) else {
             return;
         };
-        if plan.reads_space_members()
+        if plan.reads_membership()
             && auth.cap().can_read()
             && auth.live(crate::lifecycle::now()).is_ok()
         {
@@ -975,14 +983,26 @@ impl BrowserBindings {
             .ok_or("Unknown root")?
             .installed
             .verified();
+        self.promote_exports(store, image, &plan, *root.id.as_bytes())
+    }
+
+    pub(super) fn promote_exports(
+        &self,
+        store: &Store,
+        image: &mut MemoryImage,
+        plan: &ExecutablePlan,
+        instance: [u8; 32],
+    ) -> HostResult<()> {
         let mut relations = plan
             .interface
             .outputs
             .keys()
-            .flat_map(|&id| self.export_reads(&plan, id))
+            .flat_map(|&id| self.export_reads(plan, id))
             .collect::<BTreeSet<_>>();
         relations.extend(
-            self.installations[root.id.as_bytes()]
+            self.installations
+                .get(&instance)
+                .ok_or("Missing export provider")?
                 .inputs
                 .values()
                 .map(|f| f.relation),
@@ -991,7 +1011,7 @@ impl BrowserBindings {
             &self.publication.dependencies,
             image,
             store,
-            &plan,
+            plan,
             relations,
         )
     }

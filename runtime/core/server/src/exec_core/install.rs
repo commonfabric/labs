@@ -85,6 +85,18 @@ pub(super) struct DirectoryInputs {
 }
 
 impl DirectoryInputs {
+    pub(super) fn instances(
+        &self,
+    ) -> impl Iterator<Item = &commonfabric_core_store::instances::InstanceSource> {
+        self.bindings
+            .iter()
+            .flat_map(|b| b.values())
+            .filter_map(|b| match &b.source {
+                Source::Instance(edge) => Some(edge),
+                _ => None,
+            })
+    }
+
     fn external(&self) -> impl Iterator<Item = (&InputId, &Binding)> {
         self.bindings
             .iter()
@@ -329,6 +341,7 @@ impl BrowserBindings {
         let mut labels = None;
         self.installations.clear();
         self.reference_consumers.clear();
+        self.programs.clear();
         let mut locks = BTreeMap::new();
         for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
             let Some(instance) = store.read(|s| s.instance(view.instance_id))? else {
@@ -418,6 +431,27 @@ impl BrowserBindings {
                     bound: vec![],
                 },
             );
+        }
+        let plans = self
+            .installations
+            .values()
+            .filter_map(|s| s.selection.directory.as_ref())
+            .flat_map(|d| {
+                d.instances()
+                    .flat_map(|e| [PlanHash(e.consumer), PlanHash(e.provider)])
+            })
+            .collect::<BTreeSet<_>>();
+        for hash in plans {
+            if let Some(asset) = self.assets.root(hash)
+                && let Some(lock) = space.lineage_lock(asset.installed.verified().header.lineage)?
+                && let Some(program) = crate::directory::application::Program::installed(
+                    self.assets.clone(),
+                    hash,
+                    &lock,
+                )
+            {
+                self.programs.insert(hash, program);
+            }
         }
         Ok(())
     }

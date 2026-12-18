@@ -207,6 +207,9 @@ impl Drop for EngineWorlds {
     }
 }
 
+/// Checked browser deltas awaiting a receipt or row exports on the same socket.
+pub(super) type BrowserFrames = BTreeMap<SpaceId, FrameDelivery>;
+
 pub(super) struct Engine {
     id: SpaceId,
     journal_gap_gen: u64,
@@ -222,6 +225,10 @@ pub(super) struct Engine {
 }
 
 impl Engine {
+    pub(super) fn writer(&mut self) -> &mut ExecSpaceCore {
+        self.core.get_mut()
+    }
+
     /// The directory owns the writer between engine turns.
     pub(super) fn paused(&mut self) -> &mut Paused {
         self.paused.as_mut().expect("paused engine")
@@ -265,6 +272,19 @@ impl Engine {
 
     fn has_client(&self, peer: &Peer) -> bool {
         self.clients.contains_key(&peer.id)
+    }
+
+    fn mounted(
+        &self,
+        peer: &Peer,
+        instance: SpaceId,
+        hash: commonfabric_core_ir::plan::PlanHash,
+    ) -> bool {
+        self.clients.get(&peer.id).is_some_and(|client| {
+            self.core
+                .borrow()
+                .mounted(client.session.acting.id, instance, hash)
+        })
     }
 
     pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
@@ -553,6 +573,55 @@ fn accepts_files(plan: &ExecutablePlan) -> bool {
     false
 }
 
+// A row socket names verbs. Engine sockets can also call exports obtained
+// through directory resolution. A mounted UI owns its handler namespace,
+// including a retry sent before the delivery of any directory identifiers.
+pub(super) fn browser_handler(
+    live: &Live,
+    peer: &Peer,
+    event: &crate::protocol::EventMessage,
+) -> bool {
+    if !peer.engine || peer.session.acts_for || !peer.verified.unrestricted() {
+        return false;
+    }
+    if crate::exec_core::is_refresh(event) {
+        return true;
+    }
+    let Ok(instance) = event.instance.as_slice().try_into() else {
+        return false;
+    };
+    let Some(installed) = live.instance_plan(peer, instance, None) else {
+        return false;
+    };
+    let classify = |plan: &ExecutablePlan| {
+        !plan.interface.verbs.contains_key(&VerbId(event.handler))
+            || plan.handlers.contains_key(&HandlerId(event.handler))
+                && (live
+                    .engine
+                    .as_ref()
+                    .is_some_and(|e| e.mounted(peer, instance, installed.hash))
+                    || !peer
+                        .ids
+                        .lock()
+                        .unwrap()
+                        .contains(live.core.space_id(), instance))
+    };
+    if let Some(hash) = event.plan
+        && hash != installed.hash.0
+    {
+        return live
+            .core
+            .executable_bytes(commonfabric_core_ir::plan::PlanHash(hash))
+            .ok()
+            .flatten()
+            .and_then(|bytes| commonfabric_core_ir::plan::decode_executable(&bytes).ok())
+            .is_some_and(|old| {
+                old.header.lineage == installed.plan.header.lineage && classify(&old)
+            });
+    }
+    classify(&installed.plan)
+}
+
 pub(super) fn handles(
     live: &Live,
     peer: &Peer,
@@ -579,28 +648,12 @@ pub(super) fn handles(
         // A reviewed write needs the directory mount from the subscription,
         // including when the instance is the configured root.
         && (!plan.plan.interface.reviewed_writers.is_empty()
+        // A row export needs its RowBinding even on a browser connection.
+        || matches!(message,ClientMessage::Subscribe(m) if plan.plan.interface.outputs.contains_key(&commonfabric_core_ir::plan::ViewId(m.view)))
         || !plan.plan.interface.opened_handlers.is_empty()
-        // The directory restores field overrides and composes direct
-        // instance exports. Member collections have their own engine path.
         || !plan.plan.interface.field_scopes.is_empty()
-        || plan.plan.inputs.values().any(|input| matches!(
-            plan.plan.types[input.ty.0 as usize],
-            commonfabric_core_ir::plan::TypeDef::Reference {
-                kind: commonfabric_core_ir::plan::RefKind::Instance { .. }
-            }
-        ))
         || accepts_files(&plan.plan)
         || linked_child(live,&plan)
-        // The directory authorizes exported verbs. Plan delivery (or an
-        // unsubscribed Engine retry/write whose peer has no directory IDs)
-        // breaks a tie when the same number also names an Engine handler.
-        || matches!(message, ClientMessage::Event(m)
-            if m.plan.is_some()
-                && !crate::exec_core::is_refresh(m)
-                && plan.plan.interface.verbs.contains_key(&VerbId(m.handler))
-                && !(plan.plan.handlers.contains_key(&HandlerId(m.handler))
-                    && (live.engine.as_ref().is_some_and(|e| e.delivered(peer, plan.hash.0))
-                        || !peer.ids.lock().unwrap().permits(m))))
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
         // An indexed page of plain scalar rows carries confirmed storage
         // keys for prediction and the directory's scan-limit disclosure.
@@ -608,11 +661,6 @@ pub(super) fn handles(
             && plan.plan.relations.values().all(|r| !r.indexes.is_empty())
             && plan.plan.templates.values().flat_map(|t|t.holes.values()).all(|h| !matches!(h.sink, commonfabric_core_ir::plan::SinkClass::InsideLink | commonfabric_core_ir::plan::SinkClass::BlobSource))
             && !super::application::projected_windows(&plan.plan).is_empty())
-        // A room must be evaluated against the browser's live session image.
-        // For that combination the engine carries the reader's members there.
-        || (plan.plan.reads_membership()
-            && !(plan.plan.reads_space_members()
-                && plan.plan.queries.values().any(|q| q.reads_presence())))
         || needs_user_projection(&plan.plan, peer)
         || plan.plan.templates.values().any(|t| proposes_space_act(&t.root)))
     {
@@ -860,6 +908,40 @@ impl Live {
         Ok(self)
     }
 
+    pub(super) fn membership_changed(mut self, policy: &CreationPolicy) -> HostResult<Self> {
+        let store = self.core.store();
+        let change = store
+            .last_member_change()?
+            .ok_or("Missing membership change")?;
+        self.application.clear_page();
+        self.with_space_engine(|engine| {
+            engine.publish_authority(
+                self.core.store(),
+                &commonfabric_core_store::labels::LabelStore::open(self.core.store())?,
+                &[change.subject],
+            )
+        })?;
+        self = self.sync_external(policy)?;
+        if let Some(engine) = &mut self.engine {
+            for client in engine.clients.values() {
+                if let Some(peer) = client.peer.upgrade() {
+                    if !self
+                        .core
+                        .role(peer.session.principal)
+                        .is_some_and(|r| r.can_read())
+                    {
+                        peer.closed.cancel();
+                    } else {
+                        engine.queue.source_changed(client.session.acting.id);
+                    }
+                }
+            }
+            let (store, resume) = self.core.pause_rows()?;
+            self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
+        }
+        Ok(self)
+    }
+
     pub(super) fn refresh_home(
         mut self,
         homes: std::collections::BTreeSet<SpaceId>,
@@ -1019,12 +1101,12 @@ impl Engine {
         mut store: Store,
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
         report: commonfabric_core_store::sequencer::BatchReport,
-        author: Option<SpaceId>,
+        combine: std::collections::BTreeSet<SpaceId>,
     ) -> HostResult<(
         Self,
         Store,
         Option<commonfabric_core_store::sequencer::SequencerState>,
-        Option<FrameDelivery>,
+        BrowserFrames,
     )> {
         use commonfabric_core_store::{
             labels::LabelStore,
@@ -1059,7 +1141,7 @@ impl Engine {
                 run()?
             };
             self.paused().replace_labels(labels);
-            let mut author_frame = None;
+            let mut frames = BTreeMap::new();
             for (&peer, client) in &self.clients {
                 let id = client.session.acting.id;
                 if delivery.disconnect.contains(&id) {
@@ -1074,10 +1156,13 @@ impl Engine {
                     .filter_map(|(session, first)| (*session == id).then_some(first))
                     .collect::<Vec<_>>();
                 let frame = delivery.frames.remove(&id);
-                // CLIENT-16 gives the directory the author's checked deltas
-                // for the same release as its own projections and the reply.
-                if author == Some(peer) && frame.is_some() {
-                    author_frame = frame;
+                // CLIENT-16 joins checked browser deltas with the same
+                // recipient's directory projections and any receipt.
+                if combine.contains(&peer)
+                    && ended.is_empty()
+                    && let Some(frame) = frame
+                {
+                    frames.insert(peer, frame);
                 } else if frame.is_some() || !ended.is_empty() {
                     let frame = frame.unwrap_or_default();
                     client.session.enqueue(
@@ -1106,7 +1191,7 @@ impl Engine {
                 }
             }
             let store = self.drain(store, worlds, report.durable.generation, interrupted)?;
-            Ok((self, store, state, author_frame))
+            Ok((self, store, state, frames))
         })
     }
 

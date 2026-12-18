@@ -11,7 +11,7 @@ use crate::{
     exec_core::ExecSpaceCore,
     lifecycle::now,
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, call},
-    queue::{FrameDelivery, rejected},
+    queue::rejected,
 };
 use commonfabric_core_exec::{
     Datum, Value,
@@ -329,7 +329,8 @@ impl Live {
         store: Store,
         report: &BatchReport,
     ) -> HostResult<Store> {
-        Self::install_batch_for(engine, application, store, report, None).map(|(store, _)| store)
+        Self::install_batch_for(engine, application, store, report, Default::default())
+            .map(|(store, _)| store)
     }
 
     fn install_batch_for(
@@ -337,8 +338,8 @@ impl Live {
         application: &mut super::Worker,
         store: Store,
         report: &BatchReport,
-        author: Option<SpaceId>,
-    ) -> HostResult<(Store, Option<FrameDelivery>)> {
+        combine: std::collections::BTreeSet<SpaceId>,
+    ) -> HostResult<(Store, crate::directory::engine::BrowserFrames)> {
         // Only a contiguous application batch preserves the provider set.
         if let Some((generation, batch, version)) = application.asset_position.get()
             && generation == report.durable.generation
@@ -360,7 +361,7 @@ impl Live {
                 .as_mut()
                 .ok_or("Missing space engine")?
                 .directory_committed(&store, report)?;
-            return Ok((store, None));
+            return Ok((store, BTreeMap::new()));
         };
         let delta = BatchReport {
             durable: report.durable.clone(),
@@ -368,7 +369,7 @@ impl Live {
             ..Default::default()
         };
         let (queue, store, state, frame) =
-            queue.committed(store, application.sequencing.state.take(), delta, author)?;
+            queue.committed(store, application.sequencing.state.take(), delta, combine)?;
         application.sequencing.state = state;
         *engine = Some(queue);
         Ok((store, frame))
@@ -588,7 +589,13 @@ impl Live {
                 sinks: self.application.effects.specs(),
                 subject: did,
             };
-            let report = check.submit(
+            let engine = self
+                .engine
+                .as_mut()
+                .map(|e| e.writer())
+                .or_else(|| self.application.space.get_mut().as_mut())
+                .ok_or("Missing space engine")?;
+            let report = check.submit_using(
                 &mut seq,
                 events,
                 BatchOptions {
@@ -598,6 +605,7 @@ impl Live {
                     ..Default::default()
                 },
                 |_, _| Ok((overlays.next().expect("prepared event"), vec![])),
+                |seq, events, handler, options| engine.submit_verbs(seq, events, handler, options),
             );
             match report {
                 Err(binding::Error::WalBudgetExceeded) => {
@@ -640,19 +648,31 @@ impl Live {
 
     /// Returns any publication still due after releasing the author's batch.
     pub(in crate::directory) fn application_event(
-        mut self,
+        self,
         peer: &Peer,
         message: &EventMessage,
         settings: &CreationPolicy,
         registry: &Registry,
         branch: Option<u64>,
     ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
-        let actor = peer.session.principal;
-        let Some((instance, mut installed, handler, required)) =
-            self.authorize(peer, message, branch)
-        else {
+        let Some(target) = self.authorize(peer, message, branch) else {
             return Ok((self, Some(rejected(ReasonClass::NotFound)), None));
         };
+        self.invoke_application(peer, message, settings, registry, branch, target, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_application(
+        mut self,
+        peer: &Peer,
+        message: &EventMessage,
+        settings: &CreationPolicy,
+        registry: &Registry,
+        branch: Option<u64>,
+        (instance, mut installed, handler, required): (SpaceId, InstancePlan, HandlerId, Role),
+        native: bool,
+    ) -> HostResult<(Self, Option<Outcome>, Option<Publication>)> {
+        let actor = peer.session.principal;
         if peer.access(&self).is_none_or(|r| r < required)
             || !self.core.admits_verb(actor, Some(required))
         {
@@ -957,7 +977,7 @@ impl Live {
         }
         let mut changed = false;
         let mut session_changed = false;
-        let mut author_frame = None;
+        let mut frames = BTreeMap::new();
         let mut destination = None;
         let mut journal_guard = None;
         let mut outcome = match decision {
@@ -1312,7 +1332,19 @@ impl Live {
                             .transpose()?;
                         let mut decision = overlay.0.commit_decision.clone();
                         let has_paired = paired.is_some();
+                        let mut engine = if native {
+                            Some(
+                                self.engine
+                                    .as_mut()
+                                    .map(|e| e.writer())
+                                    .or_else(|| self.application.space.get_mut().as_mut())
+                                    .ok_or("Missing space engine")?,
+                            )
+                        } else {
+                            None
+                        };
                         let mut report = match commit_batch(
+                            engine.as_deref_mut(),
                             paired.clone(),
                             &mut store,
                             &mut self.application.sequencing,
@@ -1328,6 +1360,7 @@ impl Live {
                                 decision.refuse(RefusalReason::CommitPages);
                                 let refused = EventOverlay::new(decision);
                                 commit_batch(
+                                    engine,
                                     paired,
                                     &mut store,
                                     &mut self.application.sequencing,
@@ -1358,14 +1391,21 @@ impl Live {
                         changed = !report.changed.is_empty();
                         self.application.pending |= changed && queue.is_some();
                         let applied = applied(&receipt.disposition);
-                        let (store, frame) = Self::install_batch_for(
+                        let mut combine = std::collections::BTreeSet::new();
+                        if !has_paired {
+                            combine.insert(peer.id);
+                            if changed && self.engine.is_some() {
+                                combine.extend(self.subscribers.keys().copied());
+                            }
+                        }
+                        let (store, deliveries) = Self::install_batch_for(
                             &mut self.engine,
                             &mut self.application,
                             store,
                             &report,
-                            (!has_paired).then_some(peer.id),
+                            combine,
                         )?;
-                        author_frame = frame;
+                        frames = deliveries;
                         (store, Outcome::Receipt(receipt), applied)
                     }
                 };
@@ -1399,7 +1439,7 @@ impl Live {
                 outcome
             }
         };
-        if staged_issues && author_frame.is_none() {
+        if staged_issues && frames.is_empty() {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             changed |= issued;
@@ -1421,15 +1461,16 @@ impl Live {
         }
         // CLIENT-16 keeps the author's reply with this batch even when
         // follow-up issues advance the same Engine subscription again.
-        let Some(frame) = author_frame else {
+        if frames.is_empty() {
             return Ok((self, Some(outcome), publication));
-        };
+        }
         let event = crate::protocol::EventOutcome {
             client_event_id: message.client_event_id.clone(),
             kind: outcome,
         };
         self.release_frames(
-            [(peer, event, Some(frame))],
+            [(peer, event)],
+            frames,
             publication.is_some(),
             branch,
             publication.unwrap_or(Publication::Private),
@@ -1749,6 +1790,33 @@ fn resolved_input_bytes_match_the_browser_record() {
         encode_resolved(&event.arguments).unwrap(),
         decoded.arguments
     );
+}
+
+impl ExecSpaceCore {
+    /// Dispatches a directory invocation without changing its wire target.
+    /// The exported ID identifies the receipt even when the executable uses
+    /// a different handler number for argument resolution and execution.
+    pub(in crate::directory) fn dispatch_verb(
+        live: Live,
+        peer: &Peer,
+        message: &EventMessage,
+        verb: VerbId,
+        policy: &CreationPolicy,
+        registry: &Registry,
+    ) -> HostResult<(Live, Option<Outcome>, Option<Publication>)> {
+        let instance = message.instance.as_slice().try_into()?;
+        let target = live
+            .instance_plan(peer, instance, None)
+            .and_then(|installed| {
+                let (handler, required) =
+                    verb_access(peer, verb.0, &installed.plan, Some(&live.core))?;
+                Some((instance, installed, handler, required))
+            });
+        let Some(target) = target else {
+            return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
+        };
+        live.invoke_application(peer, message, policy, registry, None, target, true)
+    }
 }
 
 fn verb_access(
@@ -3903,6 +3971,7 @@ fn commit(
 ) -> binding::Result<BatchReport> {
     commit_batch(
         None,
+        None,
         store,
         sequencing,
         registry,
@@ -3915,6 +3984,7 @@ fn commit(
 
 #[allow(clippy::too_many_arguments)]
 fn commit_batch(
+    engine: Option<&mut ExecSpaceCore>,
     paired: Option<(QueuedEvent, EventOverlay)>,
     store: &mut Store,
     sequencing: &mut super::Sequencing,
@@ -4012,7 +4082,7 @@ fn commit_batch(
         }
     }
     let mut pair_expired = false;
-    let report = check.submit(
+    let report = check.submit_using(
         &mut sequencer,
         events,
         BatchOptions {
@@ -4115,6 +4185,10 @@ fn commit_batch(
                 )?;
             }
             Ok((overlay, requests))
+        },
+        |seq, events, handler, options| match engine {
+            Some(engine) => engine.submit_verbs(seq, events, handler, options),
+            None => seq.submit(events, handler, options),
         },
     );
     if let (Ok(batch), Some((id, _)), Some(Caller { peer, .. })) = (&report, claims, caller)
@@ -4553,6 +4627,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             assert!(!peer.active());
         }
         let report = commit_batch(
+            None,
             Some((queued(n * 2 - 1), edit)),
             &mut store,
             &mut sequencing,

@@ -157,6 +157,7 @@ struct Peer {
 pub struct BrowserBindings {
     directory_image: Option<MemoryImage>,
     directory_instances: Option<BTreeSet<Id>>,
+    programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
     links: Option<Arc<dyn LinkResolver>>,
     directory_links: BTreeMap<SessionId, Box<dyn DirectoryLinks>>,
@@ -398,6 +399,7 @@ impl BrowserBindings {
             seed,
             directory_image: None,
             directory_instances: None,
+            programs: Default::default(),
             reference_consumers: Default::default(),
             links: None,
             directory_links: BTreeMap::new(),
@@ -1057,6 +1059,18 @@ impl BrowserBindings {
             self.root.as_ref().ok_or("Missing image")?,
             Some(overlay),
         )?;
+        let direct = self.compose_inputs(
+            &mut guard,
+            actor,
+            &browser(&self.connections, actor),
+            &policy,
+            labels,
+            Some(overlay),
+            &|id| {
+                crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
+            },
+            0,
+        )?;
         let projection = &mut *guard;
         self.roots
             .check_local(actor, labels, projection.classes.keys().copied())?;
@@ -1136,13 +1150,14 @@ impl BrowserBindings {
             };
             return Ok(result);
         }
-        let home_inputs = homes.bind(
+        let mut home_inputs = homes.bind(
             &verified,
             world,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
             dictionary,
         )?;
+        home_inputs.extend(direct);
         let owner = if let Some(bytes) = &message.owning_row {
             let owner = <&[u8; 32]>::try_from(bytes.as_slice()).ok().or_else(|| {
                 let cause = commonfabric_core_abi::Core::allocation_cause(bytes)?;
@@ -1793,7 +1808,7 @@ impl BrowserBindings {
                     delivery_time,
                 )?;
                 let role_changed = demand.viewer_role != policy.viewer_role
-                    || (plan.reads_space_members()
+                    || (plan.reads_membership()
                         && demand.role_revision != self.publication.role_revision);
                 if demand.targets_read.iter().any(|target| matches!(target, Target::Handle(handle) if changed.iter().any(|(_,id)|id==handle))) {
                     demand.links = Default::default();
@@ -1824,6 +1839,22 @@ impl BrowserBindings {
                     }
                     .project(&verified, demand, worlds);
                     let (current, applied) = match projected {
+                        // Withdraw the old values, keeping the demand live so a
+                        // restored export can populate the same window again.
+                        Err(error)
+                            if request.is_none() && error.is::<projection::MissingExport>() =>
+                        {
+                            demand.cache.park();
+                            demand.links = Default::default();
+                            (
+                                demand
+                                    .slots
+                                    .iter()
+                                    .map(|&slot| (slot, views::Output::default()))
+                                    .collect(),
+                                Default::default(),
+                            )
+                        }
                         Err(error) if request.is_none() && error.is::<roots::WishRefused>() => {
                             refused = true;
                             edits.clear();
@@ -1863,7 +1894,22 @@ impl BrowserBindings {
                         .settlements
                         .iter()
                         .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
+                // A local wish observes the root position even when an
+                // optional export remains absent at the new cut.
+                let root_advanced = demand.wishes.iter().any(|i| {
+                    plan.inputs[i]
+                        .wish
+                        .as_ref()
+                        .is_some_and(|w| w.source == WishSource::Space)
+                }) && self
+                    .roots
+                    .local
+                    .get(&peer.actor.principal.0)
+                    .is_some_and(|snapshot| {
+                        changed.iter().any(|(k, _)| k.lineage == snapshot.lineage())
+                    });
                 if request.is_none()
+                    && !root_advanced
                     && !refused
                     && !policy_changed
                     && edits.is_empty()
@@ -2112,6 +2158,11 @@ impl Bindings for BrowserBindings {
                 self.assets.root(d.subscription.plan).is_some_and(|asset| {
                     let plan = asset.installed.verified();
                     plan.reads_membership()
+                        || d.subscription
+                            .instance
+                            .as_slice()
+                            .try_into()
+                            .is_ok_and(|instance| self.has_instances(instance))
                         || !plan.interface.module_policies.is_empty()
                         || plan.inputs.values().any(|input| input.wish.is_some())
                 }) || !d.targets_read.is_empty()
@@ -2226,6 +2277,7 @@ impl Bindings for BrowserBindings {
                 .directory
                 .is_some(),
         )?;
+        self.promote_instances(image, store, policy.instance)?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
         if !plan.interface.text_contracts.is_empty() {
@@ -2317,6 +2369,7 @@ impl Bindings for BrowserBindings {
             else {
                 continue;
             };
+            self.promote_instances(image, store, instance)?;
             let mut required = state
                 .inputs
                 .values()
@@ -2951,6 +3004,15 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {
+        self.bindings.peers.get(&id).is_some_and(|peer| {
+            peer.demand.values().any(|d| {
+                d.subscription.instance == instance && d.subscription.plan == hash
+                    || d.applied.get(&Id::from_bytes(instance)) == Some(&hash)
+            })
+        })
+    }
+
     pub(crate) fn delivered_file(
         &self,
         session: SessionId,

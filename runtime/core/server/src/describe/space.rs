@@ -38,7 +38,18 @@ pub(crate) fn clearance_at(actor: PrincipalId, labels: &LabelStore, time: u64) -
 }
 
 pub(crate) fn visible(store: &Store, actor: PrincipalId, labels: &LabelStore, id: Id) -> bool {
-    match store.read_accounted(|s| s.instance_label(id)) {
+    store
+        .read_accounted(|s| Ok(visible_in(s, actor, labels, id)))
+        .unwrap_or(false)
+}
+
+pub(crate) fn visible_in(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    actor: PrincipalId,
+    labels: &LabelStore,
+    id: Id,
+) -> bool {
+    match snapshot.instance_label(id) {
         Ok(None) => true,
         Ok(Some(class)) => labels
             .label(class)

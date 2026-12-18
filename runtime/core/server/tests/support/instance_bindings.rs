@@ -192,6 +192,7 @@ export const Page = pattern((s:PatternState<State>)=>({
 "#;
 
 struct FieldReference {
+    target: Space,
     server: Server,
     provider: Space,
     list: PlanLock,
@@ -258,7 +259,7 @@ async fn field_reference(
         target,
         r#"
 import {pattern,type PatternState,type Text,UI} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{title:Text}>)=>({[UI]: <p>{s.title}</p>}));
+export const Page = pattern((s:PatternState<{title:Text}>)=>({title:s.title,[UI]: <p>{s.title}</p>}));
 "#,
         3,
     )
@@ -341,6 +342,7 @@ export const Page = pattern((s:PatternState<{title:Text}>)=>({[UI]: <p>{s.title}
     };
     let server = Server::start(dir, 99).await;
     FieldReference {
+        target,
         server,
         provider: a,
         list,
@@ -424,6 +426,76 @@ async fn a_read_only_field_preserves_the_reference_label() {
     link.server.stop().await;
 }
 
+const DIRECT: &str = r#"
+import {pattern,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
+type Card = {title:string};
+export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({[UI]: <p>{s.card.title}</p>}));
+"#;
+
+async fn direct_delta(reader: &mut Socket) -> Vec<u8> {
+    let ServerMessage::Frame(frame) =
+        tokio::time::timeout(std::time::Duration::from_secs(8), socket::receive(reader))
+            .await
+            .unwrap()
+    else {
+        panic!("Expected provider update")
+    };
+    assert_eq!(frame.deltas.len(), 1);
+    frame.deltas.into_iter().next().unwrap().delta
+}
+
+#[tokio::test]
+async fn a_direct_instance_export_recovers_with_its_providers_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = field_reference(dir.path(), alice(), None).await;
+    let mut owner = link.server.connect(1).await;
+    let target = link.target;
+    let page = pattern(&mut owner, target, DIRECT, 15).await;
+    let app = instance(
+        &mut owner,
+        target,
+        &page,
+        16,
+        &[("card", Value::Ref(link.consumer.1))],
+    )
+    .await;
+    let reader = socket::authenticate_url(format!("ws://{}/ws", link.server.addr), 1).await;
+    let (mut reader, first) = socket::subscription(
+        reader,
+        app.0.to_vec(),
+        app.1.to_vec(),
+        false,
+        page.views.active["entry#Page.[UI]"],
+    )
+    .await;
+    assert_value(&first.rows, text("bound"));
+    assert_eq!(bound_labels(&first), &[alice()]);
+    assert!(matches!(
+        open(&link.server, 2, app, &page).await,
+        ServerMessage::Refusal(_)
+    ));
+    let mut writer = link.writer().await;
+    link.write(&mut writer, 17, "entry#rename").await;
+    assert_value(&direct_delta(&mut reader).await, text("updated"));
+    link.write(&mut writer, 18, "entry#clear").await;
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+    let removed = decode_projection(&direct_delta(&mut reader).await, true).unwrap();
+    assert!(
+        removed
+            .values()
+            .flatten()
+            .any(|e| matches!(e, Edit::Remove(_)))
+    );
+    assert!(matches!(
+        open(&link.server, 1, app, &page).await,
+        ServerMessage::Refusal(_)
+    ));
+    link.write(&mut writer, 19, "entry#rename").await;
+    assert_value(&direct_delta(&mut reader).await, text("updated"));
+    shows(open(&link.server, 1, app, &page).await, "updated");
+    link.server.stop().await;
+}
+
 #[tokio::test]
 async fn a_direct_instance_reference_renders_the_provider_export() {
     let dir = tempfile::tempdir().unwrap();
@@ -431,12 +503,7 @@ async fn a_direct_instance_reference_renders_the_provider_export() {
     let (mut owner, target) = setup(&server).await;
     let card = pattern(&mut owner, target, CARD, 1).await;
     let a = instance(&mut owner, target, &card, 2, &[("title", text("provider"))]).await;
-    let source = r#"
-import {pattern,type PatternState,type InstanceRef,UI} from "@commonfabric/pattern-language";
-type Card = {title:string};
-export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({[UI]: <p>{s.card.title}</p>}));
-"#;
-    let page = pattern(&mut owner, target, source, 3).await;
+    let page = pattern(&mut owner, target, DIRECT, 3).await;
     let b = instance(&mut owner, target, &page, 4, &[("card", Value::Ref(a.1))]).await;
     shows(open(&server, 1, b, &page).await, "provider");
     server.stop().await;

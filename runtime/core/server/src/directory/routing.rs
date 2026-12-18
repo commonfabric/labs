@@ -2589,51 +2589,57 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        if peer.engine
-            && branch.is_none()
+        let mut export = None;
+        if branch.is_none()
             && let Request::View(message, options) = &request
-            && !matches!(message, ClientMessage::Event(m) if access == Role::Sender || m.evidence.is_some() || peer.verified.paired_bytes(m).is_some())
-            && !matches!(message, ClientMessage::Event(m) if self.system_event(live,peer,m))
+            && (peer.engine || matches!(message, ClientMessage::Event(_)))
+            && !matches!(message, ClientMessage::Event(m) if m.evidence.is_some() || peer.verified.paired_bytes(m).is_some() || self.system_event(live,peer,m))
             && super::engine::handles(live, peer, message, &self.policy)
         {
-            if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
-                peer.refuse(&request);
-                return Ok(());
-            }
-            let mut message = message.clone();
-            if let ClientMessage::Event(event) = &mut message
-                && !crate::exec_core::is_refresh(event)
-                && let Some(previous) = event.plan
-                && let Ok(instance) = event.instance.as_slice().try_into()
-                && live.inspect_plan(peer, instance, |hash, _| hash.0 != previous) == Some(true)
-                && let Some(current) = live.instance_plan(peer, instance, None)
-                && let Some(bytes) = live
-                    .core
-                    .executable_bytes(commonfabric_core_ir::plan::PlanHash(previous))?
-                && let Ok(old) = commonfabric_core_ir::plan::decode_executable(&bytes)
-                && let Some(verb) = old
-                    .handlers
-                    .get(&commonfabric_core_ir::plan::HandlerId(event.handler))
-                    .and_then(|h| h.exported_verb)
-                && crate::describe::same_call(&old, &current.plan, verb)
+            if let ClientMessage::Event(event) = message
+                && (access == Role::Sender || !super::engine::browser_handler(live, peer, event))
             {
-                event.plan = Some(current.hash.0);
-                event.handler = current.plan.interface.verbs[&verb].handler.0;
+                export = Some(commonfabric_core_ir::plan::VerbId(event.handler));
+            } else {
+                if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
+                    peer.refuse(&request);
+                    return Ok(());
+                }
+                let mut message = message.clone();
+                if let ClientMessage::Event(event) = &mut message
+                    && !crate::exec_core::is_refresh(event)
+                    && let Some(previous) = event.plan
+                    && let Ok(instance) = event.instance.as_slice().try_into()
+                    && live.inspect_plan(peer, instance, |hash, _| hash.0 != previous) == Some(true)
+                    && let Some(current) = live.instance_plan(peer, instance, None)
+                    && let Some(bytes) = live
+                        .core
+                        .executable_bytes(commonfabric_core_ir::plan::PlanHash(previous))?
+                    && let Ok(old) = commonfabric_core_ir::plan::decode_executable(&bytes)
+                    && let Some(verb) = old
+                        .handlers
+                        .get(&commonfabric_core_ir::plan::HandlerId(event.handler))
+                        .and_then(|h| h.exported_verb)
+                    && crate::describe::same_call(&old, &current.plan, verb)
+                {
+                    event.plan = Some(current.hash.0);
+                    event.handler = current.plan.interface.verbs[&verb].handler.0;
+                }
+                if let ClientMessage::Subscribe(m) = &mut message
+                    && (options.generation.is_some_and(|g| g != live.generation)
+                        || m.positions.is_some_and(|p| {
+                            p.space
+                                > live
+                                    .reader
+                                    .borrow_mut()
+                                    .read(|s| Ok(s.image_positions()?.space_position))
+                                    .unwrap_or_default()
+                        }))
+                {
+                    m.positions = None;
+                }
+                return slot.update(|live| live.engine_turn(peer, message, &self.policy));
             }
-            if let ClientMessage::Subscribe(m) = &mut message
-                && (options.generation.is_some_and(|g| g != live.generation)
-                    || m.positions.is_some_and(|p| {
-                        p.space
-                            > live
-                                .reader
-                                .borrow_mut()
-                                .read(|s| Ok(s.image_positions()?.space_position))
-                                .unwrap_or_default()
-                    }))
-            {
-                m.positions = None;
-            }
-            return slot.update(|live| live.engine_turn(peer, message, &self.policy));
         }
         // Row clients and browser mounts resolve the same viewer-dependent
         // classes, including on the first one-shot read by a new member.
@@ -3188,6 +3194,17 @@ impl Shared {
                     SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
                 ) {
                     slot.update(|live| live.sync_external(&self.policy))?;
+                } else if changed
+                    && branch.is_none()
+                    && matches!(
+                        verb,
+                        SpaceVerbId::Grant
+                            | SpaceVerbId::Revoke
+                            | SpaceVerbId::Leave
+                            | SpaceVerbId::Redeem
+                    )
+                {
+                    slot.update(|live| live.membership_changed(&self.policy))?;
                 } else if changed && branch.is_none() {
                     live.retire_engine()?;
                 }
@@ -3285,8 +3302,17 @@ impl Shared {
                 }
                 return slot.update(|live| {
                     let effects = live.application.effects.clone();
-                    let (mut live, kind, publication) =
-                        live.application_event(peer, m, &self.policy, &effects, branch)?;
+                    let (mut live, kind, publication) = match export {
+                        Some(verb) => crate::exec_core::SpaceEngine::dispatch_verb(
+                            live,
+                            peer,
+                            m,
+                            verb,
+                            &self.policy,
+                            &effects,
+                        )?,
+                        None => live.application_event(peer, m, &self.policy, &effects, branch)?,
+                    };
                     let event = kind.map(|kind| EventOutcome {
                         client_event_id: m.client_event_id.clone(),
                         kind,
@@ -3477,17 +3503,13 @@ impl Live {
         branch: Option<u64>,
         publication: Publication,
     ) -> HostResult<()> {
-        self.release_frames(
-            replies.into_iter().map(|(peer, event)| (peer, event, None)),
-            changed,
-            branch,
-            publication,
-        )
+        self.release_frames(replies, BTreeMap::new(), changed, branch, publication)
     }
 
     pub(super) fn release_frames<'a>(
         &mut self,
-        replies: impl IntoIterator<Item = (&'a Peer, EventOutcome, Option<FrameDelivery>)>,
+        replies: impl IntoIterator<Item = (&'a Peer, EventOutcome)>,
+        mut deliveries: super::engine::BrowserFrames,
         changed: bool,
         branch: Option<u64>,
         publication: Publication,
@@ -3520,7 +3542,7 @@ impl Live {
         let mut authors = BTreeMap::new();
         let mut author_result = Ok(());
         let mut seals = BTreeSet::new();
-        for (caller, event, delivery) in replies {
+        for (caller, event) in replies {
             if caller.verified.live_edits
                 && let Ok(id) = <[u8; 16]>::try_from(event.client_event_id.as_slice())
                 && (matches!(&event.kind, crate::protocol::Outcome::Committed { .. })
@@ -3531,17 +3553,14 @@ impl Live {
             }
             if changed && self.subscribers.contains_key(&caller.id) {
                 // Each socket waits for its reply before submitting another event.
-                let entry = authors
+                authors
                     .entry(caller.id)
-                    .or_insert_with(|| (Vec::new(), None));
-                entry.0.push(event);
-                if delivery.is_some() {
-                    entry.1 = delivery;
-                }
+                    .or_insert_with(Vec::new)
+                    .push(event);
             } else {
                 let mut batch = frame();
                 batch.replies.push(event);
-                if let Some(delivery) = delivery {
+                if let Some(delivery) = deliveries.remove(&caller.id) {
                     batch.deltas = delivery.deltas;
                     batch.dictionaries = delivery.dictionaries;
                 }
@@ -3556,21 +3575,21 @@ impl Live {
             let mut subscribers = std::mem::take(&mut self.subscribers);
             let mut fanout = super::application::Fanout::default();
             let mut pending = Vec::new();
-            let mut publish = |subscriber: &mut Subscriber,
-                               outcome: Option<Vec<EventOutcome>>,
-                               delivery: Option<FrameDelivery>| {
+            let mut publish = |subscriber: &mut Subscriber, outcome: Option<Vec<EventOutcome>>| {
                 let Some(peer) = subscriber.peer.upgrade() else {
                     return false;
                 };
 
                 let mut batch = frame();
+                let delivery = deliveries.remove(&peer.id);
                 let mut rows = FrameDelivery::default();
                 let mut ended = Vec::new();
                 let mut policies = Vec::new();
                 // Preserve atomic multi-demand frames and enqueue each author
                 // before starting the independent recipient checks.
                 let background =
-                    (outcome.is_none() && subscriber.demands.len() == 1).then_some(&peer);
+                    (outcome.is_none() && delivery.is_none() && subscriber.demands.len() == 1)
+                        .then_some(&peer);
                 subscriber.demands.retain(|&sub, demand| {
                     if branch.is_some() && branch != demand.branch {
                         return true;
@@ -3732,15 +3751,15 @@ impl Live {
                 !subscriber.demands.is_empty()
             };
             let mut retained = BTreeMap::new();
-            for (id, (event, delivery)) in authors {
+            for (id, event) in authors {
                 if let Some(mut subscriber) = subscribers.remove(&id)
-                    && publish(&mut subscriber, Some(event), delivery)
+                    && publish(&mut subscriber, Some(event))
                 {
                     retained.insert(id, subscriber);
                 }
             }
             if !matches!(publication, Publication::Session(..)) {
-                subscribers.retain(|_, subscriber| publish(subscriber, None, None));
+                subscribers.retain(|_, subscriber| publish(subscriber, None));
             }
             for (peer, sub, job) in pending {
                 let subscriber = subscribers.get_mut(&peer.id).expect("retained subscriber");

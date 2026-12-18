@@ -699,6 +699,195 @@ impl QueryBindings for Provider<'_> {
     }
 }
 
+impl BrowserBindings {
+    fn instance_inputs(
+        &self,
+        instance: [u8; 32],
+    ) -> impl Iterator<Item = &commonfabric_core_store::instances::InstanceSource> {
+        self.installations
+            .get(&instance)
+            .and_then(|state| state.selection.directory.as_ref())
+            .into_iter()
+            .flat_map(install::DirectoryInputs::instances)
+    }
+
+    pub(super) fn has_instances(&self, instance: [u8; 32]) -> bool {
+        self.instance_inputs(instance).next().is_some()
+    }
+
+    pub(super) fn promote_instances(
+        &self,
+        image: &mut MemoryImage,
+        store: &Store,
+        instance: [u8; 32],
+    ) -> HostResult<()> {
+        let mut pending = vec![instance];
+        let mut visited = BTreeSet::new();
+        while let Some(owner) = pending.pop() {
+            for edge in self.instance_inputs(owner) {
+                if !visited.insert(edge.instance) {
+                    continue;
+                }
+                if self.installations.contains_key(&edge.instance)
+                    && let Some(provider) = self.programs.get(&PlanHash(edge.provider))
+                {
+                    self.promote_exports(
+                        store,
+                        image,
+                        &provider.declaration().plan,
+                        edge.instance,
+                    )?;
+                    pending.push(edge.instance);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Follows authenticated input edges in the reader's image. The provider
+    /// gets its own policies and dictionary, including the accepted event prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compose_inputs(
+        &self,
+        projection: &mut world::Projected,
+        actor: ActingSession,
+        browser: &BrowserSession,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        overlay: Option<&OverlayView>,
+        visible: &dyn Fn(Id) -> bool,
+        depth: usize,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let mut arguments = BTreeMap::new();
+        if !self.has_instances(policy.instance) {
+            return Ok(arguments);
+        }
+        if depth >= 12 {
+            return Err("Instance reference depth exceeded".into());
+        }
+        let (parent, worlds) = projection.split();
+        let root = self.root.as_ref().ok_or("Missing image")?;
+        let identity = self.identity.as_ref().ok_or("Missing identity")?;
+        let (caller, _) = checked(policy.session(browser, 0, &parent.dictionary))?;
+        for edge in self.instance_inputs(policy.instance) {
+            let reader = self
+                .programs
+                .get(&PlanHash(edge.consumer))
+                .ok_or("Missing consumer declaration")?;
+            let input = InputId(edge.input);
+            let name = reader.input_name(input).ok_or("Missing instance input")?;
+            let (row, field) = parent.world.inputs.get(&input).ok_or("Unbound instance")?;
+            let row = parent.world.rows.get(row).ok_or("Missing input row")?;
+            let datum = row.fields.get(field).ok_or("Missing handle")?;
+            let id = Id::from_bytes(edge.instance);
+            let interface = InterfaceId(edge.interface);
+            let consumer = reader.declaration().plan;
+            let ty = consumer
+                .inputs
+                .get(&input)
+                .ok_or("Missing instance input")?
+                .ty;
+            if !matches!(consumer.types[ty.0 as usize], TypeDef::Reference{kind:RefKind::Instance{interface:i}} if i==interface)
+            {
+                return Err("Mismatched instance interface".into());
+            }
+            if *datum.value != Value::Reference(Reference::Handle(id)) {
+                return Err("Mismatched instance binding".into());
+            }
+            let mark = parent.dictionary.join_ids(&row.existence, &datum.label)?;
+            let unavailable = |parent: &mut world::Projection| {
+                crate::directory::application::unavailable_instance(
+                    &mut parent.world,
+                    &reader.declaration().plan,
+                    id,
+                    interface,
+                    mark.clone(),
+                )
+            };
+            let Some(provider) = self.programs.get(&PlanHash(edge.provider)).filter(|_| {
+                self.directory_instances
+                    .as_ref()
+                    .is_some_and(|live| live.contains(&id))
+                    && self.installations.contains_key(&edge.instance)
+                    && visible(id)
+            }) else {
+                unavailable(parent);
+                continue;
+            };
+            let plan = provider.declaration().plan;
+            let Some(nested) = self.reader_policy(
+                edge.instance,
+                &plan,
+                labels,
+                actor,
+                policy.time.saturating_mul(1000).try_into()?,
+            )?
+            else {
+                unavailable(parent);
+                continue;
+            };
+            let mut guard = worlds.project(
+                &plan,
+                self.reader(actor.principal, edge.instance),
+                &nested,
+                labels,
+                root,
+                overlay,
+            )?;
+            self.compose_inputs(
+                &mut guard,
+                actor,
+                browser,
+                &nested,
+                labels,
+                overlay,
+                visible,
+                depth + 1,
+            )?;
+            let source = &mut *guard;
+            self.roots
+                .check_local(actor, labels, source.classes.keys().copied())?;
+            let (session, _) = checked(nested.session(browser, 0, &source.dictionary))?;
+            let mut world = source.world.clone();
+            let homes = self.roots.attach(actor, &plan, &mut world);
+            homes.bind(
+                &plan,
+                &mut world,
+                &session,
+                identity,
+                &mut source.dictionary,
+            )?;
+            let frame = composition::Frame::directory(
+                plan.hash(),
+                id,
+                browser.clone(),
+                session,
+                world,
+                root.positions().space_position,
+            );
+            let site = composition::ReferenceSite {
+                handle: id,
+                interface,
+                label: mark,
+                audience: parent.dictionary.public(),
+                role: nested.viewer_role.ok_or("Missing reader role")?,
+            };
+            arguments.extend(reader.project_input(
+                name,
+                site,
+                provider,
+                &frame,
+                identity,
+                &mut parent.dictionary,
+                Some(&mut source.dictionary),
+                &mut parent.world,
+                &caller,
+            )?);
+        }
+        Ok(arguments)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

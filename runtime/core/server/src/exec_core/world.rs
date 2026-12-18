@@ -496,6 +496,15 @@ impl std::ops::DerefMut for Projected<'_> {
     }
 }
 
+impl Projected<'_> {
+    pub(super) fn split(&mut self) -> (&mut Projection, &mut Worlds) {
+        (
+            self.projection.as_deref_mut().expect("live projection"),
+            self.cache,
+        )
+    }
+}
+
 impl Drop for Projected<'_> {
     fn drop(&mut self) {
         self.cache.retain_projection(
@@ -513,6 +522,10 @@ impl Worlds {
         key: Viewer,
         mut projection: Box<Projection>,
     ) {
+        // Composed arguments and refusal flags belong to this reader and cut.
+        if !projection.world.member_unavailable.is_empty() {
+            return;
+        }
         roots::Roots::detach(plan, &mut projection.world);
         self.entries.remove(&key);
         let mut rows = projection.world.rows.len();
