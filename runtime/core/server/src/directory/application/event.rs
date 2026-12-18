@@ -269,7 +269,7 @@ impl Live {
             return None;
         }
         let (key, mut row) = overlay.upserts.pop()?;
-        let field = setter_field(&plan, handler)?;
+        let field = setter_field(plan, handler)?;
         Some(Setter {
             relation: key.relation,
             id: row.id,
