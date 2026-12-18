@@ -14,6 +14,7 @@
  */
 
 import type { TestRecord } from "@commonfabric/test-support/records";
+import { clipped } from "./step-summary.ts";
 
 /** How many failing tests the block describes. */
 export const DESCRIBED_FAILURES = 20;
@@ -183,7 +184,7 @@ export function printSummary(
 ): void {
   print("");
   print("=".repeat(24) + " test summary " + "=".repeat(24));
-  for (const line of summaryLines(summary)) print(line);
+  for (const line of summaryLines(summary)) print(clipped(line));
 }
 
 /** `count` and `noun`, the noun made plural where the count calls for it. */

@@ -35,6 +35,7 @@ import {
   SHUFFLE_SEED_VARIABLE,
 } from "@commonfabric/test-support/shuffle";
 import { field, type Json } from "./json.ts";
+import { clipped } from "./step-summary.ts";
 
 /** Facts only the job itself knows, shipped beside its records. */
 export interface JobFacts {
@@ -151,7 +152,7 @@ export async function collectRecords(
   if (options.spoolDir !== undefined) {
     const spooled = await readSpool(options.spoolDir);
     for (const warning of spooled.warnings) {
-      console.warn(`test records: ${warning}`);
+      console.warn(clipped(`test records: ${warning}`));
     }
     for (const record of spooled.records) records.push(record);
     if (results !== undefined) {
@@ -160,7 +161,7 @@ export async function collectRecords(
         ...(options.known === undefined ? {} : { known: options.known }),
       });
       for (const warning of read.warnings) {
-        console.warn(`test records: ${warning}`);
+        console.warn(clipped(`test records: ${warning}`));
       }
       for (const record of read.records) records.push(record);
       for (const record of read.hooks) hooks.push(record);
