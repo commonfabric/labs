@@ -288,11 +288,31 @@ its own.
   its inputs (VIEW-31). The scope of a view is the widest scope among the
   relations and fields its inputs name: space, user, or session, with
   `viewer_dependent` (PLAN-29) and a read of presence counting as user and
-  session. That is known from the plan before anything runs. A space-scope
-  view is evaluated once per viewer class, a user-scope view once per
-  person, and a session-scope view once per session. A screen with a shared
-  list and a draft field then shares the list. This step changes the cache
-  key from one per image to one per view and leaves the evaluator alone.
+  session. A space-scope view is evaluated once per viewer class, a
+  user-scope view once per person, and a session-scope view once per
+  session. A screen with a shared list and a draft field then shares the
+  list. This step changes the cache key from one per image to one per view.
+- **Where the plan does not decide the scope.** The plan states a view's
+  scope only when every input is a relation of that plan. It does not when
+  the view reads through a reference whose target has another plan: a
+  collection that holds instances of different patterns (DATA-44), a link
+  followed to another instance, or a wish bound when the instance runs. The
+  same interface field can be space scope in one member and user scope in
+  the next, and a member can be replaced by one of another plan. For these
+  views the scope is taken from what an evaluation read, which is the
+  reference system's rule: it stores a result without the identity when the
+  run did not read it. The evaluator already records the rows and ranges a
+  run read (`Observations` in `exec/src/runtime/mod.rs`), and a row's
+  partition is part of its key. A result is stored under the widest scope
+  the run read, and a lookup tries the session's key, then the person's,
+  then the viewer class's. This is sound because a run reads only shared
+  rows until its first read of a user or session row, so whether it makes
+  that read is the same for every viewer of the class. The scope is decided
+  again at each evaluation, so a view can move between shared and per
+  person as the rows it reaches change. The specification has one case of
+  this already: the interface relation of a collection holds, per member,
+  only the fields that are the same for every viewer, and a field that is
+  not is read per viewer for the rows of the window (VIEW-85, VIEW-86).
 - **Per-row state beside a shared list.** The common mixed case inside one
   view is a list of shared rows where each item has state of its own per
   user or per session: a read mark, a draft, an expanded flag. That state
