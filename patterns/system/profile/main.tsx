@@ -53,7 +53,11 @@ export interface VerifiedIdentityRecord {
   /** The address or handle in the connector's canonical form. */
   value: string;
 
-  /** The RFC 3339 verification time reported by the publisher. */
+  /**
+   * The verification time reported by the publisher, in the strict RFC 3339
+   * subset `YYYY-MM-DDTHH:MM:SS(.f{1,9})?(Z|±HH:MM)` (uppercase `T`/`Z`,
+   * seconds `00`–`59`).
+   */
   verifiedAt: string;
 }
 
@@ -173,7 +177,7 @@ const publishVerifiedIdentity = handler<
 >(({ type, value, verifiedAt }, state, { issuer }) => {
   validateIdentity(type, value);
   validateVerifiedAt(verifiedAt);
-  for (const r of state.verifiedIdentities) {
+  for (const r of state.verifiedIdentities.slice()) {
     if (
       r.type === type && r.value === value && r.principal === issuer &&
       principalOf(r.principal, "represents-principal") === r.principal
@@ -188,7 +192,7 @@ const revokeVerifiedIdentity = handler<
   Identities
 >(({ type, value }, state, { issuer }) => {
   validateIdentity(type, value);
-  for (const r of state.verifiedIdentities) {
+  for (const r of state.verifiedIdentities.slice()) {
     if (
       r.type === type && r.value === value && r.principal === issuer &&
       principalOf(r.principal, "represents-principal") === r.principal
