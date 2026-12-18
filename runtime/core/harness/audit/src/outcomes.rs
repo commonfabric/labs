@@ -31,19 +31,28 @@ impl Records {
                 .iter()
                 .find(|p| &p.name == provider)
                 .and_then(|p| p.tools.iter().find(|t| t.name.as_str() == record.tool));
-            let descriptor = self.events[..event.position as usize]
+            // A provider can return a new description with this very
+            // outcome. Its withdrawal applies to subsequent calls.
+            let before = self.events[..event.position as usize]
                 .iter()
                 .rev()
-                .find_map(|event| match &event.body {
-                    EventBody::ToolDescribed(t)
-                        if &t.provider == provider && t.descriptor.name.as_str() == record.tool =>
-                    {
-                        Some(&t.descriptor)
-                    }
-                    _ => None,
-                })
-                .or(initial)
-                .ok_or("AGENT-29: unknown tool")?;
+                .skip_while(|e| {
+                    !matches!(
+                        e.body,
+                        EventBody::ToolCallOutcome(_) | EventBody::ModelMessage(_)
+                    )
+                });
+            let mut descriptor = None;
+            for previous in before {
+                if let EventBody::ToolDescribed(tool) = &previous.body
+                    && &tool.provider == provider
+                    && tool.descriptor.name.as_str() == record.tool
+                {
+                    require(!tool.sink_changed, "AUD-3: invoked a withdrawn command")?;
+                    descriptor.get_or_insert(&tool.descriptor);
+                }
+            }
+            let descriptor = descriptor.or(initial).ok_or("AGENT-29: unknown tool")?;
             require(
                 record.effect.is_some_and(|effect| {
                     descriptor.effect == ToolEffect::ByInput || descriptor.effect.widest() == effect
@@ -70,6 +79,8 @@ impl Records {
                         && d.subject == shown.subject
                         && d.verdict == shown.verdict
                         && d.class == shown.class
+                        && d.reason == shown.reason
+                        && d.warning == shown.warning
                         && !matches!(&d.subject,Subject::Call(id) if id!=&record.call)
                 }),
             "AGENT-34: decision projection",
@@ -82,7 +93,27 @@ impl Records {
                 .find(|d| d.check == check && matches!(d.subject, Subject::Call(_)))
         };
         if checked && record.effect.is_some_and(|e| e != EffectClass::Read) {
-            require(find(Check::Gate).is_some(), "AUD-3: missing gate")?;
+            let gate = find(Check::Gate).ok_or("AUD-3: missing gate")?;
+            if matches!(
+                gate.reason.as_deref(),
+                Some(write_reason::FITS | write_reason::OBSERVED)
+            ) {
+                let sent =
+                    compared(gate, LabelRole::Conversation).ok_or("AUD-3: missing input label")?;
+                require(
+                    record.effect == Some(EffectClass::Change)
+                        && passed.iter().all(|e| {
+                            e.held
+                                .as_ref()
+                                .map(|h| &h.label)
+                                .or(e.referent.label.as_ref())
+                                .is_some_and(|l| {
+                                    commonfabric_core_kernel::within_ceiling(&l.0, &sent.0)
+                                })
+                        }),
+                    "AUD-3: unaccounted write input",
+                )?;
+            }
         }
         if let Some(d) = find(Check::Destination) {
             require(
@@ -138,6 +169,17 @@ impl Records {
                         "AGENT-38: missing held label",
                     )?;
                 }
+            }
+            if returned.view.is_some()
+                && !matches!(shown.disposition, Disposition::Withheld { .. })
+                && (returned.label_assumed
+                    || raw.label.is_none()
+                    || (entry.trust == TrustKind::Unvouched && returned.label.is_none()))
+            {
+                require(
+                    event.labels.as_ref().is_some_and(|l| l.label_assumed),
+                    "AUD-8: missing assumed label",
+                )?;
             }
             if entry.trust == TrustKind::Unvouched {
                 for minimum in entry.default_label.iter().chain(&returned.label) {

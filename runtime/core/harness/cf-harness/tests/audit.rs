@@ -471,3 +471,37 @@ fn zero_age_removal_finishes_before_the_local_run_returns() {
         0
     );
 }
+
+#[test]
+fn a_context_write_carries_its_input_label_and_the_audit_checks_the_sink() {
+    let mut script = bakery();
+    script.tools[1].sink = Some(serde_json::from_value(json!({"confidentiality":[]})).unwrap());
+    let mut world = World::with_endpoint(
+        vec![calls("place_order", json!({"loaves":2})), says("Ordered.")],
+        script,
+        0,
+    );
+    world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+    world.profile.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+    world.write_profiles();
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "Order two loaves.").unwrap();
+    client.after_runs(&session, 1);
+    let call = world
+        .endpoint
+        .as_ref()
+        .unwrap()
+        .received()
+        .iter()
+        .find_map(|hit| hit.call())
+        .unwrap();
+    assert_eq!(call.ifc.unwrap().label, harness_records::Label::default());
+    for request in world.gateway.recorded() {
+        assert!(!String::from_utf8_lossy(&request.body).contains("\"sink\""));
+    }
+    let path = world.export_directory("sink");
+    client.export(&session, &path);
+    harness_audit::audit(&path, None).unwrap();
+}

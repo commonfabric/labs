@@ -581,6 +581,17 @@
           "$ref": "#/$defs/CallContext",
           "description": "The call's context."
         },
+        "ifc": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WriteLabel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Present only for commands whose host declared a sink."
+        },
         "input": {
           "description": "The input, with the referent's address at each reference position the endpoint's entry admits (TOOL-43)."
         },
@@ -892,6 +903,16 @@
         "label"
       ],
       "type": "object"
+    },
+    "Confidentiality": {
+      "items": {
+        "items": {
+          "$ref": "#/$defs/Atom"
+        },
+        "minItems": 1,
+        "type": "array"
+      },
+      "type": "array"
     },
     "ConnectParams": {
       "description": "The parameters of `connect`.",
@@ -1268,6 +1289,13 @@
           ],
           "description": "What it was decided on. It is in the store and in an export, and is never sent to a caller (RUN-10, AH-CFC-17)."
         },
+        "reason": {
+          "description": "The policy reason for a command gate decision.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "subject": {
           "$ref": "#/$defs/Subject",
           "description": "What it decided about."
@@ -1275,6 +1303,13 @@
         "verdict": {
           "$ref": "#/$defs/Verdict",
           "description": "What it decided."
+        },
+        "warning": {
+          "description": "An enforcing mode that would refuse this operation.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1532,8 +1567,7 @@
             {
               "type": "null"
             }
-          ],
-          "description": "The label of the description. What the loop does with it depends on the provider's trust kind, as for an outcome's label (TOOL-8)."
+          ]
         },
         "name": {
           "$ref": "#/$defs/ToolName",
@@ -1565,6 +1599,16 @@
         "runs_in": {
           "$ref": "#/$defs/RunsIn",
           "description": "Where the tool runs."
+        },
+        "sink": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sink"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "title": {
           "description": "A title for a person.",
@@ -2413,6 +2457,10 @@
             }
           ],
           "description": "The event's label: that of the prompt part or of the model view the event holds. An event that holds neither has none."
+        },
+        "label_assumed": {
+          "description": "The model has seen a view whose confidentiality was assumed.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -4459,6 +4507,17 @@
             "null"
           ]
         },
+        "prompt_confidentiality": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Confidentiality"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Confidentiality of the material the host supplies in the prompt."
+        },
         "providers": {
           "description": "The providers.",
           "items": {
@@ -4951,6 +5010,13 @@
         "name": {
           "$ref": "#/$defs/ProviderName",
           "description": "The provider's name in the profile."
+        },
+        "sinks": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Sink"
+          },
+          "description": "Host commitments fixed at opening, never part of a model description.",
+          "type": "object"
         },
         "state": {
           "$ref": "#/$defs/ProviderState",
@@ -5996,6 +6062,13 @@
           ],
           "description": "The class of a refusal or of a withholding."
         },
+        "reason": {
+          "description": "The policy reason for a command gate decision.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "subject": {
           "$ref": "#/$defs/Subject",
           "description": "What it decided about."
@@ -6003,6 +6076,13 @@
         "verdict": {
           "$ref": "#/$defs/Verdict",
           "description": "What it decided."
+        },
+        "warning": {
+          "description": "An enforcing mode that would refuse this operation.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7213,6 +7293,24 @@
       ],
       "type": "object"
     },
+    "Sink": {
+      "additionalProperties": false,
+      "properties": {
+        "confidentiality": {
+          "$ref": "#/$defs/Confidentiality"
+        },
+        "integrity": {
+          "items": {
+            "$ref": "#/$defs/IntegrityAtom"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "confidentiality"
+      ],
+      "type": "object"
+    },
     "Snapshot": {
       "description": "The snapshot of a session's configuration, durable before the first model request (AGENT-7, AH-INV-1, AH-INV-2). A session is restored only when the configuration that bears authority still agrees with it (RUN-5).",
       "properties": {
@@ -7449,6 +7547,17 @@
             "integer",
             "null"
           ]
+        },
+        "prompt_confidentiality": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Confidentiality"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Confidentiality of the material the host supplies in the prompt."
         },
         "providers": {
           "description": "The providers.",
@@ -8250,6 +8359,10 @@
         "provider": {
           "$ref": "#/$defs/ProviderName",
           "description": "The provider."
+        },
+        "sink_changed": {
+          "description": "A provider that changes its opening sink loses the offer for the rest of this session, including after a restore.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -8453,6 +8566,10 @@
             }
           ],
           "description": "The label of the model view. What the loop does with it depends on the provider's trust kind (TOOL-8)."
+        },
+        "label_assumed": {
+          "description": "The provider used a fallback for at least one observation in the view. Even a public fallback does not establish its confidentiality.",
+          "type": "boolean"
         },
         "origin": {
           "anyOf": [
@@ -9305,6 +9422,37 @@
         "claimant",
         "event",
         "state"
+      ],
+      "type": "object"
+    },
+    "WriteLabel": {
+      "description": "A sinked write's input. When incomplete, the host must store at least the join with the target's label. It receives no integrity evidence.",
+      "properties": {
+        "complete": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "confidentiality": {
+          "items": {
+            "items": {
+              "$ref": "#/$defs/Atom"
+            },
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "integrity": {
+          "items": {
+            "$ref": "#/$defs/IntegrityAtom"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "confidentiality",
+        "integrity"
       ],
       "type": "object"
     }

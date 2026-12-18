@@ -103,6 +103,7 @@ pub(crate) enum Action {
 
 /// A call after its handles are resolved and the gate has decided.
 pub(crate) struct Prepared {
+    ifc: Option<harness_records::WriteLabel>,
     pub(crate) ordinal: usize,
     pub(crate) call: ResponseCall,
     pub(crate) started: Timestamp,
@@ -145,6 +146,7 @@ pub(crate) struct Unsettled {
 
 /// The response whose calls are handled.
 pub(crate) struct Head {
+    pub(crate) label_assumed: bool,
     pub(crate) id: ResponseId,
     pub(crate) time: Timestamp,
     pub(crate) conversation: Label,
@@ -246,6 +248,8 @@ fn ceiling_decision(
         label: ceiling.clone(),
     });
     Decision {
+        reason: None,
+        warning: None,
         check: Check::Ceiling,
         subject,
         class: (verdict != Verdict::Allowed).then_some(class),
@@ -270,10 +274,12 @@ impl Run {
         };
         let limit = self.live.profile().limits.tool_calls;
         let mut group: Vec<Prepared> = Vec::new();
+        let mut synced = false;
         for (ordinal, call) in self.open() {
             if self.state.finish.is_some() {
                 break;
             }
+            synced = false;
             // A canceled run takes up what had started and starts nothing.
             self.check_running()?;
             if self.state.calls + group.len() as u64 >= limit {
@@ -305,12 +311,13 @@ impl Run {
             self.settle(&head, vec![prepared]).await?;
             if !read {
                 self.sync().await?;
+                synced = true;
                 self.resumed = false;
             }
         }
         self.settle(&head, group).await?;
         self.resumed = false;
-        self.sync().await
+        if synced { Ok(()) } else { self.sync().await }
     }
 
     /// The calls of the last response that have no outcome, with their
@@ -397,7 +404,7 @@ impl Run {
             let returned = match prepared.action {
                 Action::Delegate(plan) => {
                     prepared.action = Action::Done(Shown::ok(""));
-                    match Box::pin(self.run_child(head, &mut prepared, *plan, true)).await {
+                    match Box::pin(self.run_child(&mut prepared, *plan, true)).await {
                         Ok(done) => Some(done),
                         Err(Stop::Store(failure)) => return Err(Stop::Store(failure)),
                         Err(_) => None,
@@ -417,6 +424,7 @@ impl Run {
     fn head(&self) -> Option<Head> {
         self.state.response.as_ref().map(|response| Head {
             id: response.id.clone(),
+            label_assumed: response.label_assumed,
             time: response.time,
             conversation: response.conversation.clone(),
         })
@@ -508,6 +516,7 @@ impl Run {
             () = clock.at(first) => false,
         };
         let mut outcome = provider.outcome(Call {
+            ifc: prepared.ifc.as_ref(),
             context: &context,
             tool: &tool.descriptor.name,
             input: &prepared.resolved,
@@ -548,6 +557,7 @@ impl Run {
 
     fn unprepared(&self, ordinal: usize, call: ResponseCall) -> Prepared {
         Prepared {
+            ifc: None,
             ordinal,
             started: self.now(),
             sent: false,
@@ -654,8 +664,48 @@ impl Run {
         prepared.effect = Some(effect);
         prepared.action = action;
 
-        // The gate: a call that is not a read passes only where the turn
-        // holds accepted evidence of a direct command.
+        use harness_records::write_reason as reason;
+        use labels::SinkVerdict;
+        let snapshot = &self.live.snapshot;
+        let mut sink = SinkVerdict::None;
+        if effect == EffectClass::Change
+            && descriptor.effect == ToolEffect::Change
+            && matches!(prepared.action, Action::Invoke { .. })
+            && snapshot
+                .command(&prepared.call.tool)
+                .is_some_and(|(_, sink)| sink.is_some())
+        {
+            let mut input = labels::write_label(
+                &head.conversation,
+                snapshot.profile.prompt_confidentiality.as_ref(),
+                head.label_assumed,
+                &self.evidence(),
+            );
+            for reference in &prepared.references {
+                if let Some(label) = reference
+                    .held
+                    .as_ref()
+                    .map(|h| &h.label)
+                    .or(reference.referent.label.as_ref())
+                {
+                    labels::include_inputs(&mut input.label, label);
+                } else {
+                    input = labels::write_label(&input.label, None, true, &[]);
+                }
+            }
+            if let Some(response) = &self.state.response {
+                sink = labels::batch(
+                    &input,
+                    response
+                        .calls
+                        .iter()
+                        .filter(|c| !snapshot.loop_read(&c.tool))
+                        .map(|c| snapshot.command(&c.tool)),
+                );
+            }
+            prepared.ifc = Some(input);
+        }
+
         if effect != EffectClass::Read && mode != EnforcementMode::Disabled {
             let evidence = self.evidence();
             // A child's call passes only as a call of a class its
@@ -664,8 +714,30 @@ impl Run {
                 .grant
                 .as_ref()
                 .is_none_or(|grant| effect <= grant.class);
-            let allowed = !evidence.is_empty() && granted;
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/131
+            // A host-declared sink cannot expand a delegated grant.
+            let reason = if evidence.is_empty() && granted && effect == EffectClass::Change {
+                match (mode, sink) {
+                    (EnforcementMode::EnforceExplicit, SinkVerdict::Fits) => Some(reason::FITS),
+                    (EnforcementMode::EnforceExplicit, SinkVerdict::Exceeds) => {
+                        Some(reason::EXCEEDS)
+                    }
+                    (EnforcementMode::EnforceExplicit, SinkVerdict::Unknown) => {
+                        Some(reason::UNKNOWN)
+                    }
+                    (EnforcementMode::EnforceExplicit, SinkVerdict::None) => Some(reason::DIRECT),
+                    (EnforcementMode::Observe, SinkVerdict::Fits) => Some(reason::OBSERVED),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let allowed = granted
+                && (!evidence.is_empty()
+                    || matches!(reason, Some(reason::FITS | reason::OBSERVED)));
             prepared.decisions.push(Decision {
+                reason: reason.map(str::to_owned),
+                warning: (reason == Some(reason::OBSERVED)).then(|| reason::WARNING.into()),
                 check: Check::Gate,
                 subject: Subject::Call(prepared.call.call.clone()),
                 verdict: match (allowed, enforcing(mode)) {
@@ -675,13 +747,28 @@ impl Run {
                 },
                 class: (!allowed).then(Class::evidence),
                 raw: Some(DecisionBasis {
-                    labels: Vec::new(),
+                    labels: prepared
+                        .ifc
+                        .as_ref()
+                        .filter(|_| reason.is_some())
+                        .map(|input| {
+                            vec![ComparedLabel {
+                                role: LabelRole::Conversation,
+                                label: input.label.clone(),
+                            }]
+                        })
+                        .unwrap_or_default(),
                     evidence,
                 }),
             });
             if !allowed && enforcing(mode) {
+                let message = match reason {
+                    Some(reason::EXCEEDS) => "The input exceeds the command's write sink.",
+                    Some(reason::UNKNOWN) => "The confidentiality of this write is unknown.",
+                    _ => NO_EVIDENCE,
+                };
                 return self
-                    .refuse(prepared, Shown::refused(Class::evidence(), NO_EVIDENCE))
+                    .refuse(prepared, Shown::refused(Class::evidence(), message))
                     .await;
             }
         }
@@ -703,6 +790,9 @@ impl Run {
             }
             if let Some(destination) = &entry.destination {
                 let mut sent = head.conversation.clone();
+                if let Some(input) = &prepared.ifc {
+                    labels::include_inputs(&mut sent, &input.label);
+                }
                 for reference in &prepared.references {
                     let passed = reference
                         .held
@@ -726,6 +816,8 @@ impl Run {
                     label,
                 }));
                 prepared.decisions.push(Decision {
+                    reason: None,
+                    warning: None,
                     check: Check::Destination,
                     subject: Subject::Call(prepared.call.call.clone()),
                     verdict: match (allowed, enforcing(mode)) {
@@ -818,6 +910,7 @@ impl Run {
         let progress = self.progress(prepared);
         let files = self.call_files(place, prepared);
         let call = Call {
+            ifc: prepared.ifc.as_ref(),
             context: &context,
             tool: &tool.descriptor.name,
             input: &prepared.resolved,
@@ -884,6 +977,7 @@ impl Run {
         let progress = self.progress(prepared);
         let files = self.call_files(*place, prepared);
         let call = Call {
+            ifc: prepared.ifc.as_ref(),
             context: &context,
             tool: &tool.descriptor.name,
             input: &prepared.resolved,
@@ -986,7 +1080,7 @@ impl Run {
                 match std::mem::replace(&mut prepared.action, Action::Done(Shown::ok(""))) {
                     Action::Loop(tool) => self.perform_loop(tool, prepared),
                     Action::Delegate(plan) => match self.check_running() {
-                        Ok(()) => Box::pin(self.run_child(head, prepared, *plan, false)).await,
+                        Ok(()) => Box::pin(self.run_child(prepared, *plan, false)).await,
                         Err(stop) => {
                             self.abandon_child(*plan).await;
                             Err(stop)
@@ -1212,10 +1306,17 @@ impl Run {
                 // The raw record keeps the outcome whole, as the provider
                 // returned it.
                 let outcome = *returned;
+                let assumed = outcome.view.is_some()
+                    && (outcome.label_assumed
+                        || assigned.is_none()
+                        || (entry.trust == TrustKind::Unvouched && outcome.label.is_none()));
                 receipts = outcome.receipts.clone();
                 let described = outcome.described.clone();
                 let usage = outcome.usage.clone();
                 let mediated = self.mediate(prepared, outcome, assigned).await?;
+                if assumed && !matches!(mediated.shown.disposition, Disposition::Withheld { .. }) {
+                    self.live.assume_label();
+                }
                 if let (Some(usage), Some(provider)) = (usage, &provider) {
                     self.push(
                         EventBody::Usage(UsageRecord {
@@ -1306,7 +1407,12 @@ impl Run {
             // description passes when the session is opened, and a tool
             // that was not offered stays so.
             let (offered, label) = crate::session::offering(self.live.profile(), entry, &described);
-            tool.offered = tool.offered && offered;
+            let sink_changed = self
+                .live
+                .snapshot
+                .command(described.descriptor.name.as_str())
+                .is_some_and(|(_, sink)| sink.is_some() && sink != described.sink.as_ref());
+            tool.offered = tool.offered && offered && !sink_changed;
             tool.descriptor = described.descriptor.clone();
             let offered = tool.offered;
             drop(tools);
@@ -1317,6 +1423,7 @@ impl Run {
             // description, from which a restore decides the offer again.
             self.push(
                 EventBody::ToolDescribed(Box::new(ToolDescribed {
+                    sink_changed,
                     provider: provider.clone(),
                     descriptor: described.descriptor,
                 })),

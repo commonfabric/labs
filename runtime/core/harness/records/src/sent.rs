@@ -65,6 +65,12 @@ impl From<&RecordedPart> for SentPart {
 /// decided on (AGENT-34).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SentDecision {
+    /// The policy reason for a command gate decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// An enforcing mode that would refuse this operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// Which check decided.
     pub check: Check,
     /// What it decided about.
@@ -79,6 +85,8 @@ pub struct SentDecision {
 impl From<&Decision> for SentDecision {
     fn from(decision: &Decision) -> Self {
         Self {
+            reason: decision.reason.clone(),
+            warning: decision.warning.clone(),
             check: decision.check,
             subject: decision.subject.clone(),
             verdict: decision.verdict,

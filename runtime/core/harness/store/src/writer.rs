@@ -13,9 +13,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{Created, Shared, StoreError, StoreOptions, Tail, files, key, kind_name};
 
-/// Maximum commands that can join a transaction already in progress.
-const LATE_COMMAND_LIMIT: usize = 256;
-
 /// The size of one frame of the write-ahead log: a page and its header.
 const FRAME_BYTES: u64 = 4096 + 24;
 
@@ -31,7 +28,19 @@ impl Row {
         Ok(Self {
             position: event.position,
             kind: kind_name(event.body.kind()),
-            body: crate::encode(event)?,
+            // A message that releases queued prompts stays directly
+            // readable by the partial index in the store schema.
+            body: match &event.body {
+                harness_records::EventBody::ModelMessage(message)
+                    if message.raw.as_ref().is_none_or(|raw| raw.through.is_none()) =>
+                {
+                    crate::block::encode(crate::encode(event)?)
+                }
+                harness_records::EventBody::ToolCallOutcome(_) => {
+                    crate::block::encode(crate::encode(event)?)
+                }
+                _ => crate::encode(event)?,
+            },
         })
     }
 }
@@ -198,16 +207,19 @@ impl Writer {
             std::thread::sleep(std::time::Duration::from_millis(
                 self.faults.commit_delay_ms,
             ));
-            // With one FIFO reader, a single length snapshot covers every
-            // waiting command. Read lazily so a sync can join its append,
-            // but bound late arrivals so they cannot postpone the commit.
-            // A removal ends the batch and commits alone.
-            let remaining = if matches!(first, Command::Remove { .. }) {
-                0
-            } else {
-                queue.len() + LATE_COMMAND_LIMIT
-            };
-            let rest = (0..remaining).map_while(|_| {
+            // Include everyone waiting when the transaction opens, then
+            // everyone who queued while those writes were applied. A fixed
+            // second snapshot lets a burst share one sync without allowing
+            // continuous arrivals to postpone that sync indefinitely.
+            let alone = matches!(first, Command::Remove { .. });
+            let mut remaining = if alone { 0 } else { queue.len() };
+            let mut drained = alone;
+            let rest = std::iter::from_fn(|| {
+                if remaining == 0 && !drained {
+                    remaining = queue.len();
+                    drained = true;
+                }
+                remaining = remaining.checked_sub(1)?;
                 let command = queue.try_recv().ok()?;
                 if matches!(command, Command::Remove { .. }) {
                     pending = Some(command);
@@ -465,11 +477,12 @@ impl Writer {
         if metadata.len() < self.checkpoint_bytes {
             return;
         }
-        // A reader that holds the log open keeps it from being truncated.
+        // Reuse allocated WAL pages on restart. A reader holding the log
+        // open can keep the checkpoint from completing.
         // The next commit tries again.
         let _ = self
             .connection
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            .query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| {
                 row.get::<_, i64>(0)
             });
     }

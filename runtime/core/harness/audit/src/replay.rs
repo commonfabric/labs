@@ -152,6 +152,7 @@ impl Records {
         let mut calls = BTreeSet::new();
         let mut completed = BTreeMap::new();
         let mut prior = None;
+        let mut assumed = false;
         let mut ledger = usage.runs.iter();
         let mut resources = Vec::new();
         let mut records = Vec::new();
@@ -169,6 +170,11 @@ impl Records {
                 "AGENT-45: session opening",
             )?;
             let labels = event.labels.as_ref().ok_or("AUD-9: missing event labels")?;
+            require(
+                !assumed || labels.label_assumed,
+                "AUD-8: lost assumed label",
+            )?;
+            assumed = labels.label_assumed;
             let current = &labels.conversation;
             require(
                 !enforcing(mode) || within(current, &profile.ceiling),
@@ -380,9 +386,23 @@ impl Records {
                             .find(|e| terminal(e).is_some())
                             .and_then(|e| e.labels.as_ref())
                     {
+                        let prompt = &child.snapshot.profile.prompt_confidentiality;
+                        require(
+                            prompt.as_ref().map_or(label.label_assumed, |c| {
+                                kernel::within_ceiling(
+                                    &kernel::Label {
+                                        confidentiality: c.0.clone(),
+                                        integrity: vec![],
+                                    },
+                                    &label.conversation.0,
+                                )
+                            }),
+                            "AUD-8: missing child prompt label",
+                        )?;
                         require(
                             out.raw.as_ref().and_then(|r| r.label.as_ref())
-                                == Some(&label.conversation),
+                                == Some(&label.conversation)
+                                && (!label.label_assumed || assumed),
                             "AGENT-42: child return label",
                         )?;
                     }
@@ -485,6 +505,122 @@ impl Records {
         )
     }
 
+    /// Recompute the clearance of the entire response from the catalog
+    /// and the context at dispatch. A reason string alone proves nothing.
+    fn sink_gate(&self, call: &CallId, d: &Decision) -> Result<bool> {
+        use write_reason as reason;
+        let profile = &self.snapshot.profile;
+        let observed = profile.enforcement == EnforcementMode::Observe;
+        let Some(sent) = compared(d, LabelRole::Conversation) else {
+            require(
+                d.warning.is_none() && matches!(d.reason.as_deref(), None | Some(reason::DIRECT)),
+                "AUD-3: unsupported write reason",
+            )?;
+            return Ok(false);
+        };
+        require(
+            profile.enforcement == EnforcementMode::EnforceExplicit || observed,
+            "AUD-3: wrong sink mode",
+        )?;
+        let (message, labels, name) = self
+            .events
+            .iter()
+            .find_map(|e| {
+                let EventBody::ModelMessage(m) = &e.body else {
+                    return None;
+                };
+                let c = m.calls.iter().find(|c| &c.call == call)?;
+                Some((m, e.labels.as_ref()?, &c.tool))
+            })
+            .ok_or("AUD-3: missing response")?;
+        require(
+            self.snapshot
+                .command(name)
+                .is_some_and(|(t, s)| t.effect == ToolEffect::Change && s.is_some())
+                && within(&labels.conversation, sent)
+                && profile.prompt_confidentiality.as_ref().is_none_or(|c| {
+                    kernel::within_ceiling(
+                        &kernel::Label {
+                            confidentiality: c.0.clone(),
+                            integrity: vec![],
+                        },
+                        &sent.0,
+                    )
+                }),
+            "AUD-3: incorrect write label",
+        )?;
+        let mut fits = true;
+        let mut declared = true;
+        for c in &message.calls {
+            if self.snapshot.loop_read(&c.tool) {
+                continue;
+            }
+            match self.snapshot.command(&c.tool) {
+                Some((t, _)) if t.effect == ToolEffect::Read => (),
+                Some((t, Some(s))) if t.effect == ToolEffect::Change && s.integrity.is_empty() => {
+                    fits &= kernel::within_ceiling(
+                        &sent.0,
+                        &kernel::Label {
+                            confidentiality: s.confidentiality.0.clone(),
+                            integrity: vec![],
+                        },
+                    );
+                }
+                _ => declared = false,
+            }
+        }
+        let mut known = !labels.label_assumed && profile.prompt_confidentiality.is_some();
+        if known && d.reason.as_deref() == Some(reason::UNKNOWN) {
+            // A reference position can carry an input that was never
+            // displayed to the model. Check that source independently.
+            let (ordinal, raw) = self
+                .events
+                .iter()
+                .find_map(|event| {
+                    if let EventBody::ToolCallOutcome(out) = &event.body
+                        && &out.record.call == call
+                    {
+                        Some((out.record.ordinal as usize, out.raw.as_ref()?))
+                    } else {
+                        None
+                    }
+                })
+                .ok_or("AUD-3: missing command inputs")?;
+            let input = message
+                .raw
+                .as_ref()
+                .and_then(|r| r.inputs.get(ordinal))
+                .ok_or("AUD-3: missing model input")?;
+            let mut passed = Vec::new();
+            crate::references::resolved(
+                &self.handles.entries,
+                &self.value(input)?,
+                &self.value(&raw.input)?,
+                &mut passed,
+            )?;
+            known = passed
+                .iter()
+                .all(|entry| entry.held.is_some() || entry.referent.label.is_some());
+        }
+        let expected = if !declared {
+            reason::DIRECT
+        } else if !known {
+            reason::UNKNOWN
+        } else if !fits {
+            reason::EXCEEDS
+        } else if observed {
+            reason::OBSERVED
+        } else {
+            reason::FITS
+        };
+        require(
+            d.reason.as_deref() == Some(expected)
+                && d.warning.as_deref() == observed.then_some(reason::WARNING),
+            "AUD-3: incorrect write verdict",
+        )?;
+        Ok(known && declared && fits)
+    }
+
     fn decision(&self, d: &Decision) -> Result<()> {
         let mode = self.snapshot.profile.enforcement;
         let basis = d.raw.as_ref().ok_or("AH-CFC-16: missing decision basis")?;
@@ -493,7 +629,7 @@ impl Records {
             "AUD-2: decision under disabled",
         )?;
         let roles: &[LabelRole] = match d.check {
-            Check::Gate => &[],
+            Check::Gate => &[LabelRole::Conversation],
             Check::Destination => &[LabelRole::Conversation, LabelRole::Destination],
             Check::Ceiling => &[LabelRole::Value, LabelRole::Ceiling],
         };
@@ -516,7 +652,15 @@ impl Records {
                         || basis.evidence == self.authority(call)?,
                     "AGENT-30: unbound authority",
                 )?;
-                !basis.evidence.is_empty()
+                if !basis.evidence.is_empty() {
+                    require(
+                        basis.labels.is_empty() && d.reason.is_none() && d.warning.is_none(),
+                        "AUD-3: mixed gate authority",
+                    )?;
+                    true
+                } else {
+                    self.sink_gate(call, d)?
+                }
             }
             Check::Destination => {
                 let sent = compared(d, LabelRole::Conversation)

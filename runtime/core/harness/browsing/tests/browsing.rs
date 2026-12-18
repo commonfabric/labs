@@ -207,6 +207,7 @@ impl Reader {
     async fn read(&self, kind: &str) -> ToolOutcome {
         self.provider
             .invoke(Call {
+                ifc: None,
                 context: &self.context,
                 tool: &ToolName::new("browser_observe").unwrap(),
                 input: &json!({"kind":kind}),

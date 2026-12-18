@@ -376,3 +376,64 @@ impl JsonSchema for PromptInfluence {
         Schema::try_from(schema).expect("an object is a schema")
     }
 }
+
+/// The host's confidentiality declaration. An empty list means public.
+/// An omitted declaration gives no information.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Confidentiality(pub kernel::Confidentiality);
+
+impl JsonSchema for Confidentiality {
+    fn schema_name() -> Cow<'static, str> {
+        "Confidentiality".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let atom = generator.subschema_for::<AtomForm>();
+        json_schema!({"type":"array","items":{"type":"array","minItems":1,"items":atom}})
+    }
+}
+
+pub(crate) fn prompt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Confidentiality>, D::Error> {
+    let clauses = Confidentiality::deserialize(d)?;
+    if clauses.0.iter().any(Vec::is_empty) {
+        return Err(serde::de::Error::custom(
+            "an empty prompt confidentiality clause",
+        ));
+    }
+    Ok(Some(clauses))
+}
+
+/// A command's target. The host checks this promise at the actual write,
+/// stores the input label and returns it on subsequent reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sink {
+    pub confidentiality: Confidentiality,
+    #[serde(default)]
+    pub integrity: Vec<kernel::IntegrityAtom>,
+}
+
+impl JsonSchema for Sink {
+    fn schema_name() -> Cow<'static, str> {
+        "Sink".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let clauses = generator.subschema_for::<Confidentiality>();
+        let integrity = generator.subschema_for::<IntegrityAtomForm>();
+        json_schema!({"type":"object", "properties":{
+            "confidentiality":clauses, "integrity":{"type":"array","items":integrity}
+        }, "required":["confidentiality"], "additionalProperties":false})
+    }
+}
+
+/// A sinked write's input. When incomplete, the host must store at least
+/// the join with the target's label. It receives no integrity evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WriteLabel {
+    #[serde(flatten)]
+    pub label: Label,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete: Option<bool>,
+}

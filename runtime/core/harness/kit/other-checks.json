@@ -617,5 +617,22 @@
     "id": "TOOL-38",
     "check": "T-TOOL-11 varies the site's configured release label for the same held value and checks the exact bytes disclosed in harness-binary/tests/browsing.rs.",
     "package": "H.11"
+  },
+  {
+    "id": "AGENT-45",
+    "check": "T-HTEST-3 in harness-binary/tests/t_htest_3.rs measures work across session lengths and store sizes. harness-store/tests/write_budget.rs checks write amplification.",
+    "package": "H.15"
+  },
+  {
+    "id": "AGENT-46",
+    "part": "One durable sync covers all waiting sessions.",
+    "check": "T-HTEST-4 in harness-store/tests/group_commit.rs blocks the WAL sync and checks all waiters. The concurrent floors run measures resident memory.",
+    "package": "H.15"
+  },
+  {
+    "id": "AH-CFC-15",
+    "part": "An owner and retirement condition for every deviation.",
+    "check": "The conformance statement table is checked by harness-kit coverage::tests::htest_11_this_checkout_passes.",
+    "package": "H.15"
   }
 ]

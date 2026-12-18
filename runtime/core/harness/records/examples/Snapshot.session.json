@@ -1,12 +1,13 @@
 {
   "schema": {
     "name": "Snapshot",
-    "revision": 2
+    "revision": 3
   },
   "session": "ses_7f3a",
   "opened": 1797238800000,
   "idempotency_key": "open-4412",
   "profile": {
+    "prompt_confidentiality": [],
     "instructions": "You help the bakery's customers place and track orders.",
     "model": {
       "gateway": "primary",
@@ -85,6 +86,7 @@
         "trust": "unvouched",
         "required": false,
         "tools": [
+          "save_note",
           "list_flavors",
           "confirm_order"
         ],
@@ -247,6 +249,12 @@
     },
     {
       "name": "bakery",
+      "sinks": {
+        "save_note": {
+          "confidentiality": [[{ "user": "did:key:z6MkAda" }]],
+          "integrity": []
+        }
+      },
       "state": {
         "state": "opened"
       },
@@ -305,6 +313,17 @@
             }
           ],
           "view_bytes": 16384
+        },
+        {
+          "name": "save_note",
+          "title": "Save note",
+          "description": "Saves a private note.",
+          "input_schema": {
+            "type": "object"
+          },
+          "effect": "change",
+          "concurrent": false,
+          "runs_in": "service"
         }
       ],
       "authority": "Addresses in the space did:peer:3zQmciu4u5hG44r7Ge9q9dBLkFNLYuQU6M98L2WzpxUaqDLV."
@@ -313,6 +332,7 @@
   "tools": [
     "run_command",
     "read_file",
+    "save_note",
     "list_flavors",
     "confirm_order",
     "finish",

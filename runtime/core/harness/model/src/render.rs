@@ -486,3 +486,62 @@ mod tests {
         assert_eq!(arguments(&json!("12"), None), "\"12\"");
     }
 }
+
+/// A long text with no escapes can be copied in one piece. Check eight
+/// bytes at a time for controls, quotes and backslashes. A borrow into a
+/// neighboring byte can only cause a fallback to the standard encoder.
+fn plain(text: &str) -> bool {
+    let (words, tail) = text.as_bytes().as_chunks::<8>();
+    const ONES: u64 = 0x0101010101010101;
+    let low = |word: u64, bound| word.wrapping_sub(ONES * bound) & !word;
+    words.iter().all(|word| {
+        let x = u64::from_ne_bytes(*word);
+        (low(x, 32) | low(x ^ (ONES * 34), 1) | low(x ^ (ONES * 92), 1)) & (ONES * 128) == 0
+    }) && tail.iter().all(|&b| b >= 32 && b != 34 && b != 92)
+}
+
+/// Emit the same compact JSON as serde_json, preserving object order.
+pub(crate) fn encode(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::String(text) if text.len() >= 1024 && plain(text) => {
+            out.push(b'"');
+            out.extend_from_slice(text.as_bytes());
+            out.push(b'"');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i != 0 {
+                    out.push(b',');
+                }
+                encode(item, out);
+            }
+            out.push(b']');
+        }
+        Value::Object(fields) => {
+            out.push(b'{');
+            for (i, (key, item)) in fields.iter().enumerate() {
+                if i != 0 {
+                    out.push(b',');
+                }
+                serde_json::to_writer(&mut *out, key).expect("a key serializes");
+                out.push(b':');
+                encode(item, out);
+            }
+            out.push(b'}');
+        }
+        _ => serde_json::to_writer(out, value).expect("a JSON value serializes"),
+    }
+}
+
+#[test]
+fn large_strings_match_the_wire_encoder_in_every_byte_lane() {
+    for i in 0..16 {
+        for ch in (0..=127).map(char::from).chain(['世', '🦀']) {
+            let value = serde_json::json!({"payload":[format!("{}{}{}", "x".repeat(1024+i),ch,"a".repeat(15-i)),null,3.5]});
+            let mut encoded = Vec::new();
+            encode(&value, &mut encoded);
+            assert_eq!(encoded, serde_json::to_vec(&value).unwrap());
+        }
+    }
+}

@@ -208,6 +208,7 @@ impl Made {
 
     fn call(&self) -> Call<'_> {
         Call {
+            ifc: None,
             context: &self.context,
             tool: &self.tool,
             input: &self.input,
@@ -546,6 +547,7 @@ async fn tool_6_settled_and_recovered_outcomes_store_the_same_attachment() {
     let saved = Saved::default();
     let made = Made::new("call-1", "show_sample");
     let call = Call {
+        ifc: None,
         files: &saved,
         ..made.call()
     };

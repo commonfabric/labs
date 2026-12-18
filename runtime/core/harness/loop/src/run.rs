@@ -79,6 +79,7 @@ pub(crate) struct Response {
     pub(crate) time: Timestamp,
     /// The conversation's label as it stood at the response (AGENT-29).
     pub(crate) conversation: Label,
+    pub(crate) label_assumed: bool,
     pub(crate) text: Option<String>,
     pub(crate) calls: Vec<ResponseCall>,
     /// How many of the calls have an outcome. Outcomes are recorded in the
@@ -255,6 +256,10 @@ impl RunState {
                 self.response = Some(Response {
                     id: message.response.clone(),
                     time: event.time,
+                    label_assumed: event
+                        .labels
+                        .as_ref()
+                        .is_none_or(|labels| labels.label_assumed),
                     conversation: event
                         .labels
                         .as_ref()
@@ -658,6 +663,7 @@ impl Run {
             run: Some(self.flight.run.clone()),
             body,
             labels: Some(EventLabels {
+                label_assumed: self.live.assumed(),
                 event: label,
                 conversation: self.conversation(),
             }),
@@ -673,7 +679,11 @@ impl Run {
         }
         let events = std::mem::take(&mut self.pending);
         let recorded = self.h.setup().store.record(&self.live.id, events)?;
-        for event in &recorded {
+        self.apply_recorded(&recorded)
+    }
+
+    fn apply_recorded(&mut self, recorded: &[Event]) -> Step<()> {
+        for event in recorded {
             let applied = self.fold(event).and_then(|()| {
                 let files = &self.files;
                 self.context.apply(event, &|content| files.value(content))
@@ -685,8 +695,17 @@ impl Run {
 
     /// Waits until everything the run has recorded is durable (AGENT-46).
     pub(crate) async fn sync(&mut self) -> Step<()> {
-        self.flush()?;
-        self.h.setup().store.sync().await?;
+        // Queue the barrier immediately after the append. Folding the
+        // events can overlap the writer, but dispatch still waits for it.
+        let store = &self.h.setup().store;
+        let recorded = if self.pending.is_empty() {
+            Vec::new()
+        } else {
+            store.record(&self.live.id, std::mem::take(&mut self.pending))?
+        };
+        let committed = store.sync();
+        self.apply_recorded(&recorded)?;
+        committed.await?;
         Ok(())
     }
 
@@ -1123,6 +1142,8 @@ impl Run {
         if !decided {
             self.push(
                 EventBody::Decision(Decision {
+                    reason: None,
+                    warning: None,
                     check: Check::Destination,
                     subject: Subject::ModelRequest(attempt.clone()),
                     verdict: if enforcing(mode) {
@@ -1434,10 +1455,9 @@ impl Run {
         );
         // The context takes the service's count from the event, as a
         // context read from the log does.
-        self.flush()?;
         #[cfg(feature = "faults")]
         if self.has(crate::config::Defect::SyncSkipped) {
-            return Ok(());
+            return self.flush();
         }
         self.sync().await
     }
@@ -1676,16 +1696,13 @@ fn blank(response: &ModelResponse) -> bool {
 pub(crate) fn last_report(
     store: &harness_store::Store,
     session: &SessionId,
-) -> Result<Option<(TerminalReport, Label)>, harness_store::StoreError> {
+) -> Result<Option<(TerminalReport, EventLabels)>, harness_store::StoreError> {
     let Some(stored) = store.session(session)? else {
         return Ok(None);
     };
     let last = store.events(session, stored.next_position.saturating_sub(1), 1)?;
     Ok(last.into_iter().next().and_then(|event| {
-        let conversation = event
-            .labels
-            .map(|labels| labels.conversation)
-            .unwrap_or_default();
+        let conversation = event.labels?;
         match event.body {
             EventBody::RunCompleted(ended)
             | EventBody::RunFailed(ended)

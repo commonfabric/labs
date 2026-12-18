@@ -60,6 +60,12 @@ when it acknowledges the VFS notification over a separate socket. Replay uses
 the deployed Unix socket. Each of 100 concurrent sessions runs at least three
 steps and keeps running until all 300 samples have arrived.
 
+The T-HTEST-4 memory figures include the numeric `limit` and a `pass` flag.
+[The WAL test](../store/tests/group_commit.rs) holds a real sync open while
+concurrent sessions wait and counts the syncs that release them. The
+[T-HTEST-3 growth test](../cf-harness/tests/t_htest_3.rs) checks a read step at
+all nine combinations of session length and store size.
+
 ## Commands
 
 Run each from `runtime/core`.
@@ -550,4 +556,6 @@ package and by whether a scenario lists it. It counts the remaining identifiers
 under scenarios or, if no scenario lists them, under other checks. It rejects
 missing coverage, unknown identifiers, duplicate or malformed entries, partial
 checks with nothing accounting for the rest, and clauses missing from the table
-of module 29.
+of module 29. It also checks the
+[deviations table](../../../../docs/specs/compiled-row-runtime/conformance-statement.md#deviations-and-retirement)
+for an owner and a retirement condition on each row (AH-CFC-15).

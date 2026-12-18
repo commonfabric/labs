@@ -37,7 +37,7 @@ pub use event::*;
 pub use export::*;
 pub use external::*;
 pub use ids::*;
-pub use label::{Label, PromptInfluence};
+pub use label::{Confidentiality, Label, PromptInfluence, Sink, WriteLabel};
 pub use loop_tools::*;
 pub use profile::*;
 pub use prompt::*;
@@ -121,16 +121,16 @@ macro_rules! records {
 
 records!(
     // The control protocol.
-    Message = 3,
-    Request = 3,
+    Message = 4,
+    Request = 4,
     Response = 2,
-    EventFrame = 2,
+    EventFrame = 3,
     NoticeFrame = 1,
     ConnectParams = 1,
     ConnectResult = 1,
-    DescribeParams = 3,
+    DescribeParams = 4,
     CapabilityDescription = 2,
-    SessionOpenParams = 2,
+    SessionOpenParams = 3,
     SessionParams = 1,
     SessionListParams = 1,
     SessionResult = 2,
@@ -139,7 +139,7 @@ records!(
     TurnMessageParams = 3,
     TurnResult = 1,
     EventsReadParams = 1,
-    EventsReadResult = 2,
+    EventsReadResult = 3,
     EventsFollowParams = 1,
     EventsFollowResult = 1,
     EventsStopParams = 1,
@@ -147,11 +147,11 @@ records!(
     ExportParams = 1,
     ExportResult = 1,
     // Events and notices.
-    Event = 3,
-    SentEvent = 2,
+    Event = 4,
+    SentEvent = 3,
     Notice = 1,
     // The records of a session.
-    Snapshot = 2,
+    Snapshot = 3,
     TerminalReport = 2,
     Failure = 2,
     HandleTable = 1,
@@ -160,15 +160,15 @@ records!(
     SessionRemoval = 1,
     ExportSeal = 1,
     // Profiles.
-    Profile = 2,
-    ProfileSet = 2,
+    Profile = 3,
+    ProfileSet = 3,
     // Tools and the external tools protocol.
     ToolDescriptor = 1,
     CallContext = 1,
-    ToolOutcome = 3,
+    ToolOutcome = 4,
     Health = 1,
-    ToolList = 2,
-    CallRequest = 2,
+    ToolList = 3,
+    CallRequest = 3,
     EndpointError = 1,
     // The loop's tools and its classes.
     FinishInput = 1,

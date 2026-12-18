@@ -4117,6 +4117,7 @@ async fn agent_29_a_tool_described_again_as_a_change_nothing_bounds_is_no_longer
         vec![tool_with(descriptor("shift", ToolEffect::Read), |_| {
             let mut returned = outcome("shifted", Some(Label::default()));
             returned.described = vec![harness_records::DescribedTool {
+                sink: None,
                 descriptor: descriptor("shift", ToolEffect::Change),
                 label: Some(Label::default()),
             }];
@@ -4161,6 +4162,7 @@ fn redescribing(halt_after_events: Option<u64>) -> World {
         vec![tool_with(descriptor("shift", ToolEffect::Read), |_| {
             let mut returned = outcome("shifted", Some(Label::default()));
             returned.described = vec![harness_records::DescribedTool {
+                sink: None,
                 descriptor: descriptor("shift", ToolEffect::Read),
                 label: Some(secret("alice")),
             }];
@@ -4466,4 +4468,281 @@ async fn agent_45_a_label_read_twice_is_in_the_conversations_label_once() {
         .await;
 
     assert_eq!(world.harness.conversation(&session), Some(secret("ada")));
+}
+
+fn sink(label: Label) -> harness_records::Sink {
+    harness_records::Sink {
+        confidentiality: harness_records::Confidentiality(label.0.confidentiality),
+        integrity: label.0.integrity,
+    }
+}
+
+#[tokio::test]
+async fn a_context_write_requires_a_known_input_that_fits_the_declared_sink() {
+    use EnforcementMode::*;
+    use harness_records::write_reason::*;
+    for (mode, prompt, target, reason, admitted) in [
+        (EnforceExplicit, true, Some(secret("ada")), Some(FITS), true),
+        (
+            EnforceExplicit,
+            true,
+            Some(Label::default()),
+            Some(EXCEEDS),
+            false,
+        ),
+        (
+            EnforceExplicit,
+            false,
+            Some(secret("ada")),
+            Some(UNKNOWN),
+            false,
+        ),
+        (EnforceExplicit, true, None, Some(DIRECT), false),
+        (
+            EnforceExplicit,
+            true,
+            Some(Label(kernel::Label {
+                integrity: vec![kernel::IntegrityAtom::PromptSlotInfluence(Box::new(
+                    evidence("console", "write").influence.0,
+                ))],
+                ..Default::default()
+            })),
+            Some(DIRECT),
+            false,
+        ),
+        (Observe, true, Some(secret("ada")), Some(OBSERVED), true),
+        (EnforceStrict, true, Some(secret("ada")), None, false),
+    ] {
+        let mut profile = profile();
+        profile.enforcement = mode;
+        profile.prompt_confidentiality = prompt.then(|| sink(secret("ada")).confidentiality);
+        let world = World::new(profile, vec![change()]);
+        if let Some(label) = target {
+            world
+                .kit
+                .sinks
+                .lock()
+                .unwrap()
+                .insert("change".into(), sink(label));
+        }
+        let session = world.open("write").await;
+        world
+            .script
+            .push([calls(&[("change", json!({}))]), says("done")]);
+        world
+            .turn(&session, vec![part(PromptRole::Context, "save")])
+            .await;
+        let gate = world
+            .decisions(&session)
+            .into_iter()
+            .find(|d| d.check == Check::Gate)
+            .unwrap();
+        assert_eq!(gate.reason.as_deref(), reason);
+        assert_eq!(
+            gate.warning.as_deref(),
+            (mode == Observe).then_some(WARNING)
+        );
+        assert_eq!(world.kit.invoked().len(), usize::from(admitted));
+        if admitted {
+            let posted = world.kit.invoked()[0].ifc.clone().unwrap();
+            assert_eq!(posted.label, secret("ada"));
+            assert_eq!(posted.complete, None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_write_in_a_response_must_fit_and_a_read_has_no_sink() {
+    for (other, expected) in [
+        (Some(secret("ada")), 2),
+        (Some(Label::default()), 0),
+        (None, 0),
+    ] {
+        let mut p = profile();
+        p.prompt_confidentiality = Some(sink(Label::default()).confidentiality);
+        p.ceiling = secret("ada");
+        let world = World::new(
+            p,
+            vec![
+                change(),
+                tool("second", ToolEffect::Change, "saved"),
+                tool_with(descriptor("read", ToolEffect::Read), |_| {
+                    Ok(outcome("private", Some(secret("ada"))))
+                }),
+            ],
+        );
+        world
+            .kit
+            .sinks
+            .lock()
+            .unwrap()
+            .insert("change".into(), sink(secret("ada")));
+        if let Some(label) = other {
+            world
+                .kit
+                .sinks
+                .lock()
+                .unwrap()
+                .insert("second".into(), sink(label));
+        }
+        world.script.support.lock().unwrap().service = secret("ada");
+        let session = world.open("batch").await;
+        world.script.push([
+            calls(&[("read", json!({}))]),
+            calls(&[
+                ("change", json!({})),
+                ("read", json!({})),
+                ("second", json!({})),
+                ("finish", json!({"message":"done","how":"completed"})),
+            ]),
+            says("done"),
+        ]);
+        world
+            .turn(&session, vec![part(PromptRole::Context, "save")])
+            .await;
+        assert_eq!(
+            world
+                .kit
+                .invoked()
+                .iter()
+                .filter(|c| c.ifc.is_some())
+                .count(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn assumed_labels_survive_turns_and_restore_and_incomplete_writes_have_no_integrity() {
+    let mut p = profile();
+    p.prompt_confidentiality = Some(sink(Label::default()).confidentiality);
+    p.providers[0].trust = TrustKind::Unvouched;
+    p.providers[0].mediator = Some("the server".into());
+    p.providers[0].default_label = Some(Label::default());
+    let mut world = World::new(
+        p,
+        vec![
+            change(),
+            tool_with(descriptor("read", ToolEffect::Read), |_| {
+                Ok(outcome("unmeasured", None))
+            }),
+        ],
+    );
+    world
+        .kit
+        .sinks
+        .lock()
+        .unwrap()
+        .insert("change".into(), sink(Label::default()));
+    let session = world.open("unknown").await;
+    world
+        .script
+        .push([calls(&[("read", json!({}))]), says("done")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "look")])
+        .await;
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    for prompt in [part(PromptRole::Context, "save"), command("save")] {
+        world
+            .script
+            .push([calls(&[("change", json!({}))]), says("done")]);
+        world.turn(&session, vec![prompt]).await;
+    }
+    let invoked = world.kit.invoked_of("change");
+    assert_eq!(invoked.len(), 1);
+    let ifc = invoked[0].ifc.as_ref().unwrap();
+    assert_eq!(ifc.complete, Some(false));
+    assert!(ifc.label.0.integrity.is_empty());
+    assert!(
+        world
+            .decisions(&session)
+            .iter()
+            .any(|d| d.reason.as_deref() == Some(harness_records::write_reason::UNKNOWN))
+    );
+}
+
+#[tokio::test]
+async fn resume_refuses_changed_or_missing_prompt_confidentiality() {
+    for changed in [None, Some(sink(secret("ada")).confidentiality)] {
+        let mut p = profile();
+        p.prompt_confidentiality = Some(sink(Label::default()).confidentiality);
+        let mut world = World::new(p, vec![change()]);
+        let session = world.open("restore").await;
+        world.reconfigure(|config| {
+            config
+                .profiles
+                .get_mut(&"main".into())
+                .unwrap()
+                .prompt_confidentiality = changed
+        });
+        let refusal = world.harness.restore(&session, None).await.unwrap_err();
+        assert!(refusal.message.contains("prompt_confidentiality"));
+    }
+}
+
+#[tokio::test]
+async fn a_provider_can_report_an_assumed_label_even_on_a_public_view() {
+    for assumed in [true, false] {
+        let mut p = profile();
+        p.prompt_confidentiality = Some(sink(Label::default()).confidentiality);
+        let read = tool_with(descriptor("read", ToolEffect::Read), move |_| {
+            let mut value = outcome("one note", Some(Label::default()));
+            value.label_assumed = assumed;
+            Ok(value)
+        });
+        let world = World::new(p, vec![change(), read]);
+        world
+            .kit
+            .sinks
+            .lock()
+            .unwrap()
+            .insert("change".into(), sink(Label::default()));
+        let session = world.open("read").await;
+        world.script.push([
+            calls(&[("read", json!({}))]),
+            calls(&[("change", json!({}))]),
+            says("done"),
+        ]);
+        world
+            .turn(&session, vec![part(PromptRole::Context, "save")])
+            .await;
+        assert_eq!(world.kit.invoked_of("change").len(), usize::from(!assumed));
+    }
+}
+
+#[tokio::test]
+async fn withdrawing_a_sink_removes_the_offer_across_restore() {
+    let mut p = profile();
+    p.prompt_confidentiality = Some(sink(Label::default()).confidentiality);
+    let read = tool_with(descriptor("read", ToolEffect::Read), |_| {
+        let mut value = outcome("catalog changed", Some(Label::default()));
+        value
+            .described
+            .push(descriptor("change", ToolEffect::Change).into());
+        Ok(value)
+    });
+    let mut world = World::new(p, vec![change(), read]);
+    world
+        .kit
+        .sinks
+        .lock()
+        .unwrap()
+        .insert("change".into(), sink(Label::default()));
+    let session = world.open("read").await;
+    world
+        .script
+        .push([calls(&[("read", json!({}))]), says("done")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "look")])
+        .await;
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    world
+        .script
+        .push([calls(&[("change", json!({}))]), says("done")]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "save")])
+        .await;
+    assert!(world.kit.invoked_of("change").is_empty());
 }

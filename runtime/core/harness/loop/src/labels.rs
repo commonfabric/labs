@@ -103,6 +103,92 @@ pub(crate) fn role(stated: PromptRole, accepted: bool) -> PromptRole {
     }
 }
 
+/// The host declaration contributes confidentiality only. Only accepted
+/// prompt evidence can vouch for the invocation.
+pub(crate) fn write_label(
+    conversation: &Label,
+    prompt: Option<&harness_records::Confidentiality>,
+    assumed: bool,
+    evidence: &[PromptEvidence],
+) -> harness_records::WriteLabel {
+    let mut label = Label::default();
+    include_inputs(&mut label, conversation);
+    if let Some(prompt) = prompt {
+        include_inputs(
+            &mut label,
+            &Label(kernel::Label {
+                confidentiality: prompt.0.clone(),
+                integrity: Vec::new(),
+            }),
+        );
+    }
+    let known = prompt.is_some() && !assumed;
+    if known {
+        label.0.integrity = evidence
+            .iter()
+            .map(|p| kernel::IntegrityAtom::PromptSlotInfluence(Box::new(p.influence.0.clone())))
+            .collect();
+    }
+    harness_records::WriteLabel {
+        label,
+        complete: (!known).then_some(false),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum SinkVerdict {
+    Fits,
+    Exceeds,
+    Unknown,
+    None,
+}
+
+/// Clearance under every writing ceiling is clearance under their meet.
+/// A missing sink or integrity floor takes precedence over a partial result.
+pub(crate) fn batch<'a>(
+    input: &harness_records::WriteLabel,
+    rows: impl Iterator<
+        Item = Option<(
+            &'a harness_records::ToolDescriptor,
+            Option<&'a harness_records::Sink>,
+        )>,
+    >,
+) -> SinkVerdict {
+    use harness_records::ToolEffect;
+    let mut fits = true;
+    let mut writes = false;
+    for row in rows {
+        let Some((tool, sink)) = row else {
+            return SinkVerdict::None;
+        };
+        if tool.effect == ToolEffect::Read {
+            continue;
+        }
+        let Some(sink) =
+            sink.filter(|s| tool.effect == ToolEffect::Change && s.integrity.is_empty())
+        else {
+            return SinkVerdict::None;
+        };
+        writes = true;
+        fits &= flows(
+            &input.label,
+            &Label(kernel::Label {
+                confidentiality: sink.confidentiality.0.clone(),
+                integrity: Vec::new(),
+            }),
+        );
+    }
+    if !writes {
+        SinkVerdict::None
+    } else if input.complete == Some(false) {
+        SinkVerdict::Unknown
+    } else if fits {
+        SinkVerdict::Fits
+    } else {
+        SinkVerdict::Exceeds
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

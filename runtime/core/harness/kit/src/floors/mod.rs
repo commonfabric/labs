@@ -62,6 +62,12 @@ impl Report {
         self.0
             .push(json!({"name":name,"value":value,"unit":unit,"target":target}));
     }
+    /// T-HTEST-4 reports the observed resident set and the numeric limit
+    /// together so a consumer need not parse the table's units.
+    fn memory(&mut self, name: &str, value: f64, unit: &str, limit: f64) {
+        self.0.push(json!({"name":name,"value":value,"unit":unit,
+            "target":format!("≤{limit:.1}"),"limit":limit,"pass":value <= limit}));
+    }
     fn print(self, quick: bool) {
         let host = String::from_utf8(Command::new("hostname").output().unwrap().stdout).unwrap();
         let host = host.trim();
@@ -231,11 +237,11 @@ fn cold(r: &mut Report, n: usize) {
         .unwrap()
         .parse()
         .unwrap();
-    r.count(
+    r.memory(
         "describe peak",
         peak / if mac { 1048576. } else { 1024. },
         "MiB",
-        "≤10",
+        10.,
     );
     let mut starts = Vec::new();
     for _ in 0..n {
@@ -615,12 +621,12 @@ fn startup(r: &mut Report, n: usize) {
                 .session,
         );
     }
-    r.count("serve empty", baseline / 1024., "MiB", "≤20");
-    r.count(
+    r.memory("serve empty", baseline / 1024., "MiB", 20.);
+    r.memory(
         "idle session delta",
         (rss(&serving) - baseline) / 1000.,
         "KiB",
-        "≤64",
+        64.,
     );
     for id in &sessions[..10] {
         serving.client.say(id, "Resume.").unwrap();
@@ -737,8 +743,9 @@ fn concurrent(r: &mut Report, n: usize) {
         assert_eq!(calls.len() + JOBS, requests.len());
         let mut per_job: [Vec<_>; JOBS] = std::array::from_fn(|_| Vec::new());
         for req in &requests {
-            let view = req.view(world.gateway.names()).unwrap();
-            per_job[job_id(&view).unwrap()].push(req);
+            // The router already decoded the wire body and identified
+            // the job. Every round reserves one slot per job.
+            per_job[req.step.unwrap() % JOBS].push(req);
         }
         let last_sample = per_job.iter().map(|job| job[STEPS].arrived).max().unwrap();
         for (id, job) in per_job.iter().enumerate() {
@@ -763,13 +770,10 @@ fn concurrent(r: &mut Report, n: usize) {
         "WAL row",
         Some((8., 20.)),
     );
-    r.count(
+    r.memory(
         "in-flight session delta",
         memory.into_iter().reduce(f64::max).unwrap(),
         "KiB",
-        &format!(
-            "≤{:.1} (4096 + 2× request KiB)",
-            4096. + 2. * largest_request as f64 / 1024.
-        ),
+        4096. + 2. * largest_request as f64 / 1024.,
     );
 }

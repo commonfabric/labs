@@ -3,7 +3,7 @@
 The compiled row runtime implements a subset of the CFC decisions in
 `commonfabric/specs`. It makes **no deployment claim** for the trusted render,
 runtime propagation or precise reference profiles. This statement covers the
-Rust engine and its row client. The cell runtime has separate enforcement
+Rust engine, its row client and the Rust harness. The cell runtime has separate enforcement
 points. The checklists below follow §§18.4.4 and 18.6.4 of
 `cfc/18-runtime-implementation-profiles.md`.
 
@@ -106,3 +106,33 @@ sites. A marker records an open question and confers no approval.
 | SHARE  | 3, 4, 9, 11, 14, 16    |
 | SPACE  | 10–16, 18, 23, 25      |
 | XSPACE | 21, 22, 34             |
+
+## Deviations and retirement
+
+The Rust harness fixes the enforcement mode at session creation and refuses
+a different mode on resume. Explicit `observe` and `disabled` sessions report
+reduced assurance. No integration requires a fallback to `observe`. The
+[AH-CFC-15 correspondence](../agent-harness/04-cfc-spec-correspondence.md)
+requires an owner and a retirement condition for any such deviation.
+
+A command sink is a host commitment. The host checks the actual destination,
+stores the posted label with the value and returns it on reads. An incomplete
+label requires at least the join with the declared destination. A command
+granting lasting authority must declare an integrity requirement. The harness
+cannot establish these host properties. The exception to AGENT-30 below is
+provisional under §14.2.2 and never applies to external effects or strict mode.
+
+| Deviation | Owner | Retirement condition |
+| --- | --- | --- |
+| Trusted text and attribution | Row client maintainers | Verify source references, policy snapshots and blocked output at every display boundary. |
+| Cross-space render ACL | Row client maintainers | Check a synchronous membership snapshot and invalidate it on change. |
+| Consumption, exclusions and references | Store maintainers | Verify consumed sets, selection and membership at every dereference, including destination reads. |
+| Integrity propagation and enforcement settings | Engine maintainers | Verify transformed integrity and all enforcement modes and transitions. |
+| Persistence | Store maintainers | Demonstrate physical no-ops for unchanged value, label and schema tuples. |
+| Trigger reads | Executor maintainers | Verify every trigger read joins the program counter. |
+| Existence and index observations | Store maintainers | Verify wildcard, cross-space and delete and re-create cases against the specification. |
+| Open rulings listed above | Maintainers of each listed subsystem | Implement each ruling, verify its correspondence and remove its marker. |
+| LABEL-101 prompt binding | Kernel maintainers | Implement and test the ruled capture predicate. |
+| LABEL-102 external ingest | Kernel maintainers | Implement and test the ruled ingest predicate. |
+| IDENT-26 worker request binding | Harness worker maintainers | Verify the worker against the ruled request binding. |
+| [specs#131](https://github.com/commonfabric/specs/pull/131) admission of a change without a direct command under `enforce-explicit` | Harness maintainers | Align the gate and replay checks with the ruling and proof, or remove the exception if declined. |

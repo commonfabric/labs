@@ -184,6 +184,7 @@ pub fn read_inputs(root: &Path) -> Result<Inputs, String> {
             .requirements
             .extend(stated(&text, &["AGENT-", "TOOL-", "RUN-"]));
     }
+    deviations(&read(&modules.join("conformance-statement.md"))?)?;
     let conformance = read(&modules.join("29-harness-targets-and-conformance.md"))?;
     inputs.conformance = stated(&conformance, &["HTEST-"]);
     inputs.table = table_rows(&conformance);
@@ -196,6 +197,55 @@ pub fn read_inputs(root: &Path) -> Result<Inputs, String> {
     inputs.owed = read_json(&kit.join("owed.json"))?;
     inputs.other = read_json(&kit.join("other-checks.json"))?;
     Ok(inputs)
+}
+
+/// AH-CFC-15 requires a named owner and a way to retire each deviation.
+fn deviations(statement: &str) -> Result<(), String> {
+    let section = statement
+        .split_once("## Deviations and retirement")
+        .ok_or("AH-CFC-15: missing deviations table")?
+        .1;
+    let mut rows = section
+        .lines()
+        .take_while(|line| !line.starts_with("## "))
+        .filter(|line| line.starts_with('|'));
+    let cells = |line: &str| {
+        line.trim_matches('|')
+            .split('|')
+            .map(|c| c.trim().to_owned())
+            .collect::<Vec<_>>()
+    };
+    if rows
+        .next()
+        .map(cells)
+        .is_none_or(|header| header != ["Deviation", "Owner", "Retirement condition"])
+    {
+        return Err("AH-CFC-15: missing owner or retirement column".into());
+    }
+    if rows.next().map(cells).is_none_or(|fields| {
+        fields.len() != 3
+            || fields
+                .iter()
+                .any(|f| f.len() < 3 || !f.bytes().all(|b| b == b'-'))
+    }) {
+        return Err("AH-CFC-15: missing table separator".into());
+    }
+    let mut count = 0;
+    for row in rows {
+        let fields = cells(row);
+        if fields.len() != 3
+            || fields
+                .iter()
+                .any(|cell| cell.is_empty() || matches!(cell.as_str(), "—" | "-" | "TBD"))
+        {
+            return Err(format!("AH-CFC-15: incomplete deviation in {row}"));
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err("AH-CFC-15: empty table".into());
+    }
+    Ok(())
 }
 
 fn is_package(text: &str) -> bool {
@@ -581,9 +631,45 @@ mod tests {
     }
 
     #[test]
+    fn a_deviation_requires_an_owner_and_a_retirement_condition() {
+        let table = "## Deviations and retirement\n| Deviation | Owner | Retirement condition |\n|---|---|---|";
+        for row in [
+            "| Partial check | | Implement it |",
+            "| Partial check | Harness | — |",
+        ] {
+            assert!(deviations(&format!("{table}\n{row}")).is_err());
+        }
+    }
+
+    #[test]
     fn htest_11_this_checkout_passes() {
         let inputs = read_inputs(&checkout()).unwrap();
         assert_eq!(inputs.clauses.len(), 83);
+        assert!(inputs.owed.is_empty());
+        for id in ["AGENT-45", "AGENT-46", "AH-CFC-15"] {
+            assert!(
+                inputs
+                    .other
+                    .iter()
+                    .any(|check| check.id == id && check.package == "H.15"),
+                "{id}"
+            );
+        }
+        let statement =
+            read(&checkout().join("docs/specs/compiled-row-runtime/conformance-statement.md"))
+                .unwrap();
+        let table = statement
+            .split_once("## Deviations and retirement")
+            .unwrap()
+            .1;
+        let rows: Vec<_> = table
+            .lines()
+            .filter(|line| line.starts_with('|'))
+            .skip(2)
+            .collect();
+        for pending in ["LABEL-101", "LABEL-102", "IDENT-26", "specs#131"] {
+            assert!(rows.iter().any(|row| row.contains(pending)), "{pending}");
+        }
         assert_eq!(failures(&inputs), Vec::<String>::new());
     }
 }

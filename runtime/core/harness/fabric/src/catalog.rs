@@ -136,6 +136,7 @@ fn tool(
     window: u64,
 ) -> Result<DescribedTool> {
     Ok(DescribedTool {
+        sink: None,
         label: Some(Label::default()),
         descriptor: ToolDescriptor {
             name: ToolName::new(name)?,

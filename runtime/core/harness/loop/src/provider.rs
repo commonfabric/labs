@@ -113,6 +113,8 @@ pub struct Call<'a> {
     /// deadline. Nothing else of the session is given to a provider
     /// (TOOL-5).
     pub context: &'a CallContext,
+    /// The input label posted to a command with a declared sink.
+    pub ifc: Option<&'a harness_records::WriteLabel>,
     /// The tool.
     pub tool: &'a ToolName,
     /// The input, checked against the tool's schema, with the referent's

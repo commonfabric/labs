@@ -48,6 +48,7 @@ pub(crate) struct ChildPlan {
     /// child was opened from one of the profiles its parent's session was
     /// opened with (RUN-13).
     inline: Option<Profile>,
+    inherited: harness_records::WriteLabel,
     goal: String,
     /// The handles the child is to hold, each with the parent's token.
     handles: Vec<(String, Reference)>,
@@ -354,6 +355,22 @@ impl Run {
             return Ok(Err(Shown::refused(LoopClass::Child.into(), NOT_WITHIN)));
         }
 
+        // The child's goal comes from the parent's context and the
+        // child's instructions come from its own profile. Bind both at
+        // preflight so the turn and its eventual return carry both.
+        let inherited = labels::write_label(
+            &head.conversation,
+            parent.prompt_confidentiality.as_ref(),
+            head.label_assumed,
+            &[],
+        );
+        let inherited = labels::write_label(
+            &inherited.label,
+            child.prompt_confidentiality.as_ref(),
+            inherited.complete == Some(false),
+            &[],
+        );
+
         // The kernel tests the child's ceiling against the parent's, and
         // the label of the child's prompt against the child's ceiling.
         let mode = self.mode();
@@ -374,7 +391,7 @@ impl Run {
             let subject = || Subject::Child(input.profile.clone());
             let checks = [
                 (&child.ceiling, &parent.ceiling),
-                (&head.conversation, &child.ceiling),
+                (&inherited.label, &child.ceiling),
             ];
             for (value, bound) in checks {
                 let allowed = labels::within(value, bound);
@@ -470,6 +487,7 @@ impl Run {
             }
         };
         Ok(Ok(ChildPlan {
+            inherited,
             session,
             profile: input.profile,
             class,
@@ -507,7 +525,6 @@ impl Run {
     /// outcome (AGENT-42, AGENT-43).
     pub(crate) async fn run_child(
         &mut self,
-        head: &Head,
         prepared: &mut Prepared,
         plan: ChildPlan,
         closing: bool,
@@ -555,6 +572,9 @@ impl Run {
         }
 
         if stored.turns == 0 {
+            if plan.inherited.complete == Some(false) {
+                self.h.live(&session)?.assume_label();
+            }
             // The child holds the handles its parent named and no other. Each
             // is a handle of the child's own table, and the goal names it by
             // the child's token.
@@ -573,12 +593,11 @@ impl Run {
                     reference.referent.shape, reference.referent.kind
                 ));
             }
-            // The child's prompt is its parent model's output: context, with
-            // the parent's conversation label (AGENT-55).
+            let inherited = plan.inherited.label;
             let mut parts = vec![PromptPart {
                 role: PromptRole::Context,
                 content: goal.into(),
-                label: Some(head.conversation.clone()),
+                label: Some(inherited.clone()),
                 evidence: None,
                 data: None,
             }];
@@ -588,7 +607,7 @@ impl Run {
                 parts.push(PromptPart {
                     role: PromptRole::Quote,
                     content: format!("The handles this run holds:{held}").into(),
-                    label: Some(head.conversation.clone()),
+                    label: Some(inherited.clone()),
                     evidence: None,
                     data: None,
                 });
@@ -596,7 +615,7 @@ impl Run {
             let turn = TurnStart {
                 parts,
                 idempotency_key: None,
-                default_label: head.conversation.clone(),
+                default_label: inherited,
             };
             let started = self
                 .h
@@ -665,9 +684,13 @@ impl Run {
             }
         }
         self.h.forget(&session).await;
-        let Some((report, conversation)) = last_report(&store, &session)? else {
+        let Some((report, labels)) = last_report(&store, &session)? else {
             return Ok(unknown_effect());
         };
+        if labels.label_assumed {
+            self.live.assume_label();
+        }
+        let conversation = labels.conversation;
         record.state = Some(terminal(&report.outcome));
         self.child_usage
             .insert(session.clone(), report.usage.with_children.clone());
@@ -795,6 +818,8 @@ fn decision(
         label: bound.clone(),
     });
     Decision {
+        reason: None,
+        warning: None,
         check: harness_records::Check::Ceiling,
         subject,
         class: (verdict != Verdict::Allowed).then_some(class),

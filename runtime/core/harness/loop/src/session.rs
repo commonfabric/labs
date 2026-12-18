@@ -222,6 +222,7 @@ pub(crate) struct Live {
     pub(crate) providers: Vec<OpenProvider>,
     pub(crate) tools: Mutex<Vec<Tool>>,
     pub(crate) conversation: Mutex<Label>,
+    pub(crate) label_assumed: std::sync::atomic::AtomicBool,
     pub(crate) flight: Mutex<Option<Arc<Flight>>>,
     /// The child profiles the session was opened with, with their secrets.
     /// A restored session holds those that were given with the restore and
@@ -231,6 +232,16 @@ pub(crate) struct Live {
 }
 
 impl Live {
+    pub(crate) fn assumed(&self) -> bool {
+        self.label_assumed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn assume_label(&self) {
+        self.label_assumed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn profile(&self) -> &SnapshotProfile {
         &self.snapshot.profile
     }
@@ -516,6 +527,7 @@ impl Harness {
                 .map(|(entry, (state, described, authority))| ProviderSnapshot {
                     name: entry.name.clone(),
                     state: state.clone(),
+                    sinks: sinks(described),
                     tools: described
                         .iter()
                         .map(|described| described.descriptor.clone())
@@ -551,6 +563,7 @@ impl Harness {
                         profile: profile_name,
                     }),
                     labels: Some(EventLabels {
+                        label_assumed: false,
                         event: None,
                         conversation: conversation.clone(),
                     }),
@@ -567,6 +580,7 @@ impl Harness {
             providers: assembled.providers,
             tools: Mutex::new(tools),
             conversation: Mutex::new(conversation),
+            label_assumed: false.into(),
             flight: Mutex::new(None),
             child_profiles: request.child_profiles,
         };
@@ -980,7 +994,7 @@ impl Harness {
         given: &BTreeMap<ProfileName, Profile>,
     ) -> Result<Live, harness_store::StoreError> {
         let store = &self.setup().store;
-        let conversation = self.stored_conversation(&stored)?;
+        let (conversation, label_assumed) = self.stored_conversation(&stored)?;
         let snapshot = stored.snapshot;
         let mut tools = Vec::new();
         for (place, opened) in assembled.providers.iter().enumerate() {
@@ -1011,7 +1025,9 @@ impl Harness {
                 let Source::Provider(place) = tool.source else {
                     continue;
                 };
+                tool.offered &= !described.sink_changed;
                 let described = DescribedTool {
+                    sink: None,
                     descriptor: described.descriptor,
                     label: stated,
                 };
@@ -1060,6 +1076,7 @@ impl Harness {
             providers: assembled.providers,
             tools: Mutex::new(tools),
             conversation: Mutex::new(conversation),
+            label_assumed: label_assumed.into(),
             flight: Mutex::new(flight),
         })
     }
@@ -1157,6 +1174,8 @@ impl Harness {
             if mode != EnforcementMode::Disabled && !labels::within(&label, ceiling) {
                 refused |= enforcing(mode);
                 decisions.push(Decision {
+                    reason: None,
+                    warning: None,
                     check: Check::Ceiling,
                     subject: Subject::PromptPart(index as u32),
                     verdict: if enforcing(mode) {
@@ -1243,6 +1262,7 @@ impl Harness {
                 run: None,
                 body: EventBody::Decision(decision),
                 labels: Some(EventLabels {
+                    label_assumed: live.assumed(),
                     event: None,
                     conversation: conversation.clone(),
                 }),
@@ -1330,6 +1350,7 @@ impl Harness {
                         parts: parts.into_iter().map(|part| part.recorded).collect(),
                     }),
                     labels: Some(EventLabels {
+                        label_assumed: live.assumed(),
                         event: label,
                         conversation: raised.clone(),
                     }),
@@ -1462,6 +1483,7 @@ impl Harness {
                         parts: parts.into_iter().map(|part| part.recorded).collect(),
                     }),
                     labels: Some(EventLabels {
+                        label_assumed: live.assumed(),
                         event: label,
                         conversation: raised.clone(),
                     }),
@@ -1513,6 +1535,7 @@ impl Harness {
                         run: Some(flight.run.clone()),
                         body: EventBody::CancelRequested(CancelRequested {}),
                         labels: Some(EventLabels {
+                            label_assumed: live.assumed(),
                             event: None,
                             conversation: lock(&live.conversation).clone(),
                         }),
@@ -1553,10 +1576,11 @@ impl Harness {
             ));
         }
         let conversation = lock(&live.conversation).clone();
-        self.record_close(session, conversation).await
+        self.record_close(session, (conversation, live.assumed()))
+            .await
     }
 
-    fn stored_conversation(&self, stored: &StoredSession) -> Result<Label, StoreError> {
+    fn stored_conversation(&self, stored: &StoredSession) -> Result<(Label, bool), StoreError> {
         let last =
             self.setup()
                 .store
@@ -1565,8 +1589,8 @@ impl Harness {
             .into_iter()
             .next()
             .and_then(|event| event.labels)
-            .map(|labels| labels.conversation)
-            .unwrap_or_default())
+            .map(|labels| (labels.conversation, labels.label_assumed))
+            .unwrap_or((Label::default(), true)))
     }
 
     /// Closes a terminal request from its verified log without restoring providers.
@@ -1587,7 +1611,11 @@ impl Harness {
         self.record_close(session, conversation).await
     }
 
-    async fn record_close(&self, session: &SessionId, conversation: Label) -> Result<(), Failure> {
+    async fn record_close(
+        &self,
+        session: &SessionId,
+        (conversation, label_assumed): (Label, bool),
+    ) -> Result<(), Failure> {
         let store = &self.setup().store;
         store
             .record(
@@ -1598,6 +1626,7 @@ impl Harness {
                     run: None,
                     body: EventBody::SessionClosed(SessionClosed {}),
                     labels: Some(EventLabels {
+                        label_assumed,
                         event: None,
                         conversation,
                     }),
@@ -1674,6 +1703,16 @@ fn not_reopened(snapshot: &Snapshot, assembled: &Assembled) -> Option<usize> {
         })
 }
 
+/// The fixed catalog of writing commands. Descriptions sent to the model
+/// carry only the descriptor's public fields.
+fn sinks(tools: &[DescribedTool]) -> BTreeMap<String, harness_records::Sink> {
+    tools
+        .iter()
+        .filter(|tool| tool.descriptor.effect == harness_records::ToolEffect::Change)
+        .filter_map(|tool| Some((tool.descriptor.name.as_str().to_owned(), tool.sink.clone()?)))
+        .collect()
+}
+
 /// Whether the providers of a session that is restored describe the tools the
 /// session holds: each provider that opened when the session was accepted
 /// opens again, and describes each tool its entry allows as `held` states it.
@@ -1704,7 +1743,7 @@ fn same_tools(
                 .collect();
             now.sort_by(|a, b| a.name.cmp(&b.name));
             then.sort_by(|a, b| a.name.cmp(&b.name));
-            now == then
+            now == then && provider.sinks == sinks(described)
         })
 }
 
@@ -1716,6 +1755,10 @@ fn differing(current: &SnapshotProfile, snapshot: &SnapshotProfile) -> Option<&'
         ("model", current.model == snapshot.model),
         ("ceiling", current.ceiling == snapshot.ceiling),
         ("enforcement", current.enforcement == snapshot.enforcement),
+        (
+            "prompt_confidentiality",
+            current.prompt_confidentiality == snapshot.prompt_confidentiality,
+        ),
         ("mounts", current.mounts == snapshot.mounts),
         (
             "working_directory",

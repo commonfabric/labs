@@ -284,8 +284,7 @@ mod tests {
         let server = Server::start(
             Bind::Loopback,
             Arc::new(|request: Request| {
-                // The kit serves each accepted socket on its own thread.
-                let id = format!("{:?}", std::thread::current().id());
+                let id = request.connection.to_string();
                 Reply::Respond(Response {
                     status: 200,
                     headers: if request.path() == "/close" {
