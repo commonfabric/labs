@@ -471,18 +471,48 @@ impl InterconnectGate for GateTable {
     }
 }
 
-/// aws-lc-rs with key exchange restricted to the hybrid post-quantum
-/// `X25519MLKEM768` and `SECP384R1`, so a peer offering only plain
-/// `X25519` or `P-256` is refused.
+/// aws-lc-rs restricted to CNSA 2.0 Level 5: key exchange
+/// `SECP384R1MLKEM1024` or `MLKEM1024` only, and `TLS13_AES_256_GCM_SHA384`
+/// first.
+///
+/// `TLS13_AES_128_GCM_SHA256` stays in the list, second, only because
+/// QUIC protects its Initial packets with it (RFC 9001 section 5.2, under
+/// keys anyone can derive from the client's connection ID) and rustls
+/// makes no QUIC connection without it among the provider's suites. That
+/// also makes it negotiable, so [`server_config`] never lets it be chosen:
+/// the server picks by its own order, and refuses a `ClientHello` that
+/// does not offer AES-256.
 pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     use rustls::crypto::aws_lc_rs;
     Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: vec![
+            aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        ],
         kx_groups: vec![
-            aws_lc_rs::kx_group::X25519MLKEM768,
-            aws_lc_rs::kx_group::SECP384R1,
+            aws_lc_rs::kx_group::SECP384R1MLKEM1024,
+            aws_lc_rs::kx_group::MLKEM1024,
         ],
         ..aws_lc_rs::default_provider()
     })
+}
+
+/// The server's certificate, given only to a `ClientHello` that offers
+/// `TLS13_AES_256_GCM_SHA384`: any other is refused with
+/// `access_denied`, before a suite is chosen.
+#[derive(Debug)]
+struct OffersAes256(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for OffersAes256 {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        hello
+            .cipher_suites()
+            .contains(&rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+            .then(|| self.0.clone())
+    }
 }
 
 /// Transport settings: the per-stream and per-connection receive windows
@@ -502,10 +532,10 @@ pub fn transport(
     transport
 }
 
-/// The host's server configuration: TLS 1.3 with [`ALPN`] and
-/// [`crypto_provider`]'s key exchange, requiring a client certificate that
-/// chains to `client_roots`, since the host trusts the header each stream
-/// starts with.
+/// The host's server configuration: TLS 1.3 with [`ALPN`], always
+/// `TLS13_AES_256_GCM_SHA384` and [`crypto_provider`]'s key exchange,
+/// requiring a client certificate that chains to `client_roots`, since the
+/// host trusts the header each stream starts with.
 pub fn server_config(
     chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
@@ -517,11 +547,15 @@ pub fn server_config(
         crypto_provider(),
     )
     .build()?;
-    let mut tls = rustls::ServerConfig::builder_with_provider(crypto_provider())
+    let provider = crypto_provider();
+    let certified = rustls::sign::CertifiedKey::from_der(chain, key, &provider)?;
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(chain, key)?;
+        .with_cert_resolver(Arc::new(OffersAes256(Arc::new(certified))));
     tls.alpn_protocols = vec![ALPN.to_vec()];
+    // AES-256 first, whatever the client prefers.
+    tls.ignore_client_order = true;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(Arc::new(transport));

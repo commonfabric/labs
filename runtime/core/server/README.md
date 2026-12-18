@@ -284,9 +284,15 @@ bidirectional stream. The `interconnect` module implements the server's end.
 Pass `Auth::with_interconnect` an `Interconnect` bound with
 `interconnect::server_config`, and the server accepts routers on it until
 shutdown. The connection is TLS 1.3 with the ALPN `cf-crrt/1` and a client
-certificate that chains to the configured router roots. Key exchange is the
-hybrid `X25519MLKEM768` or `SECP384R1` (aws-lc-rs); a router offering only
-`X25519` or `P-256` is refused.
+certificate that chains to the configured router roots. The cryptography is
+CNSA 2.0 Level 5 (aws-lc-rs): the cipher suite is always
+`TLS13_AES_256_GCM_SHA384`, and key exchange is the hybrid
+`SECP384R1MLKEM1024` or `MLKEM1024`. A router offering any other group alone
+(`X25519MLKEM768`, `X25519`, a NIST curve) fails the handshake, and one that
+does not offer AES-256-GCM is refused. AES-128-GCM stays in the provider only
+because QUIC protects its Initial packets with it (RFC 9001, section 5.2) and
+rustls requires it there; the server picks by its own order, so it never
+negotiates it.
 
 The router verifies its client's `open` and starts each stream with a header:
 `CRRT\x01`, a 16-byte session identifier, the 32-byte principal (the digest its
