@@ -103,10 +103,30 @@ names the same type at such a site.
 When binding a union, every branch must supply the same keys so the remaining
 inputs are known at the next call.
 
-Read a point by its row reference. For example, a collection lookup may use
-`rows.find((row) => row === selected)`. Nested records, arrays of values, and
-tagged unions are ordinary TypeScript field types. A policy type can wrap a
-nested field independently of its parent.
+## Row references
+
+Every stored row has its own identity. Use row references for selection, handler
+arguments and foreign keys. You can skip the `id` field and `nextId` counter
+even when two rows have identical contents.
+
+- Store a tab's selection as `selected: PerSession<Row | undefined>` and look it
+  up with `rows.find((row) => row === selected)`.
+- Pass `{ item }` to a handler taking `{ item: Item }`. Check membership with
+  `items.includes(item)` before editing, or remove it with `items.remove(item)`.
+- Link collections with a field of the parent row type. For
+  `interface Note { item: Item; body: string }`, append
+  `notes.push({ item, body })` and match `notes.filter((n) => n.item === item)`.
+
+In a [guest frame](../../patterns/examples/guest-list/), declare
+`inputs: { items: Item[] }` and `verbs: { bump: { item: Item } }` in the
+`guest<Contract>` contract. Bind one stored collection of that row type. Inside
+the guest, `connect<Contract>()` types the verb's `item` argument as a
+frame-local `GuestRowHandle`. For a row from `conn.inputs.items`, call
+`conn.verbs.bump({ item: conn.rowId(row) })`. The native handler receives the
+corresponding row reference.
+
+Nested records, arrays of values, and tagged unions are ordinary TypeScript
+field types. A policy type can wrap a nested field independently of its parent.
 
 `InterfaceRow<Interface>` represents independently available fields from an
 interface relation. An `Available<T>` field holds `T` or an unavailable reason,
