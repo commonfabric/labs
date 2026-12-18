@@ -8,7 +8,8 @@
 //! that serves the request does not report its own work. `micros` is the
 //! time from the request's entry into the directory, with its space's turn
 //! held, to its outcome, which is a server figure's endpoint (TGT-2). It
-//! includes waking the space.
+//! includes waking the space. `hydration_rows` counts the subset of
+//! `rows_decoded` used to load the shared image on each connection.
 
 use std::{fs::OpenOptions, io::Write, path::PathBuf, sync::OnceLock, time::Duration};
 
@@ -41,16 +42,18 @@ pub(super) fn record(kind: &str, elapsed: Duration, work: Work, writer: Work) {
     };
     let line = format!(
         concat!(
-            "{{\"request\":\"{}\",\"micros\":{},\"rows_read\":{},\"rows_decoded\":{},\"pages_read\":{},",
-            "\"writer\":{{\"rows_decoded\":{},\"rows_read\":{},\"pages_read\":{},\"bytes_read\":{},",
+            "{{\"request\":\"{}\",\"micros\":{},\"rows_read\":{},\"rows_decoded\":{},\"hydration_rows\":{},\"pages_read\":{},",
+            "\"writer\":{{\"rows_decoded\":{},\"hydration_rows\":{},\"rows_read\":{},\"pages_read\":{},\"bytes_read\":{},",
             "\"bytes_written\":{},\"syncs\":{},\"transactions\":{}}}}}\n"
         ),
         kind,
         elapsed.as_micros(),
         work.rows_read,
         work.rows_decoded,
+        work.hydration_rows,
         work.pages_read,
         writer.rows_decoded,
+        writer.hydration_rows,
         writer.rows_read,
         writer.pages_read,
         writer.bytes_read,

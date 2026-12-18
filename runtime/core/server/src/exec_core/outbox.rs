@@ -598,12 +598,17 @@ impl ExecSpaceCore {
             subject: did,
         };
         let pending = text::Batch::default();
-        let mut prepare = text::Prepare(self.bindings.text_sites(), &pending);
+        let mut prepare = text::root_writes(
+            seq.store(),
+            &self.assets,
+            self.bindings.text_sites(),
+            &pending,
+        )?;
         let mut options = BatchOptions {
             coarse_time_ms: event.admitted_at_ms,
             ..Default::default()
         };
-        if !prepare.0.is_empty() {
+        if prepare.0.iter().any(|sites| !sites.is_empty()) {
             options.derive = Some(&mut prepare);
             options.write_plane = Some(Box::new(|w, _| pending.write(w)));
         }

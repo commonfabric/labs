@@ -117,6 +117,15 @@ impl ExecSpaceCore {
             if !relations.contains(&relation) {
                 continue;
             }
+            // An exported verb can write through the directory while an
+            // installed root reads the unpartitioned index. Maintain both
+            // layouts only when their exact executable and format agree.
+            if let Some(ordinal) = published.remove(&definition(lineage, hash, id)) {
+                let mut root = site.clone();
+                root.index.id = ordinal;
+                installed.insert(ordinal);
+                batch.roots.entry(lineage).or_default().insert(id, root);
+            }
             let bytes = directory_definition(lineage, hash, id);
             if let Some(ordinal) = published.remove(&bytes) {
                 site.index.id = ordinal;
@@ -152,6 +161,7 @@ impl ExecSpaceCore {
 
 #[derive(Default)]
 pub(crate) struct DirectoryText {
+    roots: Sites,
     sites: Sites,
     pending: Batch,
     retire: Vec<u32>,
@@ -159,7 +169,7 @@ pub(crate) struct DirectoryText {
 
 impl DirectoryText {
     pub(crate) fn prepare(&self) -> impl DeriveHook + '_ {
-        Prepare(self.sites.clone(), &self.pending)
+        Prepare([self.sites.clone(), self.roots.clone()], &self.pending)
     }
 
     pub(crate) fn write(&self, writer: &Writer) -> binding::Result<()> {
@@ -209,12 +219,7 @@ fn fill(
         let rows = reader.read(|s| s.text_backfill(relation, &cursor))?;
         let Some(last) = rows.last() else { break };
         cursor = last.id.to_vec();
-        for chunk in rows.chunks(8) {
-            bounded_write(store, chunk, &|w, row| change(w, site, None, Some(row)))?;
-        }
-        if rows.len() < 64 {
-            break;
-        }
+        bounded_write(store, &rows, &|w, row| change(w, site, None, Some(row)))?;
     }
     store.write(|w| w.publish_text_site(site.index, definition))
 }
@@ -275,7 +280,9 @@ pub(super) fn install(
                 result => result?,
             };
             if rebuild {
-                if demand.is_none() {
+                // Publish an empty site before the first event so every insert
+                // gets its SEARCH-46 number in the base row transaction.
+                if demand.is_none() && !store.read(|s| s.relation_is_empty(relation))? {
                     continue;
                 }
                 match backfill(store, relation, &site, &definition) {
@@ -411,7 +418,39 @@ type Change = (Site, Option<Row>, Option<Row>);
 #[derive(Default)]
 pub(super) struct Batch(RefCell<Vec<Change>>);
 
-pub(super) struct Prepare<'a>(pub Sites, pub &'a Batch);
+/// A root handler and an exported directory verb can edit the same
+/// collection. Maintain the matching directory layout in the same commit.
+pub(super) fn root_writes<'a>(
+    store: &Store,
+    assets: &PlanAssets,
+    roots: Sites,
+    pending: &'a Batch,
+) -> binding::Result<Prepare<'a>> {
+    let mut directory = Sites::new();
+    for (hash, asset) in assets.roots() {
+        let plan = asset.installed.verified().executable();
+        let lineage = plan.header.lineage;
+        let mut queries = plan
+            .queries
+            .iter()
+            .filter_map(|(&id, query)| Site::new(plan, query, 0).map(|_| id))
+            .peekable();
+        if queries.peek().is_none() {
+            continue;
+        }
+        store.read(|snapshot| {
+            for id in queries {
+                if let Some(site) = ExecSpaceCore::directory_site(snapshot, plan, *hash, id)? {
+                    directory.entry(lineage).or_default().insert(id, site);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(Prepare([roots, directory], pending))
+}
+
+pub(super) struct Prepare<'a>(pub [Sites; 2], pub &'a Batch);
 
 impl DeriveHook for Prepare<'_> {
     fn flush(&mut self, _: RelationKey, _: &BatchView) -> binding::Result<DerivedRows> {
@@ -420,7 +459,7 @@ impl DeriveHook for Prepare<'_> {
     fn finish(&mut self, view: &BatchView) -> binding::Result<DerivedBatch> {
         let mut pending = self.1.0.borrow_mut();
         for ((k, _), row) in view.changes() {
-            if let Some(sites) = self.0.get(&k.lineage) {
+            for sites in self.0.iter().filter_map(|layout| layout.get(&k.lineage)) {
                 for site in sites.values().filter(|site| site.relation == k.relation) {
                     pending.push((site.clone(), row.before.clone(), row.after.clone()));
                 }
@@ -960,6 +999,133 @@ mod tests {
             .unwrap();
         assert_eq!(published.index, site.index);
         assert_eq!(numbers(&store), appended);
+    }
+
+    #[test]
+    fn cold_search_batches_a_populated_relation_and_reuses_the_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        store.install_plan(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let mut row = empty([0; 32], [0; 32], 0, &store.indexes(relation).unwrap());
+        row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
+        for start in (0..4096_u32).step_by(256) {
+            store
+                .write(|w| {
+                    for n in start..start + 256 {
+                        row.id[..4].copy_from_slice(&n.to_be_bytes());
+                        w.upsert(relation, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let mut sites = Sites::new();
+        let queries = [QUERY].into();
+        install(&mut store, &assets, &mut sites, None).unwrap();
+        store.take_work();
+        let start = std::time::Instant::now();
+        install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
+        let work = store.take_work();
+        eprintln!("Cold text build {:?} {work:?}", start.elapsed());
+        assert!(work.transactions < 32 && work.syncs < 32, "{work:?}");
+        assert!(sites[&plan.header.lineage].contains_key(&QUERY));
+        install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
+        assert_eq!(store.take_work().syncs, 0);
+    }
+
+    #[test]
+    fn cold_search_publishes_an_empty_relation_before_the_first_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        store.install_plan(&plan).unwrap();
+        let mut sites = Sites::new();
+        install(&mut store, &assets, &mut sites, None).unwrap();
+        assert!(sites[&plan.header.lineage].contains_key(&QUERY));
+    }
+
+    #[test]
+    fn cold_search_survives_directory_verb_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        store.install_plan(&plan).unwrap();
+        let mut sites = Sites::new();
+        let queries = [QUERY].into();
+        install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
+        let index = sites[&plan.header.lineage][&QUERY].index;
+        let batch = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let lineage = plan.header.lineage;
+        let directory = &batch.sites[&lineage][&QUERY];
+        let root = &batch.roots[&lineage][&QUERY];
+        assert_eq!(root.index, index);
+        let relation = key(&plan, REL);
+        let mut row = empty([6; 32], [3; 32], 0, &store.indexes(relation).unwrap());
+        row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
+        store
+            .write(|w| {
+                w.upsert(relation, &row)?;
+                change(w, directory, None, Some(&row))?;
+                change(w, root, None, Some(&row))
+            })
+            .unwrap();
+        let number = store
+            .read(|s| s.text_number(REL.0, &row.id))
+            .unwrap()
+            .unwrap();
+        let pending = Batch::default();
+        let prepare = root_writes(&store, &assets, sites, &pending).unwrap();
+        let mut edited = row.clone();
+        edited
+            .fields
+            .insert(KEY.0, Stored::text(&Text::from("beta")));
+        for (before, after) in [(&row, Some(&edited)), (&edited, None)] {
+            store
+                .read(|s| {
+                    assert_eq!(
+                        s.text_numbers(directory.index, &row.owner)?[&row.id],
+                        number
+                    );
+                    assert_eq!(
+                        s.text_site(&definition(lineage, hash, QUERY))?,
+                        Some(index.id)
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            store
+                .write(|w| {
+                    for layout in &prepare.0 {
+                        change(w, &layout[&lineage][&QUERY], Some(before), after)?;
+                    }
+                    if let Some(row) = after {
+                        w.upsert(relation, row)?;
+                    } else {
+                        w.delete(relation, &row.id)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            store
+                .read(|s| s.text_numbers(directory.index, &row.owner))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

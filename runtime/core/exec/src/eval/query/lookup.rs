@@ -270,6 +270,59 @@ impl Index {
 }
 
 impl Read<'_, '_> {
+    /// A scalar predicate over captures has the same outcome on every
+    /// reference. A public class stream proves that skipping the rest cannot
+    /// hide a membership or occurrence label.
+    fn rejects_all(
+        &mut self,
+        site: Site,
+        params: &Params<'_>,
+        arguments: &[QueryArgument],
+    ) -> Option<()> {
+        let e = self.evaluator;
+        let (id, access) = e.mounted?;
+        let source = access.source;
+        let (_, relation, function, references) = site;
+        if !references
+            || !e.world.positions.is_empty()
+            || !e.world.references.is_empty()
+            || e.plan.interface.listing_reads.contains_key(&id)
+            || access.classes.get(&0) != Some(&self.labels.public())
+            || self.queries.as_slice() != [id]
+            || source.relation().lineage != e.plan.header.lineage
+            || source.relation().relation != relation
+        {
+            return None;
+        }
+        let body = &e.plan.functions[function.0 as usize].body;
+        let row = ValueId(arguments.len() as u32);
+        if !crate::client::views::unused_outside_copy(body, row, None)
+            || e.plan.functions[function.0 as usize].effects != EffectSummary::default()
+        {
+            return None;
+        }
+        let index = commonfabric_core_store::schema::Index::Owner;
+        let now = e.session.event_time();
+        let classes = source.classes(index, now).ok()?;
+        if classes != [0] {
+            return None;
+        }
+        self.existence(relation).ok()?;
+        self.observe(&self.labels.public()).ok()?;
+        let mut args = Vec::new();
+        self.append_arguments(&mut args, arguments, params).ok()?;
+        // The proof above excludes every use of the last formal, including
+        // through a nested arm. Supply its type without fetching a source row.
+        args.push(Datum::new(
+            Value::Reference(Reference::Row(RowKey::start(relation))),
+            self.observation.clone(),
+        ));
+        self.charge(args.len()).ok()?;
+        let result = self.function(function, args).ok()?;
+        self.observe(&result.label).ok()?;
+        matches!(*result.value, Value::Bool(false)).then_some(())
+    }
+
     /// A failed proof or partial budget replays the ordinary nodes in order,
     /// including the exact first fault, its observation and remaining fuel.
     pub(super) fn indexed_filter(
@@ -336,6 +389,21 @@ impl Read<'_, '_> {
             return None;
         }
         let site = (e.plan.hash(), relation, function, references);
+        if i == 0 && project && e.mounted.is_some() {
+            let before = (
+                self.observation.clone(),
+                self.counts.clone(),
+                self.fuel.remaining(),
+                self.row_bytes,
+            );
+            if self.rejects_all(site, params, arguments).is_some() {
+                return Some(vec![]);
+            }
+            self.observation = before.0;
+            *self.counts = before.1;
+            self.fuel = Fuel::new(before.2);
+            self.row_bytes = before.3;
+        }
         let mut cache = e.world.rows.cache.try_borrow_mut().ok()?;
         if cache
             .0

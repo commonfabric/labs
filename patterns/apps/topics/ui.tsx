@@ -281,241 +281,274 @@ export const Topics = pattern((state: PatternState<Board>) => {
               </button>
             )}
             <ul style="padding:0">
-              {topics.map((topic) => ({
-                topic,
-                rank: topic.lastActivityAt,
-              })).toSorted((a, b) => b.rank - a.rank).slice(0, shown).filter((
-                _row,
-              ) => mode !== "words" || needle === "").map(({ topic }) => (
-                <li>
-                  <button
-                    type="button"
-                    style="width:100%;text-align:left;padding:10px;background-color:#f1f5fa;border-width:0;margin-bottom:4px"
-                    onClick={() => choose({ number: topic.number })}
-                  >
-                    #{topic.number} {topic.title} · {topic.commentCount}{" "}
-                    comments
-                  </button>
-                </li>
-              ))}
-              {searchText(topics, needle, {
-                fields: (row) => [row.title, row.body],
-                weights: [2, 1],
-                prefix: true,
-              }).slice(0, shown).filter((_row) =>
-                mode === "words" && needle !== ""
-              ).map((hit) => (
-                <li>
-                  <button
-                    type="button"
-                    style="width:100%;text-align:left;padding:10px;background-color:#f1f5fa;border-width:0;margin-bottom:4px"
-                    onClick={() => choose({ number: hit.row.number })}
-                  >
-                    #{hit.row.number} {hit.row.title} · {hit.row.commentCount}
-                    {" "}
-                    comments
-                  </button>
-                </li>
-              ))}
+              {(mode !== "words" || needle === "") && (
+                <>
+                  {topics.toSorted((a, b) =>
+                    b.lastActivityAt - a.lastActivityAt
+                  ).slice(0, shown).map((topic) => (
+                    <li>
+                      <button
+                        type="button"
+                        style="width:100%;text-align:left;padding:10px;background-color:#f1f5fa;border-width:0;margin-bottom:4px"
+                        onClick={() => choose({ number: topic.number })}
+                      >
+                        #{topic.number} {topic.title} · {topic.commentCount}
+                        {" "}
+                        comments
+                      </button>
+                    </li>
+                  ))}
+                </>
+              )}
+              {mode === "words" && needle !== "" && (
+                <>
+                  {searchText(topics, needle, {
+                    fields: (row) => [row.title, row.body],
+                    weights: [2, 1],
+                    prefix: true,
+                  }).slice(0, shown).map((hit) => (
+                    <li>
+                      <button
+                        type="button"
+                        style="width:100%;text-align:left;padding:10px;background-color:#f1f5fa;border-width:0;margin-bottom:4px"
+                        onClick={() => choose({ number: hit.row.number })}
+                      >
+                        #{hit.row.number} {hit.row.title} ·{" "}
+                        {hit.row.commentCount} comments
+                      </button>
+                    </li>
+                  ))}
+                </>
+              )}
             </ul>
           </aside>
           <article style="width:60%;max-height:75vh;overflow:auto">
             {selectedNumber === 0 && (
               <p>Select a topic to read the discussion.</p>
             )}
-            {topics.filter((topic) => topic.number === selectedNumber)
-              .slice(0, 1).map((topic) => (
-                <div>
-                  <h2>#{topic.number} {topic.title}</h2>
-                  <strong>{topic.filed.by.name}</strong>
-                  <p style="white-space:pre-wrap;line-height:1.5">
-                    {topic.continuation.length === 0
-                      ? topic.body
-                      : topic.body.slice(
-                        0,
-                        topic.body.length - topic.continuation.join("").length,
-                      )}
-                    {topic.continuation.join("")}
-                  </p>
-                  {topic.bodyEdit !== undefined && (
-                    <small>
-                      Body edited by {topic.bodyEdit.by.name} at{" "}
-                      {topic.bodyEdit.at}
-                    </small>
-                  )}
-                  {topic.titleEdit !== undefined && (
-                    <small>Title edited by {topic.titleEdit.by.name}</small>
-                  )}
-                  <details>
-                    <summary>Edit from the title and body fields above</summary>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        update({
-                          topic,
-                          author: authorName,
-                          text: state.title,
-                          body: false,
-                        })}
-                    >
-                      Update title
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        update({
-                          topic,
-                          author: authorName,
-                          text: state.body,
-                          body: true,
-                        })}
-                    >
-                      Update body
-                    </button>
-                  </details>
-                  <cf-input
-                    aria-label="Comment"
-                    placeholder="Add a comment"
-                    value={commentDraft}
-                    oncf-input={setDraft(state)}
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      post({
-                        rows: [{
-                          author: authorName,
-                          removed: false,
-                          text: commentDraft,
-                          continuation: [],
-                          topic,
-                        }],
-                      })}
-                  >
-                    Post Comment
-                  </button>
-                  <cf-input
-                    aria-label="Link URL"
-                    value={state.url}
-                    oncf-input={setUrl(state)}
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      addLink({
-                        rows: [{
-                          topic,
-                          author: authorName,
-                          url: state.url,
-                          kind: "web",
-                          caption: "",
-                          removed: false,
-                        }],
-                      })}
-                  >
-                    Add link
-                  </button>
-                </div>
-              ))}
             {selectedNumber !== 0 && (
-              <details>
-                <summary>Mention a topic</summary>
-                {topics.slice(0, shown).filter((topic) =>
-                  topic.number !== selectedNumber
-                ).map((target) => (
+              <>
+                {topics.filter((topic) => topic.number === selectedNumber)
+                  .slice(0, 1).map((topic) => (
+                    <div>
+                      <h2>#{topic.number} {topic.title}</h2>
+                      <strong>{topic.filed.by.name}</strong>
+                      <p style="white-space:pre-wrap;line-height:1.5">
+                        {topic.continuation.length === 0
+                          ? topic.body
+                          : topic.body.slice(
+                            0,
+                            topic.body.length -
+                              topic.continuation.join("").length,
+                          )}
+                        {topic.continuation.join("")}
+                      </p>
+                      {topic.bodyEdit !== undefined && (
+                        <small>
+                          Body edited by {topic.bodyEdit.by.name} at{" "}
+                          {topic.bodyEdit.at}
+                        </small>
+                      )}
+                      {topic.titleEdit !== undefined && (
+                        <small>Title edited by {topic.titleEdit.by.name}</small>
+                      )}
+                      <details>
+                        <summary>
+                          Edit from the title and body fields above
+                        </summary>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            update({
+                              topic,
+                              author: authorName,
+                              text: state.title,
+                              body: false,
+                            })}
+                        >
+                          Update title
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            update({
+                              topic,
+                              author: authorName,
+                              text: state.body,
+                              body: true,
+                            })}
+                        >
+                          Update body
+                        </button>
+                      </details>
+                      <cf-input
+                        aria-label="Comment"
+                        placeholder="Add a comment"
+                        value={commentDraft}
+                        oncf-input={setDraft(state)}
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          post({
+                            rows: [{
+                              author: authorName,
+                              removed: false,
+                              text: commentDraft,
+                              continuation: [],
+                              topic,
+                            }],
+                          })}
+                      >
+                        Post Comment
+                      </button>
+                      <cf-input
+                        aria-label="Link URL"
+                        value={state.url}
+                        oncf-input={setUrl(state)}
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          addLink({
+                            rows: [{
+                              topic,
+                              author: authorName,
+                              url: state.url,
+                              kind: "web",
+                              caption: "",
+                              removed: false,
+                            }],
+                          })}
+                      >
+                        Add link
+                      </button>
+                    </div>
+                  ))}
+                <details>
+                  <summary>Mention a topic</summary>
+                  {topics.slice(0, shown).filter((topic) =>
+                    topic.number !== selectedNumber
+                  ).map((target) => (
+                    <button
+                      type="button"
+                      onClick={() => cite({ number: selectedNumber, target })}
+                    >
+                      Mention #{target.number} {target.title}
+                    </button>
+                  ))}
+                </details>
+                <h3>Links</h3>
+              </>
+            )}
+            <ul>
+              {selectedNumber !== 0 && (
+                <>
+                  {state.links.filter((row) =>
+                    row.topic.number === selectedNumber &&
+                    row.retracted === undefined
+                  ).slice(0, 4096).map((item) => (
+                    <li>
+                      <strong>{item.caption || item.kind}</strong>{" "}
+                      <code>{item.url}</code>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          dropLink({ item: item, author: authorName })}
+                      >
+                        Retract link
+                      </button>
+                    </li>
+                  ))}
+                </>
+              )}
+            </ul>
+            {selectedNumber !== 0 && (
+              <>
+                {state.mentions.filter((edge) =>
+                  edge.source.number === selectedNumber
+                ).slice(0, 200).map((edge) => (
                   <button
                     type="button"
-                    onClick={() => cite({ number: selectedNumber, target })}
+                    onClick={() => undo({ edge })}
                   >
-                    Mention #{target.number} {target.title}
+                    Unmention #{edge.target.number}
                   </button>
                 ))}
-              </details>
+                <h3>Mentioned By</h3>
+              </>
             )}
-            {selectedNumber !== 0 && <h3>Links</h3>}
             <ul>
-              {state.links.filter((row) =>
-                row.topic.number === selectedNumber &&
-                row.retracted === undefined
-              ).slice(0, 4096).map((item) => (
-                <li>
-                  <strong>{item.caption || item.kind}</strong>{" "}
-                  <code>{item.url}</code>
-                  <button
-                    type="button"
-                    onClick={() => dropLink({ item: item, author: authorName })}
-                  >
-                    Retract link
-                  </button>
-                </li>
-              ))}
+              {selectedNumber !== 0 && (
+                <>
+                  {state.mentions.filter((row) =>
+                    row.target.number === selectedNumber &&
+                    row.source !== row.target
+                  ).slice(0, 200).map((edge) => (
+                    <li>
+                      <button
+                        type="button"
+                        onClick={() => choose({ number: edge.source.number })}
+                      >
+                        #{edge.source.number} {edge.source.title}
+                      </button>
+                    </li>
+                  ))}
+                </>
+              )}
             </ul>
-            {state.mentions.filter((edge) =>
-              edge.source.number === selectedNumber
-            ).slice(0, 200).map((edge) => (
-              <button
-                type="button"
-                onClick={() => undo({ edge })}
-              >
-                Unmention #{edge.target.number}
-              </button>
-            ))}
-            {selectedNumber !== 0 && <h3>Mentioned By</h3>}
-            <ul>
-              {state.mentions.filter((row) =>
-                row.target.number === selectedNumber &&
-                row.source !== row.target
-              ).slice(0, 200).map((edge) => (
-                <li>
-                  <button
-                    type="button"
-                    onClick={() => choose({ number: edge.source.number })}
-                  >
-                    #{edge.source.number} {edge.source.title}
-                  </button>
-                </li>
-              ))}
-            </ul>
-            {state.links.filter((row) =>
-              row.topic.number === selectedNumber && row.retracted !== undefined
-            ).slice(0, 200).map((row) => (
-              <small>
-                Link retracted by{" "}
-                {row.retracted === undefined ? "" : row.retracted.by.name}
-              </small>
-            ))}
-            {state.comments.filter((row) =>
-              row.topic.number === selectedNumber && row.retracted !== undefined
-            ).slice(0, 200).map((row) => (
-              <small>
-                Comment retracted by{" "}
-                {row.retracted === undefined ? "" : row.retracted.by.name}
-              </small>
-            ))}
-            {selectedNumber !== 0 && <h3>Comments</h3>}
+            {selectedNumber !== 0 && (
+              <>
+                {state.links.filter((row) =>
+                  row.topic.number === selectedNumber &&
+                  row.retracted !== undefined
+                ).slice(0, 200).map((row) => (
+                  <small>
+                    Link retracted by{" "}
+                    {row.retracted === undefined ? "" : row.retracted.by.name}
+                  </small>
+                ))}
+                {state.comments.filter((row) =>
+                  row.topic.number === selectedNumber &&
+                  row.retracted !== undefined
+                ).slice(0, 200).map((row) => (
+                  <small>
+                    Comment retracted by{" "}
+                    {row.retracted === undefined ? "" : row.retracted.by.name}
+                  </small>
+                ))}
+                <h3>Comments</h3>
+              </>
+            )}
             <ol>
-              {state.comments.filter((row) =>
-                row.topic.number === selectedNumber &&
-                row.retracted === undefined
-              ).slice(0, 4096).map((row) => (
-                <li>
-                  <strong>{row.posted.by.name}</strong>
-                  <p style="white-space:pre-wrap">
-                    {row.continuation.length === 0 ? row.text : row.text.slice(
-                      0,
-                      row.text.length - row.continuation.join("").length,
-                    )}
-                    {row.continuation.join("")}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      dropComment({ item: row, author: authorName })}
-                  >
-                    Retract comment
-                  </button>
-                </li>
-              ))}
+              {selectedNumber !== 0 && (
+                <>
+                  {state.comments.filter((row) =>
+                    row.topic.number === selectedNumber &&
+                    row.retracted === undefined
+                  ).slice(0, 4096).map((row) => (
+                    <li>
+                      <strong>{row.posted.by.name}</strong>
+                      <p style="white-space:pre-wrap">
+                        {row.continuation.length === 0
+                          ? row.text
+                          : row.text.slice(
+                            0,
+                            row.text.length - row.continuation.join("").length,
+                          )}
+                        {row.continuation.join("")}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          dropComment({ item: row, author: authorName })}
+                      >
+                        Retract comment
+                      </button>
+                    </li>
+                  ))}
+                </>
+              )}
             </ol>
           </article>
         </div>

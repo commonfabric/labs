@@ -128,6 +128,8 @@ pub struct Evaluator<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     pub postings: Option<&'a postings::Postings<'a>>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) mounted: Option<(QueryId, indexed::Access<'a>)>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub prepared_search: Option<&'a postings::Prepared>,
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) depth: usize,
@@ -186,6 +188,8 @@ impl<'a> Evaluator<'a> {
             query_bindings: None,
             #[cfg(not(target_arch = "wasm32"))]
             postings: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            mounted: None,
             #[cfg(not(target_arch = "wasm32"))]
             prepared_search: None,
             delivered: None,

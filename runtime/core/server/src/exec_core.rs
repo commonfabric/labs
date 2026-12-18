@@ -3144,8 +3144,13 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             .map(|e| (e.ingress(), e))
             .collect::<BTreeMap<_, _>>();
         let pending = text::Batch::default();
-        let mut prepare = text::Prepare(self.bindings.text_sites(), &pending);
-        let indexed = !prepare.0.is_empty();
+        let mut prepare = text::root_writes(
+            resources.sequencer.store(),
+            &self.assets,
+            self.bindings.text_sites(),
+            &pending,
+        )?;
+        let indexed = prepare.0.iter().any(|sites| !sites.is_empty());
         let generation = resources.sequencer.durable().generation;
         let mut run = |queued: &QueuedEvent, overlay: &mut OverlayView<'_>| {
             let request = requests[&queued.ingress];

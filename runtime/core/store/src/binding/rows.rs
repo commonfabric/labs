@@ -176,18 +176,40 @@ impl Snapshot<'_> {
             .transpose()
     }
 
+    /// Checks whether a new text site can start with no postings.
+    pub fn relation_is_empty(&self, relation: RelationKey) -> Result<bool> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        Ok(self
+            .db
+            .query(&format!("SELECT 1 FROM {table} LIMIT 1"), [], |_| Ok(()))?
+            .is_empty())
+    }
+
     /// Reads a bounded backfill batch in stable identifier order (SEARCH-46).
     pub fn text_backfill(&self, relation: RelationKey, after: &[u8]) -> Result<Vec<Row>> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
         let sql = format!(
-            "SELECT {} FROM {table} WHERE id > ? ORDER BY id LIMIT 64",
+            "SELECT {} FROM {table} WHERE id > ? ORDER BY id LIMIT 1024",
             schema.value_columns().join(", ")
         );
-        select_rows(self.db, &sql, [after], schema)?
-            .into_iter()
-            .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
-            .collect()
+        // Large documents can expand from external blobs. Limit the
+        // decoded payload independently of the commit's WAL page bound.
+        let mut rows = Vec::new();
+        let mut bytes = 0;
+        for raw in select_rows(self.db, &sql, [after], schema)? {
+            let row = raw.decode(self.db, self.catalog, &table, schema)?;
+            for field in row.fields.values() {
+                if let Value::Text(value) | Value::Bytes(value) | Value::Opaque(value) = field {
+                    bytes += value.len();
+                }
+            }
+            rows.push(row);
+            if bytes >= 8 * 1024 * 1024 {
+                break;
+            }
+        }
+        Ok(rows)
     }
 
     /// Loads every row in an installed relation inside the snapshot.
@@ -304,8 +326,10 @@ impl Snapshot<'_> {
             }
             Ok(())
         });
+        let rows_decoded = attempts.into_iter().sum();
         self.db.include_work(super::Work {
-            rows_decoded: attempts.into_iter().sum(),
+            rows_decoded,
+            hydration_rows: if observe.is_some() { rows_decoded } else { 0 },
             ..Default::default()
         });
         result

@@ -78,17 +78,17 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
     kind,
     destination,
   } = state;
-  const cards = topics.map((topic) => ({
-    topic,
-    rank: oldest ? 0 - topic.number : topic.lastActivityAt,
-  })).toSorted((a, b) => b.rank - a.rank).slice(0, shown).filter((_row) =>
-    needle.trim() === "" && selected === 0
-  ).map((card) => card.topic);
+  const cards = oldest
+    ? topics.toSorted((a, b) => a.number - b.number).slice(0, shown)
+    : topics.toSorted((a, b) => b.lastActivityAt - a.lastActivityAt).slice(
+      0,
+      shown,
+    );
   const hits = searchText(topics, needle, {
     fields: (row) => [row.title, row.body],
     weights: [2, 1],
     prefix: true,
-  }).slice(0, shown).filter((_row) => needle.trim() !== "" && selected === 0);
+  }).slice(0, shown);
   const current = topics.filter((row) => row.number === selected).slice(0, 1);
   const comments = state.comments.filter((row) =>
     row.topic.number === selected && !row.retracted && row.removed === undefined
@@ -106,9 +106,7 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
     fields: (row) => [row.title],
     weights: [1],
     prefix: true,
-  }).slice(0, 10).filter((hit) =>
-    destination !== "" && hit.row.number !== selected
-  );
+  }).slice(0, 10).filter((hit) => hit.row.number !== selected);
   const showBody = readBody(state);
   const showReply = readReply(state);
   const choose = select(state);
@@ -214,57 +212,66 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
               Matches by relevance · title and body
             </p>
           )}
-          {cards.map((topic) => (
-            <article style="display:flex;align-items:center;gap:12px;padding:14px;margin-bottom:8px;background-color:#f6f3ea;border:1px solid #e4dfd1;box-shadow:0 1px 2px rgba(38,36,31,0.06);border-radius:8px">
-              <span style="color:#fdfcf8;background-color:#31572c;font-size:13px;font-weight:600;border-radius:12px;padding:2px 9px">
-                {topic.number}
-              </span>
-              <div style="flex-grow:1;min-width:0;overflow-wrap:anywhere">
-                <strong style="font-size:18px;font-weight:600">
-                  {topic.title}
-                </strong>
-                <div style="color:#6c6659;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
-                  {preview(topic.body)}
-                </div>
-                <div style="font-size:13px;color:#6c6659">
-                  {replyCount(topic.commentCount)} · by {topic.filed.agent}{" "}
-                  (agent) · <time>{when(topic.lastActivityAt)}</time>
-                </div>
-              </div>
-              <button
-                type="button"
-                style="cursor:pointer;border:0;font-family:inherit;background-color:#e4dfd1;color:#31572c;padding:8px;border-radius:8px"
-                onClick={() => choose({ number: topic.number })}
-              >
-                Open
-              </button>
-            </article>
-          ))}
-          {hits.map((hit) => (
-            <article style="display:flex;align-items:center;gap:12px;padding:14px;margin-bottom:8px;background-color:#f6f3ea;border:1px solid #e4dfd1;box-shadow:0 1px 2px rgba(38,36,31,0.06);border-radius:8px">
-              <span style="color:#fdfcf8;background-color:#31572c;font-size:13px;font-weight:600;border-radius:12px;padding:2px 9px">
-                {hit.row.number}
-              </span>
-              <div style="flex-grow:1;min-width:0;overflow-wrap:anywhere">
-                <strong style="font-size:18px">{hit.row.title}</strong>
-                <div style="color:#6c6659;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
-                  {preview(hit.row.body)}
-                </div>
-                <div style="font-size:13px;color:#6c6659">
-                  {replyCount(hit.row.commentCount)} · by {hit.row.filed.agent}
-                  {" "}
-                  (agent) · <time>{when(hit.row.lastActivityAt)}</time>
-                </div>
-              </div>
-              <button
-                type="button"
-                style="cursor:pointer;border:0;font-family:inherit;background-color:#e4dfd1;color:#31572c;padding:8px;border-radius:8px"
-                onClick={() => choose({ number: hit.row.number })}
-              >
-                Open
-              </button>
-            </article>
-          ))}
+          {selected === 0 && needle.trim() === "" && (
+            <>
+              {cards.map((topic) => (
+                <article style="display:flex;align-items:center;gap:12px;padding:14px;margin-bottom:8px;background-color:#f6f3ea;border:1px solid #e4dfd1;box-shadow:0 1px 2px rgba(38,36,31,0.06);border-radius:8px">
+                  <span style="color:#fdfcf8;background-color:#31572c;font-size:13px;font-weight:600;border-radius:12px;padding:2px 9px">
+                    {topic.number}
+                  </span>
+                  <div style="flex-grow:1;min-width:0;overflow-wrap:anywhere">
+                    <strong style="font-size:18px;font-weight:600">
+                      {topic.title}
+                    </strong>
+                    <div style="color:#6c6659;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+                      {preview(topic.body)}
+                    </div>
+                    <div style="font-size:13px;color:#6c6659">
+                      {replyCount(topic.commentCount)} · by {topic.filed.agent}
+                      {" "}
+                      (agent) · <time>{when(topic.lastActivityAt)}</time>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    style="cursor:pointer;border:0;font-family:inherit;background-color:#e4dfd1;color:#31572c;padding:8px;border-radius:8px"
+                    onClick={() => choose({ number: topic.number })}
+                  >
+                    Open
+                  </button>
+                </article>
+              ))}
+            </>
+          )}
+          {selected === 0 && needle.trim() !== "" && (
+            <>
+              {hits.map((hit) => (
+                <article style="display:flex;align-items:center;gap:12px;padding:14px;margin-bottom:8px;background-color:#f6f3ea;border:1px solid #e4dfd1;box-shadow:0 1px 2px rgba(38,36,31,0.06);border-radius:8px">
+                  <span style="color:#fdfcf8;background-color:#31572c;font-size:13px;font-weight:600;border-radius:12px;padding:2px 9px">
+                    {hit.row.number}
+                  </span>
+                  <div style="flex-grow:1;min-width:0;overflow-wrap:anywhere">
+                    <strong style="font-size:18px">{hit.row.title}</strong>
+                    <div style="color:#6c6659;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+                      {preview(hit.row.body)}
+                    </div>
+                    <div style="font-size:13px;color:#6c6659">
+                      {replyCount(hit.row.commentCount)} · by{" "}
+                      {hit.row.filed.agent} (agent) ·{" "}
+                      <time>{when(hit.row.lastActivityAt)}</time>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    style="cursor:pointer;border:0;font-family:inherit;background-color:#e4dfd1;color:#31572c;padding:8px;border-radius:8px"
+                    onClick={() => choose({ number: hit.row.number })}
+                  >
+                    Open
+                  </button>
+                </article>
+              ))}
+            </>
+          )}
           {selected === 0 && shown < state.topicCount && (
             <button
               type="button"
@@ -283,101 +290,106 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
               Show fewer
             </button>
           )}
-          {current.map((topic) => (
-            <article>
-              <div style="display:flex;align-items:center;gap:10px;margin-top:16px">
-                <span style="color:#fdfcf8;background-color:#31572c;font-size:13px;font-weight:600;border-radius:12px;padding:2px 9px">
-                  {topic.number}
-                </span>
-                <h2 style="margin:0;flex-grow:1;min-width:0;overflow-wrap:anywhere;font-size:1.25rem;font-weight:600">
-                  {topic.title}
-                </h2>
-                <button
-                  type="button"
-                  style="cursor:pointer;border:0;font-family:inherit;background-color:#e4dfd1;color:#31572c;padding:8px;border-radius:8px"
-                  onClick={() => compose({ field: "title", text: topic.title })}
-                >
-                  Edit title
-                </button>
-              </div>
-              <p style="font-size:13px;color:#6c6659">
-                started by {topic.filed.agent} (agent){" "}
-                {topic.filed.by === viewer ? "· you" : ""} ·{" "}
-                <time>{when(topic.filed.at)}</time> ·{" "}
-                {replyCount(topic.commentCount)}
-              </p>
-              <section style="display:flex;flex-direction:column;gap:8px;padding:16px;margin-top:12px;background-color:#f6f3ea;border:1px solid #e4dfd1;box-shadow:0 1px 2px rgba(38,36,31,0.06);border-radius:8px">
-                <div style="display:flex;align-items:center;gap:8px;justify-content:space-between">
-                  <strong>Body</strong>
-                  {topic.body.length <= 32768 && (
+          {selected !== 0 && (
+            <>
+              {current.map((topic) => (
+                <article>
+                  <div style="display:flex;align-items:center;gap:10px;margin-top:16px">
+                    <span style="color:#fdfcf8;background-color:#31572c;font-size:13px;font-weight:600;border-radius:12px;padding:2px 9px">
+                      {topic.number}
+                    </span>
+                    <h2 style="margin:0;flex-grow:1;min-width:0;overflow-wrap:anywhere;font-size:1.25rem;font-weight:600">
+                      {topic.title}
+                    </h2>
                     <button
                       type="button"
                       style="cursor:pointer;border:0;font-family:inherit;background-color:#e4dfd1;color:#31572c;padding:8px;border-radius:8px"
                       onClick={() =>
-                        compose({
-                          field: "body",
-                          text: topic.body.slice(0, 32768),
-                        })}
+                        compose({ field: "title", text: topic.title })}
                     >
-                      Edit body
+                      Edit title
                     </button>
-                  )}
-                </div>
-                {topic.body === "" && (
-                  <div style="font-size:13px;color:#6c6659">
-                    No body yet. The body is this topic’s living document —
-                    durable conclusions get folded up here while the thread
-                    below holds the deliberation.
                   </div>
-                )}
-                <div style="overflow:auto">
-                  {topic.body.length > 32768
-                    ? (
-                      <div>
-                        <small>Long document · read only</small>
-                        <div style="white-space:pre-wrap;overflow-wrap:anywhere">
-                          {topic.body.slice(bodyOffset, bodyOffset + 32768)}
-                        </div>
-                        {bodyOffset > 0 && (
-                          <button
-                            type="button"
-                            style="cursor:pointer"
-                            onClick={() =>
-                              showBody({ offset: bodyOffset - 32768 })}
-                          >
-                            Previous section
-                          </button>
-                        )}
-                        {bodyOffset + 32768 < topic.body.length && (
-                          <button
-                            type="button"
-                            style="cursor:pointer"
-                            onClick={() =>
-                              showBody({ offset: bodyOffset + 32768 })}
-                          >
-                            Next section
-                          </button>
-                        )}
+                  <p style="font-size:13px;color:#6c6659">
+                    started by {topic.filed.agent} (agent){" "}
+                    {topic.filed.by === viewer ? "· you" : ""} ·{" "}
+                    <time>{when(topic.filed.at)}</time> ·{" "}
+                    {replyCount(topic.commentCount)}
+                  </p>
+                  <section style="display:flex;flex-direction:column;gap:8px;padding:16px;margin-top:12px;background-color:#f6f3ea;border:1px solid #e4dfd1;box-shadow:0 1px 2px rgba(38,36,31,0.06);border-radius:8px">
+                    <div style="display:flex;align-items:center;gap:8px;justify-content:space-between">
+                      <strong>Body</strong>
+                      {topic.body.length <= 32768 && (
+                        <button
+                          type="button"
+                          style="cursor:pointer;border:0;font-family:inherit;background-color:#e4dfd1;color:#31572c;padding:8px;border-radius:8px"
+                          onClick={() =>
+                            compose({
+                              field: "body",
+                              text: topic.body.slice(0, 32768),
+                            })}
+                        >
+                          Edit body
+                        </button>
+                      )}
+                    </div>
+                    {topic.body === "" && (
+                      <div style="font-size:13px;color:#6c6659">
+                        No body yet. The body is this topic’s living document —
+                        durable conclusions get folded up here while the thread
+                        below holds the deliberation.
                       </div>
-                    )
-                    : topic.body.includes("![")
-                    ? (
-                      <div style="white-space:pre-wrap;overflow-wrap:anywhere">
-                        {topic.body.slice(0, 32768)}
-                      </div>
-                    )
-                    : <cf-markdown content={topic.body} />}
-                </div>
-                {topic.revised !== undefined && (
-                  <small style="font-size:13px;color:#6c6659">
-                    Last updated by {topic.revised.agent} ·{" "}
-                    <time>{when(topic.revised.at)}</time>
-                  </small>
-                )}
-              </section>
-            </article>
-          ))}
-          {editing !== "" && (
+                    )}
+                    <div style="overflow:auto">
+                      {topic.body.length > 32768
+                        ? (
+                          <div>
+                            <small>Long document · read only</small>
+                            <div style="white-space:pre-wrap;overflow-wrap:anywhere">
+                              {topic.body.slice(bodyOffset, bodyOffset + 32768)}
+                            </div>
+                            {bodyOffset > 0 && (
+                              <button
+                                type="button"
+                                style="cursor:pointer"
+                                onClick={() =>
+                                  showBody({ offset: bodyOffset - 32768 })}
+                              >
+                                Previous section
+                              </button>
+                            )}
+                            {bodyOffset + 32768 < topic.body.length && (
+                              <button
+                                type="button"
+                                style="cursor:pointer"
+                                onClick={() =>
+                                  showBody({ offset: bodyOffset + 32768 })}
+                              >
+                                Next section
+                              </button>
+                            )}
+                          </div>
+                        )
+                        : topic.body.includes("![")
+                        ? (
+                          <div style="white-space:pre-wrap;overflow-wrap:anywhere">
+                            {topic.body.slice(0, 32768)}
+                          </div>
+                        )
+                        : <cf-markdown content={topic.body} />}
+                    </div>
+                    {topic.revised !== undefined && (
+                      <small style="font-size:13px;color:#6c6659">
+                        Last updated by {topic.revised.agent} ·{" "}
+                        <time>{when(topic.revised.at)}</time>
+                      </small>
+                    )}
+                  </section>
+                </article>
+              ))}
+            </>
+          )}
+          {selected !== 0 && editing !== "" && (
             <div>
               {editing === "title" && (
                 <cf-input
@@ -521,26 +533,30 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
                     oncf-input={setLabel(state)}
                   />
                 </div>
-                {current.filter((_topic) => validLink(url)).map((topic) => (
-                  <button
-                    style="cursor:pointer;border:0;font-family:inherit;background-color:#31572c;color:#fdfcf8;padding:9px 14px;border-radius:8px"
-                    type="button"
-                    title={label}
-                    onClick={() =>
-                      addLink({
-                        rows: [{
-                          author: signature,
-                          caption: label,
-                          kind,
-                          removed: false,
-                          topic,
-                          url,
-                        }],
-                      })}
-                  >
-                    Add link
-                  </button>
-                ))}
+                {validLink(url) && (
+                  <>
+                    {current.map((topic) => (
+                      <button
+                        style="cursor:pointer;border:0;font-family:inherit;background-color:#31572c;color:#fdfcf8;padding:9px 14px;border-radius:8px"
+                        type="button"
+                        title={label}
+                        onClick={() =>
+                          addLink({
+                            rows: [{
+                              author: signature,
+                              caption: label,
+                              kind,
+                              removed: false,
+                              topic,
+                              url,
+                            }],
+                          })}
+                      >
+                        Add link
+                      </button>
+                    ))}
+                  </>
+                )}
               </div>
             </section>
           )}
@@ -637,26 +653,28 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
                 oncf-input={setReply(state)}
               />
               <div style="display:flex;align-items:center;gap:8px">
-                {current.filter((_topic) =>
-                  reply.trim() !== "" && signature.trim() !== ""
-                ).map((topic) => (
-                  <button
-                    type="button"
-                    style="cursor:pointer;border:0;font-family:inherit;background-color:#31572c;color:#fdfcf8;padding:9px 14px;border-radius:8px"
-                    onClick={() =>
-                      post({
-                        rows: [{
-                          author: signature,
-                          continuation: [],
-                          removed: false,
-                          text: reply,
-                          topic,
-                        }],
-                      })}
-                  >
-                    Send
-                  </button>
-                ))}
+                {reply.trim() !== "" && signature.trim() !== "" && (
+                  <>
+                    {current.map((topic) => (
+                      <button
+                        type="button"
+                        style="cursor:pointer;border:0;font-family:inherit;background-color:#31572c;color:#fdfcf8;padding:9px 14px;border-radius:8px"
+                        onClick={() =>
+                          post({
+                            rows: [{
+                              author: signature,
+                              continuation: [],
+                              removed: false,
+                              text: reply,
+                              topic,
+                            }],
+                          })}
+                      >
+                        Send
+                      </button>
+                    ))}
+                  </>
+                )}
                 <button
                   type="button"
                   style="cursor:pointer;border:0;font-family:inherit;background-color:#e4dfd1;color:#31572c;padding:8px;border-radius:8px"
@@ -709,20 +727,24 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
                 value={destination}
                 oncf-input={setDestination(state)}
               />
-              {matches.map((hit) => (
-                <button
-                  style="cursor:pointer;border:0;font-family:inherit;background-color:#e4dfd1;color:#31572c;padding:8px;border-radius:8px"
-                  type="button"
-                  onClick={() =>
-                    reference({
-                      source: selected,
-                      number: hit.row.number,
-                      include: true,
-                    })}
-                >
-                  Mention #{hit.row.number} {hit.row.title}
-                </button>
-              ))}
+              {destination !== "" && (
+                <>
+                  {matches.map((hit) => (
+                    <button
+                      style="cursor:pointer;border:0;font-family:inherit;background-color:#e4dfd1;color:#31572c;padding:8px;border-radius:8px"
+                      type="button"
+                      onClick={() =>
+                        reference({
+                          source: selected,
+                          number: hit.row.number,
+                          include: true,
+                        })}
+                    >
+                      Mention #{hit.row.number} {hit.row.title}
+                    </button>
+                  ))}
+                </>
+              )}
             </section>
           )}
         </div>

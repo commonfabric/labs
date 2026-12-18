@@ -7,7 +7,9 @@ use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
 // A dormant reader can outlive any number of inserts and deletes.
 const MAX_DIRTY_ROWS: usize = 1024;
-const MAX_CACHED_PROJECTION_ROWS: usize = 4096;
+// Keep two active readers of a 10,000-row space resident. The LRU
+// bounds the sum over all viewers, including their session rows.
+const MAX_CACHED_PROJECTION_ROWS: usize = 24_576;
 const MAX_CACHED_PROJECTIONS: usize = 8;
 
 type Viewer = (LineageId, [u8; 32], [u8; 32]);
@@ -30,6 +32,9 @@ pub(super) struct Projection {
     pub classes: BTreeMap<u32, TimedLabel>,
     loaded: BTreeSet<RelationId>,
     references: BTreeMap<[u8; 32], RelationId>,
+    // A session edit can retain its whole class set even when other
+    // collections carry unrelated private labels.
+    local_classes: BTreeMap<[u8; 32], BTreeSet<u32>>,
     dirty: BTreeSet<StoredKey>,
     expiry: Option<i64>,
     pub expired: BTreeSet<RelationId>,
@@ -447,7 +452,10 @@ impl Worlds {
             entry.world.rows.remove(&row_key);
             entry.world.row_order.remove(&row_key);
             entry.world.partitions.remove(&row_key);
-            entry.world.tombstones.remove(&row_key);
+            // A mutable borrow alone invalidates every cached predicate.
+            if entry.world.tombstones.contains_key(&row_key) {
+                entry.world.tombstones.remove(&row_key);
+            }
             let current = if self.touched.contains(&(k, id)) {
                 overlay
                     .ok_or("Uncommitted view read")?
@@ -463,7 +471,12 @@ impl Worlds {
             // Rehydrate when a row-level update cannot retire that state.
             if was_visible
                 && (current.is_none()
-                    || entry.classes.keys().any(|&class| class != 0)
+                    || (entry.classes.keys().any(|&class| class != 0)
+                        && !entry.local_classes.get(&id).is_some_and(|prior| {
+                            current
+                                .as_ref()
+                                .is_some_and(|row| prior.is_subset(&row_classes(row).collect()))
+                        }))
                     || entry.expired.contains(&k.relation))
             {
                 rebuild = true;
@@ -594,6 +607,10 @@ impl Projection {
         incremental: bool,
     ) -> HostResult<()> {
         for row in &changed {
+            if incremental && plan.relations[&row.relation].scope != Scope::PerSpace {
+                self.local_classes
+                    .insert(row.row.id, row_classes(&row.row).collect());
+            }
             if let Some(t) = row.row.expiry {
                 if t >= policy.time as i64 {
                     self.expiry = Some(self.expiry.map_or(t, |old| old.min(t)));
@@ -1032,6 +1049,65 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_private_control_reuses_the_other_rows_until_a_class_disappears() -> HostResult<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let private = labels.write(&mut store, |tx| tx.intern_class(private("reader")))?;
+        let mut source = fixture::fixture();
+        source.relations.get_mut(&fixture::REL).unwrap().scope = Scope::PerUser;
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let viewer = PrincipalId([9; 32]);
+        let relation = key(&source, fixture::REL);
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let mut other = fixture::confirmed(1, 1).row;
+        other.owner = viewer.0;
+        other.partition = partition(viewer);
+        let id = RowKey {
+            relation: fixture::REL,
+            id: Id::from_bytes(other.id),
+        };
+        let mut cache = Worlds::default();
+        let mut saved = None;
+        for batch in 1..=3 {
+            let mut edited = other.clone();
+            edited.id = [2; 32];
+            edited.version = batch as i64;
+            if batch < 3 {
+                edited.labels.existence = private;
+            }
+            if batch > 1 {
+                cache.mark_changed(std::iter::once((relation, edited.id)));
+                cache.committed(0, batch);
+            }
+            let head = image::Positions {
+                batch,
+                ..Default::default()
+            };
+            let mut image = MemoryImage::new(head.clone());
+            let data =
+                image
+                    .accounting()
+                    .build_relation(relation, &columns, [other.clone(), edited])?;
+            image.install_relation(data, &head, &[])?;
+            let projection =
+                cache.project(&plan, viewer, &policy, &labels, image.sequenced(), None)?;
+            assert_eq!(projection.classes.contains_key(&private), batch < 3);
+            let value = &projection.world.rows[&id].fields[&fixture::KEY].value;
+            if let Some(prior) = &saved {
+                assert_eq!(std::rc::Rc::ptr_eq(value, prior), batch == 2);
+            }
+            saved = Some(value.clone());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn projection_cache_bounds_total_rows_and_skips_oversized_worlds() -> HostResult<()> {
         let source = fixture::fixture();
         let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
@@ -1042,7 +1118,12 @@ mod tests {
         };
         let columns = client::storage_columns(&source, fixture::REL).unwrap();
         let mut cache = Worlds::default();
-        for (viewer, count) in [(1, 2048usize), (2, 2048), (3, 1), (4, 10000)] {
+        for (viewer, count) in [
+            (1, MAX_CACHED_PROJECTION_ROWS / 2),
+            (2, MAX_CACHED_PROJECTION_ROWS / 2),
+            (3, 1),
+            (4, MAX_CACHED_PROJECTION_ROWS + 1),
+        ] {
             let mut image = MemoryImage::new(Default::default());
             let rows = (0..count).map(|n| {
                 let mut row = fixture::confirmed(viewer, 1).row;
@@ -1067,13 +1148,16 @@ mod tests {
                     .len(),
                 count
             );
+            if viewer == 2 {
+                assert_eq!(cache.entries.len(), 2);
+            }
             assert!(
                 cache
                     .entries
                     .values()
                     .map(|e| e.world.rows.len())
                     .sum::<usize>()
-                    <= 4096
+                    <= MAX_CACHED_PROJECTION_ROWS
             );
         }
         assert_eq!(

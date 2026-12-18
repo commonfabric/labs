@@ -26,7 +26,7 @@ pub enum Source<'a> {
 }
 
 impl Source<'_> {
-    fn relation(&self) -> RelationKey {
+    pub(super) fn relation(&self) -> RelationKey {
         match self {
             Source::Loaded(image) => image.relation_key(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -403,6 +403,7 @@ impl EqualitySeek {
     }
 }
 
+#[derive(Clone, Copy)]
 /// Snapshot and the host's label dictionary at that same position.
 pub struct Access<'a> {
     pub source: Source<'a>,
@@ -794,6 +795,14 @@ pub fn sorted_window_for(
 ) -> Option<SortedWindow> {
     use commonfabric_core_ir::plan::{Constant, Literal};
     let query = plan.queries.get(&id)?;
+    // Directory readers materialize only the selected rows. A mounted
+    // projection may capture other sources and needs a complete world.
+    if matches!(
+        query.nodes.last()?.operator,
+        Operator::Project { filter: false, .. }
+    ) {
+        return None;
+    }
     let read = commonfabric_core_verify::row_lookup(plan, id)?;
     #[cfg(target_arch = "wasm32")]
     if read.grouped.is_some() {
@@ -940,6 +949,14 @@ impl Evaluator<'_> {
             && let Some(output) = self.indexed_query(id, source, labels, budget, counters)?
         {
             return Ok(output);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(access) = access {
+            return Evaluator {
+                mounted: Some((id, access)),
+                ..*self
+            }
+            .query(id, args, labels, budget, counters);
         }
         self.query(id, args, labels, budget, counters)
     }
