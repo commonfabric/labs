@@ -227,14 +227,14 @@ impl Store {
                 'instances_lineage','linked_instances','upgrade_instances',
                 'instances_owner','bindings','captured_verbs',
                 'captured_children','owner_state','overrides',
-                'override_marks','interface_rows','interface_inputs',
+                'override_marks','interface_rows','interface_versions','interface_inputs',
                 'interface_keys','interface_asc','interface_desc',
                 'interface_classes','interface_add','interface_remove')
              AND (name!='root_events' OR instr(lower(sql),'actor blob')>0)
              AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='pattern_references')",
             [],
             |r| r.get::<_, usize>(0),
-        )? == [27]
+        )? == [28]
         {
             return Ok(());
         }
