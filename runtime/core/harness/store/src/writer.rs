@@ -1,5 +1,4 @@
-//! The store's one writer: a thread that commits together every write that
-//! is waiting (AGENT-46).
+//! The store's writer commits waiting writes in bounded batches (AGENT-46).
 
 use std::{
     path::PathBuf,
@@ -12,6 +11,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{oneshot, watch};
 
 use crate::{Created, Shared, StoreError, StoreOptions, Tail, files, key, kind_name, lock};
+
+/// Maximum commands in one transaction, including arrivals during writes.
+const BATCH_LIMIT: usize = 256;
 
 /// The size of one frame of the write-ahead log: a page and its header.
 const FRAME_BYTES: u64 = 4096 + 24;
@@ -130,6 +132,8 @@ enum Owed {
         Option<Result<(Created, NewTail), StoreError>>,
     ),
     Done(Done<()>),
+    /// The tails to evict before acknowledging a removal.
+    Removed(Done<()>, Vec<String>),
     /// The session's events below this position are durable.
     Durable(watch::Sender<u64>, u64),
 }
@@ -174,7 +178,8 @@ pub(crate) fn spawn(
 
 impl Writer {
     fn run(&mut self, queue: &mpsc::Receiver<Command>) {
-        while let Ok(first) = queue.recv() {
+        let mut pending = None;
+        while let Some(first) = pending.take().or_else(|| queue.recv().ok()) {
             #[cfg(test)]
             let first = match first {
                 Command::Hold(gate) => {
@@ -183,8 +188,6 @@ impl Writer {
                 }
                 other => other,
             };
-            let mut batch = vec![first];
-            batch.extend(queue.try_iter());
             if self.shared.halted.load(Ordering::Acquire) || lock(&self.shared.failure).is_some() {
                 // Dropping a command drops its reply, which tells the caller
                 // that waits for it that the writer has stopped.
@@ -194,10 +197,23 @@ impl Writer {
             std::thread::sleep(std::time::Duration::from_millis(
                 self.faults.commit_delay_ms,
             ));
-            // Include commands queued while SQLite applies the batch. A sync
-            // can arrive just after its append. Bound the extra work so a
-            // steady stream of appends cannot postpone the commit.
-            let mut batch = batch.into_iter().chain(queue.try_iter().take(256));
+            // Drain lazily so a sync can join its append during the write.
+            // A removal always commits alone. Keep it first in line when
+            // it arrives while another transaction is in progress.
+            let remaining = if matches!(first, Command::Remove { .. }) {
+                0
+            } else {
+                BATCH_LIMIT - 1
+            };
+            let rest = queue.try_iter().take(remaining).map_while(|command| {
+                if matches!(command, Command::Remove { .. }) {
+                    pending = Some(command);
+                    None
+                } else {
+                    Some(command)
+                }
+            });
+            let mut batch = std::iter::once(first).chain(rest);
             let mut owed = Vec::new();
             match self.commit(&mut batch, &mut owed) {
                 Ok(()) => {
@@ -224,6 +240,12 @@ impl Writer {
                         other => other.to_string(),
                     };
                     *lock(&self.shared.failure) = Some(detail);
+                    // Validation refusals made no writes to roll back.
+                    for item in owed {
+                        if let Owed::Created(done, Some(Err(error))) = item {
+                            let _ = done.send(Err(error));
+                        }
+                    }
                 }
             }
             // The commands that were not written are dropped here, after the
@@ -326,7 +348,8 @@ impl Writer {
                     files::write(&directory, &name, &bytes, self.sync)?;
                 }
                 Command::Remove { rows, done } => {
-                    owed.push(Owed::Done(done));
+                    let ids = rows.iter().map(|(id, _, _)| id.clone()).collect();
+                    owed.push(Owed::Removed(done, ids));
                     for (id, no, body) in rows {
                         transaction.execute(
                             "INSERT INTO removal (id, body, pending) VALUES (?1, ?2, 1)",
@@ -393,11 +416,20 @@ impl Writer {
                                         turn: None,
                                         durable: watch::channel(1).0,
                                         closed: false,
+                                        removing: false,
                                     })
                                 });
                         }
                         created
                     }));
+                }
+                Owed::Removed(done, ids) => {
+                    let mut tails = self.shared.tails.write().unwrap_or_else(|e| e.into_inner());
+                    for id in ids {
+                        tails.remove(&id);
+                    }
+                    drop(tails);
+                    let _ = done.send(Ok(()));
                 }
                 Owed::Done(done) => {
                     let _ = done.send(Ok(()));

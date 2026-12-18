@@ -5,9 +5,8 @@
 //!
 //! An event is _recorded_ when [`Store::record`] has returned it, and
 //! _durable_ when the sync that covers it has completed, which
-//! [`Store::sync`] waits for. One thread writes. It commits together every
-//! write that is waiting, so one sync serves every session that waits for it
-//! (AGENT-46).
+//! [`Store::sync`] waits for. One thread writes. It commits bounded batches
+//! so sessions can share a sync (AGENT-46). Each removal commits separately.
 //!
 //! A step's cost does not grow with the log. An event is one row, added at
 //! the end of the event table whichever session it belongs to, and one entry
@@ -343,6 +342,8 @@ struct Tail {
     /// Whether the session's log ends with the event that closes it, as
     /// the events recorded so far leave it.
     closed: bool,
+    /// Whether the writer has a removal queued for this session.
+    removing: bool,
 }
 
 struct Inner {
@@ -902,12 +903,27 @@ impl Store {
                     turn,
                     durable: watch::channel(next).0,
                     closed,
+                    removing: false,
                 }),
             );
         }
         with(&mut lock(
             tails.get(id).expect("the tail was inserted above"),
         ))
+    }
+
+    /// Keeps the removal fence in place from the check through enqueue.
+    fn with_writable_tail<T>(
+        &self,
+        session: &SessionId,
+        write: impl FnOnce(&mut Tail) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.with_tail(session, |tail| {
+            if tail.removing {
+                return Err(StoreError::UnknownSession(session.clone()));
+            }
+            write(tail)
+        })
     }
 
     /// Appends events to a session's log and returns them with their
@@ -1042,7 +1058,7 @@ impl Store {
             owner = Some((no, turn.as_str().to_owned()));
         }
         let captures = turn.map(|turn| (turn.as_str().to_owned(), claims.clone()));
-        let recorded = self.with_tail(session, |tail| {
+        let recorded = self.with_writable_tail(session, |tail| {
             if in_flight && tail.turn.as_deref() != turn.map(TurnId::as_str) {
                 return Err(StoreError::RunEnded);
             }
@@ -1129,9 +1145,7 @@ impl Store {
     }
 
     /// Returns a future that completes when everything recorded before this
-    /// call is durable. The writer commits together all that is waiting, so
-    /// sessions that wait at the same time are served by one sync
-    /// (AGENT-46).
+    /// call is durable. Sessions in the same batch share a sync (AGENT-46).
     pub fn sync(&self) -> impl Future<Output = Result<(), StoreError>> + Send + 'static {
         let (done, reply) = oneshot::channel();
         let sent = self.send(Command::Sync { done });
@@ -1388,7 +1402,7 @@ impl Store {
         entries: &[HandleEntry],
     ) -> Result<(), StoreError> {
         self.stopped()?;
-        self.with_tail(session, |tail| {
+        self.with_writable_tail(session, |tail| {
             let mut rows = Vec::with_capacity(entries.len());
             for (index, entry) in entries.iter().enumerate() {
                 rows.push(HandleRow {
@@ -1412,7 +1426,7 @@ impl Store {
         entry: &HandleEntry,
     ) -> Result<(), StoreError> {
         self.stopped()?;
-        self.with_tail(session, |tail| {
+        self.with_writable_tail(session, |tail| {
             let rows = vec![HandleRow {
                 handle: entry.handle.as_str().into(),
                 ordinal: tail.handles,
