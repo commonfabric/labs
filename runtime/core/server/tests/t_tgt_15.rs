@@ -2227,6 +2227,86 @@ async fn reviewed_slice_after_configured_member_rename() -> HostResult<()> {
 }
 
 #[tokio::test]
+async fn reviewed_slice_after_configured_text_provider_removal() -> HostResult<()> {
+    use commonfabric_core_ir::plan::LineageId;
+    let source = BOARD
+        .replace("type BlobRef", "type BlobRef,type Text")
+        .replace("interface Pin {", r#"interface Pin { body:Default<Text,"Note">;"#)
+        .replace(r#"title: "Note""#, "title: s.body")
+        .replace(r#"title: "Poll""#, "title: s.body")
+        .replace("interface Card { title: string", "interface Card { title: Text")
+        .replace("s.cardTitle=value;", r#"s.cardTitle="packed";"#)
+        .replace("<cf-input discloses={[s.title]} oncf-submit={send(s)}/>", "")
+        .replace("card=><span>{card.title}</span>", "card=>{const title=card.title; return <span>{title}<cf-input discloses={[title]} oncf-submit={send(s)}/></span>;}");
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let (lock, plan, hash) = setup_source(dir, 100, &[1], 1, &source).await;
+    let instance = installed::root(dir, 7, &key(1), &plan);
+    let db = Store::open(installed::path(dir, 7))?;
+    let member = db.configured_instance(LineageId([10; 32]))?;
+    let batch = db.read(|s| Ok(s.image_positions()?.batch))?;
+    let target = (
+        id(7),
+        *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes(),
+    );
+    db.park()?;
+    let server = Server::start(dir, 99).await;
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        id(7).to_vec(),
+        instance.to_vec(),
+        false,
+        lock.views.active["entry#default.[UI]"],
+    )
+    .await;
+    let stale = reviewed(&first, &session, instance, &plan, hash.0, 79, None);
+    // Model an unlink at the removal batch so the live list can render without its provider.
+    {
+        let mut db = rusqlite::Connection::open(installed::path(dir, 7))?;
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO interface_versions SELECT collection, occurrence, ?, NULL
+             FROM interface_rows WHERE occurrence=?",
+            rusqlite::params![batch + 1, member.as_bytes()],
+        )?;
+        tx.execute(
+            "DELETE FROM interface_keys WHERE occurrence=?",
+            [member.as_bytes()],
+        )?;
+        tx.execute(
+            "DELETE FROM interface_rows WHERE occurrence=?",
+            [member.as_bytes()],
+        )?;
+        tx.commit()?;
+    }
+    let mut admin = server.connect(1).await;
+    let remove = event(
+        target,
+        78,
+        SpaceVerbId::Remove,
+        arguments(&[(1, call::Value::Bytes(member.as_bytes().to_vec()))].into()).unwrap(),
+        None,
+    );
+    let frame = invoke(&mut admin, remove).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    let update = FrameMessage::decode_batch(&receive(&mut browser).await)?.0;
+    assert!(update.outcomes.is_empty());
+    browser.send(Message::Binary(stale.into())).await?;
+    let outcome = socket::outcome(&mut browser, &[79; 32]).await;
+    assert!(
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == call::ReasonClass::Evidence),
+        "{outcome:?}"
+    );
+    drop((browser, admin));
+    server.stop().await;
+    assert_original_disclosure(dir, 7, 79, 0, b"Note")
+}
+
+#[tokio::test]
 async fn compact_server_refuses_binary_d52_client_at_open() {
     let tmp = tempfile::tempdir().unwrap();
     let server = Server::start(tmp.path(), 99).await;

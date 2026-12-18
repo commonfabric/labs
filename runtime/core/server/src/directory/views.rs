@@ -436,10 +436,20 @@ impl Live {
         commonfabric_core_store::instances::Instance,
         commonfabric_core_kernel::Label,
     )> {
-        peer.read_access(self)?;
         if !self.core.live_instance(id) {
             return None;
         }
+        self.readable_instance(peer, id, branch)
+    }
+
+    /// Checks current authority and existence labels on a retained instance.
+    fn readable_instance(
+        &self,
+        peer: &super::Peer,
+        id: Id,
+        branch: Option<u64>,
+    ) -> Option<(commonfabric_core_store::instances::Instance, Label)> {
+        peer.read_access(self)?;
         let mut reader = self.reader.borrow_mut();
         let row = reader.read(|s| s.instance(id)).ok()??;
         let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
@@ -470,6 +480,28 @@ impl Live {
             Default::default()
         };
         Some((row, existence))
+    }
+
+    /// Reconstructs an audit-only provider from the member at the signed render batch.
+    pub(super) fn historical_member(
+        &self,
+        peer: &super::Peer,
+        member: commonfabric_core_exec::members::Member,
+        asset: &crate::http::PlanAsset,
+    ) -> Option<InstancePlan> {
+        let (row, existence) = self.readable_instance(peer, member.instance, None)?;
+        let plan = asset.executable(&self.core.executable_bytes(member.plan).ok()??)?;
+        if plan.header.lineage != row.lineage || asset.installed.verified().hash() != member.plan {
+            return None;
+        }
+        Some(InstancePlan {
+            existence,
+            ui: None,
+            hash: member.plan,
+            plan,
+            lock: None,
+            branch: None,
+        })
     }
 
     /// Inspects the current executable for routing. Reuse a verified engine plan

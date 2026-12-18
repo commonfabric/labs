@@ -524,13 +524,18 @@ pub(super) fn collection<'a>(
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
                 let asset = assets.installed_plan(member.plan)?;
-                let mut child = live.instance_with_asset(
-                    peer,
-                    id,
-                    installed.branch.as_ref().map(|(v, _)| v.branch_id),
-                    |_| Some(asset),
-                )?;
-                child.ui = Some(Ui::load(store, &child.plan, id)?);
+                let ui = Ui::load(store, asset.installed.verified().executable(), id)?;
+                let mut child = if render_positions.is_some() && ui.configured() {
+                    live.historical_member(peer, member, asset)?
+                } else {
+                    live.instance_with_asset(
+                        peer,
+                        id,
+                        installed.branch.as_ref().map(|(v, _)| v.branch_id),
+                        |_| Some(asset),
+                    )?
+                };
+                child.ui = Some(ui);
                 let mut execution = live.execution();
                 execution.member_asset = Some(asset);
                 execution.render_positions = render_positions;

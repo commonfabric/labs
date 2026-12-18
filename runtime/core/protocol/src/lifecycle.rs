@@ -37,7 +37,12 @@ impl Features {
 impl Default for Features {
     fn default() -> Self {
         Self {
-            offers: vec!["base".into(), WRITE_BOUND.into(), LOCK_EDITS.into()],
+            offers: vec![
+                "base".into(),
+                WRITE_BOUND.into(),
+                LOCK_EDITS.into(),
+                D52_COMPACT.into(),
+            ],
             requires: vec!["base".into()],
         }
     }

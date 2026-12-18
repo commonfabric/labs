@@ -339,41 +339,48 @@ impl Snapshot<'_> {
         mut evaluate: impl FnMut(u32, &BTreeMap<u32, u32>, &mut InterfaceRow) -> Result<bool>,
     ) -> Result<Vec<(Id, InterfaceRow)>> {
         let mut entries = BTreeMap::new();
-        // Live reads seek once per current occurrence. A stored projection
-        // without a version is usable only on main, never as a fork fallback.
+        // Legacy occurrences predate versioning. Use their stored keys only
+        // when no version exists, even one newer than the requested batch.
         let sql = if batch.is_some() {
             "SELECT occurrence,projection,NULL,NULL FROM interface_versions v
              WHERE collection=?1 AND batch=(SELECT max(batch) FROM interface_versions
                 WHERE collection=v.collection AND occurrence=v.occurrence AND batch<=?2)
-             AND projection IS NOT NULL"
+             AND projection IS NOT NULL
+             UNION ALL
+             SELECT r.occurrence,NULL,r.payload,coalesce(k.asc_key,X'') FROM interface_rows r
+             LEFT JOIN interface_keys k ON k.collection=r.collection
+                AND k.occurrence=r.occurrence AND k.field=?3
+             WHERE r.collection=?1 AND (?3 IS NULL OR k.field IS NOT NULL)
+             AND NOT EXISTS (SELECT 1 FROM interface_versions
+                WHERE collection=r.collection AND occurrence=r.occurrence)"
         } else if order.is_none() {
             // Live text has no usable packed order. Return every occurrence
             // for the provider to authorize and sort with the resolved keys.
             "SELECT r.occurrence,(SELECT projection FROM interface_versions
                 WHERE collection=r.collection AND occurrence=r.occurrence
                 ORDER BY batch DESC LIMIT 1),r.payload,X'' FROM interface_rows r
-             WHERE r.collection=?1 AND ?2 IS NULL"
+             WHERE r.collection=?1 AND ?3 IS NULL"
         } else {
             "SELECT k.occurrence,v.projection,r.payload,k.asc_key FROM interface_keys k
              JOIN interface_rows r USING(collection,occurrence)
              LEFT JOIN interface_versions v ON v.collection=k.collection AND v.occurrence=k.occurrence
                 AND v.batch=(SELECT max(batch) FROM interface_versions
                     WHERE collection=k.collection AND occurrence=k.occurrence)
-             WHERE k.collection=?1 AND k.field=?2"
+             WHERE k.collection=?1 AND k.field=?3"
         };
         self.db().scan(
             sql,
-            params![
-                collection.as_bytes(),
-                batch.or_else(|| order.map(|field| u64::from(field.0)))
-            ],
+            params![collection.as_bytes(), batch, order.map(|field| field.0)],
             |record| {
                 let id = Id::from_bytes(record.get(0)?);
                 if entries.len() >= 65_536 {
                     return Err(Error::Format("Member input limit exceeded"));
                 }
                 let Some(bytes) = record.get::<_, Option<Vec<u8>>>(1)? else {
-                    entries.insert((record.get(3)?, id), decode(&record.get::<_, Vec<u8>>(2)?)?);
+                    let row: InterfaceRow = decode(&record.get::<_, Vec<u8>>(2)?)?;
+                    if !removed.contains(&row.instance) {
+                        entries.insert((record.get(3)?, id), row);
+                    }
                     return Ok(true);
                 };
                 let Version {

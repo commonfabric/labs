@@ -353,15 +353,13 @@ export class Connection {
         message.serverSignature,
       )
     ) throw new Error("Invalid authenticated welcome");
-    if (message.interaction) {
-      if (!opening.anchor) throw new Error("Missing session challenge");
-      opening.interaction = checkedWelcome(
-        bytes,
-        session,
-        opening.anchor,
-        message.offers,
-      );
-    }
+    if (!opening.anchor) throw new Error("Missing session challenge");
+    opening.interaction = checkedWelcome(
+      bytes,
+      session,
+      opening.anchor,
+      message.offers,
+    );
     this.#maxSessions = message.maxSessions ?? this.#maxSessions;
     const lease = { proof: opening };
     this.#schedule(session, lease, message.expires, message.renewalNonce);

@@ -193,7 +193,6 @@ fn authenticate(
     if let Control::Welcome { offers, .. } = &mut welcome {
         for (enabled, name) in [
             (lease.signed, "d52"),
-            (lease.signed, D52_COMPACT),
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
         ] {

@@ -1058,12 +1058,13 @@ describe("D52 session-bound interactions", () => {
     expect(sent).toHaveLength(1);
   });
 
-  function welcomeDriver(offers: string[]) {
+  function welcomeDriver(offers: string[], bind = true) {
     const { key, binding, opening, sent, deliver, open, socket } = openDriver(
       offers,
     );
     const utf8 = (s: string) => new TextEncoder().encode(s);
-    deliver(attachSession(
+    const bindWelcome = bind ? attachSession : (bytes: Bytes) => bytes;
+    deliver(bindWelcome(
       encodeControl({
         kind: "welcome",
         offers,
@@ -1094,6 +1095,12 @@ describe("D52 session-bound interactions", () => {
     ));
     return { opening, sent, key, deliver, socket };
   }
+
+  it("rejects a signed welcome without an interaction binding", async () => {
+    const { opening, sent } = welcomeDriver(["base", "d52-compact"], false);
+    await expect(opening).rejects.toThrow("Invalid row delivery");
+    expect(sent).toHaveLength(1);
+  });
 
   it("rejects a signed welcome that omits the required compact format", async () => {
     const { opening, sent } = welcomeDriver(["base", "d52"]);

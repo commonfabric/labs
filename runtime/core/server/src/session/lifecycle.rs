@@ -95,12 +95,7 @@ struct Requirements {
 impl Requirements {
     fn check(&self, features: &Features) -> Result<(), Box<Control>> {
         let mut unsupported = missing(&self.requires, &features.offers);
-        unsupported.retain(|name| {
-            !matches!(
-                name.as_str(),
-                "d52" | D52_COMPACT | "live-edits" | "restore-gap"
-            )
-        });
+        unsupported.retain(|name| !matches!(name.as_str(), "d52" | "live-edits" | "restore-gap"));
         if !unsupported.is_empty() {
             return Err(Box::new(refuse(Refused::Features, unsupported)));
         }
@@ -373,10 +368,14 @@ impl Deployment {
         }
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
-        let requirements = Requirements {
+        let mut requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
         };
+        // Selecting signed interactions makes compact evidence mandatory for the lease.
+        if signed && !requirements.requires.iter().any(|f| f == D52_COMPACT) {
+            requirements.requires.push(D52_COMPACT.into());
+        }
         requirements.check(&self.features())?;
         if let ClientKind::Engine(core) = &m.kind
             && (!core.formats.contains(&1)
