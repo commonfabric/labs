@@ -2511,8 +2511,8 @@ impl<'a> Lower<'a, '_> {
     }
 }
 
-/// A projection has pure expressions and value-producing arms. Trace its returned row
-/// backwards so an unrelated column cannot introduce a binding or a label.
+/// Traces a projection's returned row and local mutations backwards so an
+/// unrelated column cannot introduce a binding or a label.
 pub(super) fn compact(
     block: &mut Block,
     inputs: &mut Set<ViewInput>,
@@ -2536,6 +2536,70 @@ pub(super) fn compact(
     Ok(ids)
 }
 
+// A later read can observe a mutation even when the result of the
+// enclosing conditional or loop is unused.
+fn mutates_collection(op: &Operation, live: &Set<ValueId>) -> bool {
+    use Operation::*;
+    let writes = |op: &Operation| {
+        matches!(
+            op,
+            ArrayPush { .. }
+                | ArraySet { .. }
+                | ArrayPop { .. }
+                | ArrayShift { .. }
+                | ArraySplice { .. }
+                | ArrayReverse { .. }
+                | ArrayFill { .. }
+                | ArraySort { .. }
+                | MapSet { .. }
+                | MapDelete { .. }
+                | MapClear { .. }
+                | SetAdd { .. }
+                | SetDelete { .. }
+                | SetClear { .. }
+        )
+    };
+    match op {
+        // `toReversed` and `toSorted` operate on private copies. Only
+        // a read of the copy or the result can observe the reordering.
+        ArrayReverse { array } | ArraySort { array, .. } => live.contains(array),
+        // Projection loops push into temporary arrays for map, filter and
+        // search. The Set constructor adds to the set returned by its guard.
+        // A callback can also write to a separate captured collection.
+        Loop { initial, body } => {
+            // A nested builder may allocate its array inside this loop,
+            // in which case there is no matching input slot.
+            let used = |id: &ValueId| {
+                initial
+                    .get(id.0 as usize)
+                    .is_some_and(|arg| live.contains(arg))
+            };
+            let returned = body.instructions.iter().find_map(|i| {
+                if let If { yes, .. } = &i.operation
+                    && let Exit::Branch { target } = &yes.body.exit
+                    && target.kind == BranchKind::Leave
+                    && let [result] = target.arguments.as_slice()
+                {
+                    return yes.arguments.get(result.0 as usize);
+                }
+                None
+            });
+            body.contains_op(|op| match op {
+                ArrayPush { array, .. } => used(array),
+                SetAdd { set, .. } if Some(set) == returned => used(set),
+                _ => writes(op),
+            })
+        }
+        Block { arm } => arm.body.contains_op(writes),
+        If { yes, no, .. } => yes.body.contains_op(writes) || no.body.contains_op(writes),
+        Switch { arms, default, .. } => arms
+            .values()
+            .chain(default.as_deref())
+            .any(|a| a.body.contains_op(writes)),
+        _ => writes(op),
+    }
+}
+
 // An item parameter shifts the enclosing slots. Look up the loop's
 // actual arguments when checking which aggregates the projection uses.
 fn needs_iteration(block: &Block, initial: &[ValueId], live: &Set<ValueId>) -> bool {
@@ -2550,15 +2614,11 @@ fn needs_iteration(block: &Block, initial: &[ValueId], live: &Set<ValueId>) -> b
         Operation::MapSet { map, .. } => initial
             .get(map.0 as usize)
             .is_none_or(|id| live.contains(id)),
-        Operation::ArrayPush { .. }
-        | Operation::SetAdd { .. }
-        | Operation::MapDelete { .. }
-        | Operation::SetDelete { .. } => true,
         Operation::LocalSet { .. } | Operation::Switch { .. } | Operation::Loop { .. } => true,
         Operation::If { yes, no, .. } => {
             needs_iteration(&yes.body, initial, live) || needs_iteration(&no.body, initial, live)
         }
-        _ => false,
+        op => mutates_collection(op, live),
     })
 }
 
@@ -2601,14 +2661,7 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
         }
         let used = ins.result.is_none()
             || live.contains(&ValueId(next as u32))
-            || matches!(
-                ins.operation,
-                Operation::MapSet { .. }
-                    | Operation::ArrayPush { .. }
-                    | Operation::SetAdd { .. }
-                    | Operation::MapDelete { .. }
-                    | Operation::SetDelete { .. }
-            );
+            || mutates_collection(&ins.operation, &live);
         retained.push(used);
         if !used {
             continue;
@@ -2622,6 +2675,7 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
             Ok(())
         };
         match &mut ins.operation {
+            Operation::Block { arm: a } => arm(a)?,
             Operation::If { yes, no, .. } => {
                 arm(yes)?;
                 arm(no)?;
@@ -2683,6 +2737,7 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
     match op {
         RowSeek { values, .. } => values.iter_mut().for_each(visit),
         Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+        Block { arm } => arm.arguments.iter_mut().for_each(visit),
         If { condition, yes, no } => {
             visit(condition);
             yes.arguments
@@ -2775,6 +2830,10 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | SetValues { set: value }
         | MapEntries { map: value }
         | SetSize { set: value }
+        | SetClear { set: value }
+        | MapClear { map: value }
+        | ArrayPop { array: value }
+        | ArrayShift { array: value }
         | Embedding { text: value, .. }
         | LocalSet { value, .. }
         | UnionGet { union: value, .. }
@@ -2819,6 +2878,37 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         } => {
             visit(array);
             captures.iter_mut().for_each(visit)
+        }
+        ArraySet {
+            array,
+            index,
+            value,
+        } => {
+            visit(array);
+            visit(index);
+            visit(value)
+        }
+        ArraySplice {
+            array,
+            start,
+            delete,
+            insert,
+        } => {
+            visit(array);
+            visit(start);
+            visit(delete);
+            insert.iter_mut().for_each(visit)
+        }
+        ArrayFill {
+            array,
+            value,
+            start,
+            end,
+        } => {
+            visit(array);
+            visit(value);
+            visit(start);
+            end.iter_mut().for_each(visit)
         }
         ArraySlice { array, start, end } => {
             visit(array);

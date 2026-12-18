@@ -1828,6 +1828,22 @@ export const add = test("create a row", t => {
 }
 
 #[test]
+fn both_engines_match_signed_zero_in_union_keyed_sets_and_maps() {
+    check_created_titles(
+        r#"const set = new Set<number | string>();
+  const map = new Map<number | string, boolean>();
+  set.add(-0);
+  map.set(-0, true);
+  const found = set.has(0) && map.has(0) && (map.get(0) ?? false);
+  set.add(0);
+  map.set(0, false);
+  const updated = !(map.get(-0) ?? true);
+  const removed = set.delete(0) && map.delete(0) && !set.has(-0) && !map.has(-0);
+  s.items.push({ titles: [found && updated && removed ? "open" : "missing"] });"#,
+    );
+}
+
+#[test]
 fn both_engines_match_optional_scalar_keys_from_map_get() {
     check_created_titles(
         r#"const src = new Map<string, string>();

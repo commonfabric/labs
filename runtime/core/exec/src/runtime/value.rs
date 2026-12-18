@@ -403,10 +403,10 @@ pub enum Value {
 }
 
 impl Value {
-    /// Explicit optionals and direct lookup results share one scalar key.
+    /// Optionals and unions share a key with their scalar payload.
     pub(super) fn key_payload(&self) -> &Self {
         let mut value = self;
-        while let Self::Some(inner) = value {
+        while let Self::Some(inner) | Self::Union { payload: inner, .. } = value {
             value = &inner.value;
         }
         value
@@ -456,6 +456,46 @@ impl Value {
             },
         }
     }
+}
+
+#[test]
+fn union_scalar_keys_agree_in_scans_and_indexes() {
+    use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
+
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let restricted = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::Expires(5)]],
+            ..Label::default()
+        })
+        .unwrap();
+    let union = |tag, value, label| Value::Union {
+        tag,
+        payload: Datum::new(value, label),
+    };
+    let number = |n, label| union(0, Value::Number(Number::new(n)), label);
+    let zero = number(0.0, public.clone());
+    let text = union(1, Value::Text("0".into()), restricted.clone());
+    for (stored, probe) in [
+        (number(-0.0, public.clone()), zero.clone()),
+        (number(0.0, restricted.clone()), zero.clone()),
+        (
+            number(f64::NAN, restricted),
+            number(f64::NAN, public.clone()),
+        ),
+        (
+            text.clone(),
+            union(1, Value::Text("0".into()), public.clone()),
+        ),
+        (Value::Some(Datum::new(zero.clone(), public)), zero.clone()),
+    ] {
+        assert!(stored.same_key(&probe));
+        let key = ScalarKey::new(&stored).expect("scalar union key");
+        assert!(Some(key) == ScalarKey::new(&probe));
+    }
+    assert!(!zero.same_key(&text));
+    assert!(ScalarKey::new(&zero) != ScalarKey::new(&text));
 }
 
 #[test]

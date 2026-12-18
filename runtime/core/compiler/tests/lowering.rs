@@ -4970,6 +4970,34 @@ fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
 }
 
 #[test]
+fn projection_keeps_a_conditional_delete_with_an_unused_result() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{remove: boolean}>) => {
+        const seen = new Set<string>();
+        seen.add("x");
+        const removed = s.remove ? seen.delete("x") : false;
+        return { present: seen.has("x") };
+    });"#;
+    let (_, plan) = accepted(&request(source));
+    let projection = plan
+        .functions
+        .iter()
+        .find(|f| {
+            f.body
+                .contains_op(|op| matches!(op, Operation::SetHas { .. }))
+        })
+        .expect("projection reads the set");
+    assert!(projection.body.contains_op(|op| {
+        match op {
+            Operation::If { yes, .. } => yes
+                .body
+                .contains_op(|op| matches!(op, Operation::SetDelete { .. })),
+            _ => false,
+        }
+    }));
+}
+
+#[test]
 fn t_lang_122_reviewed_constants_and_disclosures_after_a_fold() {
     let source = r#"import {pattern,handler,UI,type PatternState,type Principal,type TrustedActionWrite} from "@commonfabric/pattern-language";
     interface Row {name:string; peer?:Principal}
