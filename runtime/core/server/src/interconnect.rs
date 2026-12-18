@@ -69,6 +69,9 @@ pub enum WireError {
     Oversized,
     /// A host frame's tag or refusal is malformed.
     HostFrame,
+    /// A header extension is malformed, or its session binding names a key
+    /// that is not the principal's.
+    Extension,
 }
 
 impl std::fmt::Display for WireError {
@@ -79,6 +82,7 @@ impl std::fmt::Display for WireError {
             Self::Space => "Stream space is not a canonical space DID",
             Self::Oversized => "Oversized interconnect frame",
             Self::HostFrame => "Malformed host frame",
+            Self::Extension => "Malformed interconnect header extension",
         })
     }
 }
@@ -95,10 +99,43 @@ impl From<WireError> for io::Error {
     }
 }
 
+/// The header extension carrying a [`SessionBinding`].
+pub const EXTENSION_BINDING: u8 = 1;
+/// The most extensions a header carries, and the largest one.
+pub const MAX_EXTENSIONS: usize = 8;
+pub const MAX_EXTENSION_BYTES: usize = 4096;
+const BINDING_BYTES: usize = 2 + 32 + 8 + commonfabric_core_identity::PUBLIC_KEY_LEN;
+
+/// What a router's client signed its session to (CONN-26), when the
+/// router welcomed it with `d52-compact`: the session slot and anchor of
+/// the router's handshake, how long a reviewed render stays valid, and the
+/// key that signed the `open`, whose digest is the header's principal.
+/// The host verifies what the client signs against it, as it would for a
+/// client it had welcomed itself.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct SessionBinding {
+    pub slot: u16,
+    pub anchor: [u8; 32],
+    pub render_validity_ms: u64,
+    pub public_key: Box<commonfabric_core_identity::PublicKey>,
+}
+
+impl std::fmt::Debug for SessionBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionBinding")
+            .field("slot", &self.slot)
+            .field("render_validity_ms", &self.render_validity_ms)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a router writes at the start of a stream, before any of its
 /// client's messages: `CRRT\x01`, the session (16 bytes), the principal
-/// (32 bytes), the epoch (`u64` little-endian), then the space's DID as a
-/// length byte and its UTF-8 text.
+/// (32 bytes), the epoch (`u64` little-endian), the space's DID as a
+/// length byte and its UTF-8 text, then the extensions: a count byte and,
+/// for each in ascending order of tag, a tag byte, a `u32` little-endian
+/// length and that many bytes. A reader keeps an extension whose tag it
+/// does not know, to write it again, and acts on none of it.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct StreamOpenHeader {
     /// The router's client session, for diagnostics. Each stream is a
@@ -112,6 +149,10 @@ pub struct StreamOpenHeader {
     pub space: MlDsa65Did,
     /// The epoch the router believes the host serves the space at.
     pub target_epoch: u64,
+    /// A signed session's binding; `None` for an unsigned session.
+    pub binding: Option<SessionBinding>,
+    /// The extensions this host does not know, by tag.
+    pub extensions: BTreeMap<u8, Vec<u8>>,
 }
 
 impl StreamOpenHeader {
@@ -124,6 +165,21 @@ impl StreamOpenHeader {
         out.extend(self.target_epoch.to_le_bytes());
         out.push(u8::try_from(space.len()).expect("A space DID is 57 bytes"));
         out.extend(space);
+        let mut extensions = self.extensions.clone();
+        if let Some(b) = &self.binding {
+            let mut value = Vec::with_capacity(BINDING_BYTES);
+            value.extend(b.slot.to_le_bytes());
+            value.extend(b.anchor);
+            value.extend(b.render_validity_ms.to_le_bytes());
+            value.extend(b.public_key.as_slice());
+            extensions.insert(EXTENSION_BINDING, value);
+        }
+        out.push(u8::try_from(extensions.len()).expect("at most MAX_EXTENSIONS"));
+        for (tag, value) in extensions {
+            out.push(tag);
+            out.extend(u32::try_from(value.len()).expect("small").to_le_bytes());
+            out.extend(value);
+        }
         out
     }
 
@@ -138,18 +194,61 @@ impl StreamOpenHeader {
         if &fixed[..5] != STREAM_MAGIC {
             return Err(WireError::Magic);
         }
-        let end = FIXED_HEADER + usize::from(fixed[61]);
+        let mut end = FIXED_HEADER + usize::from(fixed[61]);
         let space = bytes.get(FIXED_HEADER..end).ok_or(WireError::Truncated)?;
         let space = std::str::from_utf8(space)
             .ok()
             .and_then(|text| text.parse().ok())
             .ok_or(WireError::Space)?;
+        let principal = PrincipalId(fixed[21..53].try_into().expect("32 bytes"));
+        let mut take = |n: usize| {
+            let taken = bytes.get(end..end + n).ok_or(WireError::Truncated)?;
+            end += n;
+            Ok::<_, WireError>(taken)
+        };
+        let count = usize::from(take(1)?[0]);
+        if count > MAX_EXTENSIONS {
+            return Err(WireError::Extension);
+        }
+        let mut binding = None;
+        let mut extensions = BTreeMap::new();
+        let mut last = None;
+        for _ in 0..count {
+            let tag = take(1)?[0];
+            let len = u32::from_le_bytes(take(4)?.try_into().expect("4 bytes")) as usize;
+            if len > MAX_EXTENSION_BYTES || last.is_some_and(|last| tag <= last) {
+                return Err(WireError::Extension);
+            }
+            last = Some(tag);
+            let value = take(len)?;
+            if tag != EXTENSION_BINDING {
+                extensions.insert(tag, value.to_vec());
+                continue;
+            }
+            if len != BINDING_BYTES {
+                return Err(WireError::Extension);
+            }
+            let public_key: commonfabric_core_identity::PublicKey =
+                value[42..].try_into().expect("a public key");
+            if commonfabric_core_identity::did_from_public_key(&public_key).digest() != principal.0
+            {
+                return Err(WireError::Extension);
+            }
+            binding = Some(SessionBinding {
+                slot: u16::from_le_bytes(value[..2].try_into().expect("2 bytes")),
+                anchor: value[2..34].try_into().expect("32 bytes"),
+                render_validity_ms: u64::from_le_bytes(value[34..42].try_into().expect("8 bytes")),
+                public_key: Box::new(public_key),
+            });
+        }
         Ok((
             Self {
                 session_id: fixed[5..21].try_into().expect("16 bytes"),
-                principal: PrincipalId(fixed[21..53].try_into().expect("32 bytes")),
+                principal,
                 target_epoch: u64::from_le_bytes(fixed[53..61].try_into().expect("8 bytes")),
                 space,
+                binding,
+                extensions,
             },
             end,
         ))
@@ -162,8 +261,19 @@ impl StreamOpenHeader {
         if &bytes[..5] != STREAM_MAGIC {
             return Err(WireError::Magic.into());
         }
-        bytes.resize(FIXED_HEADER + usize::from(bytes[61]), 0);
+        bytes.resize(FIXED_HEADER + usize::from(bytes[61]) + 1, 0);
         r.read_exact(&mut bytes[FIXED_HEADER..]).await?;
+        for _ in 0..usize::from(*bytes.last().expect("the count")).min(MAX_EXTENSIONS + 1) {
+            let at = bytes.len();
+            bytes.resize(at + 5, 0);
+            r.read_exact(&mut bytes[at..]).await?;
+            let len = u32::from_le_bytes(bytes[at + 1..].try_into().expect("4 bytes")) as usize;
+            if len > MAX_EXTENSION_BYTES {
+                return Err(WireError::Extension.into());
+            }
+            bytes.resize(at + 5 + len, 0);
+            r.read_exact(&mut bytes[at + 5..]).await?;
+        }
         Ok(Self::decode(&bytes)?.0)
     }
 }

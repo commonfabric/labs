@@ -1857,7 +1857,7 @@ pub(super) async fn routed(
     let opened = state
         .auth
         .deployment
-        .admit_routed(header.principal, &authority)
+        .admit_routed(header.principal, header.binding.as_ref(), &authority)
         .ok()
         .and_then(|lease| {
             let verified = lease.verified()?;

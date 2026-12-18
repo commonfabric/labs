@@ -502,15 +502,22 @@ impl Deployment {
     pub(crate) fn admit_routed(
         &self,
         principal: PrincipalId,
+        binding: Option<&crate::interconnect::SessionBinding>,
         authority: &str,
     ) -> Result<Lease, Closing> {
-        let verified = chain::direct(
+        let mut verified = chain::direct(
             principal,
             self.config.delegations.as_ref(),
             now(),
             *self.key.redaction_key(),
         )
         .map_err(|_| Closing::Authority)?;
+        // A signed session's binding names the key that signed the client's
+        // `open`: what the client signs verifies against it. The header was
+        // decoded only if that key is the principal's.
+        if let Some(b) = binding {
+            verified.public_key = Some(Arc::new(*b.public_key));
+        }
         let signing_key = verified.signer().to_string();
         let unavailable = |_: Box<Control>| Closing::Restart;
         let public_id = random().map_err(unavailable)?;
@@ -535,17 +542,36 @@ impl Deployment {
             },
         );
         drop(registry);
-        Ok(Lease {
-            // The router verified the client's `open`, so the host holds
-            // no key to check signed interactions against and binds none.
-            signed: false,
-            live_edits: false,
-            restore_gap: false,
-            interaction: commonfabric_core_protocol::interaction::Session {
+        let interaction = match binding {
+            // The router verified the client's `open` and welcomed it
+            // signed: the session is bound as the router bound it. Live
+            // edits are not negotiated through a router, so the MAC key
+            // is the host's own and authenticates nothing.
+            Some(b) => commonfabric_core_protocol::interaction::Session {
+                session_slot: b.slot,
+                session_anchor: b.anchor,
+                welcome: Some(commonfabric_core_protocol::interaction::Limits {
+                    micro_mac_key: random().map_err(unavailable)?,
+                    seal_age_ms: 500,
+                    max_unsealed_frames: 32,
+                    max_unsealed_bytes: 65536,
+                    seal_deadline_ms: 1000,
+                    render_validity_ms: b.render_validity_ms,
+                }),
+            },
+            // An unsigned session binds nothing, so nothing it signs
+            // verifies.
+            None => commonfabric_core_protocol::interaction::Session {
                 session_slot: 0,
                 session_anchor: [0; 32],
                 welcome: None,
             },
+        };
+        Ok(Lease {
+            signed: binding.is_some(),
+            live_edits: false,
+            restore_gap: false,
+            interaction,
             presence: None,
             authority: authority.to_owned(),
             sessions: self.sessions.clone(),
