@@ -1969,6 +1969,121 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}
     server.stop().await;
 }
 
+#[tokio::test]
+async fn live_presence_survives_mounted_membership_changes() {
+    use commonfabric_core_abi::session::CoreSupport;
+    use commonfabric_core_protocol::{
+        payload::{evidence::Binary, server::values},
+        presence::{Channel, FEATURE, Owner, Presence, PresenceLimits, Present, Room, Update},
+        wire::Writer,
+    };
+
+    let mut config = SessionConfig {
+        presence: Some(PresenceLimits {
+            max_presence_bytes: 64,
+            max_presence_rate_per_sec: 30,
+            max_room_entries: 8,
+            max_principal_room_entries: 2,
+            presence_flush_interval_ms: 16,
+        }),
+        ..Default::default()
+    };
+    config.features.offers.push(FEATURE.into());
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start_with(dir.path(), 99, config).await;
+    let source = r#"
+import {handler,members,pattern,present,UI,type PatternState,type Presence} from "@commonfabric/pattern-language";
+type State = {pointer:Presence<number>};
+const move = handler<void,State>((_,s)=>{s.pointer=3;});
+const Roster = pattern((s: PatternState<{}>) => ({[UI]:<p>{members().length}</p>}));
+export const Page = pattern((s: PatternState<State>) => ({
+    [UI]:<div><button onClick={move(s)}>Move</button><Roster/>
+        {present(s.pointer).map(e=><span>{e.value}</span>)}</div>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let relation = lock.relations.active["entry#Page/Presence"];
+    let room = Room {
+        space: target.0,
+        owner: Owner::Instance(instance.as_slice().try_into().unwrap()),
+        field: lock.fields[&relation].active["pointer"],
+        channel: Channel::Field,
+    };
+    let join = |signer| async move {
+        let (browser, _) = socket::open_with_features(
+            format!("ws://{}/ws", server.addr),
+            signer,
+            ClientKind::Engine(CoreSupport {
+                formats: vec![1],
+                profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+            }),
+            None,
+            vec!["base".into(), FEATURE.into()],
+        )
+        .await;
+        let (mut tab, first) =
+            socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+        assert_value(&first.dictionaries.identifiers, Value::number(2.));
+        let initial = Presence::decode(&receive(&mut tab).await).unwrap();
+        assert_eq!(initial.room, room);
+        assert_eq!(
+            initial.update,
+            Update::Delta {
+                changed: vec![],
+                removed: vec![]
+            }
+        );
+        tab
+    };
+    let mut owner = join(1).await;
+    let mut writer = join(2).await;
+    for (n, change, count) in [
+        (11, SpaceVerb::Grant(person(3), Role::Reader), 3.),
+        (12, SpaceVerb::Revoke(person(3)), 2.),
+    ] {
+        commit(&mut owner, target, n, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        assert_value(&frame.dictionaries.identifiers, Value::number(count));
+
+        let mut label = Writer::payload();
+        commonfabric_core_kernel::Label::default()
+            .write(&mut label)
+            .unwrap();
+        let mut value = Writer::payload();
+        values(&mut value, &Value::number(f64::from(n)), 0).unwrap();
+        let publication = Present {
+            room,
+            sub_id: 1,
+            label: label.finish(),
+            value: Some(value.finish()),
+        };
+        owner
+            .send(Message::Binary(publication.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let presence = Presence::decode(&receive(&mut writer).await).unwrap();
+        assert_eq!(presence.room, room);
+        let Update::Delta { changed, removed } = presence.update else {
+            panic!("{presence:?}")
+        };
+        assert!(removed.is_empty());
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].principal, id(1));
+        assert_eq!(changed[0].value, publication.value.unwrap());
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
 async fn check_role_link(source: &str, mounted: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

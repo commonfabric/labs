@@ -58,6 +58,7 @@ pub(crate) struct Read {
     pub(super) hash: commonfabric_core_ir::plan::PlanHash,
     pub(super) slot: ViewId,
     recipient: Recipient,
+    pub(in crate::directory) presence: Option<crate::presence::dispatch::Rooms>,
     pub positions: Positions,
     pub(in crate::directory) unchanged: bool,
     pub(in crate::directory) deferred: bool,
@@ -281,8 +282,13 @@ impl Read {
             destinations: Default::default(),
             session_independent: super::reads::session_independent(&plan.plan),
             grouped: Default::default(),
-            initial: Some(Box::new(plan)),
             slot,
+            presence: (browser.is_some()
+                && peer.presence.get().is_some()
+                && plan.branch.is_none()
+                && plan.plan.queries.values().any(|q| q.reads_presence()))
+            .then(Default::default),
+            initial: Some(Box::new(plan)),
             browser,
             delivery,
             recipient: Recipient::new(BrowserSession {
@@ -761,6 +767,8 @@ impl Read {
             && delta
             && self.browser.is_some()
             && assets.is_none()
+            // Room grants must be ready when the directory publishes the frame.
+            && self.presence.is_none()
             && installed.branch.is_none()
             && rendered.providers.is_empty()
             && let Some(directory) = live.application.directory.upgrade()
@@ -820,6 +828,28 @@ impl Read {
             self.positions = rendered.positions;
             self.dependencies = dependencies;
             self.unchanged = browser.unchanged;
+            if let Some(rooms) = &mut self.presence {
+                use commonfabric_core_protocol::presence::{Channel, Owner, Room};
+
+                // Only the checked recipient can authorize a room. A refusal
+                // replaces all grants for this subscription with an empty set.
+                rooms.clear();
+                if let Some(cap) = peer.access(live).filter(|role| role.can_read())
+                    && let Ok(grants) = self.recipient.presence_grants(sub, &verified, cap)
+                {
+                    for (field, grant) in grants {
+                        if verified.relations[&field.relation].presence() {
+                            let room = Room {
+                                space: live.core.space_id(),
+                                owner: Owner::Instance(self.instance),
+                                field: field.field.0,
+                                channel: Channel::Field,
+                            };
+                            rooms.insert(room, (self.hash, grant));
+                        }
+                    }
+                }
+            }
             return Some(Released::Ready(bytes));
         }
         let Rendered {

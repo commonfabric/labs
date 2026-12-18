@@ -1197,7 +1197,7 @@ impl Engine {
                     peer.closed.cancel();
                     continue;
                 }
-                if let Some(relay) = peer.presence.get()
+                if peer.presence.get().is_some()
                     && let Some(reads) = self.core.get_mut().presence_updates(
                         client.session.acting,
                         self.id,
@@ -1206,7 +1206,7 @@ impl Engine {
                         &mut client.presence_position,
                     )
                 {
-                    relay.replace(peer.id, self.id, reads);
+                    peer.update_presence(self.id, |current| current.engine = reads);
                 }
                 while let Ok(wake) = client.output.try_recv() {
                     if let Some(bytes) = client.session.next_write(Some(wake)) {
