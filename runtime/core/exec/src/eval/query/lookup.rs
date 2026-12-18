@@ -2,7 +2,7 @@
 
 use super::*;
 use commonfabric_core_store::image::SecondaryIndex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, btree_map};
 
 mod miss;
 use miss::{Input, Scalar, Trace};
@@ -24,7 +24,7 @@ impl LookupCache {
                     + index.members.estimated_bytes()
                     + index.postings.estimated_bytes()
                     + index.dependents.estimated_bytes()
-                    + index.inputs.len() * size_of::<Input>()
+                    + index.inputs.len() * size_of::<(Input, usize)>()
                     + index.groups.capacity() * size_of::<Trace>()
                     + index.groups.iter().map(Trace::heap_bytes).sum::<usize>()
                     + 64 * index.dirty.len()
@@ -51,11 +51,6 @@ impl Entry {
     fn heap_bytes(&self) -> usize {
         self.keys.capacity() * size_of::<(Input, Scalar)>()
             + self.targets.capacity() * size_of::<RowKey>()
-            + self
-                .keys
-                .iter()
-                .map(|(input, _)| input_heap_bytes(input))
-                .sum::<usize>()
     }
 }
 
@@ -98,7 +93,9 @@ struct Index {
     order: Option<TimedLabel>,
     groups: Vec<Trace>,
     members: SecondaryIndex<usize>,
-    inputs: BTreeSet<Input>,
+    // Each input owns one operand tree shared by all its row keys and
+    // posting buckets. Count row keys, including duplicates within a row.
+    inputs: BTreeMap<Input, usize>,
     postings: SecondaryIndex<(Input, Scalar)>,
     dependents: SecondaryIndex<RowKey>,
     entries: Vec<Entry>,
@@ -235,6 +232,12 @@ impl Index {
             self.entry_bytes -= old.heap_bytes();
             for key in old.keys {
                 self.postings.remove(&key, i);
+                let count = self.inputs.get_mut(&key.0).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    self.inputs.remove(&key.0);
+                    self.entry_bytes -= input_heap_bytes(&key.0);
+                }
             }
             for target in old.targets {
                 self.dependents.remove(&target, i);
@@ -243,8 +246,17 @@ impl Index {
         } else {
             self.entries.push(entry);
         }
-        for key in &self.entries[i].keys {
-            self.inputs.insert(key.0.clone());
+        for key in &mut self.entries[i].keys {
+            match self.inputs.entry(key.0.clone()) {
+                btree_map::Entry::Vacant(bucket) => {
+                    self.entry_bytes += input_heap_bytes(bucket.key());
+                    bucket.insert(1);
+                }
+                btree_map::Entry::Occupied(mut bucket) => {
+                    key.0 = bucket.key().clone();
+                    *bucket.get_mut() += 1;
+                }
+            }
             self.postings.insert(key.clone(), i);
         }
         for target in &self.entries[i].targets {
@@ -306,7 +318,7 @@ impl Index {
             trace.check(e, labels)?;
         }
         let mut hits = Vec::new();
-        for input in &self.inputs {
+        for input in self.inputs.keys() {
             let value = input.value(e, function, args, labels)?;
             hits.extend_from_slice(
                 self.postings
@@ -677,40 +689,64 @@ fn empty_index(world: &crate::World, relation: RelationId) -> Index {
 }
 
 #[test]
-fn projection_bytes_charge_arithmetic_operands_until_refresh_or_eviction() {
+fn projection_bytes_charge_arithmetic_operands_until_the_last_posting_is_removed() {
     let mut world = crate::World::default();
     let relation = RelationId(0);
     let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
     let empty = world.projection_bytes();
     let index = empty_index(&world, relation);
     world.rows.cache.borrow_mut().0.insert(site, index);
-    let record = |world: &crate::World, i, input| {
+    let record = |world: &crate::World, i, input, value| {
         let miss = miss::Miss {
-            keys: vec![(input, Scalar::Int(1))],
+            keys: vec![(input, Scalar::Int(value))],
             targets: vec![],
         };
         let mut cache = world.rows.cache.borrow_mut();
         let index = cache.0.get_mut(&site).unwrap();
         index.record(i, miss, &mut Trace::default(), true).unwrap();
     };
-    let arithmetic = || {
+    let record_arithmetic = |world: &crate::World, i, value| {
         let left = Input::Arithmetic(
             0,
             Rc::new((Input::Argument(0), Input::Literal(ConstantId(0)))),
         );
-        Input::Arithmetic(1, Rc::new((left, Input::Argument(1))))
+        let operands = Rc::new((left, Input::Argument(1)));
+        let tree = Rc::downgrade(&operands);
+        record(world, i, Input::Arithmetic(1, operands), value);
+        tree
     };
-    // Keep both posting buckets live while replacing the third row.
-    record(&world, 0, arithmetic());
-    record(&world, 1, Input::Argument(0));
-    record(&world, 2, Input::Argument(0));
+    for i in 0..3 {
+        record(&world, i, Input::Argument(0), 1);
+    }
     let baseline = world.projection_bytes();
-    record(&world, 2, arithmetic());
-    let node = size_of::<(Input, Input)>() + 2 * size_of::<usize>();
-    assert_eq!(world.projection_bytes(), baseline + 2 * node);
-    record(&world, 2, Input::Argument(0));
+    let original = record_arithmetic(&world, 0, 1);
+    let charged = world.projection_bytes();
+
+    // Replace the original owner while another row keeps the posting live.
+    let duplicate = record_arithmetic(&world, 2, 1);
+    assert!(duplicate.upgrade().is_none());
+    assert_eq!(world.projection_bytes(), charged);
+    record(&world, 0, Input::Argument(0), 1);
+    assert!(original.upgrade().is_some());
+    assert_eq!(world.projection_bytes(), charged);
+
+    // A second scalar keeps the input live after the first bucket empties.
+    let duplicate = record_arithmetic(&world, 0, 2);
+    assert!(duplicate.upgrade().is_none());
+    record(&world, 2, Input::Argument(0), 1);
+    assert!(original.upgrade().is_some());
+    assert_eq!(world.projection_bytes(), charged);
+    record(&world, 0, Input::Argument(0), 1);
+    assert!(original.upgrade().is_none());
     assert_eq!(world.projection_bytes(), baseline);
+
+    // An argument creates the same buckets without an operand tree.
+    record(&world, 0, Input::Argument(1), 1);
+    let node = size_of::<(Input, Input)>() + 2 * size_of::<usize>();
+    assert_eq!(charged, world.projection_bytes() + 2 * node);
+    let retained = record_arithmetic(&world, 0, 1);
     world.rows.cache.borrow_mut().0.remove(&site);
+    assert!(retained.upgrade().is_none());
     assert_eq!(world.projection_bytes(), empty);
 }
 
