@@ -206,8 +206,11 @@ of a session of its own (AGENT-39).
   `finish` takes a message for the caller and how the turn ended: `completed`,
   `question`, or `gave-up`. Each of the three completes the run, and the report
   says which: a model that gives up has not failed the harness. `submit_result`
-  takes the result. `report_progress` takes a message. `delegate` takes a goal,
-  the name of a child profile, and the handles the child is to hold (AGENT-40).
+  takes the result. When a profile offers `submit_result` without `finish`, an
+  accepted submission completes the run once the step ends, the run owes
+  nothing else, and no caller message is waiting (AGENT-11).
+  `report_progress` takes a message. `delegate` takes a goal, the name of a
+  child profile, and the handles the child is to hold (AGENT-40).
   The schema of each input is in the records crate. `finish`, `submit_result`,
   and `report_progress` change nothing outside the run, and the gate passes them
   as it passes a read. A `delegate` call is under AGENT-55.

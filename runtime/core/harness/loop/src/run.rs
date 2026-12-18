@@ -868,10 +868,14 @@ impl Run {
         let Some(response) = &self.state.response else {
             return Ok(None);
         };
-        if !response.calls.is_empty() {
+        let stopped = response.calls.is_empty();
+        if !stopped
+            && (self.state.result.is_none()
+                || self.live.profile().loop_tools.contains(&LoopTool::Finish)
+                || self.unsent_message())
+        {
             return Ok(None);
         }
-        // The model stopped.
         let owed = self.owed();
         if owed.is_empty() {
             return Ok(Some(RunOutcome::Completed {
@@ -880,7 +884,8 @@ impl Run {
                 ending: Ending::Completed,
             }));
         }
-        if self.state.reminded_at == self.state.step {
+        // Only remind the model when it stops while it still owes something.
+        if !stopped || self.state.reminded_at == self.state.step {
             return Ok(None);
         }
         let allowed = self
