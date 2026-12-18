@@ -329,12 +329,12 @@ export async function displayPanels(
   }
   const instance = result.target.kind === "row" && result.target.instance ||
     result.entity;
-  const description = await driver.describe(instance);
-  if (state.panel === "inspector") {
-    inspect(app, driver, description);
-    return;
-  }
   try {
+    const description = await driver.describe(instance);
+    if (state.panel === "inspector") {
+      inspect(app, driver, description);
+      return;
+    }
     const designation = result.target;
     const ui = interfaceView(result, description);
     if (!state.panel && ui && mount) {
