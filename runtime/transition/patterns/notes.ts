@@ -24,17 +24,11 @@ const deliver = handler<Note, Chat>(({ person, name, text }, state) => {
   state.notes.push({ person, name, text });
 });
 
-// A named callback maps the filtered snapshot. Export a single array
-// so the view does not disclose the stored rows' identifiers.
-function message(row: Note) {
-  return { name: row.name, text: row.text };
-}
-
 /** Keeps the recipient check on the server side of the view. */
 export const Notes = pattern((s: PatternState<Chat>, { viewer }) => {
   const notes = s.notes.filter((row) => viewer === row.person);
   return {
-    notes: notes.map(message),
+    notes: notes.map((row) => ({ name: row.name, text: row.text })),
 
     deliver: deliver(s),
   };
