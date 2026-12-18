@@ -2249,3 +2249,119 @@ export default pattern((s: PatternState<State>) => ({
     );
     server.stop().await;
 }
+
+#[tokio::test]
+async fn damaged_space_refuses_a_signed_event_without_interrupting_the_same_session() {
+    use commonfabric_core_abi::{
+        describe::{Describe, Described},
+        source::{SaveResult, SourceMessage},
+    };
+    use commonfabric_core_protocol::outcome_query::{OutcomeQuery, installation_target};
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (mut socket, _) = signed_socket(&server).await;
+    let instance = create(&mut socket, &genesis(10, 1, 7)).await;
+    let good = create(&mut socket, &genesis(11, 1, 8)).await;
+    let describe = |space, instance, request_id| {
+        Describe {
+            request_id,
+            instance,
+            space: id(space),
+        }
+        .encode()
+        .unwrap()
+    };
+    let plan_hash = Described::decode(&exchange(&mut socket, describe(10, instance, 2)).await)
+        .unwrap()
+        .plan_hash
+        .0;
+    drop(socket);
+    server.stop().await;
+
+    let root = temp.path().join("directory");
+    let path = commonfabric_core_server::directory::sharded_path(&root.join("data"), id(10))
+        .join("space.sqlite");
+    // Checkpoint the WAL and leave the recovery marker of an active space.
+    commonfabric_core_store::binding::Store::open(&path)
+        .unwrap()
+        .park()
+        .unwrap();
+    rusqlite::Connection::open(root.join("catalog.sqlite"))
+        .unwrap()
+        .execute(
+            "INSERT OR IGNORE INTO active(space_id,owner) VALUES(?,?)",
+            [id(10), id(1)],
+        )
+        .unwrap();
+    fs::write(path, b"damaged").unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (mut socket, binding) = signed_socket(&server).await;
+    Described::decode(&exchange(&mut socket, describe(11, good, 3)).await).unwrap();
+    let (_, save) = signed_install(&binding, 1, None);
+    let bytes = exchange(&mut socket, save.encode().unwrap()).await;
+    assert!(matches!(
+        SourceMessage::decode(&bytes),
+        Some(SourceMessage::SavePatternResult {
+            result: SaveResult::Refused,
+            ..
+        })
+    ));
+    let query = OutcomeQuery {
+        request_id: 8,
+        space_id: id(10),
+        target: installation_target(None),
+        client_event_id: [7; 32],
+    };
+    let bytes = exchange(&mut socket, query.encode().unwrap()).await;
+    assert!(matches!(
+        ServerMessage::decode(&bytes).unwrap(),
+        ServerMessage::Refusal(RefusalMessage {
+            request_id: 8,
+            reason: Refusal::NotFound,
+            ..
+        })
+    ));
+
+    let mut signed = wire::Signed {
+        request_id: 4,
+        session_slot: 0,
+        space: key(10).public_key().to_vec(),
+        body: wire::Body::Invoke(wire::Invocation {
+            branch: None,
+            client_event_id: vec![33; 32],
+            event_seq: 2,
+            created_at_ms: now(),
+            action: wire::Action::Event(Box::new(wire::Event {
+                target: wire::Target {
+                    instance,
+                    handler: SpaceVerbId::Remove as u32,
+                    owning_row: None,
+                },
+                plan_hash,
+                arguments: commonfabric_core_abi::space::arguments(
+                    &[(1, call::Value::Bytes(good.to_vec()))].into(),
+                )
+                .unwrap(),
+                authority: wire::Authority::Ordinary,
+                session_scope_values: vec![],
+                dependencies: vec![],
+                after_burst_id: None,
+                sealed_burst: None,
+            })),
+        }),
+        signature: vec![],
+    };
+    let payload = signed
+        .payload(binding.session_anchor, None, sha256)
+        .unwrap();
+    signed.signature = key(1).try_sign(&payload).unwrap()[1952..].to_vec();
+    let bytes = exchange(&mut socket, signed.encode().unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&bytes).expect("expected a refusal frame");
+    assert!(
+        matches!(&reply.replies[0].kind, Outcome::Rejected { reason } if reason.class() == ReasonClass::NotFound),
+        "{reply:?}"
+    );
+    Described::decode(&exchange(&mut socket, describe(11, good, 5)).await).unwrap();
+    drop(socket);
+    server.stop().await;
+}

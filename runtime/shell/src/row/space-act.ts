@@ -565,71 +565,77 @@ async function driveRoom(
   }
   // Only individual principals have a Home to receive an offer.
   const recipients = [...grants.keys()].filter((s) => s !== "everyone");
-  await createRoom(home, runId, recipients, {
-    async create() {
-      const connection = await connect(principal);
-      const response = await connection.exchange({
-        kind: "create",
-        requestId: connection.nextRequest(),
-        genesis: room.genesis,
-      });
-      if (
-        response.kind !== "created" || response.result.kind !== "created" ||
-        response.result.space !== room.genesis.space
-      ) throw new Error("Creation refused");
-    },
-    install: (id) => install(connect, room, did, id),
-    async remaining() {
-      const current = await members(await connect(did));
-      return [...grants.keys()].filter((s) =>
-        current.get(s) !== grants.get(s)!.role
-      );
-    },
-    async review(subjects) {
-      if (initial) return;
-      const reviewed = await confirmRoom(
-        device,
-        room,
-        subjects.map((s) => grants.get(s)!),
-        false,
-      );
-      subjects.forEach((s, i) => proofs.set(s, reviewed[i]));
-    },
-    async grant(s, event) {
-      const proof = proofs.get(s)!;
-      committed(await (await connect(did)).driver.invokeReviewed(proof, event));
-    },
-    async record(event) {
-      const { driver } = await connect(did);
-      const target = membershipTarget(
-        driver,
-        principal,
-        location.host,
-        did,
-        await driver.spaceInstance(),
-      );
-      const entry = await target.me();
-      if (!entry) throw new Error("Missing creator membership");
-      if (
-        !(await home.spaces()).some((s) =>
-          s.did === did && s.membershipId === entry.membershipId
-        )
-      ) await joinRowSpace(target, home, "", undefined, event);
-    },
-    async offer(subject, root, event) {
-      const directory = await directoryFor(connect, principal, subject);
-      await directory.offer(
-        did,
-        await (await connect(did)).driver.spaceInstance(),
-        "",
-        root,
-        event,
-      );
-    },
-    async callback(root, event) {
-      await (await callback(connect, room))(event, root);
-    },
-  });
+  try {
+    await createRoom(home, runId, recipients, {
+      async create() {
+        const connection = await connect(principal);
+        const response = await connection.exchange({
+          kind: "create",
+          requestId: connection.nextRequest(),
+          genesis: room.genesis,
+        });
+        if (
+          response.kind !== "created" || response.result.kind !== "created" ||
+          response.result.space !== room.genesis.space
+        ) throw new Error("Creation refused");
+      },
+      install: (id) => install(connect, room, did, id),
+      async remaining() {
+        const current = await members(await connect(did));
+        return [...grants.keys()].filter((s) =>
+          current.get(s) !== grants.get(s)!.role
+        );
+      },
+      async review(subjects) {
+        if (initial) return;
+        const reviewed = await confirmRoom(
+          device,
+          room,
+          subjects.map((s) => grants.get(s)!),
+          false,
+        );
+        subjects.forEach((s, i) => proofs.set(s, reviewed[i]));
+      },
+      async grant(s, event) {
+        const proof = proofs.get(s)!;
+        committed(
+          await (await connect(did)).driver.invokeReviewed(proof, event),
+        );
+      },
+      async record(event) {
+        const { driver } = await connect(did);
+        const target = membershipTarget(
+          driver,
+          principal,
+          location.host,
+          did,
+          await driver.spaceInstance(),
+        );
+        const entry = await target.me();
+        if (!entry) throw new Error("Missing creator membership");
+        if (
+          !(await home.spaces()).some((s) =>
+            s.did === did && s.membershipId === entry.membershipId
+          )
+        ) await joinRowSpace(target, home, "", undefined, event);
+      },
+      async offer(subject, root, event) {
+        const directory = await directoryFor(connect, principal, subject);
+        await directory.offer(
+          did,
+          await (await connect(did)).driver.spaceInstance(),
+          "",
+          root,
+          event,
+        );
+      },
+      async callback(root, event) {
+        await (await callback(connect, room))(event, root);
+      },
+    });
+  } finally {
+    for (const proof of proofs.values()) proof.dispose();
+  }
 }
 
 async function changeProposal(
@@ -748,56 +754,60 @@ async function driveChange(
       await send(event);
     });
   let proofs = initial;
-  let applied = run.receipts.has("change");
-  if (!initial && !applied) {
-    if (act === "grant" || act === "revoke") {
-      const role = (await members(connection)).get(subject);
-      applied = act === "grant" ? role === change.role : role === undefined;
-    }
-    if (!applied) {
-      const current = await changeProposal(device, connect, origin, {
-        ...change,
-        space: rootAddress(did),
-      });
-      if (
-        !current || current.membership !== change.membership ||
-        current.role !== change.role
-      ) {
-        throw new Error("Membership changed. Review the action again.");
+  try {
+    let applied = run.receipts.has("change");
+    if (!initial && !applied) {
+      if (act === "grant" || act === "revoke") {
+        const role = (await members(connection)).get(subject);
+        applied = act === "grant" ? role === change.role : role === undefined;
       }
-      proofs = await confirmChange(connection, device, change);
+      if (!applied) {
+        const current = await changeProposal(device, connect, origin, {
+          ...change,
+          space: rootAddress(did),
+        });
+        if (
+          !current || current.membership !== change.membership ||
+          current.role !== change.role
+        ) {
+          throw new Error("Membership changed. Review the action again.");
+        }
+        proofs = await confirmChange(connection, device, change);
+      }
     }
+    if (before) await notify();
+    await run.once("change", async (event) => {
+      if (applied) return;
+      if (!proofs) throw new Error("Action needs review");
+      if (act === "leave") {
+        const { driver } = connection;
+        const target = membershipTarget(
+          driver,
+          device.principal,
+          location.host,
+          did,
+          await driver.spaceInstance(),
+        );
+        if ((await target.me())?.membershipId !== change.membership) {
+          throw new Error("Membership changed");
+        }
+        if (
+          (await home.spaces()).some((s) =>
+            s.did === did && s.membershipId === change.membership
+          )
+        ) {
+          await leaveRowSpace(target, home, event);
+        } else committed(await target.send(spaceVerbs.leave, fields(), event));
+      } else {
+        const [proof] = proofs;
+        committed(await connection.driver.invokeReviewed(proof, event));
+      }
+    });
+    if (!before) await notify();
+    await run.complete();
+  } finally {
+    proofs?.forEach((proof) => proof.dispose());
   }
-  if (before) await notify();
-  await run.once("change", async (event) => {
-    if (applied) return;
-    if (!proofs) throw new Error("Action needs review");
-    if (act === "leave") {
-      const { driver } = connection;
-      const target = membershipTarget(
-        driver,
-        device.principal,
-        location.host,
-        did,
-        await driver.spaceInstance(),
-      );
-      if ((await target.me())?.membershipId !== change.membership) {
-        throw new Error("Membership changed");
-      }
-      if (
-        (await home.spaces()).some((s) =>
-          s.did === did && s.membershipId === change.membership
-        )
-      ) {
-        await leaveRowSpace(target, home, event);
-      } else committed(await target.send(spaceVerbs.leave, fields(), event));
-    } else {
-      const [proof] = proofs;
-      committed(await connection.driver.invokeReviewed(proof, event));
-    }
-  });
-  if (!before) await notify();
-  await run.complete();
 }
 
 function encode(proposal: Room | Change) {
@@ -833,16 +843,24 @@ export async function proposeSpaceAct(
       proposal.subjects,
       true,
     );
-    await home.startSpaceAct(runId, encode(proposal));
-    await driveRoom(device, connect, home, runId, proposal, proofs);
+    try {
+      await home.startSpaceAct(runId, encode(proposal));
+      await driveRoom(device, connect, home, runId, proposal, proofs);
+    } finally {
+      proofs.forEach((proof) => proof.dispose());
+    }
   } else {
     const proofs = await confirmChange(
       await connect(proposal.did),
       device,
       proposal,
     );
-    await home.startSpaceAct(runId, encode(proposal));
-    await driveChange(device, connect, home, runId, proposal, proofs);
+    try {
+      await home.startSpaceAct(runId, encode(proposal));
+      await driveChange(device, connect, home, runId, proposal, proofs);
+    } finally {
+      proofs.forEach((proof) => proof.dispose());
+    }
   }
 }
 

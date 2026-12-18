@@ -143,12 +143,18 @@ describe("Shipped row shell", () => {
               // Substitute a refusal at welcome or end the authenticated session.
               await page.addInitScript(({ refuse, control }) => {
                 const Native = globalThis.WebSocket;
+                let registration = true;
                 globalThis.WebSocket = class extends Native {
                   constructor(
                     url: string | URL,
                     protocols?: string | string[],
                   ) {
                     super(url, protocols);
+                    // Let the root session register Home before the device opens.
+                    if (refuse && registration) {
+                      registration = false;
+                      return;
+                    }
                     const finish = () =>
                       this.dispatchEvent(
                         new MessageEvent("message", {

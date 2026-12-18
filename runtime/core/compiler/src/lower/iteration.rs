@@ -196,6 +196,9 @@ impl<'a> Lower<'a, '_> {
             if body.inline_callback && !matches!(body.block.exit, Exit::Yield { .. }) {
                 return Err(body.fail("use a conditional expression inside the loop"));
             }
+            if !matches!(body.block.exit, Exit::Yield { .. }) {
+                break (body, reads, update);
+            }
             let Some(entry) = &plan else {
                 break (body, reads, update);
             };
@@ -231,28 +234,30 @@ impl<'a> Lower<'a, '_> {
             f.branch.extend(inner.branch.clone());
             f.branch.extend(trace.clone())
         }
-        let one = self.literal(&mut inner, TypeDef::Int, Literal::Int { value: 1 });
-        let next = inner.push(
-            int,
-            Operation::IntArithmetic {
-                op: Arithmetic::Add,
-                left: cursor.id,
-                right: one.id,
-            },
-            Trace::new(),
-        );
-        let mut back = (0..args.len() as u32).map(ValueId).collect::<Vec<_>>();
-        if let (Some(param), Some(value)) = (&carried, update) {
-            back[param.id.0 as usize] = value.id;
+        if matches!(inner.block.exit, Exit::Yield { .. }) {
+            let one = self.literal(&mut inner, TypeDef::Int, Literal::Int { value: 1 });
+            let next = inner.push(
+                int,
+                Operation::IntArithmetic {
+                    op: Arithmetic::Add,
+                    left: cursor.id,
+                    right: one.id,
+                },
+                Trace::new(),
+            );
+            let mut back = (0..args.len() as u32).map(ValueId).collect::<Vec<_>>();
+            if let (Some(param), Some(value)) = (&carried, update) {
+                back[param.id.0 as usize] = value.id;
+            }
+            back[cursor.id.0 as usize] = next.id;
+            inner.block.exit = Exit::Branch {
+                target: Branch {
+                    depth: 0,
+                    kind: BranchKind::Continue,
+                    arguments: back,
+                },
+            };
         }
-        back[cursor.id.0 as usize] = next.id;
-        inner.block.exit = Exit::Branch {
-            target: Branch {
-                depth: 0,
-                kind: BranchKind::Continue,
-                arguments: back,
-            },
-        };
         let op = Operation::Loop {
             initial: args,
             body: Box::new(inner.block),

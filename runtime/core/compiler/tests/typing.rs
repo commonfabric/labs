@@ -403,3 +403,23 @@ fn json_stringify_checks_nested_values_and_references() {
         );
     }
 }
+
+#[test]
+fn mixed_optional_chain() {
+    let source = r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+type State = { a?: { b: { c: string } } };
+export default pattern((s: PatternState<State>) => ({ value: s.a?.b.c ?? "absent" }));"#;
+    for invalid in [
+        source.replace("s.a?.b", "(s.a?.b)"),
+        source.replace("b:", "b?:"),
+    ] {
+        let CompileResponse::Rejected(ds) = check(&invalid) else {
+            panic!("accepted {invalid}")
+        };
+        assert!(
+            ds.iter().any(|d| d.message.contains("narrow the receiver")),
+            "{ds:?}"
+        );
+    }
+    assert!(matches!(check(source), CompileResponse::Analyzed { .. }));
+}

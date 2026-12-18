@@ -99,6 +99,7 @@ pub(super) struct Frame {
     pub branch: Trace,
     pub pure: bool,
     pub returns: Option<TypeId>,
+    pub(super) return_trace: Trace,
     pub(super) return_allocations: Allocations,
     pub inline_callback: bool,
     pub in_loop: bool,
@@ -144,6 +145,7 @@ impl Frame {
             block,
             pure,
             returns: None,
+            return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
             inline_callback: false,
             in_loop: false,
@@ -384,6 +386,7 @@ impl Frame {
     pub(super) fn merge_bindings(&mut self, inner: &Frame) -> bool {
         self.write_count = self.write_count.max(inner.write_count);
         self.last_unknown_write = self.last_unknown_write.max(inner.last_unknown_write);
+        self.return_trace.extend(inner.return_trace.iter().cloned());
         let mut changed = self.return_allocations.merge(&inner.return_allocations);
         for (&id, site) in &inner.heap {
             let target = self.heap.entry(id).or_default();
@@ -1287,10 +1290,13 @@ impl<'a> Lower<'a, '_> {
                 }
                 self.expected(f, e, ty)
             }
-            Expression::ChainExpression(c) => match &c.expression {
-                ChainElement::StaticMemberExpression(m) => self.chain(f, m),
-                _ => Err(f.fail("unsupported optional call")),
-            },
+            Expression::ChainExpression(c) => {
+                let member = c
+                    .expression
+                    .as_member_expression()
+                    .ok_or_else(|| f.fail("unsupported optional call"))?;
+                self.chain(f, member)
+            }
             Expression::NewExpression(n) => self.construct(f, n),
             Expression::Identifier(id)
                 if matches!(id.name.as_str(), "Infinity" | "NaN")
@@ -1761,6 +1767,7 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             pure: f.pure,
             returns: f.returns,
+            return_trace: Trace::new(),
             return_allocations: Allocations::empty(),
             inline_callback: f.inline_callback,
             in_loop: f.in_loop,
@@ -2438,7 +2445,12 @@ impl<'a> Lower<'a, '_> {
         {
             inner.returns = Some(self.scalar(ret)?);
         }
-        let result = self.body(&mut inner, body)?;
+        let mut result = self.body(&mut inner, body)?;
+        if inner.pure
+            && let Some(value) = &mut result
+        {
+            value.trace.append(&mut inner.return_trace);
+        }
         inner.restore_call_heap(f);
         // A state capture supplies every slot. Keep only the slots used
         // by the helper so callers inherit its actual input scopes.
@@ -2534,6 +2546,10 @@ impl<'a> Lower<'a, '_> {
             Statement::ReturnStatement(r) if r.argument.is_some() && f.returns.is_some() => {
                 let v = self.expected(f, r.argument.as_ref().unwrap(), f.returns.unwrap())?;
                 f.return_allocations.merge(&v.allocations);
+                if f.pure {
+                    f.return_trace
+                        .extend(f.branch.iter().chain(&v.trace).cloned());
+                }
                 f.branch.extend(v.trace);
                 f.block.exit = Exit::Return { value: Some(v.id) };
                 Ok(())

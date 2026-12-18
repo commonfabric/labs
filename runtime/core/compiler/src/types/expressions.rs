@@ -270,11 +270,27 @@ impl<'a> Checker<'a, '_> {
         Err(self.error(s, "expected an array or a constant key"))
     }
     fn read(&mut self, m: &'a MemberExpression<'a>, write: bool) -> Result<Ty> {
-        let mut obj = self.expr(m.object(), None)?;
-        let optional = m.optional() && matches!(obj, T::Optional(_) | T::Nullable(_));
-        if optional {
-            obj = obj.present()
+        let obj = self.expr(m.object(), None)?;
+        self.read_member(m, obj, write)
+    }
+
+    fn chain(&mut self, m: &'a MemberExpression<'a>) -> Result<Ty> {
+        let links = crate::frontend::chain_links(m);
+        let mut obj = self.expr(links[0].object(), None)?;
+        // Only the completed chain includes the short-circuit result.
+        // An optional field on the continuing path needs its own guard.
+        let mut optional = false;
+        for link in links {
+            if link.optional() && matches!(obj, T::Optional(_) | T::Nullable(_)) {
+                optional = true;
+                obj = obj.present();
+            }
+            obj = self.step(|c| c.read_member(link, obj, false))?;
         }
+        Ok(if optional { obj.optional() } else { obj })
+    }
+
+    fn read_member(&mut self, m: &'a MemberExpression<'a>, obj: Ty, write: bool) -> Result<Ty> {
         if write
             && let Some((_, f)) = m.static_property_info()
             && match &obj {
@@ -308,7 +324,7 @@ impl<'a> Checker<'a, '_> {
                 return Err(self.bad(x.span, "private field"));
             }
         };
-        Ok(if optional { ty.optional() } else { ty })
+        Ok(ty)
     }
     // Only a let owned by the enclosing function can be accumulated
     // locally. Writes through members and module bindings remain effects.
@@ -565,11 +581,10 @@ impl<'a> Checker<'a, '_> {
                 if let ChainElement::CallExpression(call) = &x.expression {
                     c.call(call, expected, false)?
                 } else {
-                    c.read(
+                    c.chain(
                         x.expression
                             .as_member_expression()
                             .ok_or_else(|| c.bad(s, "unsupported optional chain"))?,
-                        false,
                     )?
                 }
             }

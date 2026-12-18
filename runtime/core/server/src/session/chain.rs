@@ -19,6 +19,11 @@ use crate::{HostResult, protocol::ReasonClass};
 /// and appends records outside reversible row history. An unavailable view
 /// returns None. Implementations must not call back into the session registry.
 pub trait Revocations: Send + Sync {
+    /// Whether this provider needs the directory to establish local authority.
+    fn local_only(&self) -> bool {
+        false
+    }
+
     fn revoked(&self, issuer: &MlDsa65Did, id: DelegationId, delegate: &MlDsa65Did)
     -> Option<bool>;
     fn record(&self, issuer: &MlDsa65Did, target: &Target) -> HostResult<()>;
@@ -41,6 +46,10 @@ struct Local(
 );
 
 impl Revocations for Local {
+    fn local_only(&self) -> bool {
+        true
+    }
+
     fn revoked(
         &self,
         issuer: &MlDsa65Did,

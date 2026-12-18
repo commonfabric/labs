@@ -469,6 +469,7 @@ fn merge_release(delegated: bool) {
     let number = id.to_string();
     let mut args = vec!["apply", space, lineage, "1", "--branch", &number];
     let expected = delegated.then(|| {
+        s.call(1, &["create", "--home"]);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

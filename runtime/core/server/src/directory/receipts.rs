@@ -145,7 +145,7 @@ impl super::Directory {
         space: super::SpaceId,
     ) -> HostResult<Turn> {
         let mut turn = self.shared.turn(space).await;
-        if turn.slot.live.is_none() {
+        if turn.slot.live.is_none() && !turn.slot.fenced() {
             let shared = self.shared.clone();
             turn = pool
                 .lookup(move || -> HostResult<_> {

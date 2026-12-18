@@ -320,7 +320,10 @@ impl BrowserBindings {
                 && let bindings = store.read(|s| s.bindings(instance.id))?
                 && !bindings.is_empty()
             {
-                let policy = resolve_inputs(store, plan, instance, &bindings, &mut bound)?;
+                let lock = store
+                    .source_lock(instance.plan)?
+                    .ok_or("Missing root source")?;
+                let policy = resolve_inputs(&lock, plan, instance, &bindings, &mut bound)?;
                 bound.retain(|row| !row.row.field_labels.is_empty());
                 if bound
                     .iter()
@@ -352,10 +355,11 @@ impl BrowserBindings {
             .filter(|lineage| !pending.contains_key(lineage))
             .collect::<BTreeSet<_>>();
         for lineage in omitted {
-            // A directory system instance owns its own rows. Its inputs
-            // never participate in the browser root's seed or bindings.
+            // Independent directory instances own their rows. A configured
+            // installation always needs its own descriptor in the root graph.
             if store.installation(lineage)?.is_some()
-                || has_rows(lineage)?
+                || !self.directory_lineages.contains(&lineage)
+                    && has_rows(lineage)?
                     && !store
                         .active_plan(lineage)?
                         .is_some_and(crate::directory::system::standalone)
@@ -491,23 +495,19 @@ impl PatternSpace {
 
 /// Matches the value and writable slots to columns in the saved plan lock.
 fn resolve_inputs(
-    store: &Store,
+    lock: &[u8],
     plan: &ExecutablePlan,
     instance: Instance,
     bindings: &BTreeMap<InputId, Binding>,
     rows: &mut Vec<ConfirmedRow>,
 ) -> HostResult<BrowserPolicy> {
-    let files = store
-        .source_bundle(instance.plan)?
-        .and_then(|s| s.files)
-        .ok_or("Missing root source")?;
     let mut policy = BrowserPolicy {
         instance: *instance.id.as_bytes(),
         ..Default::default()
     };
     crate::directory::application::bind_inputs(
         plan,
-        Some(&files.lock),
+        Some(lock),
         &mut policy,
         bindings,
         rows,
@@ -599,6 +599,7 @@ pub(crate) fn initial_state(
     instance: Instance,
     actor: PrincipalId,
     bindings: &BTreeMap<InputId, Binding>,
+    lock: &[u8],
     bytes: Option<&[u8]>,
 ) -> HostResult<commonfabric_core_exec::space_instance::InitialState> {
     use commonfabric_core_store::instances::Source;
@@ -610,7 +611,7 @@ pub(crate) fn initial_state(
         .installed
         .verified()
         .executable();
-    let policy = resolve_inputs(store, plan, instance, bindings, &mut Vec::new())?;
+    let policy = resolve_inputs(lock, plan, instance, bindings, &mut Vec::new())?;
     let mut seed = Bootstrap::default();
     let identity = store.space_identity()?;
     // A member collection lives in the interface index. Its input and

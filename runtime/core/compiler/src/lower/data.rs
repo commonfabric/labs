@@ -610,15 +610,18 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    pub(super) fn chain(
-        &mut self,
-        f: &mut Frame,
-        m: &'a StaticMemberExpression<'a>,
-    ) -> Result<Value> {
-        let v = self.expr(f, &m.object)?;
-        self.map_optional(f, v, |lower, frame, row| {
-            lower.member(frame, row, m.property.name.as_str(), m.span)
-        })
+    pub(super) fn chain(&mut self, f: &mut Frame, m: &'a MemberExpression<'a>) -> Result<Value> {
+        let links = crate::frontend::chain_links(m);
+        let mut value = self.expr(f, links[0].object())?;
+        for link in links {
+            let (_, name) = link
+                .static_property_info()
+                .ok_or_else(|| f.fail("use a named property in an optional chain"))?;
+            value = self.map_optional(f, value, |lower, frame, row| {
+                lower.member(frame, row, name, link.span())
+            })?;
+        }
+        Ok(value)
     }
 
     /// Applies the projection only on the edge where the payload exists.
