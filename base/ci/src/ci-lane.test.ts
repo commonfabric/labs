@@ -9548,11 +9548,17 @@ describe("the summary a lane ends with", () => {
   it("annotates a failing test with a long name, clipping each line", () => {
     const name = `t[${"x".repeat(1024 * 1024)}]`;
     const annotation = errorAnnotation({
-      record: record("unit", "runner", name, "fail", "runtime/runner/t.ts"),
+      record: record(
+        "unit",
+        "runner",
+        name,
+        "fail",
+        `${"d/".repeat(5000)}t.ts`,
+      ),
       message: "broken",
       rerun: `deno task test --filter '${name}'`,
     });
-    expect(annotation.length).toBeLessThan(2500);
+    expect(annotation.length).toBeLessThan(5000);
     expect(annotation).toContain("characters)");
   });
 

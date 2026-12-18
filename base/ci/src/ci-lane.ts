@@ -3612,7 +3612,9 @@ function annotationProperty(text: string): string {
 export function errorAnnotation(test: TestResult): string {
   const { file } = test.record;
   const properties = [
-    ...(file === undefined ? [] : [`file=${annotationProperty(file)}`]),
+    ...(file === undefined
+      ? []
+      : [`file=${annotationProperty(clipped(file))}`]),
     `title=${annotationProperty(clipped(testTitle(test.record)))}`,
   ];
   const message = [
