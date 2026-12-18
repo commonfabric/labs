@@ -519,6 +519,43 @@ describe("plan-codec", () => {
       expect(bare.bytes).toEqual(concat(RUST_EXECUTABLE, Uint8Array.of(0)));
       expect(decodePlan(bare.bytes).debug).toBeUndefined();
     });
+
+    it("round-trips a GuestRow event argument", () => {
+      const plan = decodeExecutablePlan(RUST_EXECUTABLE);
+      const template = plan.templates.get(0);
+      if (!template || template.root.variant !== "Element") {
+        throw new Error("Expected template 0 root element");
+      }
+      const argument = {
+        variant: "GuestRow" as const,
+        name: "item",
+        collection: 1,
+      };
+      const events = new Map(template.root.events);
+      events.set("select", {
+        target: { variant: "Handler", handler: 0 },
+        argumentRowType: 7,
+        arguments: new Map([[0, argument]]),
+        lookups: [],
+        sessionReads: new Set(),
+        prediction: { variant: "ConfirmedOnly" },
+      });
+      const templates = new Map(plan.templates);
+      templates.set(0, {
+        ...template,
+        root: { ...template.root, events },
+      });
+      const encoded = encodeExecutablePlan({ ...plan, templates });
+      const decoded = decodeExecutablePlan(encoded.bytes);
+      const decodedRoot = decoded.templates.get(0)?.root;
+      if (!decodedRoot || decodedRoot.variant !== "Element") {
+        throw new Error("Expected decoded template 0 root element");
+      }
+      expect(decodedRoot.events.get("select")?.arguments.get(0)).toEqual(
+        argument,
+      );
+      expect(encodeExecutablePlan(decoded)).toEqual(encoded);
+    });
   });
 
   describe("canonical values and rejection", () => {

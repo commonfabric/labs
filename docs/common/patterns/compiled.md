@@ -67,8 +67,25 @@ with `rows.remove(row)`. Never reassign the collection field.
 | `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
-Store a tab's selection by stable row ID or row reference so sorting or
-filtering the list preserves the selection.
+**Prefer row references over synthetic IDs.** Every stored row already has a
+runtime identity, even when two rows have identical fields. Skip `nextId`,
+`.length + 1` and generated string keys. Reserve explicit IDs for values people
+read and type, such as an invoice number or a tool code.
+A bare row type resolves to a reference only when it identifies one collection
+unambiguously, so use distinct interfaces for separate collections.
+
+- **Selection and handlers.** Declare `selected: PerSession<Row | undefined>`
+  and compare `row === s.selected`. Sorting or filtering the view preserves the
+  selection. Pass `{ row }` directly to a handler taking `{ row: Row }`. Use
+  `s.rows.find((r) => r === row)` to look up the current row or
+  `s.rows.remove(row)` to remove it.
+- **Foreign keys.** Store the parent row on each child. With
+  `interface Note { lesson: Lesson; body: string }`, append
+  `s.notes.push({ lesson, body })` and read
+  `s.notes.filter((n) => n.lesson === lesson)`. The same comparison works for
+  `PerUser` and `Confidential` collections.
+  [Budget Tracker](../../../patterns/apps/budget-tracker/confidential.tsx) links
+  each user's notes to shared expenses and marks the description confidential.
 
 Omit `Default` inside `Presence<T>` when publishing should require an explicit
 action. With `Default`, the session automatically publishes the default value
@@ -148,15 +165,34 @@ A direct call lacks the required gesture evidence.
 - Wrap controls in `cf-theme` for a shared theme. A `cf-map` accepts a
   `center` with `lat` and `lng`, a numeric `zoom` and `markers` with
   `position`. Bind `oncf-marker-click` to a handler taking `{ index: number }`.
-- For a sandboxed view, declare a component with
-  `guest<Contract>({ document: "./index.html", script: "./guest.js" })`.
-  Keep state, ordinary controls and links in the native pattern. In the
-  [guest counter](../../../patterns/examples/guest-counter/main.tsx), the
-  contract defines `inputs` and `verbs`. Pass inputs as props and bind each
-  verb as `on<VerbName>`, such as `onIncrement`. Only declared contract props
-  reach the guest. The host accepts `title`, `aria-label` and `aria-describedby`
-  on the frame element. Put other HTML attributes such as `style` on a native
-  wrapper.
+
+## Guest frames
+
+Declare a sandboxed view with
+`guest<Contract>({ document: "./index.html", script: "./guest.js" })`. Keep
+state, ordinary controls and links in the native pattern. In the
+[guest counter](../../../patterns/examples/guest-counter/main.tsx), the contract
+defines `inputs` and `verbs`. Pass inputs as props and bind each verb as
+`on<VerbName>`, such as `onIncrement`. Only declared contract props reach the
+guest. The host accepts `title`, `aria-label` and `aria-describedby` on the
+frame element. Put other HTML attributes such as `style` on a native wrapper.
+
+To let a guest act on a stored row, use the row type on both sides of the
+contract. The [guest list](../../../patterns/examples/guest-list/) declares
+`inputs: { items: Item[] }` and `verbs: { bump: { item: Item } }`. Bind
+`items={s.items}` and `onBump={bump(s)}`. No `id: string` field is needed.
+
+A row handle must be a required, direct field of the verb's event record,
+such as `{ item: Item }`, matching exactly one projected collection input in
+that frame. Optional handles, arrays of handles, nested handles, row-valued
+presence and multiple matching collections are unsupported.
+
+In the guest, `const conn = await connect<Contract>()` gives you readable rows
+in `conn.inputs.items` and types the verb's `item` argument as an opaque
+`GuestRowHandle`. Pass the original row object to `conn.rowId(row)`. A copy of
+its fields has no handle. Send `conn.verbs.bump({ item: conn.rowId(row) })` to
+give the native handler the row reference. The handle is valid only in that
+frame while the row is in the visible window.
 
 ## Test the two access levels
 

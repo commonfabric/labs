@@ -109,6 +109,7 @@ function guestType(shape: GuestShape): GuestType {
     case "bigint":
     case "blob":
     case "bytes":
+    case "ref":
     case "principal":
     case "undefined":
       return shape.kind;
@@ -183,20 +184,19 @@ function profile(data: unknown) {
   };
 }
 
-/** Owns one frame, its hole values, and the lifetime of its pending calls. */
-export function bindGuest(
-  session: GuestSession,
-  element: HTMLElement,
+/** Adapts the current template holes to one frame's private port. */
+export function compiledGuestHost(
+  session: Pick<GuestSession, "viewer" | "bounds">,
   node: GuestNode,
-  hash: string,
   instance: InstanceRef,
   index: number,
+  values: ReadonlyMap<number, unknown>,
   submit: SubmitGuest,
-  files: FileSession | undefined,
-  locate: (hole: number) => FileLocation,
-) {
-  let lifetime = new AbortController();
-  const values = new Map<number, unknown>();
+  signal: AbortSignal,
+  files?: FileSession,
+  locate?: (hole: number) => FileLocation,
+): GuestHost<Public> {
+  const references = new Map<string, unknown>();
   const bindings: GuestBindings = {
     version: node.version,
     inputs: Object.create(null),
@@ -238,12 +238,25 @@ export function bindGuest(
   }
   const names = [...node.events.keys()];
   function send(name: string, args: unknown) {
+    const handles: Record<string, unknown> = Object.create(null);
     const payload: Record<string, EventValue> = Object.create(null);
     const binding = node.bindings.find((b) => b.name === name);
     const input = binding?.kind !== "scalar" && isPlainObject(args)
       ? args
       : { value: args };
     for (const arg of node.events.get(name)!.arguments.values()) {
+      if (arg.kind === "Handle") {
+        const key = input[arg.name];
+        if (typeof key !== "string" || !references.has(key)) {
+          return Promise.resolve<GuestEventResult<Public>>({
+            kind: "refused",
+            class: "invalid",
+            reason: "Invalid guest call",
+          });
+        }
+        handles[arg.name] = references.get(key);
+        continue;
+      }
       if (arg.kind !== "Payload") continue;
       const shape = binding?.kind === "presence"
         ? binding.shape.fields[0].fields.find((f) => f.name === "value")
@@ -258,11 +271,11 @@ export function bindGuest(
       instance,
       bindingIndex: index + names.indexOf(name),
       eventType: name,
-      handles: {},
+      handles,
       payload,
-    }, lifetime.signal);
+    }, signal);
   }
-  const host: GuestHost<Public> = {
+  return {
     viewer: session.viewer,
     bindings,
     get bounds() {
@@ -280,13 +293,13 @@ export function bindGuest(
       else void send(`clear:${name}`, undefined);
     },
     async blob(ref) {
-      if (!files) return;
+      if (!files || !locate) return;
       for (const [hole, value] of values) {
         const path = blobPath(value, ref);
         if (!path) continue;
         const file = await files.read(
           { ...locate(hole), path },
-          lifetime.signal,
+          signal,
         );
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (
@@ -298,6 +311,7 @@ export function bindGuest(
       }
     },
     read(windows) {
+      references.clear();
       const snapshot: GuestSnapshot<Public> = {
         inputs: Object.create(null),
         presence: Object.create(null),
@@ -317,6 +331,7 @@ export function bindGuest(
                 !isPlainObject(item) || !isPlainObject(item[0]) ||
                 typeof item[0].id !== "string"
               ) throw new TypeError("Invalid guest row");
+              references.set(item[0].id, item[0]);
               const data = project(shape, item[1]);
               if (!isPlainObject(data)) {
                 throw new TypeError("Expected guest row fields");
@@ -372,6 +387,22 @@ export function bindGuest(
       return snapshot;
     },
   };
+}
+
+/** Owns one frame, its hole values, and the lifetime of its pending calls. */
+export function bindGuest(
+  session: GuestSession,
+  element: HTMLElement,
+  node: GuestNode,
+  hash: string,
+  instance: InstanceRef,
+  index: number,
+  submit: SubmitGuest,
+  files: FileSession | undefined,
+  locate: (hole: number) => FileLocation,
+) {
+  let lifetime = new AbortController();
+  const values = new Map<number, unknown>();
   let refresh: (() => void) | undefined;
   // A new delegation gets a new port and handles after its baseline.
   // Keep the surrounding template and the view's focus intact.
@@ -390,6 +421,17 @@ export function bindGuest(
         session.report(new Error("Guest component is not registered"));
         return;
       }
+      const host = compiledGuestHost(
+        session,
+        node,
+        instance,
+        index,
+        values,
+        submit,
+        signal,
+        files,
+        locate,
+      );
       const mount = session.plan(hash);
       void mount(element as Parameters<typeof mount>[0], node, host, signal)
         .then(

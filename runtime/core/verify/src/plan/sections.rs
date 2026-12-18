@@ -1797,6 +1797,13 @@ impl Schema<'_> {
                     InvalidEventBinding,
                 )?;
             } else if source == EventSource::Guest
+                && matches!(binding, EventArgument::GuestRow { .. })
+            {
+                require(
+                    !expected.optional && expected.requires_integrity.is_none(),
+                    InvalidEventBinding,
+                )?;
+            } else if source == EventSource::Guest
                 && matches!(self.ty(expected.ty)?, TypeDef::Principal | TypeDef::Bytes)
             {
                 require(
@@ -2084,6 +2091,7 @@ impl Schema<'_> {
                 result
             }
             EventArgument::Constant { value } => self.value_constant(*value)?,
+            EventArgument::GuestRow { .. } => return Err(InvalidEventBinding),
             EventArgument::Handle { name } => {
                 require(
                     !name.index_key().is_empty()

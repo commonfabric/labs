@@ -934,6 +934,7 @@ const eventArgument = tagged({
   Handle: [2, { name: text }],
   Constant: [3, { value: u32 }],
   Payload: [4, { name: text }],
+  GuestRow: [5, { name: text, collection: u32 }],
 });
 
 /** Event argument. */
