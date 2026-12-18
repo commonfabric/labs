@@ -383,14 +383,20 @@ impl Provisional {
     // Refresh the checked base and independent replacements together on
     // each edit and durable rebase. Expiration can remove any subset.
     fn refresh(&mut self, live: &Live, viewer: &Peer, read: &super::application::Read) {
+        // Return this subscription's reservation before competing for space.
+        self.base = None;
         self.base = read.preview(live, viewer).map(Box::new);
         self.viewer_role = viewer.read_access(live);
         let directory = live.application.directory.upgrade();
         for edit in &mut self.edits {
-            edit.setter = edit.writer.upgrade().and_then(|writer| {
-                edit.role = writer.access(live);
-                live.speculative_setter(&writer, &edit.message, &directory.as_ref()?.policy)
-            });
+            edit.setter = self
+                .base
+                .as_ref()
+                .and_then(|_| edit.writer.upgrade())
+                .and_then(|writer| {
+                    edit.role = writer.access(live);
+                    live.speculative_setter(&writer, &edit.message, &directory.as_ref()?.policy)
+                });
         }
     }
 
@@ -3873,7 +3879,7 @@ impl Peer {
 mod tests {
     use super::*;
     use crate::{
-        lifecycle::{Deployment, chain::verify_open, open_bytes},
+        lifecycle::{Deployment, open_bytes},
         protocol::{Outcome, SubscribeMessage, ViewWindow},
     };
     use commonfabric_core_abi::session::{ClientKind, Open};
@@ -3952,15 +3958,35 @@ mod tests {
             scope,
             client: None,
         };
-        let verified = verify_open(
-            &host.key,
-            &open,
-            &challenge,
-            host.config.delegations.as_ref(),
-            crate::lifecycle::now(),
-        )
-        .unwrap();
-        let (lease, _) = host.open(&nonce, "localhost", open, None).unwrap();
+        let grant = if let AuthorityCase::ReadsFor(issuer, space) = case {
+            use commonfabric_core_identity::{ReadDelegation, ReadsFor, Role};
+            let start = crate::lifecycle::now() / 1000 * 1000;
+            Some(
+                ReadDelegation::issue(
+                    &SigningKey::from_seed(&[issuer; 32]),
+                    signer.did().clone(),
+                    ReadsFor,
+                    Scope {
+                        spaces: Covered::Only(vec![crate::auth::did(&space).parse().unwrap()]),
+                        role: Role::Reader,
+                        further: false,
+                        verbs: Covered::Only(vec![]),
+                        reads: None,
+                    },
+                    start,
+                    Some(start + 60000),
+                )
+                .unwrap()
+                .encode()
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+        let (lease, _) = host
+            .open(&nonce, "localhost", open, grant.as_deref())
+            .unwrap();
+        let verified = lease.verified().unwrap();
         let (peer, rx) = Peer::channel(
             (
                 lease.public_id,
@@ -4340,9 +4366,153 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         ))
     }
 
+    fn preview_demand(live: &Live, peer: &Peer, request: &SubscribeMessage) -> Demand {
+        let mut demand = Demand::new(live, peer, request, &Default::default(), None, None).unwrap();
+        demand
+            .release(
+                live,
+                peer,
+                request.sub_id,
+                &mut Dictionaries::default(),
+                false,
+            )
+            .unwrap();
+        demand
+    }
+
     #[test]
     fn surviving_preview_omits_collection_rows_that_expired_after_capture() -> HostResult<()> {
         use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        use commonfabric_core_store::schema::Value;
+        with_preview(|_, live, peer, request, prefix, expiry| {
+            let demand = preview_demand(live, peer, request);
+            let base = demand
+                .application
+                .as_ref()
+                .unwrap()
+                .preview(live, peer)
+                .unwrap();
+            let note = |time| {
+                let delta = base
+                    .render(live, peer, &demand, 1, prefix.clone(), time)
+                    .unwrap();
+                let changes = decode_projection(&delta, true).unwrap();
+                changes
+                    .values()
+                    .flatten()
+                    .find_map(|edit| match edit {
+                        Edit::Update { fields, .. } => fields
+                            .values()
+                            .flatten()
+                            .find_map(|field| field.value.clone()),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(note(expiry), Value::text(&"Survivor1".into()));
+            assert_eq!(note(expiry + 1), Value::text(&"Survivor0".into()));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn preview_cache_excludes_expired_rows() -> HostResult<()> {
+        with_preview(|_, live, peer, request, _, _| {
+            let demand = preview_demand(live, peer, request);
+            let read = demand.application.as_ref().unwrap();
+            let base = read.preview(live, peer).unwrap();
+            assert!(!base.contains_row([46; 32]));
+            assert!(base.contains_row([45; 32]));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn preview_cache_bounds_payloads_across_subscriptions() -> HostResult<()> {
+        with_preview(|_, live, peer, request, _, _| {
+            let demand = preview_demand(live, peer, request);
+            let other = preview_demand(
+                live,
+                peer,
+                &SubscribeMessage {
+                    sub_id: 2,
+                    ..request.clone()
+                },
+            );
+            let read = other.application.as_ref().unwrap();
+            let budget = &live.application.directory.upgrade().unwrap().preview_bytes;
+            let total = budget.available_permits();
+            assert_eq!(total, 16 * 1024 * 1024);
+            // Leave room for one live payload, including its row metadata.
+            let _occupied = budget
+                .try_acquire_many((total - 384 * 1024) as u32)
+                .unwrap();
+            let held = demand
+                .application
+                .as_ref()
+                .unwrap()
+                .preview(live, peer)
+                .unwrap();
+            assert!(budget.available_permits() <= 128 * 1024);
+            assert!(read.preview(live, peer).is_none());
+            drop(held);
+            assert_eq!(budget.available_permits(), 384 * 1024);
+            assert!(read.preview(live, peer).is_some());
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn surviving_preview_invalidates_when_a_direct_reader_loses_delegated_access()
+    -> HostResult<()> {
+        with_preview(|host, live, owner, request, prefix, expiry| {
+            let (_issuer, issuer, _) = connect_as(host, AuthorityCase::Direct, 5);
+            let (_viewer, viewer, _) =
+                connect_as(host, AuthorityCase::ReadsFor(5, live.core.space_id()), 4);
+            grant_role(live, owner, 2, &issuer, Role::Reader)?;
+            grant_role(live, owner, 2, &viewer, Role::Reader)?;
+            assert_eq!(viewer.reader(live), Some(issuer.session.principal));
+            assert_eq!(viewer.read_access(live), Some(Role::Reader));
+            let demand = preview_demand(live, &viewer, request);
+            let base = demand
+                .application
+                .as_ref()
+                .unwrap()
+                .preview(live, &viewer)
+                .unwrap();
+            let render =
+                |live: &Live| base.render(live, &viewer, &demand, 1, prefix.clone(), expiry);
+            assert!(render(live).is_some());
+            let position = live.core.membership_position();
+            live.core.invoke(
+                &crate::plans::ReviewCrypto,
+                issuer.session,
+                &[88; 32],
+                commonfabric_core_exec::space_instance::SpaceVerb::Leave,
+                None,
+                crate::lifecycle::now() as i64,
+            )?;
+            assert!(live.core.membership_position() > position);
+            assert_eq!(viewer.reader(live), None);
+            assert_eq!(viewer.read_access(live), Some(Role::Reader));
+            assert!(render(live).is_none());
+            grant_role(live, owner, 2, &issuer, Role::Reader)?;
+            assert_eq!(viewer.reader(live), Some(issuer.session.principal));
+            assert!(render(live).is_none());
+            Ok(())
+        })
+    }
+
+    fn with_preview(
+        check: impl FnOnce(
+            &Deployment,
+            &mut Live,
+            &Peer,
+            &SubscribeMessage,
+            super::super::application::Prefix,
+            u64,
+        ) -> HostResult<()>,
+    ) -> HostResult<()> {
         use commonfabric_core_store::{
             TimestampSecs,
             schema::{RelationKey, Value},
@@ -4411,11 +4581,17 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         row.expiry = Some(TimestampSecs(expiry as i64));
         row.fields.insert(
             def.fields.first_key_value().unwrap().0.0,
-            Value::text(&"item".into()),
+            Value::Text(vec![b'x'; 256 * 1024]),
         );
-        store.write(|w| w.upsert(key, &row))?;
+        store.write(|w| {
+            w.upsert(key, &row)?;
+            row.id = [46; 32];
+            row.expiry = Some(TimestampSecs(1));
+            row.occurrence = Some(2u64.to_be_bytes().to_vec());
+            w.upsert(key, &row)
+        })?;
         live.core = resume(store)?;
-        // The fixture wrote the row outside the sequencer.
+        // The fixture wrote the rows outside the sequencer.
         live.with_space_engine(|engine| engine.open_directory(live.core.store(), id))?;
         let request = SubscribeMessage {
             sub_id: 1,
@@ -4432,37 +4608,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             positions: None,
             include_changes: false,
         };
-        let mut demand =
-            Demand::new(&live, &peer, &request, &Default::default(), None, None).unwrap();
-        demand
-            .release(&live, &peer, 1, &mut Dictionaries::default(), false)
-            .unwrap();
-        let base = demand
-            .application
-            .as_ref()
-            .unwrap()
-            .preview(&live, &peer)
-            .unwrap();
-        let note = |time| {
-            let delta = base
-                .render(&live, &peer, &demand, 1, prefix.clone(), time)
-                .unwrap();
-            let changes = decode_projection(&delta, true).unwrap();
-            changes
-                .values()
-                .flatten()
-                .find_map(|edit| match edit {
-                    Edit::Update { fields, .. } => fields
-                        .values()
-                        .flatten()
-                        .find_map(|field| field.value.clone()),
-                    _ => None,
-                })
-                .unwrap()
-        };
-        assert_eq!(note(expiry), Value::text(&"Survivor1".into()));
-        assert_eq!(note(expiry + 1), Value::text(&"Survivor0".into()));
-        Ok(())
+        check(&host, &mut live, &peer, &request, prefix, expiry)
     }
 
     fn grant_role(
@@ -5654,6 +5800,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     #[derive(Clone, Copy)]
     enum AuthorityCase {
         Direct,
+        ReadsFor(u8, SpaceId),
         Delegate,
         Narrowed,
         Revoked,

@@ -522,7 +522,7 @@ impl Live {
         }
         let mut nested = if let Some(address) = external {
             let mut execution = live.execution();
-            execution.capture_provider = true;
+            execution.capture = Some(Capture::Provider);
             let current = execution.project_with(
                 peer.session.principal,
                 Some(peer),

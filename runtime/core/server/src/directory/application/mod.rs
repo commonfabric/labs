@@ -305,7 +305,13 @@ impl ProviderExpiry {
     }
 }
 
+enum Capture {
+    Provider,
+    Preview,
+}
+
 struct Projection {
+    preview_rows: Option<read::PreviewRows>,
     provider_rows: Option<Vec<ConfirmedRow>>,
     provider_expiry: ProviderExpiry,
     narrowed: bool,
@@ -345,7 +351,7 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
-    capture_provider: bool,
+    capture: Option<Capture>,
     request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
@@ -458,7 +464,7 @@ impl Live {
     fn execution(&self) -> Execution<'_> {
         Execution {
             windows: None,
-            capture_provider: false,
+            capture: None,
             request: None,
             live: Some(self),
             core: Some(&self.core),
@@ -1456,14 +1462,28 @@ impl Execution<'_> {
                 }
             }
         }
-        let provider_rows = (self.capture_provider
+        let mut provider_rows = None;
+        let mut preview_rows = None;
+        if let Some(capture) = &self.capture
             && patterns.is_empty()
             && grouped_labels.is_empty()
             && withheld_membership.is_empty()
             && plan.interface.requires.is_empty()
             && plan.rules.is_empty()
-            && plan.inputs.values().all(|d| d.wish.is_none()))
-        .then(|| rows.clone());
+            && plan.inputs.values().all(|d| d.wish.is_none())
+        {
+            match capture {
+                Capture::Provider => provider_rows = Some(rows.clone()),
+                Capture::Preview => {
+                    let directory = self.application.directory.upgrade()?;
+                    preview_rows = Some(read::PreviewRows::capture(
+                        &rows,
+                        &policy,
+                        &directory.preview_bytes,
+                    )?);
+                }
+            }
+        }
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         world.issue_instance = Some(Id::from_bytes(instance));
         for (relation, id) in grouped_labels {
@@ -1655,6 +1675,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
+            preview_rows,
             provider_rows,
             provider_expiry,
             narrowed: loaded.is_some(),

@@ -3832,7 +3832,7 @@ impl super::Worker {
         );
         let execution = Execution {
             windows: None,
-            capture_provider: false,
+            capture: None,
             request: None,
             live: None,
             core: None,

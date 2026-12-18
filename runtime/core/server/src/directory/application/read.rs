@@ -363,7 +363,7 @@ impl Read {
         let installed = self.current(live, peer, None)?;
         let plan = &installed.plan;
         let mut execution = live.execution();
-        execution.capture_provider = true;
+        execution.capture = Some(super::Capture::Preview);
         let skip = plan.queries[&plan.views[&self.slot].query].row_set_mode == RowSetMode::Skip;
         let mut base = execution.project_for(
             peer.session.principal,
@@ -379,10 +379,21 @@ impl Read {
         {
             return None;
         }
-        let rows = base.provider_rows.take()?;
+        let mut rows = base.preview_rows.take()?;
+        let classes = base.portable_classes(&rows.entries)?;
+        let label_bytes = 128 * classes.len() + rmp_serde::to_vec(&classes).ok()?.len();
+        rows.reservation.merge(
+            rows.reservation
+                .semaphore()
+                .clone()
+                .try_acquire_many_owned(label_bytes.try_into().ok()?)
+                .ok()?,
+        );
         Some(Preview {
+            membership_position: live.core.membership_position(),
+            reader: peer.reader(live),
             checked: live.application.checked(&installed)?,
-            classes: base.portable_classes(&rows)?,
+            classes,
             rows,
             policy: base.policy,
             session: base.session,
@@ -1049,16 +1060,82 @@ fn admits_image(peer: &Peer, image: &views::Image) -> bool {
     true
 }
 
+pub(super) struct PreviewRows {
+    entries: Vec<client::ConfirmedRow>,
+    reservation: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl PreviewRows {
+    // Charge a minimum for each snapshot and each row so even empty rows
+    // compete for the directory budget. Variable fields include nested values
+    // and absent array slots, which still occupy space in a decoded row.
+    pub(super) fn capture(
+        rows: &[client::ConfirmedRow],
+        policy: &client::BrowserPolicy,
+        budget: &std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> Option<Self> {
+        use commonfabric_core_store::schema::Value;
+
+        fn payload(value: &Value) -> usize {
+            match value {
+                Value::Text(v) | Value::Bytes(v) | Value::Opaque(v) => v.capacity(),
+                Value::Vector(v) => v.capacity() * size_of::<u32>(),
+                Value::Blob(b) => 256 + b.media_type.capacity(),
+                Value::Array(v) => {
+                    v.capacity() * size_of::<Option<Value>>()
+                        + v.iter().flatten().map(payload).sum::<usize>()
+                }
+                Value::Record(v) => 128 * v.len() + v.values().map(payload).sum::<usize>(),
+                Value::Union(_, Some(v)) => size_of::<Value>() + payload(v),
+                _ => 0,
+            }
+        }
+
+        let live = rows
+            .iter()
+            .filter(|r| r.row.expiry.is_none_or(|end| end >= policy.time as i64));
+        let mut bytes = 4096
+            + std::mem::size_of_val(policy.space_members.as_slice())
+            + 128 * policy.inputs.len();
+        for entry in live.clone() {
+            let r = &entry.row;
+            bytes += 1024
+                + 128
+                    * (r.fields.len()
+                        + r.field_labels.len()
+                        + r.reference_labels.len()
+                        + r.visibility.len())
+                + r.occurrence.as_ref().map_or(0, Vec::capacity)
+                + r.fields.values().map(payload).sum::<usize>();
+        }
+        let reservation = budget
+            .clone()
+            .try_acquire_many_owned(bytes.try_into().ok()?)
+            .ok()?;
+        Some(Self {
+            entries: live.cloned().collect(),
+            reservation,
+        })
+    }
+}
+
 pub(in crate::directory) struct Preview {
+    membership_position: u64,
+    reader: Option<commonfabric_core_store::events::PrincipalId>,
     checked: std::sync::Arc<commonfabric_core_verify::InstalledPlan>,
     classes: BTreeMap<u32, commonfabric_core_kernel::Label>,
-    rows: Vec<client::ConfirmedRow>,
+    rows: PreviewRows,
     policy: client::BrowserPolicy,
     session: BrowserSession,
     positions: Positions,
 }
 
 impl Preview {
+    #[cfg(test)]
+    pub(in crate::directory) fn contains_row(&self, id: [u8; 32]) -> bool {
+        self.rows.entries.iter().any(|r| r.row.id == id)
+    }
+
     /// Evaluates the surviving replacements against the durable recipient.
     /// Only a confirmed frame may advance that recipient.
     pub(in crate::directory) fn render(
@@ -1070,6 +1147,13 @@ impl Preview {
         rows: super::Prefix,
         time: u64,
     ) -> Option<Vec<u8>> {
+        // A direct Reader can keep the same role after the principal
+        // supplying additional clearance leaves the space.
+        if self.membership_position != live.core.membership_position()
+            || self.reader != peer.reader(live)
+        {
+            return None;
+        }
         let read = demand.application.as_ref()?;
         let request = read.subscription(live, demand, sub)?;
         let verified = self.checked.verified();
@@ -1086,7 +1170,7 @@ impl Preview {
         let mut world = client::materialize(
             &policy,
             plan,
-            self.rows.iter().cloned(),
+            self.rows.entries.iter().cloned(),
             &mut labels,
             &classes,
         )

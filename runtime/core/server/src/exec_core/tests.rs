@@ -477,12 +477,45 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
 
 #[test]
 fn cold_scan_and_installed_image_deliver_the_same_rows() {
-    check_cold_scan(0);
+    check_cold_scan(external_text_plan(), 0);
 }
 
 #[test]
 fn cold_projection_drops_expired_external_values_between_batches() {
-    let counts = check_cold_scan(1025);
+    check_expired_batches(external_text_plan());
+}
+
+#[test]
+fn cold_projection_drops_expired_external_values_before_the_target_header() {
+    let mut plan = external_text_plan();
+    let mut source = fixture();
+    let mut target = source.relations.remove(&REL).unwrap();
+    target.row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(source.types[ROW.0 as usize].clone());
+    let reference = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::RowRef {
+            row_type: target.row_type,
+        },
+    });
+    plan.relations.insert(RelationId(1), target);
+    let mut column = plan.relations[&REL].fields[&KEY].clone();
+    column.ty = field(reference);
+    column.ty.optional = true;
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(2), column.ty.clone());
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .insert(FieldId(2), column);
+    check_expired_batches(plan);
+}
+
+fn check_expired_batches(plan: ExecutablePlan) {
+    let counts = check_cold_scan(plan, 1025);
     assert!(counts.len() > 1);
     assert_eq!(counts.iter().sum::<usize>(), 1025);
     assert!(
@@ -491,9 +524,8 @@ fn cold_projection_drops_expired_external_values_between_batches() {
     );
 }
 
-fn check_cold_scan(expired: usize) -> Vec<usize> {
+fn check_cold_scan(plan: ExecutablePlan, expired: usize) -> Vec<usize> {
     let dir = tempfile::tempdir().unwrap();
-    let plan = external_text_plan();
     let hash = write(dir.path(), &plan);
     let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[]).unwrap());
     let actor = ActingSession {

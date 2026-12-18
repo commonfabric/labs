@@ -394,7 +394,24 @@ impl ProjectionScan<'_> {
                     }
                 }
             }
-            Batch::Rows(rows) if self.pending != 0 => self.queued.push(rows),
+            Batch::Rows(mut rows) if self.pending != 0 => {
+                // Expired rows still count against the headers, but the
+                // executor skips their fields before resolving references.
+                let time = self.query.policy.time;
+                let expired = rows
+                    .extract_if(.., |r| {
+                        r.row
+                            .expiry
+                            .is_some_and(|end| end < 0 || (end as u64) < time)
+                    })
+                    .collect::<Vec<_>>();
+                if !expired.is_empty() {
+                    self.apply(expired)?;
+                }
+                if !rows.is_empty() {
+                    self.queued.push(rows);
+                }
+            }
             Batch::Rows(rows) => self.apply(rows)?,
         }
         Ok(())
