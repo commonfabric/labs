@@ -87,12 +87,13 @@ export async function withDeployment<T>(
         data_dir: dir,
       }),
     );
+    const extraIssuers = issuers.filter((issuer) => issuer.did !== key.did);
     await Deno.writeTextFile(
       join(dir, "creation.json"),
       JSON.stringify({
         creators: {
           [key.did]: 8,
-          ...Object.fromEntries(issuers.map((issuer) => [issuer.did, 1])),
+          ...Object.fromEntries(extraIssuers.map((issuer) => [issuer.did, 1])),
         },
         invitation_lifetime_ms: 120000,
       }),
@@ -100,7 +101,7 @@ export async function withDeployment<T>(
     let process: Awaited<ReturnType<typeof start>> | undefined;
     try {
       process = await start(server, file, config);
-      for (const issuer of [key, ...issuers]) {
+      for (const issuer of [key, ...extraIssuers]) {
         await createSpace(
           process.origin,
           identity,
