@@ -51,6 +51,25 @@ impl Entry {
     fn heap_bytes(&self) -> usize {
         self.keys.capacity() * size_of::<(Input, Scalar)>()
             + self.targets.capacity() * size_of::<RowKey>()
+            + self
+                .keys
+                .iter()
+                .map(|(input, _)| input_heap_bytes(input))
+                .sum::<usize>()
+    }
+}
+
+/// Charges each operand pair and its two Rc counters. Shared subtrees
+/// are conservatively charged once per occurrence in the bounded tree.
+fn input_heap_bytes(input: &Input) -> usize {
+    match input {
+        Input::Argument(_) | Input::Literal(_) => 0,
+        Input::Arithmetic(_, operands) => {
+            size_of::<(Input, Input)>()
+                + 2 * size_of::<usize>()
+                + input_heap_bytes(&operands.0)
+                + input_heap_bytes(&operands.1)
+        }
     }
 }
 
@@ -636,13 +655,10 @@ impl Read<'_, '_> {
     }
 }
 
-#[test]
-fn projection_bytes_charge_repeated_link_buffers_and_reverse_postings() {
-    let mut world = crate::World::default();
-    let relation = RelationId(0);
-    let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
-    let mut index = Index {
-        metadata: versions(&world),
+#[cfg(test)]
+fn empty_index(world: &crate::World, relation: RelationId) -> Index {
+    Index {
+        metadata: versions(world),
         version: world.row_order.order_version(relation),
         sort_cost: 0,
         ids: vec![],
@@ -657,7 +673,53 @@ fn projection_bytes_charge_repeated_link_buffers_and_reverse_postings() {
         entries: vec![],
         entry_bytes: 0,
         dirty: Default::default(),
+    }
+}
+
+#[test]
+fn projection_bytes_charge_arithmetic_operands_until_refresh_or_eviction() {
+    let mut world = crate::World::default();
+    let relation = RelationId(0);
+    let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
+    let empty = world.projection_bytes();
+    let index = empty_index(&world, relation);
+    world.rows.cache.borrow_mut().0.insert(site, index);
+    let record = |world: &crate::World, i, input| {
+        let miss = miss::Miss {
+            keys: vec![(input, Scalar::Int(1))],
+            targets: vec![],
+        };
+        let mut cache = world.rows.cache.borrow_mut();
+        let index = cache.0.get_mut(&site).unwrap();
+        index.record(i, miss, &mut Trace::default(), true).unwrap();
     };
+    let arithmetic = || {
+        let left = Input::Arithmetic(
+            0,
+            Rc::new((Input::Argument(0), Input::Literal(ConstantId(0)))),
+        );
+        Input::Arithmetic(1, Rc::new((left, Input::Argument(1))))
+    };
+    // Keep both posting buckets live while replacing the third row.
+    record(&world, 0, arithmetic());
+    record(&world, 1, Input::Argument(0));
+    record(&world, 2, Input::Argument(0));
+    let baseline = world.projection_bytes();
+    record(&world, 2, arithmetic());
+    let node = size_of::<(Input, Input)>() + 2 * size_of::<usize>();
+    assert_eq!(world.projection_bytes(), baseline + 2 * node);
+    record(&world, 2, Input::Argument(0));
+    assert_eq!(world.projection_bytes(), baseline);
+    world.rows.cache.borrow_mut().0.remove(&site);
+    assert_eq!(world.projection_bytes(), empty);
+}
+
+#[test]
+fn projection_bytes_charge_repeated_link_buffers_and_reverse_postings() {
+    let mut world = crate::World::default();
+    let relation = RelationId(0);
+    let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
+    let mut index = empty_index(&world, relation);
     let target = RowKey {
         relation: RelationId(1),
         id: Id::from_bytes([1; 32]),
