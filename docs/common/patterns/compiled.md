@@ -98,10 +98,15 @@ space and change its membership.
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
 
-For one editing role and read-only viewers, use ordinary handlers even if
-only one person edits. By default, `handler` requires `writer` access. It
-admits `owner` and `writer` and refuses `reader`. Reserve `RequiresOwner<Event>`
-for a second editing tier with owner-only actions that exclude writers.
+When a pattern has one editing tier, editors hold `writer` or `owner` and
+read-only viewers hold `reader`. Use `handler<Event, State>` even when only one
+named person edits or runs the board. The handler already refuses `reader`.
+Adding `RequiresOwner<Event>` would also refuse `writer` callers. Checking only
+`myRole() === "owner"` would hide their editing controls.
+
+Reserve both for a second editing tier where regular writers make ordinary edits
+and owners alone can take privileged actions such as locking, finalizing, or
+canceling.
 
 `AdmitsSender<Event>` sets the minimum role to `sender`. All four roles
 (`sender`, `reader`, `writer` and `owner`) qualify, subject to deployment
@@ -111,8 +116,10 @@ against that principal before writing.
 
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
-`@commonfabric/pattern-language` and call `myRole()` to read the viewer's role
-in the current space.
+`@commonfabric/pattern-language` and read the viewer's role in the current space
+with `const role = myRole()`. Show ordinary editing controls when
+`role === "owner" || role === "writer"`. Use `role === "owner"` only for
+controls bound to `RequiresOwner` handlers.
 
 For a write requiring review, wrap the protected field in
 `TrustedActionWrite<T, typeof commit>`, bind the named
