@@ -271,6 +271,7 @@ impl Evaluator<'_> {
             budget,
             queries: vec![id],
             grouped_counts: None,
+            omitted_fuel: 0,
             row_bytes: 0,
             unavailable: vec![],
             display: None,

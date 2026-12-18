@@ -227,15 +227,16 @@ async function exercise() {
     .click();
   // LABEL-109 withholds the destination in this private selection.
   // CLIENT-110 keeps the caption and removes the interactive anchor.
-  const resource = (page: Page) =>
-    button(page, "Remove link").locator("..").filter({
-      hasText: "Planting guide",
+  const checkResource = async (page: Page, present = true) => {
+    // With the anchor withheld, the caption and author share a container.
+    await page.getByText("Planting guide").waitFor({
+      state: present ? "visible" : "detached",
     });
-  const checkResource = async (page: Page) => {
-    const row = resource(page);
-    await row.waitFor();
-    expect(await row.locator('a, [role="link"], [href]').count()).toBe(0);
-    expect(await row.innerHTML()).not.toContain("https://example.org/garden");
+    const links = page.locator("strong").filter({ hasText: /^Links · / })
+      .locator("..");
+    await links.waitFor();
+    expect(await links.locator('a, [role="link"], [href]').count()).toBe(0);
+    expect(await links.innerHTML()).not.toContain("https://example.org/garden");
   };
   await checkResource(a);
   expect(
@@ -266,8 +267,10 @@ async function exercise() {
   await capture(a, "narrow");
   await a.setViewportSize({ width: 960, height: 980 });
   await click("Remove link");
-  await resource(a).waitFor({ state: "detached" });
-  await resource(b).waitFor({ state: "detached" });
+  for (const page of [a, b]) {
+    await button(page, "Remove link").waitFor({ state: "detached" });
+    await checkResource(page, false);
+  }
   await button(a, "Remove comment").first().click();
   await b.locator("cf-markdown em").filter({ hasText: "pots" }).waitFor({
     state: "detached",

@@ -1455,7 +1455,15 @@ pub(crate) fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<Val
             return false;
         }
     }
-    !matches!(body.exit,Exit::Yield{value:Some(v)}|Exit::Return{value:Some(v)} if v==input)
+    match &body.exit {
+        Exit::Yield { value } | Exit::Return { value } => *value != Some(input),
+        Exit::Branch { target } => !target.arguments.contains(&input),
+        Exit::BranchIf { condition, yes, no } => {
+            *condition != input && !yes.arguments.contains(&input) && !no.arguments.contains(&input)
+        }
+        Exit::Fault { reason } => *reason != input,
+        Exit::InvalidValue => true,
+    }
 }
 
 // An editor whose guarded value is copied from a session column already

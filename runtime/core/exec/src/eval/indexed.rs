@@ -60,6 +60,49 @@ impl WindowRead<'_> {
         }
     }
 
+    /// A single public stream already has the final order. An expired
+    /// loaded slot requires a longer seek, so defer to the full evaluator.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn public_ids(&self, source: Source<'_>) -> Option<Vec<[u8; 32]>> {
+        let limit = self.count.try_into().ok()?;
+        let index = self.index;
+        let prefix = self.prefix;
+        match source {
+            Source::Loaded(image) => image
+                .window(commonfabric_core_store::image::Window {
+                    index,
+                    class: 0,
+                    prefix,
+                    reverse: false,
+                    limit,
+                })
+                .ok()?
+                .into_iter()
+                .map(|slot| {
+                    let row = image.row_header(slot)?;
+                    (row.partition == 0 && row.expiry.is_none_or(|t| t >= self.now))
+                        .then_some(row.id)
+                })
+                .collect(),
+            Source::Sqlite(snapshot, relation) => snapshot
+                .window_ids(
+                    relation,
+                    commonfabric_core_store::binding::Window {
+                        index,
+                        class: 0,
+                        prefix,
+                        reverse: false,
+                        limit,
+                    },
+                    self.now,
+                )
+                .ok()?
+                .into_iter()
+                .map(|(id, part)| (part == 0).then_some(id))
+                .collect(),
+        }
+    }
+
     fn page(
         &self,
         source: &Source<'_>,

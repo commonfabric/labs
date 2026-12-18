@@ -193,23 +193,39 @@ impl Snapshot<'_> {
             "SELECT {} FROM {table} WHERE id > ? ORDER BY id LIMIT 1024",
             schema.value_columns().join(", ")
         );
-        // Large documents can expand from external blobs. Limit the
-        // decoded payload independently of the commit's WAL page bound.
         let mut rows = Vec::new();
         let mut bytes = 0;
-        for raw in select_rows(self.db, &sql, [after], schema)? {
-            let row = raw.decode(self.db, self.catalog, &table, schema)?;
-            for field in row.fields.values() {
-                if let Value::Text(value) | Value::Bytes(value) | Value::Opaque(value) = field {
-                    bytes += value.len();
-                }
-            }
+        self.db.scan(&sql, [after], |raw| {
+            let row = read_row(raw, schema)?.decode(self.db, self.catalog, &table, schema)?;
+            bytes += row.fields.values().map(Value::decoded_bytes).sum::<usize>();
             rows.push(row);
-            if bytes >= 8 * 1024 * 1024 {
-                break;
-            }
-        }
+            // Finish the crossing row so even one oversized document advances the cursor.
+            Ok(bytes < 8 * 1024 * 1024)
+        })?;
         Ok(rows)
+    }
+
+    /// Seeks a live prefix of a fixed-width index without reading row payloads.
+    pub fn window_ids(
+        &self,
+        relation: RelationKey,
+        window: Window<'_>,
+        now: i64,
+    ) -> Result<Vec<([u8; 32], u32)>> {
+        let schema = self.catalog.schema(relation)?;
+        let Some((query, access)) = window_query(relation, schema, &window, None)? else {
+            return Ok(vec![]);
+        };
+        if access.keys.iter().any(|&(column,_)| matches!(column, Column::Field(id) if schema.fields[&id].kind.external_column())) {
+            return Err(Error::Format("External order keys require a full window seek"));
+        }
+        let query = query.constrain("(expiry IS NULL OR expiry >= ?)", [integer(now)]);
+        let order = schema.order(access, window.reverse, window.prefix.len());
+        self.db.query(
+            &query.select("id, part", &order),
+            query.params(window.limit as usize),
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
     }
 
     /// Loads every row in an installed relation inside the snapshot.
@@ -1838,6 +1854,55 @@ mod tests {
     use rusqlite::OpenFlags;
 
     use super::*;
+
+    #[test]
+    fn text_backfill_stops_stepping_sqlite_at_the_decoded_byte_bound() -> Result<()> {
+        let relation = RelationKey {
+            lineage: LineageId([1; 32]),
+            relation: RelationId(1),
+        };
+        let schema = Schema {
+            layout: 1,
+            generation: 0,
+            fields: Default::default(),
+            indexes: Default::default(),
+        };
+        let table = schema.table(relation);
+        let layout = Layout::new(1, [(1, key::Kind::Bytes)].into());
+        let bytes = layout.encode(&[(1, Value::Bytes(vec![1; 1024 * 1024]))].into(), |_| None)?;
+        let db = Database::open(
+            Path::new(":memory:"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
+        db.batch(&schema.create_table(&table))?;
+        for id in 1..=12u8 {
+            db.execute(
+                &format!(
+                    "INSERT INTO {table} VALUES (?,0,zeroblob(32),NULL,0,0,0,0,0,NULL,0,NULL,?)"
+                ),
+                params![[id; 32], bytes],
+            )?;
+        }
+        let catalog = Catalog {
+            schemas: [(relation, schema)].into(),
+            layouts: [(1, (table, layout))].into(),
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            db: &db,
+            catalog: &catalog,
+            observe: None,
+            combined: None,
+        };
+        db.take_work();
+        let page = snapshot.text_backfill(relation, &[])?;
+        assert_eq!(page.len(), 8);
+        assert_eq!(db.take_work().rows_read, 8);
+        let rest = snapshot.text_backfill(relation, &page.last().unwrap().id)?;
+        assert_eq!(rest.len(), 4);
+        assert_eq!(rest[0].id, [9; 32]);
+        Ok(())
+    }
 
     #[test]
     fn t_store_9_explain_uses_an_index_seek_with_no_temporary_sort() {

@@ -264,6 +264,17 @@ struct Index {
 
 impl Indexes {
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        // Each position also has an inverse entry holding its keys and labels.
+        self.0
+            .iter()
+            .map(|((_, fields), index)| {
+                index.previous.len() * (256 + 128 * fields.len()) + 64 * index.dirty.len()
+            })
+            .sum()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn changed(&mut self, key: &RowKey) {
         for ((r, _), index) in &mut self.0 {
             if key.relation == *r {

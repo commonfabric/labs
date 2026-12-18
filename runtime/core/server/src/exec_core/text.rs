@@ -7,7 +7,7 @@ use commonfabric_core_store::{
     search::{Document, RowKey},
     sequencer::{BatchView, DeriveHook, DerivedBatch, DerivedRows},
 };
-use std::{borrow::Cow, cell::RefCell};
+use std::borrow::Cow;
 
 pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
@@ -163,17 +163,12 @@ impl ExecSpaceCore {
 pub(crate) struct DirectoryText {
     roots: Sites,
     sites: Sites,
-    pending: Batch,
     retire: Vec<u32>,
 }
 
 impl DirectoryText {
-    pub(crate) fn prepare(&self) -> impl DeriveHook + '_ {
-        Prepare([self.sites.clone(), self.roots.clone()], &self.pending)
-    }
-
-    pub(crate) fn write(&self, writer: &Writer) -> binding::Result<()> {
-        self.pending.write(writer)
+    pub(crate) fn prepare(&self) -> impl DeriveHook {
+        Prepare([self.sites.clone(), self.roots.clone()], Vec::new())
     }
 }
 
@@ -298,7 +293,7 @@ pub(super) fn install(
         }
     }
     if demand.is_none() {
-        store.write(|w| w.retire_text_sites(ordinal))?;
+        store.clear_removed_root_sites(ordinal)?;
     }
     Ok(())
 }
@@ -415,17 +410,13 @@ fn change(
 
 type Change = (Site, Option<Row>, Option<Row>);
 
-#[derive(Default)]
-pub(super) struct Batch(RefCell<Vec<Change>>);
-
 /// A root handler and an exported directory verb can edit the same
 /// collection. Maintain the matching directory layout in the same commit.
-pub(super) fn root_writes<'a>(
+pub(super) fn root_writes(
     store: &Store,
     assets: &PlanAssets,
     roots: Sites,
-    pending: &'a Batch,
-) -> binding::Result<Prepare<'a>> {
+) -> binding::Result<Prepare> {
     let mut directory = Sites::new();
     for (hash, asset) in assets.roots() {
         let plan = asset.installed.verified().executable();
@@ -447,31 +438,30 @@ pub(super) fn root_writes<'a>(
             Ok(())
         })?;
     }
-    Ok(Prepare([roots, directory], pending))
+    Ok(Prepare([roots, directory], Vec::new()))
 }
 
-pub(super) struct Prepare<'a>(pub [Sites; 2], pub &'a Batch);
+pub(super) struct Prepare(pub [Sites; 2], Vec<Change>);
 
-impl DeriveHook for Prepare<'_> {
+impl DeriveHook for Prepare {
     fn flush(&mut self, _: RelationKey, _: &BatchView) -> binding::Result<DerivedRows> {
         Err(Error::Format("A text index is not a derived row relation"))
     }
     fn finish(&mut self, view: &BatchView) -> binding::Result<DerivedBatch> {
-        let mut pending = self.1.0.borrow_mut();
+        self.1.clear();
         for ((k, _), row) in view.changes() {
             for sites in self.0.iter().filter_map(|layout| layout.get(&k.lineage)) {
                 for site in sites.values().filter(|site| site.relation == k.relation) {
-                    pending.push((site.clone(), row.before.clone(), row.after.clone()));
+                    self.1
+                        .push((site.clone(), row.before.clone(), row.after.clone()));
                 }
             }
         }
         Ok(DerivedBatch::default())
     }
-}
 
-impl Batch {
-    pub fn write(&self, w: &Writer) -> binding::Result<()> {
-        let mut changes = self.0.take();
+    fn write_indexes(&mut self, w: &Writer) -> binding::Result<()> {
+        let changes = &mut self.1;
         // The sequencer coalesces a batch by identity. Restore append
         // order within that batch before assigning fresh entry numbers.
         changes.sort_by_key(|(_, old, new)| {
@@ -480,7 +470,7 @@ impl Batch {
                 new.as_ref().and_then(|r| r.occurrence.clone()),
             )
         });
-        for (site, old, new) in changes {
+        for (site, old, new) in changes.drain(..) {
             change(w, &site, old.as_ref(), new.as_ref())?
         }
         Ok(())
@@ -731,7 +721,7 @@ mod tests {
         let batch =
             ExecSpaceCore::directory_text(&mut store, Some(&plan), PlanHash([7; 32]), &overlay)
                 .unwrap();
-        store.write(|w| batch.write(w)).unwrap();
+        assert!(batch.sites.is_empty());
         let count: usize = db
             .query_row(
                 "SELECT count(*) FROM search_members WHERE idx=?",
@@ -806,7 +796,6 @@ mod tests {
         };
         store
             .write(|w| {
-                other.write(w)?;
                 change(
                     w,
                     &other.sites[&plan.header.lineage][&QUERY],
@@ -1054,6 +1043,113 @@ mod tests {
     }
 
     #[test]
+    fn removed_root_resumes_physical_cleanup_after_unpublication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let mut store = Store::open(&path).unwrap();
+        let site = large_backfill(&mut store, &plan, 1024);
+        store
+            .write(|w| w.publish_text_site(site.index, b"previous"))
+            .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let count = |table: &str| {
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(count("search_members"), 1024);
+        assert!(count("search_term_stats") > 0);
+        // The first retirement commit is durable, with the postings still on disk.
+        store.write(|w| w.unpublish_text_site(site.index)).unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let replacement = fixture();
+        let file = dir.path().join("replacement.plan");
+        std::fs::write(&file, encode_executable(&replacement).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        install(&mut store, &assets, &mut Sites::new(), None).unwrap();
+        for table in [
+            "search_formats",
+            "search_members",
+            "search_parts",
+            "search_presence",
+            "search_stats",
+            "search_term_stats",
+            "text_classes",
+            "text_sites",
+            "root_text_sites",
+        ] {
+            assert_eq!(count(table), 0, "{table}");
+        }
+        assert_eq!(count("sqlite_schema WHERE name LIKE 'search_00000000%'"), 0);
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    }
+
+    #[test]
+    fn unchanged_root_indexes_a_write_after_asset_replacement_before_subscription() {
+        use commonfabric_core_store::sequencer::{BatchLimits, Sequencer};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let mut other = fixture();
+        other.header.lineage = LineageId([77; 32]);
+        let sibling = dir.path().join("other.plan");
+        std::fs::write(&sibling, encode_executable(&other).unwrap()).unwrap();
+        let assets = Arc::new(PlanAssets::load(&[file.clone(), sibling.clone()]).unwrap());
+        let mut store = Store::open(&path).unwrap();
+        store.install_plan(&plan).unwrap();
+        let mut bindings = BrowserBindings::new(assets, vec![], Default::default());
+        bindings.install_indexes(&mut store).unwrap();
+        other.types.push(TypeDef::Bool);
+        std::fs::write(&sibling, encode_executable(&other).unwrap()).unwrap();
+        bindings.replace_assets(Arc::new(PlanAssets::load(&[file, sibling]).unwrap()));
+        let relation = key(&plan, REL);
+        let mut row = empty([3; 32], [0; 32], 0, &store.indexes(relation).unwrap());
+        row.fields
+            .insert(KEY.0, Stored::text(&Text::from("alphabet")));
+        let mut prepare = root_writes(&store, &bindings.assets, bindings.text_sites()).unwrap();
+        let event = QueuedEvent {
+            ingress: 1,
+            principal: [1; 32],
+            target: vec![1],
+            retry_key: None,
+            plan_hash: executable_hash(&plan).unwrap().0,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: 1,
+            random_seed: [1; 32],
+        };
+        Sequencer::open(&mut store, BatchLimits::default())
+            .unwrap()
+            .submit(
+                vec![event],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![1]));
+                    overlay.upserts.push((relation, row.clone()));
+                    Ok(overlay)
+                },
+                BatchOptions {
+                    derive: Some(&mut prepare),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        bindings.install_indexes(&mut store).unwrap();
+        assert_matches_scan(
+            &store,
+            &plan,
+            &bindings.sites[&plan.header.lineage],
+            Some(1),
+        );
+    }
+
+    #[test]
     fn cold_search_survives_directory_verb_admission() {
         let dir = tempfile::tempdir().unwrap();
         let plan = search_plan();
@@ -1086,8 +1182,7 @@ mod tests {
             .read(|s| s.text_number(REL.0, &row.id))
             .unwrap()
             .unwrap();
-        let pending = Batch::default();
-        let prepare = root_writes(&store, &assets, sites, &pending).unwrap();
+        let prepare = root_writes(&store, &assets, sites).unwrap();
         let mut edited = row.clone();
         edited
             .fields

@@ -59,16 +59,60 @@ CREATE TABLE IF NOT EXISTS search_formats (
 );";
 
 impl Store {
+    /// Root ownership survives unpublication and every WAL-sized purge.
+    /// Kept relations and directory sites share the search tables.
+    pub fn clear_removed_root_sites(&mut self, count: u32) -> Result<()> {
+        let removed = self.read(|s| {
+            let db = s.db();
+            let tables = db.query(
+                "SELECT name FROM sqlite_schema WHERE name IN ('text_sites','root_text_sites')",
+                [],
+                |r| r.get::<_, String>(0),
+            )?;
+            let mut ids = Vec::new();
+            if tables.iter().any(|t| t == "text_sites") {
+                ids.extend(db.query(
+                    "SELECT idx FROM text_sites WHERE idx>=?1 AND idx<2147483648
+                     UNION SELECT idx FROM text_classes WHERE idx>=?1 AND idx<2147483648",
+                    [count],
+                    |r| r.get::<_, u32>(0),
+                )?);
+            }
+            if tables.iter().any(|t| t == "root_text_sites") {
+                ids.extend(db.query(
+                    "SELECT idx FROM root_text_sites WHERE idx>=?",
+                    [count],
+                    |r| r.get::<_, u32>(0),
+                )?);
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            Ok(ids)
+        })?;
+        for id in removed {
+            self.clear_text_site(id)?;
+        }
+        Ok(())
+    }
+
     /// Erases a retired projection in bounded batches. Shared numbers and
     /// numbers of rows still in the collection survive the rebuild.
     pub fn clear_text_site(&mut self, id: u32) -> Result<()> {
         let index = Index { id, fields: 1 };
-        self.write(|w| w.unpublish_text_site(index))?;
+        self.write(|w| {
+            if id < 1 << 31 {
+                w.write_op(|db| crate::binding::register_root_text_site(db, id))?;
+            }
+            w.unpublish_text_site(index)
+        })?;
         self.purge_retired_text(index)?;
         self.write(|w| {
             w.write_op(|db| {
                 db.execute("DELETE FROM search_formats WHERE idx=? AND ready=-1", [id])?;
                 db.execute("DELETE FROM meta WHERE k=?", [index.cleanup_key()])?;
+                if id < 1 << 31 {
+                    db.execute("DELETE FROM root_text_sites WHERE idx=?", [id])?;
+                }
                 Ok(())
             })
         })

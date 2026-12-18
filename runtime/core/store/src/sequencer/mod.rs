@@ -246,8 +246,14 @@ pub trait DeriveHook {
     /// The result is a preview. Implementations must not publish its effects.
     fn flush(&mut self, relation: RelationKey, view: &BatchView<'_>) -> Result<DerivedRows>;
 
-    /// Computes the final derived writes and firings once per batch (STORE-24).
+    /// Computes derived writes and firings for this accepted prefix (STORE-24).
     fn finish(&mut self, view: &BatchView<'_>) -> Result<DerivedBatch>;
+
+    /// Writes derived indexes in the row transaction. After a WAL rollback
+    /// `finish` replaces all pending changes before the next attempt.
+    fn write_indexes(&mut self, _writer: &Writer<'_>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The plane's transaction hook for dictionary, policy, and authority writes.
@@ -857,7 +863,7 @@ impl<'a> Sequencer<'a> {
                         });
                     }
                 }
-                prepared.commit(writer, self.state.epoch, plane)
+                prepared.commit(writer, self.state.epoch, plane, &mut options.derive)
             });
             match outcome {
                 Ok(mut report) => {

@@ -760,6 +760,8 @@ fn check_topics_views(guard: Option<&str>) {
             })
             .unwrap();
     }
+    let bytes = world.projection_bytes();
+    assert!(bytes <= 16 * 1024 * 1024, "{bytes}");
     let first = baseline(&plan);
     let (session, _) = first.policy.session(&first.session, 0, &labels).unwrap();
     let identity = SpaceIdentity::new(&[9; 32]);
@@ -797,6 +799,7 @@ fn check_topics_views(guard: Option<&str>) {
             &verified, &world, &session, &identity, &bindings, &authority,
         );
         let mut counts = EvalCounters::default();
+        store.take_work();
         let output = store
             .read(|snapshot| {
                 Ok(evaluator.read_view(
@@ -813,6 +816,7 @@ fn check_topics_views(guard: Option<&str>) {
             })
             .unwrap()
             .unwrap();
+        assert_eq!(store.take_work().rows_decoded, 0);
         assert_eq!(output.rows.len(), expected);
         assert_eq!(counts.rows_scanned, 0);
         assert_eq!(
@@ -832,6 +836,24 @@ fn check_topics_views(guard: Option<&str>) {
                 &mut EvalCounters::default(),
             )
             .unwrap();
+        let tight = store
+            .read(|snapshot| {
+                Ok(evaluator.read_view(
+                    view,
+                    &[],
+                    Some(indexed::Access {
+                        source: indexed::Source::Sqlite(snapshot, key),
+                        classes: &[(0, public.clone())].into(),
+                    }),
+                    &mut labels,
+                    1000,
+                    &mut EvalCounters::default(),
+                ))
+            })
+            .unwrap();
+        let full = evaluator.query(query, &[], &mut labels, 1000, &mut EvalCounters::default());
+        assert!(matches!(full, Err(commonfabric_core_exec::Refusal::Limit)));
+        assert_eq!(tight.err(), full.err(), "{path}");
         assert_eq!(output.existence, reference.existence);
         assert_eq!(output.rows.len(), reference.rows.len());
         for (actual, full) in output.rows.iter().zip(reference.rows) {
@@ -886,4 +908,181 @@ fn check_topics_views(guard: Option<&str>) {
         result,
         Err(commonfabric_core_exec::Refusal::Refused)
     ));
+}
+
+#[test]
+fn mounted_predicate_observes_a_row_forwarded_by_leave() {
+    use commonfabric_core_exec::{
+        Datum, Reference, RowKey, World,
+        eval::{EvalCounters, indexed},
+    };
+    use commonfabric_core_kernel::LabelDictionary;
+    let mut plan = fixture();
+    let boolean = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Bool);
+    let signature = TypeId(plan.types.len() as u32);
+    let parameters = vec![REF, REF];
+    plan.types.push(TypeDef::Signature {
+        parameters: parameters.clone(),
+        result: boolean,
+    });
+    let condition = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: boolean,
+        value: Literal::Bool { value: true },
+    });
+    let leave = Box::new(Arm {
+        arguments: vec![ValueId(1)],
+        body: Block {
+            parameters: vec![REF],
+            result: Some(REF),
+            instructions: vec![],
+            exit: Exit::Branch {
+                target: Branch {
+                    depth: 0,
+                    kind: BranchKind::Leave,
+                    arguments: vec![ValueId(0)],
+                },
+            },
+        },
+    });
+    let function = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(Function {
+        signature,
+        kind: FunctionKind::Pure,
+        locals: vec![],
+        calls: Default::default(),
+        effects: Default::default(),
+        result_label: LabelExpr::Dynamic,
+        body: Block {
+            parameters,
+            result: None,
+            instructions: vec![
+                instruction(
+                    Some(boolean),
+                    Operation::Constant {
+                        constant: condition,
+                    },
+                ),
+                instruction(
+                    Some(REF),
+                    Operation::If {
+                        condition: ValueId(2),
+                        yes: leave.clone(),
+                        no: leave,
+                    },
+                ),
+                instruction(
+                    Some(boolean),
+                    Operation::RefEq {
+                        left: ValueId(3),
+                        right: ValueId(0),
+                    },
+                ),
+            ],
+            exit: Exit::Return {
+                value: Some(ValueId(4)),
+            },
+        },
+    });
+    let query = QueryId(1);
+    let edge = |i| QueryEdge {
+        node: NodeId(i),
+        row_type: REF,
+    };
+    plan.queries.insert(
+        query,
+        QueryDef {
+            nodes: vec![
+                QueryNode {
+                    row_type: REF,
+                    operator: Operator::Scan { relation: REL },
+                },
+                QueryNode {
+                    row_type: REF,
+                    operator: Operator::Project {
+                        from: edge(0),
+                        function,
+                        sources: vec![],
+                        arguments: vec![QueryArgument::Parameter { id: ParameterId(0) }],
+                        filter: true,
+                        first: false,
+                    },
+                },
+            ],
+            output: edge(1),
+            ..point_query()
+        },
+    );
+    let branch_view = ViewId(1);
+    let mut view = plan.views[&VIEW].clone();
+    view.template = None;
+    view.query = query;
+    view.row_type = REF;
+    plan.views.insert(branch_view, view);
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("branch")).unwrap();
+    store.install_plan(&plan).unwrap();
+    let relation = key(&plan, REL);
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let mut world = World::default();
+    world.existence.insert(REL, public.clone());
+    world.field_labels.insert((REL, KEY), public.clone());
+    let target = RowKey {
+        relation: REL,
+        id: Id::from_bytes([7; 32]),
+    };
+    let mut row = empty([7; 32], [0; 32], 0, &store.indexes(relation).unwrap());
+    row.fields.insert(KEY.0, Stored::Int(1));
+    store.write(|w| w.upsert(relation, &row)).unwrap();
+    world.rows.insert(
+        target.clone(),
+        commonfabric_core_exec::Row {
+            existence: public.clone(),
+            fields: [(KEY, Datum::new(Value::Int(1), public.clone()))].into(),
+        },
+    );
+    let first = baseline(&plan);
+    let (session, _) = first.policy.session(&first.session, 0, &labels).unwrap();
+    let identity = SpaceIdentity::new(&[9; 32]);
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let evaluator = Evaluator::new(
+        &verified, &world, &session, &identity, &bindings, &authority,
+    );
+    let args = [Datum::new(
+        Value::Reference(Reference::Row(target)),
+        labels.intern(private("reader")).unwrap(),
+    )];
+    let full = evaluator
+        .query(
+            query,
+            &args,
+            &mut labels,
+            10000,
+            &mut EvalCounters::default(),
+        )
+        .unwrap();
+    assert_eq!(full.rows.len(), 1);
+    let mounted = store
+        .read(|snapshot| {
+            Ok(evaluator.read_view(
+                branch_view,
+                &args,
+                Some(indexed::Access {
+                    source: indexed::Source::Sqlite(snapshot, relation),
+                    classes: &[(0, public.clone())].into(),
+                }),
+                &mut labels,
+                10000,
+                &mut EvalCounters::default(),
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(mounted.existence, full.existence);
+    assert_eq!(mounted.rows.len(), 1);
+    assert_eq!(mounted.rows[0].record, full.rows[0].record);
 }

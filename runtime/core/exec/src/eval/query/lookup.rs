@@ -13,6 +13,17 @@ type Site = (PlanHash, RelationId, FunctionId, bool);
 pub(crate) struct LookupCache(BTreeMap<Site, Index>);
 
 impl LookupCache {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        // Each indexed row retains an ID, order and inverse positions, a
+        // group posting and the keys and reverse postings of its inputs.
+        self.0
+            .values()
+            .map(|index| {
+                index.entries.len() * (128 + 256 * index.inputs.len()) + 64 * index.dirty.len()
+            })
+            .sum()
+    }
+
     pub(crate) fn changed(&mut self, key: &RowKey) {
         for ((_, relation, _, _), index) in &mut self.0 {
             if *relation == key.relation || !index.dependents.positions(key).is_empty() {
@@ -310,17 +321,33 @@ impl Read<'_, '_> {
         self.existence(relation).ok()?;
         self.observe(&self.labels.public()).ok()?;
         let mut args = Vec::new();
-        self.append_arguments(&mut args, arguments, params).ok()?;
-        // The proof above excludes every use of the last formal, including
-        // through a nested arm. Supply its type without fetching a source row.
-        args.push(Datum::new(
-            Value::Reference(Reference::Row(RowKey::start(relation))),
-            self.observation.clone(),
-        ));
-        self.charge(args.len()).ok()?;
-        let result = self.function(function, args).ok()?;
-        self.observe(&result.label).ok()?;
-        matches!(*result.value, Value::Bool(false)).then_some(())
+        let guarded = self.append_arguments(&mut args, arguments, params).ok()?;
+        // The last formal cannot be read, including through a nested arm.
+        let row = OutputRow {
+            id: Id::from_bytes([0; 32]),
+            record: Datum::new(
+                Value::Reference(Reference::Row(RowKey::start(relation))),
+                self.observation.clone(),
+            ),
+            order: ordinal(0),
+        };
+        self.project_row(function, &args, &guarded, true, &row, Default::default())
+            .ok()?
+            .is_none()
+            .then_some(())?;
+        // Repeat under the joined observation to measure the steady cost.
+        let observed = self.observation.clone();
+        let fuel = self.fuel.remaining();
+        if self
+            .project_row(function, &args, &guarded, true, &row, Default::default())
+            .ok()?
+            .is_some()
+            || observed != self.observation
+        {
+            return None;
+        }
+        let cost = fuel - self.fuel.remaining();
+        self.cover_scan(relation, 1, cost + 2, 1).ok()
     }
 
     /// A failed proof or partial budget replays the ordinary nodes in order,
@@ -399,6 +426,7 @@ impl Read<'_, '_> {
             if self.rejects_all(site, params, arguments).is_some() {
                 return Some(vec![]);
             }
+            self.omitted_fuel = 0;
             self.observation = before.0;
             *self.counts = before.1;
             self.fuel = Fuel::new(before.2);

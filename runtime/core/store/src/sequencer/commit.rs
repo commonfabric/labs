@@ -93,6 +93,7 @@ impl PreparedBatch {
         writer: &Writer<'_>,
         epoch: u64,
         plane: PlaneApplication<'_, '_>,
+        derive: &mut Option<&mut dyn super::DeriveHook>,
     ) -> Result<BatchReport> {
         // Only the settlement's direct writes need a second journal. The
         // sequencer already captures the row overlay and its prior images.
@@ -178,6 +179,9 @@ impl PreparedBatch {
             && pages()? - before > i64::from(crate::binding::COMMIT_PAGES)
         {
             return Err(Error::WalBudgetExceeded);
+        }
+        if let Some(derive) = derive {
+            derive.write_indexes(writer)?;
         }
         writer.space_changes.replace(settlement);
         match plane {

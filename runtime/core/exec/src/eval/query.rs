@@ -111,6 +111,8 @@ pub(super) fn evaluate(
     counts: &mut EvalCounters,
     #[cfg(not(target_arch = "wasm32"))] grouped_counts: Option<BTreeMap<Id, i64>>,
 ) -> Result<QueryOutput, Refusal> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let original = evaluator.mounted.map(|_| (counts.clone(), branch.clone()));
     counts.query_evaluations += 1;
     counts.unavailable = None;
     let mut read = Read {
@@ -124,10 +126,33 @@ pub(super) fn evaluate(
         #[cfg(not(target_arch = "wasm32"))]
         grouped_counts,
         display,
+        #[cfg(not(target_arch = "wasm32"))]
+        omitted_fuel: 0,
         row_bytes: 0,
         unavailable: Vec::new(),
     };
     let result = read.query(query, arguments);
+    // VIEW-8 includes the first refusal and its observation. Check headroom
+    // after the final projection, whose cost depends on the returned rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    if read.omitted_fuel != 0
+        && (result.is_err() || read.fuel.remaining() < read.omitted_fuel)
+        && let Some((before, branch)) = original
+    {
+        *read.counts = before;
+        return recompute(
+            &Evaluator {
+                mounted: None,
+                ..*evaluator
+            },
+            query,
+            arguments,
+            branch,
+            read.labels,
+            budget,
+            read.counts,
+        );
+    }
     // Comparisons and operation-library calls charge the shared meter directly.
     if matches!(result, Err(Refusal::Limit)) && read.fuel.exhausted() {
         read.out_of_fuel();
@@ -173,6 +198,8 @@ struct Read<'a, 'b> {
     #[cfg(not(target_arch = "wasm32"))]
     grouped_counts: Option<BTreeMap<Id, i64>>,
     display: Option<(ViewId, &'a Clearance)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    omitted_fuel: u64,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
 }
@@ -218,11 +245,15 @@ impl Read<'_, '_> {
     }
 
     fn reserve_rows(&mut self, row: &OutputRow, count: usize) -> Result<(), Refusal> {
+        self.reserve_values(&row.record.value, count)
+    }
+
+    fn reserve_values(&mut self, value: &Value, count: usize) -> Result<(), Refusal> {
         const ROW_BYTES: usize = 256;
         const _: () = assert!(ROW_BYTES >= core::mem::size_of::<OutputRow>());
         self.row_bytes = self.row_bytes.saturating_add(
             ROW_BYTES
-                .saturating_add(row.record.value.allocation_bytes())
+                .saturating_add(value.allocation_bytes())
                 .saturating_mul(count),
         );
         if self.row_bytes > MAX_VALUE_BYTES {
@@ -339,6 +370,27 @@ impl Read<'_, '_> {
             return Err(Refusal::Refused);
         }
         Ok((params, mask))
+    }
+
+    /// The complete world bounds every per-space scan. Each merge has
+    /// at most ceil(log2(n)) levels with at most n comparisons per level.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cover_scan(
+        &mut self,
+        relation: RelationId,
+        copies: usize,
+        per_row: u64,
+        per_level: u64,
+    ) -> Result<(), Refusal> {
+        let n = self.evaluator.world.rows.len();
+        let levels = u64::from(n.max(1).next_power_of_two().ilog2());
+        self.omitted_fuel = (n as u64)
+            .saturating_mul(per_row.saturating_add(levels * per_level))
+            .saturating_add(1);
+        self.reserve_values(
+            &Value::Reference(Reference::Row(RowKey::start(relation))),
+            n.saturating_mul(copies),
+        )
     }
 
     /// A verified slice with a final item projection can read its prefix
@@ -472,24 +524,26 @@ impl Read<'_, '_> {
             let mut probe = WindowRead::new(index, 1);
             probe.now = now;
             probe.prefix = &unordered;
-            if !probe.read(source, &classes).ok()?.is_empty() {
+            if !probe.public_ids(source)?.is_empty() {
                 return None;
             }
         }
         let mut seek = WindowRead::new(index, end as usize);
         seek.now = now;
         seek.prefix = &prefix;
-        let mut rows = seek.read(source, &classes).ok()?;
+        let mut rows = seek.public_ids(source)?;
         if rows.is_empty() && !prefix.is_empty() {
             // A miss still evaluates the predicate and observes the bound.
             seek.prefix = &[];
             seek.count = 1;
-            rows = seek.read(source, &classes).ok()?;
+            rows = seek.public_ids(source)?;
         }
         rows.iter()
             .map(|row| {
-                let id = Id::from_bytes(row.id);
-                (row.partition == 0 && e.world.rows.contains_key(&RowKey { relation, id }))
+                let id = Id::from_bytes(*row);
+                e.world
+                    .rows
+                    .contains_key(&RowKey { relation, id })
                     .then_some(id)
             })
             .collect()
@@ -582,6 +636,11 @@ impl Read<'_, '_> {
             && let Operator::Scan { relation } = query.nodes[0].operator
             && let Some(prefix) = self.window_prefix(id, &params)
         {
+            // The verified chain can copy references twice (scan and
+            // equality). Allow 32 units per row for scalar equality and
+            // node charges, and 32 per level for scan ordering, the five
+            // instruction numeric comparator and the two-key window.
+            self.cover_scan(relation, 2, 32, 32)?;
             self.charge(1)?;
             self.existence(relation)?;
             let mut rows = Vec::with_capacity(prefix.len());
@@ -2678,6 +2737,8 @@ impl Evaluator<'_> {
             #[cfg(not(target_arch = "wasm32"))]
             grouped_counts: None,
             display: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
         }

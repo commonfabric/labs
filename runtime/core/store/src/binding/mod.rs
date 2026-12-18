@@ -1399,6 +1399,12 @@ fn has_search_formats(db: &Database) -> Result<bool> {
         .is_empty())
 }
 
+pub(crate) fn register_root_text_site(db: &Database, id: u32) -> Result<()> {
+    db.batch("CREATE TABLE IF NOT EXISTS root_text_sites (idx INTEGER PRIMARY KEY)")?;
+    db.execute("INSERT OR IGNORE INTO root_text_sites VALUES (?)", [id])?;
+    Ok(())
+}
+
 fn unpublish_text_site(db: &Database, id: u32) -> Result<()> {
     if !db
         .query(
@@ -2140,6 +2146,9 @@ impl Writer<'_> {
         let ready = self.write_op(|db| {
             db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
                       CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
+            if index.id < 1 << 31 {
+                register_root_text_site(db, index.id)?;
+            }
             let existing = db.query(
                 "SELECT definition FROM text_sites WHERE idx=?",
                 [index.id],

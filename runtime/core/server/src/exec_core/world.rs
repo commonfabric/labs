@@ -7,8 +7,8 @@ use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
 // A dormant reader can outlive any number of inserts and deletes.
 const MAX_DIRTY_ROWS: usize = 1024;
-// Keep two active readers of a 10,000-row space resident. The LRU
-// bounds the sum over all viewers, including their session rows.
+// All viewers share one allowance, including active subscriptions.
+const MAX_CACHED_PROJECTION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CACHED_PROJECTION_ROWS: usize = 24_576;
 const MAX_CACHED_PROJECTIONS: usize = 8;
 
@@ -26,6 +26,7 @@ pub struct Worlds {
 #[derive(Default)]
 pub(super) struct Projection {
     last_use: u64,
+    retained_bytes: usize,
     pub history: collaborative::History,
     pub world: World,
     pub dictionary: LabelDictionary,
@@ -310,58 +311,66 @@ pub(super) fn rows(
     Ok(rows)
 }
 
-/// Oversized projections live only for the duration of the caller's read.
-pub(super) enum Projected<'a> {
-    Cached(&'a mut Projection),
-    Temporary(Box<Projection>),
+/// Return a projection to the cache only after the read has finished
+/// building its secondary indexes.
+pub(super) struct Projected<'a> {
+    cache: &'a mut Worlds,
+    key: Viewer,
+    projection: Option<Box<Projection>>,
 }
 
 impl std::ops::Deref for Projected<'_> {
     type Target = Projection;
 
     fn deref(&self) -> &Projection {
-        match self {
-            Self::Cached(p) => p,
-            Self::Temporary(p) => p,
-        }
+        self.projection.as_deref().expect("live projection")
     }
 }
 
 impl std::ops::DerefMut for Projected<'_> {
     fn deref_mut(&mut self) -> &mut Projection {
-        match self {
-            Self::Cached(p) => p,
-            Self::Temporary(p) => p,
-        }
+        self.projection.as_deref_mut().expect("live projection")
+    }
+}
+
+impl Drop for Projected<'_> {
+    fn drop(&mut self) {
+        self.cache
+            .retain_projection(self.key, self.projection.take().expect("live projection"));
     }
 }
 
 impl Worlds {
-    /// Applies both limits after hydration or incremental edits, including
-    /// when every viewer has an active subscription.
-    fn retain_projection(&mut self, key: Viewer, mut projection: Box<Projection>) -> Projected<'_> {
+    fn retain_projection(&mut self, key: Viewer, mut projection: Box<Projection>) {
         self.entries.remove(&key);
-        let rows = projection.world.rows.len();
-        if rows > MAX_CACHED_PROJECTION_ROWS {
-            return Projected::Temporary(projection);
+        let mut rows = projection.world.rows.len();
+        projection.retained_bytes = projection.world.projection_bytes()
+            + projection.classes.len() * 128
+            + projection.local_classes.len() * 128;
+        let mut bytes = projection.retained_bytes;
+        if rows > MAX_CACHED_PROJECTION_ROWS || bytes > MAX_CACHED_PROJECTION_BYTES {
+            return;
         }
-        let mut total = rows
-            + self
-                .entries
-                .values()
-                .map(|p| p.world.rows.len())
-                .sum::<usize>();
-        while self.entries.len() >= MAX_CACHED_PROJECTIONS || total > MAX_CACHED_PROJECTION_ROWS {
+        for entry in self.entries.values() {
+            rows += entry.world.rows.len();
+            bytes += entry.retained_bytes;
+        }
+        while self.entries.len() >= MAX_CACHED_PROJECTIONS
+            || rows > MAX_CACHED_PROJECTION_ROWS
+            || bytes > MAX_CACHED_PROJECTION_BYTES
+        {
             let (&oldest, _) = self
                 .entries
                 .iter()
                 .min_by_key(|(key, p)| (self.active.values().any(|v| v == *key), p.last_use))
                 .expect("cache over budget");
-            total -= self.entries.remove(&oldest).unwrap().world.rows.len();
+            let evicted = self.entries.remove(&oldest).unwrap();
+            rows -= evicted.world.rows.len();
+            bytes -= evicted.retained_bytes;
         }
         self.clock += 1;
         projection.last_use = self.clock;
-        Projected::Cached(self.entries.entry(key).or_insert(projection))
+        self.entries.insert(key, projection);
     }
 
     pub(super) fn observe(&mut self, result: &EventOverlay) {
@@ -502,7 +511,11 @@ impl Worlds {
         if overlay.is_some() && collaborative::enabled(plan) {
             self.batch.project(entry, plan, labels)?;
         }
-        Ok(self.retain_projection(viewer, projection))
+        Ok(Projected {
+            cache: self,
+            key: viewer,
+            projection: Some(projection),
+        })
     }
 }
 
@@ -830,7 +843,7 @@ mod tests {
                     .accounting()
                     .build_relation(relation, &columns, [row.clone().into()])?;
             image.install_relation(data, &head, &[])?;
-            let projection = &mut *worlds.project(
+            let mut guard = worlds.project(
                 &plan,
                 PrincipalId([9; 32]),
                 &policy,
@@ -838,6 +851,7 @@ mod tests {
                 image.sequenced(),
                 None,
             )?;
+            let projection = &mut *guard;
             assert_eq!(projection.world.rows.len(), 1);
             assert_eq!(projection.classes.contains_key(&private), batch == 1);
             if batch == 1 {
@@ -845,6 +859,7 @@ mod tests {
                 row.labels.existence = 0;
                 let mut event = EventOverlay::new(EventOutcome::Accepted(vec![]));
                 event.upserts.push((relation, row.clone()));
+                drop(guard);
                 worlds.observe(&event);
                 worlds.committed(0, 2);
             } else {
@@ -1108,6 +1123,36 @@ mod tests {
     }
 
     #[test]
+    fn projection_cache_evicts_by_bytes_and_rejects_oversized_payloads() {
+        let mut cache = Worlds::default();
+        let mut plan = fixture::fixture();
+        plan.types[fixture::INT.0 as usize] = TypeDef::String;
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy::default();
+        for (viewer, count) in [(1, 800), (2, 800), (3, 1600)] {
+            let mut projection = Projection::default();
+            let payload = Stored::text(&Text::from("a".repeat(12 * 1024).as_str()));
+            let rows = (0..count as u32)
+                .map(|n| {
+                    let mut row = fixture::confirmed(viewer, 1);
+                    row.row.id[..4].copy_from_slice(&n.to_be_bytes());
+                    row.row.fields.insert(fixture::KEY.0, payload.clone());
+                    row
+                })
+                .collect();
+            projection
+                .update(&plan, &policy, &labels, rows, false)
+                .unwrap();
+            cache.retain_projection(
+                (plan.header.lineage, policy.instance, [viewer; 32]),
+                Box::new(projection),
+            );
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.entries.keys().next().unwrap().2[0], viewer.min(2));
+        }
+    }
+
+    #[test]
     fn projection_cache_bounds_total_rows_and_skips_oversized_worlds() -> HostResult<()> {
         let source = fixture::fixture();
         let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
@@ -1224,6 +1269,7 @@ mod tests {
             *initial.world.rows[&key].fields[&fixture::KEY].value,
             commonfabric_core_exec::Value::Int(7)
         );
+        drop(initial);
         for n in 0..2048u64 {
             cache.project(
                 &plan,
@@ -1288,20 +1334,24 @@ mod tests {
             })
         };
         let p = PrincipalId([9; 32]);
-        let first = &mut *cache
+        let mut first = cache
             .project(&plan, p, &policy, &labels, at(1).sequenced(), None)
             .unwrap();
-        first.classes.insert(42, first.dictionary.public());
+        let public = first.dictionary.public();
+        first.classes.insert(42, public.clone());
+        drop(first);
         cache.committed(1, 2);
         let next = cache
             .project(&plan, p, &policy, &labels, at(2).sequenced(), None)
             .unwrap();
         assert!(next.classes.contains_key(&42));
-        let after_gap = &mut *cache
+        drop(next);
+        let mut after_gap = cache
             .project(&plan, p, &policy, &labels, at(4).sequenced(), None)
             .unwrap();
         assert!(!after_gap.classes.contains_key(&42));
-        after_gap.classes.insert(42, after_gap.dictionary.public());
+        after_gap.classes.insert(42, public);
+        drop(after_gap);
         let mut replacement = source.clone();
         replacement.constants[0] = Constant::Value {
             ty: fixture::INT,
@@ -1312,6 +1362,7 @@ mod tests {
             .project(&replacement, p, &policy, &labels, at(4).sequenced(), None)
             .unwrap();
         assert!(!same_lineage.classes.contains_key(&42));
+        drop(same_lineage);
         for id in 0..20 {
             cache
                 .project(
