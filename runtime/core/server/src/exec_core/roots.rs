@@ -1035,7 +1035,7 @@ impl BrowserBindings {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
             }
-            let policy = self.policy(
+            let Some(policy) = self.reader_policy(
                 *instance.id.as_bytes(),
                 plan,
                 labels,
@@ -1044,7 +1044,10 @@ impl BrowserBindings {
                     principal,
                 },
                 0,
-            )?;
+            )?
+            else {
+                continue;
+            };
             let prior = previous
                 .get(&principal.0)
                 .filter(|s| s.hash == hash && s.policy.instance == policy.instance);

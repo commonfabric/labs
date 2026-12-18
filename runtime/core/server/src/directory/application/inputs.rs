@@ -485,6 +485,90 @@ pub(crate) fn roles(
     Some(roles)
 }
 
+/// Resolves the source at the reader's snapshot. Each reader checks the
+/// joined class and row expiry before the value enters its projection.
+pub(crate) fn reference(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    labels: &mut LabelStore,
+    binding: &Binding,
+    live: impl Fn(Id) -> bool,
+) -> commonfabric_core_store::binding::Result<
+    Option<(commonfabric_core_store::instances::Labeled, Option<i64>)>,
+> {
+    use commonfabric_core_store::labels::LabelPosition;
+    let Source::Reference(edge) = &binding.source else {
+        return Ok(None);
+    };
+    let source = Id::from_bytes(edge.instance);
+    if edge.writable || !live(source) || binding.fields.values().any(|f| *f != edge.field) {
+        return Ok(None);
+    }
+    let Some(src) = snapshot.instance(source)? else {
+        return Ok(None);
+    };
+    let key = RelationKey {
+        lineage: src.lineage,
+        relation: RelationId(edge.relation),
+    };
+    let Some(stored) = snapshot.get(key, &edge.row)? else {
+        return Ok(None);
+    };
+    if stored.owner != edge.instance
+        || stored.partition != 0
+        || stored.reference_labels.contains_key(&edge.field)
+    {
+        return Ok(None);
+    }
+    Ok((|| {
+        let value = stored.fields.get(&edge.field)?;
+        if has_reference(value) {
+            return None;
+        }
+        let mut label = labels.label(edge.label)?.clone();
+        for position in [
+            LabelPosition::RowExistence,
+            LabelPosition::RowLink,
+            if stored.field_labels.contains_key(&edge.field) {
+                LabelPosition::Field(edge.field)
+            } else {
+                LabelPosition::RowDerived
+            },
+        ] {
+            let next = labels.row_label(snapshot, key, &stored, position).ok()?;
+            label = labels.join(&label, &next).ok()?;
+        }
+        let label = labels.class_id(label.class_id())?;
+        Some((
+            commonfabric_core_store::instances::Labeled {
+                value: value.clone(),
+                label,
+            },
+            stored.expiry.map(|t| t.0),
+        ))
+    })())
+}
+
+/// An external value supersedes even a stored singleton field.
+pub(crate) fn apply_references(
+    policy: &BrowserPolicy,
+    bindings: &BTreeMap<InputId, Binding>,
+    external: impl IntoIterator<Item = InputId>,
+    rows: &mut [ConfirmedRow],
+) -> Option<BTreeSet<FieldUse>> {
+    let mut external_fields = std::collections::BTreeSet::new();
+    for input in external {
+        let address = policy.inputs.get(&input)?;
+        let Source::Value(v) = &bindings[&input].source else {
+            return None;
+        };
+        external_fields.insert(address.clone());
+        let target = rows.iter_mut().find(|r| r.relation == address.relation)?;
+        target.row.fields.insert(address.field.0, v.value.clone());
+        target.row.field_labels.insert(address.field.0, v.label);
+    }
+    Some(external_fields)
+}
+
 pub(crate) fn readable(
     binding: &Binding,
     labels: &LabelStore,

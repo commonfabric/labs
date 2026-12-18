@@ -157,6 +157,7 @@ struct Peer {
 pub struct BrowserBindings {
     directory_image: Option<MemoryImage>,
     directory_instances: Option<BTreeSet<Id>>,
+    reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
     links: Option<Arc<dyn LinkResolver>>,
     directory_links: BTreeMap<SessionId, Box<dyn DirectoryLinks>>,
     publication: engine::Publication,
@@ -397,6 +398,7 @@ impl BrowserBindings {
             seed,
             directory_image: None,
             directory_instances: None,
+            reference_consumers: Default::default(),
             links: None,
             directory_links: BTreeMap::new(),
             publication: Default::default(),
@@ -499,6 +501,7 @@ impl BrowserBindings {
                 .installations
                 .values()
                 .filter(|s| s.lineage == plan.header.lineage)
+                .filter(|s| s.selection.directory.as_ref().is_none_or(|d| d.available()))
                 .map(|state| {
                     state
                         .selection
@@ -566,6 +569,18 @@ impl BrowserBindings {
         actor: ActingSession,
         time: i64,
     ) -> HostResult<BrowserPolicy> {
+        self.reader_policy(instance, plan, labels, actor, time)?
+            .ok_or_else(|| "Instance input unavailable".into())
+    }
+
+    fn reader_policy(
+        &self,
+        instance: [u8; 32],
+        plan: &ExecutablePlan,
+        labels: &LabelStore,
+        actor: ActingSession,
+        time: i64,
+    ) -> HostResult<Option<BrowserPolicy>> {
         let state = self
             .installations
             .get(&instance)
@@ -581,12 +596,10 @@ impl BrowserBindings {
             partition: partition(actor.principal),
             ..Default::default()
         };
-        if let Some(directory) = &state.selection.directory {
-            let clearance = crate::describe::clearance_at(actor.principal, labels, policy.time);
-            for binding in directory.bindings.values() {
-                crate::directory::application::inputs::readable(binding, labels, &clearance)
-                    .ok_or("Instance input unavailable")?;
-            }
+        if let Some(directory) = &state.selection.directory
+            && !directory.readable(actor.principal, labels, policy.time)
+        {
+            return Ok(None);
         }
         if let Some(directory) = &state.selection.directory
             && !directory.roles.is_empty()
@@ -623,7 +636,7 @@ impl BrowserBindings {
             policy.access.display.push(fact);
         }
         self.roots.read_facts(actor, plan, &mut policy);
-        Ok(policy)
+        Ok(Some(policy))
     }
 }
 
@@ -1065,6 +1078,9 @@ impl BrowserBindings {
                 return decline(ReasonClass::NotFound);
             };
             if !self.roots.can_read(actor)
+                || policy.inputs.get(&input).is_some_and(|f| {
+                    self.installations[&policy.instance].external(f.relation, f.field)
+                })
                 || !world.may_receive_presence(dictionary, &viewer, input)
             {
                 return decline(ReasonClass::Policy);
@@ -1238,6 +1254,11 @@ impl BrowserBindings {
                 return Ok(result);
             }
         };
+        if run.changes.iter().any(|entry| matches!(&entry.change,
+            Change::Set(row, field, _) if self.installations[&policy.instance].external(row.relation, *field)
+        )) {
+            return decline(ReasonClass::Policy);
+        }
         if run.observations.fields.keys().any(|key| {
             plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
         }) {
@@ -2647,6 +2668,12 @@ impl BrowserBindings {
         exports_changed: bool,
     ) -> HostResult<BatchDelivery> {
         let mut delivery = BatchDelivery::default();
+        self.refresh_references(
+            resources.sequencer.store(),
+            resources.labels,
+            resources.worlds,
+            &report,
+        )?;
         let root = self.root.as_ref().ok_or("Missing image")?;
         self.publication.changed(root, &report.changed);
         self.publication

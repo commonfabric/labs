@@ -283,6 +283,12 @@ impl Edits {
                 .map(|(n, _)| n.to_be_bytes().to_vec());
             let mut prior = std::mem::take(&mut row.fields);
             for (field, value) in &data.fields {
+                // A borrowed value must not become local state when a
+                // handler updates another field of the same singleton.
+                if state.external(r, *field) {
+                    row.field_labels.remove(&field.0);
+                    continue;
+                }
                 // Stage ordinary columns first. Each text edit consumes its
                 // predecessor's string, including a row created in this run.
                 let value = if edits.contains(&(&row_key, *field)) {

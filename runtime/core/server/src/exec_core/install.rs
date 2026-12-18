@@ -1,8 +1,9 @@
 //! Resolves the authenticated inputs and row ownership of each installation.
 
 use super::*;
+use crate::directory::application::inputs;
 use commonfabric_core_compiler::PlanLock;
-use commonfabric_core_store::instances::{Binding, Instance};
+use commonfabric_core_store::instances::{Binding, Instance, Source};
 use serde::Serialize;
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -32,7 +33,7 @@ pub(crate) fn imports(bytes: &[u8]) -> HostResult<Vec<Vec<u8>>> {
 
 /// A configured installation can share its lineage with directory instances.
 /// Their rows must stay out of the configured collection, including on refresh.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Selection {
     pub directory: Option<DirectoryInputs>,
     pub excluded: BTreeSet<[u8; 32]>,
@@ -71,31 +72,77 @@ impl Selection {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct DirectoryInputs {
     pub creator: PrincipalId,
     pub instance: [u8; 32],
-    pub bindings: BTreeMap<InputId, Binding>,
+    bindings: Option<BTreeMap<InputId, Binding>>,
+    external: BTreeMap<InputId, Binding>,
+    expiry: Option<i64>,
     pub borrowed: BTreeMap<RelationId, [u8; 32]>,
     pub lock: Option<Arc<[u8]>>,
     pub roles: BTreeMap<InputId, Vec<String>>,
 }
 
 impl DirectoryInputs {
+    pub fn available(&self) -> bool {
+        self.bindings.is_some()
+    }
+
+    pub fn readable(&self, principal: PrincipalId, labels: &LabelStore, time: u64) -> bool {
+        let clearance = crate::describe::clearance_at(principal, labels, time);
+        self.expiry.is_none_or(|t| t >= time as i64)
+            && self.bindings.as_ref().is_some_and(|bindings| {
+                bindings
+                    .values()
+                    .all(|b| inputs::readable(b, labels, &clearance).is_some())
+            })
+    }
+
+    fn resolve(
+        &mut self,
+        snapshot: &binding::Snapshot<'_>,
+        labels: &mut LabelStore,
+        live: impl Fn(Id) -> bool,
+    ) -> binding::Result<()> {
+        let Some(bindings) = self.bindings.as_mut() else {
+            return Ok(());
+        };
+        self.expiry = None;
+        for (&input, reference) in &self.external {
+            let Some((value, expiry)) = inputs::reference(snapshot, labels, reference, &live)?
+            else {
+                self.bindings = None;
+                break;
+            };
+            self.expiry = self.expiry.into_iter().chain(expiry).min();
+            bindings.get_mut(&input).unwrap().source = Source::Value(value);
+        }
+        Ok(())
+    }
+
     pub fn bind(
         &self,
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
         rows: &mut Vec<ConfirmedRow>,
     ) -> HostResult<()> {
+        if self.expiry.is_some_and(|t| t < policy.time as i64) {
+            return Err("Expired reference input".into());
+        }
+        let bindings = self.bindings.as_ref().ok_or("Instance input unavailable")?;
         crate::directory::application::bind_inputs(
             plan,
             self.lock.as_deref(),
             &mut policy.clone(),
-            &self.bindings,
+            bindings,
             rows,
             &commonfabric_core_kernel::LabelDictionary::new().public(),
         )
-        .ok_or_else(|| "Invalid directory inputs".into())
+        .ok_or("Invalid directory inputs")?;
+        inputs::apply_references(policy, bindings, self.external.keys().copied(), rows)
+            .ok_or("Invalid reference input")?;
+        Ok(())
     }
 }
 
@@ -108,6 +155,17 @@ pub(super) struct State {
     pub inputs: BTreeMap<InputId, FieldUse>,
     pub rows: Vec<SeedRow>,
     bound: Vec<ConfirmedRow>,
+}
+
+impl State {
+    pub fn external(&self, relation: RelationId, field: FieldId) -> bool {
+        self.selection.directory.as_ref().is_some_and(|directory| {
+            directory
+                .external
+                .keys()
+                .any(|id| self.inputs.get(id) == Some(&FieldUse { relation, field }))
+        })
+    }
 }
 
 /// Reads the configured application alongside the plan currently installed on it.
@@ -209,8 +267,10 @@ impl BrowserBindings {
         &mut self,
         space: &commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<()> {
-        use crate::directory::application::inputs;
         let store = space.store();
+        let mut labels = None;
+        self.installations.clear();
+        self.reference_consumers.clear();
         let mut locks = BTreeMap::new();
         for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
             let Some(instance) = store.read(|s| s.instance(view.instance_id))? else {
@@ -230,7 +290,7 @@ impl BrowserBindings {
                 return Err("Directory plan lineage mismatch".into());
             }
             let owner = *instance.id.as_bytes();
-            let (bindings, borrowed) = store.read(|snapshot| {
+            let resolved = store.read(|snapshot| {
                 let mut bindings = snapshot.authenticated_bindings(instance)?;
                 let mut borrowed = BTreeMap::new();
                 for &relation in plan.relations.keys() {
@@ -243,34 +303,72 @@ impl BrowserBindings {
                     }
                 }
                 Ok((bindings, borrowed))
-            })?;
+            });
+            // Keep the owner registered even if a provider disappeared. Dropping
+            // its state could make preflight treat the lineage as configured.
+            let (bindings, borrowed) = match resolved {
+                Ok((bindings, borrowed)) => (Some(bindings), borrowed),
+                Err(binding::Error::Format(_)) => (None, BTreeMap::new()),
+                Err(e) => return Err(e.into()),
+            };
             let lock = match locks.entry(lineage) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(space.lineage_lock(lineage)?.map(Arc::<[u8]>::from))
                 }
             };
-            let directory = DirectoryInputs {
-                roles: inputs::roles(&plan, &bindings).ok_or("Invalid directory roles")?,
+            let external = bindings
+                .iter()
+                .flat_map(|b| b.iter())
+                .filter(|(_, b)| matches!(b.source, Source::Reference(_)))
+                .map(|(&id, b)| (id, b.clone()))
+                .collect();
+            let mut directory = DirectoryInputs {
+                roles: Default::default(),
                 instance: owner,
                 creator: view.created_by,
                 bindings,
                 borrowed,
                 lock: lock.clone(),
+                external,
+                expiry: None,
             };
+            if !directory.external.is_empty() {
+                let labels = match &mut labels {
+                    Some(labels) => labels,
+                    None => labels.insert(LabelStore::open(store)?),
+                };
+                store.read(|s| directory.resolve(s, labels, |id| space.live_instance(id)))?;
+                for binding in directory.external.values() {
+                    if let Source::Reference(edge) = &binding.source {
+                        self.reference_consumers
+                            .entry(edge.row)
+                            .or_default()
+                            .insert(owner);
+                    }
+                }
+            }
             let mut policy = BrowserPolicy {
                 instance: owner,
                 ..Default::default()
             };
-            crate::directory::application::bind_inputs(
-                &plan,
-                directory.lock.as_deref(),
-                &mut policy,
-                &directory.bindings,
-                &mut Vec::new(),
-                &commonfabric_core_kernel::LabelDictionary::new().public(),
-            )
-            .ok_or("Invalid directory bindings")?;
+            if let Some(bindings) = &directory.bindings
+                && let Some(roles) = inputs::roles(&plan, bindings)
+                && crate::directory::application::bind_inputs(
+                    &plan,
+                    directory.lock.as_deref(),
+                    &mut policy,
+                    bindings,
+                    &mut Vec::new(),
+                    &commonfabric_core_kernel::LabelDictionary::new().public(),
+                )
+                .is_some()
+            {
+                directory.roles = roles;
+            } else {
+                directory.bindings = None;
+                policy.inputs.clear();
+            }
             self.installations.insert(
                 owner,
                 State {
@@ -287,6 +385,57 @@ impl BrowserBindings {
                     bound: vec![],
                 },
             );
+        }
+        Ok(())
+    }
+
+    /// Rebind only consumers of changed rows. Published snapshots keep their
+    /// previous selection until the new head is ready for all readers.
+    pub(super) fn refresh_references(
+        &mut self,
+        store: &Store,
+        labels: &mut LabelStore,
+        worlds: &mut Worlds,
+        report: &BatchReport,
+    ) -> HostResult<()> {
+        if self.reference_consumers.is_empty() {
+            return Ok(());
+        }
+        let owners = report
+            .changed
+            .iter()
+            .filter_map(|(_, row)| self.reference_consumers.get(row))
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        for owner in owners {
+            let state = self
+                .installations
+                .get_mut(&owner)
+                .ok_or("Missing reference consumer")?;
+            let directory = Arc::make_mut(&mut state.selection)
+                .directory
+                .as_mut()
+                .ok_or("Missing directory inputs")?;
+            store.read(|s| {
+                directory.resolve(s, labels, |id| {
+                    self.directory_instances
+                        .as_ref()
+                        .is_some_and(|live| live.contains(&id))
+                })
+            })?;
+            for input in directory.external.keys() {
+                if let Some(field) = state.inputs.get(input) {
+                    self.revisions.insert(
+                        RelationKey {
+                            lineage: state.lineage,
+                            relation: field.relation,
+                        },
+                        report.durable.batch,
+                    );
+                }
+            }
+            worlds.invalidate_instance(owner);
         }
         Ok(())
     }

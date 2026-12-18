@@ -580,6 +580,15 @@ pub(super) fn handles(
         // including when the instance is the configured root.
         && (!plan.plan.interface.reviewed_writers.is_empty()
         || !plan.plan.interface.opened_handlers.is_empty()
+        // The directory restores field overrides and composes direct
+        // instance exports. Member collections have their own engine path.
+        || !plan.plan.interface.field_scopes.is_empty()
+        || plan.plan.inputs.values().any(|input| matches!(
+            plan.plan.types[input.ty.0 as usize],
+            commonfabric_core_ir::plan::TypeDef::Reference {
+                kind: commonfabric_core_ir::plan::RefKind::Instance { .. }
+            }
+        ))
         || accepts_files(&plan.plan)
         || linked_child(live,&plan)
         // The directory authorizes exported verbs. Plan delivery (or an

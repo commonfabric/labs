@@ -549,6 +549,10 @@ impl Worlds {
         self.entries.insert(key, projection);
     }
 
+    pub(super) fn invalidate_instance(&mut self, instance: [u8; 32]) {
+        self.entries.retain(|(_, owner, _), _| *owner != instance);
+    }
+
     pub(super) fn observe(&mut self, result: &EventOverlay) {
         self.batch.decide(result.commit_decision.applied());
         self.mark_changed(

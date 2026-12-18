@@ -1154,67 +1154,24 @@ impl Execution<'_> {
                 let live = self.live?;
                 let peer = peer?;
                 if installed.branch.is_some()
-                    || edge.writable
                     || peer.session.acts_for
                     || !peer.verified.unrestricted()
                 {
                     return None;
                 }
-                let src = live
-                    .core
-                    .store()
-                    .read(|s| s.instance(Id::from_bytes(edge.instance)))
+                let (value, expiry) = reader
+                    .read(|snapshot| {
+                        inputs::reference(snapshot, &mut store, binding, |id| {
+                            live.core.live_instance(id)
+                        })
+                    })
                     .ok()??;
-                if !live.core.live_instance(src.id) {
-                    return None;
-                }
-                let key = RelationKey {
-                    lineage: src.lineage,
-                    relation: RelationId(edge.relation),
-                };
-                let stored = reader.read(|s| s.get(key, &edge.row)).ok()??;
-                if stored.owner != edge.instance
-                    || stored.partition != 0
-                    || stored.expiry.is_some_and(|t| t.0 < policy.time as i64)
-                {
-                    return None;
-                }
-                let mut label = store.label(edge.label)?.clone();
-                use commonfabric_core_store::labels::LabelPosition;
-                let labels = &mut store;
-                for position in [
-                    LabelPosition::RowExistence,
-                    LabelPosition::RowLink,
-                    if stored.field_labels.contains_key(&edge.field) {
-                        LabelPosition::Field(edge.field)
-                    } else {
-                        LabelPosition::RowDerived
-                    },
-                ] {
-                    let next = reader
-                        .read(|s| Ok(labels.row_label(s, key, &stored, position)))
-                        .ok()?
-                        .ok()?;
-                    label = labels.join(&label, &next).ok()?;
-                }
-                if !clearance.allows(labels.dictionary().resolve(&label).ok()?)
-                    || stored.reference_labels.contains_key(&edge.field)
-                {
-                    return None;
-                }
-                let class = labels.class_id(label.class_id())?;
-                let value = stored.fields.get(&edge.field)?.clone();
-                if inputs::has_reference(&value)
-                    || binding.fields.values().any(|f| *f != edge.field)
-                {
+                if expiry.is_some_and(|t| t < policy.time as i64) {
                     return None;
                 }
                 dependencies.insert(edge.instance);
                 external.insert(input);
-                binding.source = Source::Value(commonfabric_core_store::instances::Labeled {
-                    value,
-                    label: class,
-                });
+                binding.source = Source::Value(value);
             }
             inputs::readable(binding, &store, &clearance)?;
         }
@@ -1257,17 +1214,7 @@ impl Execution<'_> {
             )
             .ok()?;
         }
-        let mut external_fields = std::collections::BTreeSet::new();
-        for input in external {
-            let address = policy.inputs.get(&input)?;
-            let Source::Value(v) = &bindings[&input].source else {
-                return None;
-            };
-            external_fields.insert(address.clone());
-            let target = rows.iter_mut().find(|r| r.relation == address.relation)?;
-            target.row.fields.insert(address.field.0, v.value.clone());
-            target.row.field_labels.insert(address.field.0, v.label);
-        }
+        let external_fields = inputs::apply_references(&policy, &bindings, external, &mut rows)?;
         let mut search_classes = std::collections::BTreeSet::new();
         if !seeks.is_empty() || pending_search.is_some() {
             let peer = peer?;

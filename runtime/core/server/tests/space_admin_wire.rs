@@ -5116,3 +5116,6 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
         &Value::Number(f64::from(expected).to_bits())
     );
 }
+
+#[path = "support/instance_bindings.rs"]
+mod instance_bindings;
