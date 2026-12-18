@@ -143,6 +143,14 @@ impl SpaceInstance {
         &self.store
     }
 
+    /// Advances derived text storage under the directory's writer lock.
+    pub fn maintain_text_indexes(&mut self) -> Result<()> {
+        if self.fenced {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        self.store.maintain_text_indexes()
+    }
+
     fn refresh_members(&mut self) -> Result<()> {
         let change = self
             .store

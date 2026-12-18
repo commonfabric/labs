@@ -277,6 +277,7 @@ impl Worker {
         &mut self,
         core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<Option<super::restore::Passive>> {
+        core.maintain_text_indexes()?;
         if self.low_ingress() {
             self.admission = Some(core.reserve_application(admission_config())?);
             #[cfg(feature = "measure")]
@@ -303,6 +304,7 @@ impl Worker {
 
     pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
         let core = Self::engine(policy)?;
+        store.schedule_text_maintenance();
         let mut receipts = Receipts::detached(store, &core)?;
         receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);
         let mut labels = LabelStore::open(store)?;

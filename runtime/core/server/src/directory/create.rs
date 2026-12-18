@@ -419,12 +419,10 @@ impl Drop for Turn {
                 || live.engine.as_ref().is_some_and(|e| e.active() > 0)
         });
         // The lease drops after the writer unlocks. Wake maintenance then.
-        self.lease.maintenance = !self.sweeping
-            && self
-                .slot
-                .live
-                .as_ref()
-                .is_some_and(|live| live.application.needs_maintenance());
+        self.lease.maintenance = self.slot.live.as_ref().is_some_and(|live| {
+            (!self.sweeping && live.application.needs_maintenance())
+                || (!self.slot.fenced() && live.core.store().text_maintenance_pending())
+        });
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
         let changed = resident.open != self.slot.live.is_some()
@@ -517,7 +515,7 @@ impl Sweeper {
                                 passive
                             }
                             Err(error) => {
-                                eprintln!("Restore journal maintenance failed: {error}");
+                                eprintln!("Space maintenance failed: {error}");
                                 turn.slot.fence();
                                 None
                             }

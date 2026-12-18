@@ -13,7 +13,7 @@ use super::{Document, Index, fts5, sqlite_version};
 pub const FORMAT: i64 = 4;
 
 const USER_MERGE: u64 = 16;
-const SEGMENT_PRESSURE: u64 = 128;
+pub(crate) const SEGMENT_PRESSURE: u64 = 128;
 // FTS5 allocates 2,000 IDs across all levels. Leave space for pending
 // postings and merge output even when a batch flushes many segments.
 const RETIRE_SEGMENTS: u64 = 1792;
@@ -357,7 +357,7 @@ impl Writer<'_> {
                     slot.insert(index);
                 }
                 if index.change(connection, state, old, new)? {
-                    self.text_merges.borrow_mut().insert(index.id, index);
+                    self.queue_text_merge(index, state == State::Building);
                 }
                 Ok(())
             })
@@ -430,7 +430,7 @@ fn maintenance(block: &[u8], minimum: u64) -> Option<TextMaintenance> {
         let merging = varint()?;
         let segments = varint()?;
         if merging != 0 || segments >= USER_MERGE {
-            return Some(TextMaintenance::Merge);
+            return Some(TextMaintenance::Merge(total));
         }
         for _ in 0..segments * 3 {
             varint()?;
@@ -443,7 +443,7 @@ impl Index {
     // FTS5 stores its level directory in record 10. A healthy level may
     // have USER_MERGE - 1 segments, so total count alone cannot tell us
     // whether the merge command would do any work.
-    pub(crate) fn maintenance(self, db: &Connection, extra: bool) -> Result<TextMaintenance> {
+    pub(crate) fn maintenance(self, db: &Connection) -> Result<TextMaintenance> {
         match self.format(db)? {
             None => return Ok(TextMaintenance::Idle),
             Some(State::Inactive) => {
@@ -455,7 +455,7 @@ impl Index {
             }
             _ => {}
         }
-        self.structure(db, if extra { SEGMENT_PRESSURE } else { 0 })
+        self.structure(db, 0)
     }
 
     fn structure(self, db: &Connection, minimum: u64) -> Result<TextMaintenance> {
@@ -467,7 +467,7 @@ impl Index {
             .query_row([], |r| r.get(0))?;
         // Let SQLite handle unfamiliar structure records.
         Ok(maintenance(&block, minimum).unwrap_or(if minimum == 0 {
-            TextMaintenance::Merge
+            TextMaintenance::Merge(SEGMENT_PRESSURE)
         } else {
             TextMaintenance::Idle
         }))
