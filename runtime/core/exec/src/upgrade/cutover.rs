@@ -346,6 +346,21 @@ impl<'s> UpgradeSpace<'s> {
             .map_or(&*self.home, |id| &self.generations[id]))
     }
 
+    pub(super) fn require_bindings(&self, input: &UpgradeCheckInput<'_>) -> Result<()> {
+        require_bindings(self.home, input)?;
+        // A writer hook commits beside its rows. Inherited relations can
+        // still have live bindings in both the base and the overlay.
+        let active: BTreeSet<_> = self
+            .locations
+            .values()
+            .chain(self.layers.values().flatten())
+            .collect();
+        for generation in active {
+            bindings::require_generation_bindings(self.home, &self.generations[generation], input)?;
+        }
+        Ok(())
+    }
+
     pub fn maintenance(&self) -> &[Target] {
         &self.maintenance
     }
@@ -556,7 +571,8 @@ impl<'s> UpgradeSpace<'s> {
         let options = BatchOptions {
             coarse_time_ms: now,
             write_plane: Some(Box::new(move |writer, _| {
-                writer.advance_instances(candidate, anchor.plan)?;
+                let hash = writer.retain_executable(candidate)?;
+                writer.advance_instances(candidate, hash)?;
                 writer.install_root_candidate(anchor)?;
                 writer.handle_state(head(lineage), owner, &pointer, |_, _| Ok(pointer.clone()))
             })),

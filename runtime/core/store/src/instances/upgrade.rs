@@ -7,8 +7,10 @@ use std::collections::BTreeSet;
 /// Both ends move when an instance binds another in its own lineage.
 pub struct RetainedBinding {
     pub child: Instance,
+    pub provider: Id,
     pub input: InputId,
     pub binding: Binding,
+    pub child_linked: bool,
     pub consumer_moves: bool,
     pub provider_moves: bool,
 }
@@ -20,27 +22,42 @@ impl Snapshot<'_> {
         lineage: LineageId,
         accepts: impl FnMut(RetainedBinding) -> Result<bool>,
     ) -> Result<bool> {
-        visit(self.db(), lineage, accepts)
+        visit(self.db(), None, lineage, accepts)
+    }
+
+    /// A generation can own a binding whose provider lives in the home catalog.
+    pub fn generation_bindings_fit(
+        &self,
+        home: &Snapshot<'_>,
+        lineage: LineageId,
+        accepts: impl FnMut(RetainedBinding) -> Result<bool>,
+    ) -> Result<bool> {
+        visit(self.db(), Some(home.db()), lineage, accepts)
     }
 }
 
 fn visit(
     db: &Database,
+    home: Option<&Database>,
     lineage: LineageId,
     mut accepts: impl FnMut(RetainedBinding) -> Result<bool>,
 ) -> Result<bool> {
-    let moving: BTreeSet<[u8; 32]> = db.query(
-        "SELECT id FROM instances WHERE lineage=? AND id NOT IN (SELECT id FROM linked_instances)",
-        [lineage.0],
-        |r| r.get(0),
-    )?.into_iter().collect();
+    let mut moving = BTreeSet::<[u8; 32]>::new();
+    for catalog in std::iter::once(db).chain(home) {
+        moving.extend(catalog.query(
+            "SELECT id FROM instances WHERE lineage=? AND id NOT IN (SELECT id FROM linked_instances)",
+            [lineage.0],
+            |r| r.get::<_, [u8; 32]>(0),
+        )?);
+    }
     if moving.is_empty() {
         return Ok(true);
     }
     let mut fits = true;
     // The provider address is inside the serialized source, including for
     // linked consumers whose own plan stays pinned.
-    let sql = "SELECT i.id,i.plan,i.owner,i.lineage,b.input,b.payload
+    let sql = "SELECT i.id,i.plan,i.owner,i.lineage,b.input,b.payload,
+                      EXISTS (SELECT 1 FROM linked_instances l WHERE l.id=i.id)
                FROM bindings b JOIN instances i ON b.instance=i.id";
     db.scan(sql, [], |row| {
         let child = Instance {
@@ -71,8 +88,10 @@ fn visit(
         fits = match handles::authenticate(db, child, input, &binding) {
             Ok(()) => accepts(RetainedBinding {
                 child,
+                provider: Id::from_bytes(target),
                 input,
                 binding,
+                child_linked: row.get(6)?,
                 consumer_moves,
                 provider_moves,
             })?,
@@ -101,7 +120,7 @@ impl Writer<'_> {
             }
             let lineage = plan.header.lineage;
             let mut changes = Vec::new();
-            let valid = visit(db, lineage, |mut edge| {
+            let valid = visit(db, None, lineage, |mut edge| {
                 let target = match &mut edge.binding.source {
                     Source::Instance(t) => t,
                     Source::Verb(v) => &mut v.target,

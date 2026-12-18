@@ -1586,11 +1586,27 @@ fn retained_input() -> ExecutablePlan {
     p
 }
 
+fn row_binding(local: FieldId) -> commonfabric_core_store::instances::Binding {
+    use commonfabric_core_store::instances::{Binding, Link, Source};
+    Binding {
+        source: Source::Reference(Link {
+            instance: id(42),
+            relation: R.0,
+            field: F.0,
+            row: id(0),
+            label: 0,
+            supplier: 0,
+            writable: false,
+        }),
+        fields: [(local.0, F.0)].into(),
+        allow_skip: false,
+    }
+}
+
 fn create_reader(
     w: &commonfabric_core_store::binding::Writer<'_>,
     plan: PlanHash,
 ) -> commonfabric_core_store::binding::Result<()> {
-    use commonfabric_core_store::instances::{Binding, Link, Source};
     w.create_instance(
         Instance {
             id: Id::from_bytes(id(90)),
@@ -1598,23 +1614,7 @@ fn create_reader(
             plan,
             lineage: LINEAGE,
         },
-        &[(
-            InputId(8),
-            Binding {
-                source: Source::Reference(Link {
-                    instance: id(42),
-                    relation: R.0,
-                    field: F.0,
-                    row: id(0),
-                    label: 0,
-                    supplier: 0,
-                    writable: false,
-                }),
-                fields: [(F.0, F.0)].into(),
-                allow_skip: false,
-            },
-        )]
-        .into(),
+        &[(InputId(8), row_binding(F))].into(),
     )
 }
 
@@ -1673,7 +1673,7 @@ fn retained_binding_blocks_followed_release_without_row_work() {
 
 #[test]
 fn retained_instance_contract_protects_an_exported_verb_without_host_contracts() {
-    use commonfabric_core_store::instances::{Binding, InstanceSource, Source};
+    use commonfabric_core_store::instances::Source;
     let fixture = Fixture::new();
     let before = provider(&[(F, field(INT))], INT);
     let changed = provider(&[(F, field(BOOL))], INT);
@@ -1722,18 +1722,7 @@ fn retained_instance_contract_protects_an_exported_verb_without_host_contracts()
         lineage: CONSUMER,
         owner: None,
     };
-    let link = Binding {
-        source: Source::Instance(InstanceSource {
-            instance: id(42),
-            provider: a.hash().0,
-            consumer: hash.0,
-            input: 8,
-            interface: interface.0,
-            label: 0,
-        }),
-        fields: Default::default(),
-        allow_skip: false,
-    };
+    let link = instance_binding(a.hash(), hash, interface.0);
     store
         .write(|w| w.create_linked(child, &[(InputId(8), link)].into()))
         .unwrap();
@@ -1766,4 +1755,281 @@ fn retained_instance_contract_protects_an_exported_verb_without_host_contracts()
     };
     assert_eq!(target.provider, next.hash().0);
     assert_eq!(target.consumer, hash.0);
+}
+
+fn instance_binding(
+    provider: PlanHash,
+    consumer: PlanHash,
+    interface: u32,
+) -> commonfabric_core_store::instances::Binding {
+    use commonfabric_core_store::instances::{Binding, InstanceSource, Source};
+    Binding {
+        source: Source::Instance(InstanceSource {
+            instance: id(42),
+            provider: provider.0,
+            consumer: consumer.0,
+            input: 8,
+            interface,
+            label: 0,
+        }),
+        fields: Default::default(),
+        allow_skip: false,
+    }
+}
+
+fn consumer_root(
+    store: &mut Store,
+    plan: &VerifiedPlan<'_>,
+    binding: commonfabric_core_store::instances::Binding,
+) {
+    store.install_plan(plan).unwrap();
+    let child = Instance {
+        id: store.configured_instance(CONSUMER).unwrap(),
+        plan: plan.hash(),
+        lineage: CONSUMER,
+        owner: None,
+    };
+    store
+        .write(|w| w.create_instance(child, &[(InputId(8), binding)].into()))
+        .unwrap();
+}
+
+#[test]
+fn retained_field_must_still_fit_the_provider_when_reads_resume() {
+    let fixture = Fixture::new();
+    let mut store = fixture.populate(&plan(), 1);
+    let mut first = retained_input();
+    first.header.lineage = CONSUMER;
+    first.relations.clear();
+    first.types[ROW.0 as usize] = TypeDef::Row {
+        fields: [(G, field(INT))].into(),
+    };
+    first.inputs.get_mut(&InputId(8)).unwrap().kind = InputKind::Reference {
+        reads: [G].into(),
+        writes: Default::default(),
+    };
+    let mut unused = first.clone();
+    unused.types[ROW.0 as usize] = TypeDef::Row {
+        fields: [(G, field(BOOL))].into(),
+    };
+    let resumed = unused.clone();
+    unused.inputs.get_mut(&InputId(8)).unwrap().kind = InputKind::Reference {
+        reads: Default::default(),
+        writes: Default::default(),
+    };
+    let (a, b, c) = (
+        verify_plan(&first).unwrap(),
+        verify_plan(&unused).unwrap(),
+        verify_plan(&resumed).unwrap(),
+    );
+    consumer_root(&mut store, &a, row_binding(G));
+    let locks = LockSnapshot::new(CONSUMER, BASE, Default::default()).unwrap();
+    let mut space = UpgradeSpace::open(&mut store, SPACE, CONSUMER).unwrap();
+    finish(&mut space, check(&a, &b, &locks, &locks), event(1)).unwrap();
+    assert!(matches!(
+        finish(&mut space, check(&b, &c, &locks, &locks), event(2)),
+        Err(Error::Rejected(UpgradeRejection::ConsumerContractBroken(
+            CONSUMER
+        )))
+    ));
+    assert_eq!(space.hash(), b.hash());
+    let mut compatible = first.clone();
+    compatible.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 1 },
+    });
+    let valid = verify_plan(&compatible).unwrap();
+    finish(&mut space, check(&b, &valid, &locks, &locks), event(3)).unwrap();
+}
+
+#[test]
+fn retained_collection_checks_the_pinned_child_relation_across_parent_upgrades() {
+    let fixture = Fixture::new();
+    let mut parent = plan();
+    stored(&mut parent, &[(F, field(INT)), (G, field(BOOL))]);
+    let mut next = parent.clone();
+    next.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 3 },
+    });
+    let incompatible = plan();
+    let mut child = retained_input();
+    stored(&mut child, &[(F, field(INT)), (G, field(BOOL))]);
+    child.types[3] = TypeDef::Reference {
+        kind: RefKind::Collection { row_type: ROW },
+    };
+    child.inputs.get_mut(&InputId(8)).unwrap().kind = InputKind::Reference {
+        reads: Default::default(),
+        writes: Default::default(),
+    };
+    let (a, b, c) = (
+        verify_plan(&parent).unwrap(),
+        verify_plan(&next).unwrap(),
+        verify_plan(&incompatible).unwrap(),
+    );
+    let mut store = fixture.populate(&a, 1);
+    let pinned = Instance {
+        id: Id::from_bytes(id(90)),
+        owner: None,
+        plan: verify_plan(&child).unwrap().hash(),
+        lineage: LINEAGE,
+    };
+    store
+        .write(|w| {
+            w.install_child(&child)?;
+            w.create_linked(
+                pinned,
+                &[(InputId(8), instance_binding(a.hash(), pinned.plan, ROW.0))].into(),
+            )
+        })
+        .unwrap();
+    let locks = lock(&[G_LOCK]);
+    let retired = lock(&[(G.0, LockScope::Fields(R), None)]);
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    finish(&mut space, check(&a, &b, &locks, &locks), event(1)).unwrap();
+    assert_eq!(
+        space
+            .home()
+            .read(|s| s.authenticated_bindings(pinned))
+            .unwrap()[&InputId(8)],
+        instance_binding(b.hash(), pinned.plan, ROW.0)
+    );
+    assert!(matches!(
+        refused(&mut space, check(&b, &c, &locks, &retired), OWNER),
+        Error::Rejected(UpgradeRejection::ConsumerContractBroken(LINEAGE))
+    ));
+}
+
+#[test]
+fn retained_consumer_can_upgrade_after_provider_migration_and_reopen() {
+    let fixture = Fixture::new();
+    let parent = plan();
+    let next = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let mut consumer = retained_input();
+    consumer.header.lineage = CONSUMER;
+    let interface = InterfaceId(8);
+    consumer.interface.requires.insert(
+        interface,
+        MinimumInterface {
+            outputs: Default::default(),
+            inputs: Default::default(),
+            queries: Default::default(),
+            allow_skip: false,
+            verbs: Default::default(),
+        },
+    );
+    consumer.types[3] = TypeDef::Reference {
+        kind: RefKind::Instance { interface },
+    };
+    consumer.inputs.get_mut(&InputId(8)).unwrap().kind = InputKind::Reference {
+        reads: Default::default(),
+        writes: Default::default(),
+    };
+    let mut changed = consumer.clone();
+    changed.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 3 },
+    });
+    let (a, b, c, d) = (
+        verify_plan(&parent).unwrap(),
+        verify_plan(&next).unwrap(),
+        verify_plan(&consumer).unwrap(),
+        verify_plan(&changed).unwrap(),
+    );
+    {
+        let mut store = fixture.populate(&a, 1);
+        consumer_root(
+            &mut store,
+            &c,
+            instance_binding(a.hash(), c.hash(), interface.0),
+        );
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        let report = finish(
+            &mut space,
+            check(&a, &b, &lock(&[]), &lock(&[POLICY])),
+            event(1),
+        )
+        .unwrap();
+        assert_eq!(report.rows_rewritten, 1);
+    }
+    let mut store = fixture.open();
+    let locks = LockSnapshot::new(CONSUMER, BASE, Default::default()).unwrap();
+    let mut space = UpgradeSpace::open(&mut store, SPACE, CONSUMER).unwrap();
+    finish(&mut space, check(&c, &d, &locks, &locks), event(2)).unwrap();
+    assert_eq!(space.hash(), d.hash());
+}
+
+#[test]
+fn retained_binding_written_in_an_active_generation_blocks_cutover() {
+    let fixture = Fixture::new();
+    let first = plan();
+    let mut active = retained_input();
+    stored(
+        &mut active,
+        &[
+            (F, field(INT)),
+            (
+                G,
+                FieldType {
+                    optional: true,
+                    ..field(BOOL)
+                },
+            ),
+        ],
+    );
+    let mut next = active.clone();
+    next.inputs.clear();
+    let (a, b, c) = (
+        verify_plan(&first).unwrap(),
+        verify_plan(&active).unwrap(),
+        verify_plan(&next).unwrap(),
+    );
+    let mut store = fixture.populate(&a, 1);
+    let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+    let locks = lock(&[G_LOCK]);
+    finish(&mut space, check(&a, &b, &lock(&[]), &locks), event(1)).unwrap();
+    let mut engine = UpgradeEngine::begin(
+        &mut space,
+        check(&b, &c, &locks, &locks),
+        event(3),
+        Default::default(),
+    )
+    .unwrap();
+    engine
+        .submit(
+            R,
+            live(2, b.hash()),
+            &mut edit(0, 900),
+            BatchOptions {
+                write_plane: Some(Box::new(|w, _| create_reader(w, b.hash()))),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        engine
+            .space()
+            .installed()
+            .read(|s| s.instance(Id::from_bytes(id(90))))
+            .unwrap()
+            .is_some()
+    );
+    assert!(matches!(
+        engine.cutover(),
+        Err(Error::Rejected(UpgradeRejection::ConsumerContractBroken(
+            LINEAGE
+        )))
+    ));
+    assert_eq!(space.hash(), b.hash());
+    assert_eq!(
+        space.row(R, id(0)).unwrap().unwrap().fields[&F.0],
+        Stored::Int(900)
+    );
+    let mut compatible = active.clone();
+    compatible.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 1 },
+    });
+    let valid = verify_plan(&compatible).unwrap();
+    finish(&mut space, check(&b, &valid, &locks, &locks), event(4)).unwrap();
 }

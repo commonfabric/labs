@@ -3976,3 +3976,179 @@ fn regression_corrupt_space_is_isolated_at_restart() {
     s.run(1, &["members", &local(space)], 11);
     s.ok(&["members", &good]);
 }
+
+#[test]
+fn retained_binding_refuses_a_followed_release_on_a_branch() {
+    use commonfabric_core_ir::{
+        identity::Id,
+        plan::{PlanHash, RefKind, TypeDef, decode_executable},
+    };
+    use commonfabric_core_store::{
+        binding::Store,
+        instances::{Binding, Instance, InstanceSource, Source},
+        space::AdminChange,
+    };
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let publisher = s.ok(&["create"]);
+    let source = publisher["address"].as_str().unwrap();
+    let list = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace("pattern,handler", "pattern,handler,UI")
+        .replace(
+            "count:s.items.length",
+            "count:s.items.length,[UI]:<span>List</span>",
+        );
+    fs::write(s.dir.path().join("main.tsx"), &list).unwrap();
+    let first = s.ok(&["save", source, "main.tsx", "--first"]);
+    fs::write(s.dir.path().join("lock"), first["lock"].as_str().unwrap()).unwrap();
+    let lineage = first["lineage"].as_str().unwrap();
+    s.ok(&["publish", source, lineage, "--audience", "everyone"]);
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+    ]);
+    s.ok(&["apply", space, lineage, "1"]);
+    let app = s.ok(&["instantiate", space, lineage]);
+    fs::write(
+        s.dir.path().join("reader.ts"),
+        r#"
+import {pattern,type PatternState,type InstanceRef} from '@commonfabric/pattern-language';
+interface List {count:number}
+export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s.list.count}));
+"#,
+    )
+    .unwrap();
+    let saved = s.ok(&["save", space, "reader.ts", "--first"]);
+    fs::write(
+        s.dir.path().join("main.tsx"),
+        list.replace("count:s.items.length", "count:s.items.length > 0"),
+    )
+    .unwrap();
+    let second = s.ok(&[
+        "save",
+        source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(first["plan_hash"], second["plan_hash"]);
+    s.ok(&["publish", source, lineage, "--base", "1"]);
+    let path = s.database(space);
+    let origin = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    // The CLI accepts scalar and array bindings. Install the instance handle
+    // with both endpoints pinned before reopening the directory.
+    let bound_at = {
+        let mut store = Store::open(path).unwrap();
+        let batch = store.read(|s| Ok(s.image_positions()?.batch)).unwrap();
+        let (actor, provider) = store
+            .admin_changes(0)
+            .unwrap()
+            .into_iter()
+            .find_map(|(_, actor, change)| match change {
+                AdminChange::Instantiate { id, .. } => Some((actor, id)),
+                _ => None,
+            })
+            .unwrap();
+        let hash = PlanHash(
+            hex::decode(saved["plan_hash"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        let (bytes, target) = store
+            .read(|db| {
+                Ok((
+                    db.plan_bytes(hash)?.unwrap(),
+                    db.instance(Id::from_bytes(provider))?.unwrap(),
+                ))
+            })
+            .unwrap();
+        let reader = decode_executable(&bytes).unwrap();
+        let (input, interface) = reader
+            .inputs
+            .iter()
+            .find_map(|(&input, slot)| match reader.types[slot.ty.0 as usize] {
+                TypeDef::Reference {
+                    kind: RefKind::Instance { interface },
+                } => Some((input, interface)),
+                _ => None,
+            })
+            .unwrap();
+        let instance = Instance {
+            id: Id::from_bytes([71; 32]),
+            lineage: reader.header.lineage,
+            owner: None,
+            plan: hash,
+        };
+        let binding = Binding {
+            source: Source::Instance(InstanceSource {
+                instance: provider,
+                provider: target.plan.0,
+                consumer: hash.0,
+                input: input.0,
+                interface: interface.0,
+                label: 0,
+            }),
+            fields: Default::default(),
+            allow_skip: false,
+        };
+        store
+            .write(|w| {
+                w.create_instance(instance, &[(input, binding)].into())?;
+                w.record_admin(
+                    batch,
+                    actor,
+                    AdminChange::Instantiate {
+                        id: *instance.id.as_bytes(),
+                        lineage: instance.lineage.0,
+                        root: false,
+                        delegate: None,
+                    },
+                )
+            })
+            .unwrap();
+        batch.to_string()
+    };
+    let s = Server::launch(s.dir, 9);
+    let local = |address: &str| address.replace(&origin, &s.origin.replace("ws://", "cf://"));
+    let space = local(space);
+    s.ok(&["wake-followers", &local(source), lineage]);
+    let unbound = s.ok(&["branch", &space, &app["position"].to_string()]);
+    s.ok(&[
+        "apply",
+        &space,
+        lineage,
+        "2",
+        "--branch",
+        &unbound["branch"].to_string(),
+    ]);
+    let branch = s.ok(&["branch", &space, &bound_at]);
+    let id = branch["branch"].to_string();
+    let read = || s.ok(&["read", &format!("{space}/~space/lineages"), "--branch", &id]);
+    let before = read();
+    assert!(
+        before
+            .to_string()
+            .contains(first["plan_hash"].as_str().unwrap())
+    );
+    assert_eq!(
+        s.run(1, &["apply", &space, lineage, "2", "--branch", &id], 26)["class"],
+        "guard"
+    );
+    assert_eq!(read()["edits"], before["edits"]);
+}

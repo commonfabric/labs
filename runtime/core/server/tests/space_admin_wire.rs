@@ -5117,3 +5117,104 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
         &Value::Number(f64::from(expected).to_bits())
     );
 }
+
+#[tokio::test]
+async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {
+    use commonfabric_core_compiler::PlanLock;
+    let provider = r#"
+import {pattern,handler,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {title:Default<string,"initial">};
+const set = handler<{},State>((_,s)=>{s.title="first";});
+export const Note = pattern((s:PatternState<State>)=>({set:set(s),title:s.title,[UI]:<span>Note</span>}));
+"#;
+    let caller = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+interface Note { set:Verb<{}> }
+type State = {note:InstanceRef<Note>};
+const send = handler<{},State>((_,s)=>{s.note.set({});});
+export const Caller = pattern((s:PatternState<State>)=>({send:send(s)}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", provider)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let note = (target.0, instance.as_slice().try_into().unwrap());
+    let title = lock.views.active["entry#Note.title"];
+    let mut owner = server.connect(1).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        caller,
+        None,
+        options(4, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock: caller_lock, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let caller_lock = PlanLock::parse(std::str::from_utf8(&caller_lock).unwrap()).unwrap();
+    let input = caller_lock.exports.active["input:entry#Caller.note"];
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(caller_lock.lineage).unwrap())),
+            (2, Value::Record([(input, Value::Ref(note.1))].into())),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let created = invoke(
+        &mut owner,
+        event(target, 5, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    let Value::Bytes(instance) = result(&created) else {
+        panic!("{created:?}")
+    };
+    let sender = (target.0, instance.as_slice().try_into().unwrap());
+    invoke_unit(&mut owner, sender, "send", 6).await;
+    assert_value(
+        &rows(&mut owner, note, title, None).await,
+        Value::text(&"first".into()),
+    );
+    let next = provider.replace(
+        "handler<{},State>((_,s)=>{s.title=\"first\"",
+        "handler<{name?:string},State>(({name},s)=>{s.title=name ?? \"absent\"",
+    );
+    let msg = SourceMessage::SavePattern {
+        request_id: 7,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), next)].into(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let (updated, _) =
+        save_message(&mut owner, msg, options(7, Condition::ExpectedRevision(1))).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    invoke_unit(&mut owner, sender, "send", 8).await;
+    assert_value(
+        &rows(&mut owner, note, title, None).await,
+        Value::text(&"absent".into()),
+    );
+    server.stop().await;
+}

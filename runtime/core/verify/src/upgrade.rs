@@ -904,6 +904,20 @@ pub fn accepts_arguments(
     next: &PlanSchema<'_>,
     received: TypeId,
 ) -> bool {
+    accepts_arguments_with(old, sent, next, received, |other, ty| {
+        accepts_field(next, other, old, ty)
+    })
+}
+
+/// Matches the permanent argument IDs and presence requirements. Dispatch
+/// resolves instance and pattern types through the two installed locks.
+pub fn accepts_arguments_with(
+    old: &PlanSchema<'_>,
+    sent: TypeId,
+    next: &PlanSchema<'_>,
+    received: TypeId,
+    accepts: impl Fn(&FieldType, &FieldType) -> bool,
+) -> bool {
     let (TypeDef::Row { fields: args }, TypeDef::Row { fields: accepted }) = (
         &old.types[sent.0 as usize],
         &next.types[received.0 as usize],
@@ -913,7 +927,7 @@ pub fn accepts_arguments(
     args.iter().all(|(id, ty)| {
         accepted
             .get(id)
-            .is_some_and(|other| accepts_field(next, other, old, ty))
+            .is_some_and(|other| (other.optional || !ty.optional) && accepts(other, ty))
     }) && accepted
         .iter()
         .all(|(id, ty)| ty.optional || args.contains_key(id))
