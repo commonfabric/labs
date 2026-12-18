@@ -187,10 +187,11 @@ export class HeapWorld {
    * has had to make them to fit as many balls as it holds or fewer, over
    * `GROWING` seconds from the size they are now, or at once when not
    * `gently`, and wakes the heap; but leaves them as they are when that would
-   * make them bigger than they are and are becoming less than `REGROWING`
-   * seconds after they were first sized or last changed size, `now` being
-   * the time in seconds. A change made since the last call, as when the
-   * heap shrinks its balls to fit, counts from this call.
+   * make them bigger than both the size they are and the size they are
+   * becoming, until `REGROWING` seconds have passed since they were first
+   * sized or last changed size, `now` being the time in seconds. A change
+   * made since the last call, as when the heap shrinks its balls to fit,
+   * counts from this call.
    */
   plan(planned: number, gently: boolean, now: number): void {
     if (this.#to !== this.#targetWhenPlanned) this.#sizedAt = now;
