@@ -124,7 +124,7 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
 - **Read first.** Effects and agents: "Streaming".
 - **Needs.** M8.2, for the template holes a stream fills.
 - **Files owned.** `runtime/core/exec/src/streams/` and
-  `runtime/row-client/src/streams/`, a directory no package of M8 owns.
+  `runtime/client/src/streams/`, a directory no package of M8 owns.
 
 ### M9.6 Dialogs, agents, and tools
 
@@ -133,9 +133,9 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
       to a verb, run with model-output integrity. The agent harness reaches
       the engine as a connector that calls verbs.
 - **Read first.** Effects and agents: "Dialogs and agents", "Tools".
-  The harness's own documentation under `runtime/cf-harness/docs/`.
+  [The Rust harness](../../specs/compiled-row-runtime/26-agent-harness.md).
 - **Files owned.** The dialog library in `base/pattern-language/`, and the
-  harness's adapter.
+  Fabric provider and worker in `runtime/core/harness/`.
 - **Rules.** What a model's output may write is decided by integrity at
   commit, as any other write. The harness's CFC enforcement is under the
   correspondence procedure.

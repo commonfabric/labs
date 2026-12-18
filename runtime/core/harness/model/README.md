@@ -204,18 +204,11 @@ cannot be read fails the attempt before any request.
 
 ### A machine that sleeps
 
-The Codex adapter of `runtime/cf-harness` watches for the machine sleeping while
-a request is open. It reads the wall clock and the monotonic clock every ten
-seconds, and when the wall clock has run ahead by more than ten seconds it ends
-the attempt as an interrupted stream, which its retry schedule sends again. It
-does so because a service may close a connection while the machine sleeps, and a
-read of that connection after the wake receives nothing and no error.
-
-This crate has no such watch. A request that is open across a sleep ends when
-the gateway has sent nothing for the entry's `bounds.idle_ms`, counted in time
-the machine is awake, as a failure that may be sent again. The default of
-`idle_ms` is ten minutes. The binary decides whether to add a watch, or to state
-a shorter `idle_ms` for a harness that runs on a machine that sleeps.
+A request that is open across a sleep ends when the gateway has sent nothing for
+the entry's `bounds.idle_ms`, counted in time the machine is awake, as a failure
+that may be sent again. The default of `idle_ms` is ten minutes. The binary
+decides whether to add a watch, or to state a shorter `idle_ms` for a harness
+that runs on a machine that sleeps.
 
 ## Tests
 

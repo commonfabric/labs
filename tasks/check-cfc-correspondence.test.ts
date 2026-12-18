@@ -986,7 +986,7 @@ export { le as atomLe };
   });
 
   describe("GOVERNED_SOURCE", () => {
-    it("governs both harnesses and checks Rust harness citations", () => {
+    it("governs Rust harness sources and checks their citations", () => {
       for (
         const path of [
           "loop/src/labels.rs",
@@ -1001,11 +1001,6 @@ export { le as atomLe };
             .toBe(true);
         }
       }
-      expect(
-        GOVERNED_SOURCE.some((p) =>
-          p.test("runtime/cf-harness/src/sandbox/runsc-cfc-result.ts")
-        ),
-      ).toBe(true);
     });
 
     it("names only patterns that each govern a file the repository tracks", async () => {

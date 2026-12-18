@@ -1,6 +1,6 @@
 /** Product navigation beside one canonical address component. */
 
-import { rowPath } from "@commonfabric/row-client/address";
+import { rowPath } from "@commonfabric/client/address";
 
 /** State local to the shell displaying a canonical address. */
 export interface RowLocation {

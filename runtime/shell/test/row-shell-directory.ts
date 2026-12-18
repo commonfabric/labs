@@ -4,39 +4,33 @@ import { expect } from "@std/expect";
 import { dirname, fromFileUrl } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import {
   type Bytes,
   inviteArguments,
   spaceVerbs,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
-import {
-  addArguments,
-  committed,
-} from "../../row-client/conformance/matrix.ts";
-import { run, withServer } from "../../row-client/integration/browser.ts";
+import { addArguments, committed } from "../../client/conformance/matrix.ts";
+import { run, withServer } from "../../client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
-} from "../../row-client/integration/directory.ts";
-import { RowDriver } from "../../row-client/src/driver/mod.ts";
-import { buildFixture } from "../../row-client/scripts/native-fixture.ts";
-import { spaceDatabase } from "../../row-client/scripts/space-path.ts";
-import { buildShell } from "../../row-client/src/boot/assets.ts";
-import {
-  assetPath,
-  buildManifest,
-} from "../../row-client/src/boot/manifest.ts";
+} from "../../client/integration/directory.ts";
+import { RowDriver } from "../../client/src/driver/mod.ts";
+import { buildFixture } from "../../client/scripts/native-fixture.ts";
+import { spaceDatabase } from "../../client/scripts/space-path.ts";
+import { buildShell } from "../../client/src/boot/assets.ts";
+import { assetPath, buildManifest } from "../../client/src/boot/manifest.ts";
 import {
   authenticateSocket,
   signSocketInvocation,
-} from "../../row-client/src/host/transport.ts";
+} from "../../client/src/host/transport.ts";
 import {
   didFromDigest,
   parseDid,
   SigningKey,
-} from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/identity/mod.ts";
 import {
   connect,
   type Deployment,

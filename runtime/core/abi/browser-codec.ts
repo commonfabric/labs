@@ -1,23 +1,20 @@
-/** Adapts the browser CRAB payloads to the row-client host and renderer. */
+/** Adapts the browser CRAB payloads to the client host and renderer. */
 
-import {
-  readBlobRef,
-  UploadedFile,
-} from "../../row-client/src/protocol/blob.ts";
-import { deliveryFragment } from "../../row-client/src/protocol/binary.ts";
+import { readBlobRef, UploadedFile } from "../../client/src/protocol/blob.ts";
+import { deliveryFragment } from "../../client/src/protocol/binary.ts";
 import {
   type Bytes,
   decodeClientMessage,
   FrameReader,
   FrameWriter,
-} from "../../row-client/src/protocol/mod.ts";
+} from "../../client/src/protocol/mod.ts";
 import type {
   HostCoreCodec,
   RenderBatch,
   SubmitResult,
-} from "../../row-client/src/host/core-codec.ts";
-import type { GuestShape } from "../../row-client/src/render/ir.ts";
-import { TrustedValue } from "../../row-client/src/render/sinks.ts";
+} from "../../client/src/host/core-codec.ts";
+import type { GuestShape } from "../../client/src/render/ir.ts";
+import { TrustedValue } from "../../client/src/render/sinks.ts";
 import type {
   Attribute,
   Change,
@@ -30,7 +27,7 @@ import type {
   RenderEvent,
   SinkClass,
   TemplateNode,
-} from "../../row-client/src/render/mod.ts";
+} from "../../client/src/render/mod.ts";
 
 // Session messages use the same codec on both sides of the host adapter.
 // Only view deliveries are stamped for the browser core.
@@ -38,7 +35,7 @@ export {
   decodeClientMessage,
   decodeServerMessage,
   encodeMessage,
-} from "../../row-client/src/protocol/mod.ts";
+} from "../../client/src/protocol/mod.ts";
 
 function optional<T>(read: FrameReader, parse: () => T): T | undefined {
   return read.bool() ? parse() : undefined;

@@ -1,7 +1,7 @@
 {
   "about": "A stream that ends after a delta, before its last event: the request may be sent again.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-codex-responses.test.ts, \"Codex Responses client rejects streams without a terminal event\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses client rejects streams without a terminal event\"",
   "format": "codex-responses",
   "request": {
     "session": "run-eof",

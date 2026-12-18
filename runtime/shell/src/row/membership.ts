@@ -1,13 +1,13 @@
 /** Maps authenticated space-instance reads to membership protocol steps. */
 
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+import { parseAddressStrict } from "@commonfabric/client/address";
+import type { Column, RowDelivery } from "@commonfabric/client/protocol";
 import {
   type DeviceConnection,
   didFromDigest,
   type RowDriver,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
-import type { Column, RowDelivery } from "@commonfabric/row-client/protocol";
 
 import { personalDirectory } from "./directory.ts";
 import type { MembershipTarget } from "./leave.ts";

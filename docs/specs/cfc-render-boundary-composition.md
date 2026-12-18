@@ -3,7 +3,7 @@
 [Client and rendering](compiled-row-runtime/09-client-and-rendering.md)
 defines the template and its sink classes. Each hole names a typed column
 and a destination. The client writer in
-`runtime/row-client/src/render/sinks.ts` checks the element and destination,
+`runtime/client/src/render/sinks.ts` checks the element and destination,
 including URL attributes and the property list for each component.
 [Labels and policy](compiled-row-runtime/08-labels-and-policy.md) defines
 the checks on the rows available to the client.

@@ -64,7 +64,7 @@ cargo test --locked --release -p commonfabric-core-store --test sequencer bulk::
 
 ## CORE-17 browser startup budget
 
-The [first-screen budget](../row-client/src/boot/budget.ts) targets 470,000 gzip
+The [first-screen budget](../client/src/boot/budget.ts) targets 470,000 gzip
 bytes for Wasm and client JavaScript together. Wasm has a 250,000-byte target
 and JavaScript, including the worker, has a 220,000-byte target. At 20 Mbit/s,
 470,000 bytes take 188 ms to transfer. With one 50 ms round trip, that leaves 12

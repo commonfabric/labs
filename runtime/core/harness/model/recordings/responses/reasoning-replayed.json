@@ -1,7 +1,7 @@
 {
   "about": "The step after a tool call: the request sends the reasoning back before the call, the call under the identifiers the service gave it, and the call's output.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-compatible-gateway-responses.test.ts, \"reasoning items are replayed on the following turn\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-responses.test.ts, \"reasoning items are replayed on the following turn\"",
   "format": "responses",
   "entry": {
     "stream": false

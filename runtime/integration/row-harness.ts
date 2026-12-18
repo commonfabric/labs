@@ -11,7 +11,7 @@ import type { AppView } from "@commonfabric/navigation";
 import {
   encodeAddressComponent,
   parseAddressStrict,
-} from "@commonfabric/row-client/address";
+} from "@commonfabric/client/address";
 
 import { API_URL, PIPE_CONSOLE, ROW_ENGINE, ROW_SERVER } from "./env.ts";
 import type { Page } from "./page.ts";

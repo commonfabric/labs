@@ -2,7 +2,7 @@
 
 import { z } from "zod";
 
-import { FrameWriter } from "@commonfabric/row-client/protocol";
+import { FrameWriter } from "@commonfabric/client/protocol";
 
 import { type Board, launcher } from "./board.ts";
 

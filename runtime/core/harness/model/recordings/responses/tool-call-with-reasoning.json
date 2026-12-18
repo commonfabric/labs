@@ -1,7 +1,7 @@
 {
   "about": "A tool call beside reasoning the service encrypted, which the continuation keeps.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-compatible-gateway-responses.test.ts, \"gpt-5.6 tool calls survive alongside reasoning\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-responses.test.ts, \"gpt-5.6 tool calls survive alongside reasoning\"",
   "format": "responses",
   "entry": {
     "stream": false

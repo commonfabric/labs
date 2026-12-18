@@ -127,9 +127,9 @@ deno check --frozen "$P"/*.ts* "$P"/test/snapshot.ts
 (cd runtime/core && cargo build --locked --offline --bin commonfabric-compiler &&
   cargo build --locked --release -p commonfabric-core-server)
 runtime/core/target/debug/commonfabric-compiler --compile "$P/main.tsx" --out-dir "$T/cli"
-deno run -A runtime/row-client/scripts/build-browser.ts "$P/main.tsx" "$T"
+deno run -A runtime/client/scripts/build-browser.ts "$P/main.tsx" "$T"
 cmp "$T/cli/root.plan" "$T/instance.plan"
-deno run -A runtime/row-client/demo/serve.ts "$T/server.json"
+deno run -A runtime/client/demo/serve.ts "$T/server.json"
 ```
 
 In another terminal at the repository root run
@@ -141,9 +141,9 @@ directory and stops the native server after seeding it.
 ```sh
 T=$(mktemp -d)
 snapshot="$HOME/cf-snapshots/topics-board-snapshot.json"
-deno run -A runtime/row-client/scripts/build-browser.ts "$P/main.tsx" "$T"
+deno run -A runtime/client/scripts/build-browser.ts "$P/main.tsx" "$T"
 ROW_FIXTURE_RELEASE=1 deno run -A "$P/test/snapshot.ts" "$T" "$snapshot"
-ROW_FIXTURE_RELEASE=1 deno run -A runtime/row-client/demo/serve.ts "$T/server.json"
+ROW_FIXTURE_RELEASE=1 deno run -A runtime/client/demo/serve.ts "$T/server.json"
 ```
 
 In the second terminal, run the snapshot checks or the self-contained Chrome

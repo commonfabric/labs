@@ -76,7 +76,7 @@ independent provider roots.
 
 - **Installation.** `members.rs` seeds the ordered public collection with
   occurrence IDs as handles.
-  [The browser driver](../../../runtime/row-client/integration/fabrichat-browser.ts)
+  [The browser driver](../../../runtime/client/integration/fabrichat-browser.ts)
   replays the compiler lock with a separate lineage per provider and registers
   its native plan and inputs. The stock shell generates all identifiers. The
   test checks the three instance and hash pairs on initial delivery and every

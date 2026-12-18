@@ -1450,8 +1450,9 @@ The harness's `web_fetch` tool fetches one public HTTP(S) address on the host,
 with no cookies or credentials, refusing local, private and reserved addresses
 at every redirect. commonfabric/specs#120 ruled on it (§13.14, rows WF1 to
 WF5, and §4.1.2, §5.6, §8.10.5, §15 and §18.3.4) after the snapshot's pin, so
-the pinned text does not hold the ruling. The implementation follows it
-(`runtime/cf-harness/src/cfc-web-fetch.ts`):
+the pinned text does not hold the ruling. The following are requirements
+for the host. See the [compiled runtime statement](compiled-row-runtime/conformance-statement.md)
+for implementation coverage.
 
 - Every result the model is shown, whether text, a saved picture or an error,
   enters the run's model context with `Caveat(prompt-injection-risk-unscreened)`

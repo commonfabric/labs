@@ -9,7 +9,7 @@ export CARGO_TARGET_DIR="$work/target" TMPDIR="$work"
 deno check --frozen ./*.ts test/compare.ts ./*.tsx probes/*.tsx
 if [[ ${1:-} != browser ]]; then
   deno eval --frozen '
-    import {linkTool} from "../../../runtime/row-client/scripts/native-fixture.ts";
+    import {linkTool} from "../../../runtime/client/scripts/native-fixture.ts";
     const base=Deno.cwd();
     await linkTool(base+"/verify.rs",base+"/.work/verify","commonfabric-compiler",
       ["--offline","-p","commonfabric-core-compiler"]);
@@ -21,9 +21,9 @@ else
 fi
 
 deno eval --frozen '
-  import {buildFixture,linkTool} from "../../../runtime/row-client/scripts/native-fixture.ts";
+  import {buildFixture,linkTool} from "../../../runtime/client/scripts/native-fixture.ts";
   const base=Deno.cwd();
-  await buildFixture(base+"/.work",base+"/../../../runtime/row-client/demo/fixtures.rs");
+  await buildFixture(base+"/.work",base+"/../../../runtime/client/demo/fixtures.rs");
   await linkTool(base+"/members.rs",base+"/.work/members","commonfabric-row-server",
     ["--offline","-p","commonfabric-core-server","-p","commonfabric-core-compiler"]);
 '
@@ -49,5 +49,5 @@ if [[ $# == 0 ]]; then set -- read pin post react thread offers obliterate lifec
 for scenario in "$@"; do
   echo "Chrome $scenario"
   PATH="$work/bin:$PATH" CHAT_CASE="$scenario" deno run -A --frozen \
-    ../../../runtime/row-client/integration/fabrichat-browser.ts
+    ../../../runtime/client/integration/fabrichat-browser.ts
 done

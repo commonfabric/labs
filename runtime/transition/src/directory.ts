@@ -13,13 +13,13 @@ import {
   spaceArguments,
   type SpaceRequest,
   spaceVerbs,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import {
   authenticateSocket,
   sessionSocket,
-} from "../../row-client/src/host/transport.ts";
-import { parseDid, SigningKey } from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/host/transport.ts";
+import { parseDid, SigningKey } from "../../client/src/identity/mod.ts";
 import type { Session } from "./session.ts";
 
 const random = () => crypto.getRandomValues(new Uint8Array(32)).toHex();

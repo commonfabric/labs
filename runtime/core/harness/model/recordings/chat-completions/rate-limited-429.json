@@ -1,7 +1,7 @@
 {
   "about": "A status of 429 with a wait the gateway states: the request may be sent again after it.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/provider-error.test.ts, \"reads a top-level code and message, leaving out a `type` that names the event\", as the body of a 429; the `retry-after` header is added here",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/provider-error.test.ts, \"reads a top-level code and message, leaving out a `type` that names the event\", as the body of a 429; the `retry-after` header is added here",
   "format": "chat-completions",
   "entry": {
     "stream": false

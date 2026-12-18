@@ -14,29 +14,26 @@ import {
 } from "@commonfabric/test-support/test";
 
 import { seed } from "../../../../base/pattern-language/topics/test/snapshot.ts";
-import { connectDirectory } from "../../../row-client/demo/session.ts";
-import {
-  bindFixture,
-  chrome,
-} from "../../../row-client/integration/browser.ts";
+import { connectDirectory } from "../../../client/demo/session.ts";
+import { bindFixture, chrome } from "../../../client/integration/browser.ts";
 import {
   messages,
   roomEntry,
   roomRows,
-} from "../../../row-client/scripts/bench-chat.ts";
+} from "../../../client/scripts/bench-chat.ts";
 import {
   browserSample,
   calibrate,
-} from "../../../row-client/scripts/bench-chrome.ts";
-import { core, type Demo } from "../../../row-client/scripts/bench-fixtures.ts";
+} from "../../../client/scripts/bench-chrome.ts";
+import { core, type Demo } from "../../../client/scripts/bench-fixtures.ts";
 import {
   compile,
   install,
   tools,
-} from "../../../row-client/scripts/bench-install.ts";
-import { wire } from "../../../row-client/scripts/bench-wire.ts";
-import { buildRelease } from "../../../row-client/scripts/bench-workloads.ts";
-import { commitGesture } from "../../../row-client/scripts/browser-transfers.ts";
+} from "../../../client/scripts/bench-install.ts";
+import { wire } from "../../../client/scripts/bench-wire.ts";
+import { buildRelease } from "../../../client/scripts/bench-workloads.ts";
+import { commitGesture } from "../../../client/scripts/browser-transfers.ts";
 
 const port = 8388;
 const historySize = 10000;

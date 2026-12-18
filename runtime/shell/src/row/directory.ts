@@ -8,7 +8,7 @@ import {
   FrameWriter,
   type ResultValue,
   type RowDelivery,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import type { Membership } from "./leave.ts";
 

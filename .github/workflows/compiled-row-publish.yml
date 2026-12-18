@@ -8,11 +8,10 @@ on:
     branches: [compiled-row/v2, main]
     paths:
       - "runtime/core/**"
-      - "runtime/row-client/**"
+      - "runtime/client/**"
       - "runtime/shell/**"
       - "runtime/lib-shell/**"
       - "runtime/ui/**"
-      - "runtime/cf-harness/**"
       - "base/content-hash/**"
       - "patterns/**"
       - "base/pattern-language/**"
@@ -131,7 +130,7 @@ jobs:
       - *toolchain
 
       - name: 🔧 Verify Playwright and its stable Chrome channel
-        working-directory: runtime/row-client
+        working-directory: runtime/client
         run: |
           deno run -A --frozen playwright-core --version
           if ! test -x /opt/google/chrome/chrome; then
@@ -169,9 +168,6 @@ jobs:
             runtime/shell/test/row-host-browser.test.ts \
             runtime/shell/test/row-assets.test.ts \
             runtime/shell/test/row-entry.test.ts
-
-      - name: 🧪 Run the harness row adapter
-        run: deno test -A --frozen runtime/cf-harness/src/row-adapter/ --shuffle=$(deno task -q test-seed)
 
   # Only this job can mint a token: the jobs that compile and run the source
   # have none.

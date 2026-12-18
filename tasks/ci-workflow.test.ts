@@ -159,7 +159,7 @@ test("cache-only binary builders install their entrypoint graphs", async () => {
   const expectedEntrypoints = [
     "runtime/shell/scripts/row-assets.ts",
     "runtime/shell/src/row/start.ts",
-    "runtime/row-client/src/worker/core-worker.ts",
+    "runtime/client/src/worker/core-worker.ts",
   ];
   const listedEntrypoints = installAction.match(
     /binary_entrypoints=\(\n(?<paths>(?: +\S+\n)+) +\)/,
@@ -1853,9 +1853,21 @@ test("both browser jobs build the same assets before running native tests", asyn
       "deno task check-row-patterns",
       "cf test patterns/",
       "cf test runtime/core/workloads/mail/main.test.ts",
-      "runtime/cf-harness/src/row-adapter/",
     ]
   ) assertStringIncludes(commands, command);
+
+  const kit = core.jobs["harness-kit"].steps!.map((step) => step.run).join(
+    "\n",
+  );
+  assertStringIncludes(
+    kit,
+    "cargo test --locked -p harness-binary --test scenarios",
+  );
+  assertStringIncludes(
+    kit,
+    "cargo build --locked -p commonfabric-core-cf --bin cf",
+  );
+  assertStringIncludes(kit, "--test fabric -- --include-ignored");
 
   const push = core.on.push as { paths: string[] };
   const changes = browser.find((step) => step.id === "changes")!.run!;
@@ -1863,7 +1875,7 @@ test("both browser jobs build the same assets before running native tests", asyn
     const directory of [
       "patterns",
       "runtime/core",
-      "runtime/row-client",
+      "runtime/client",
       "runtime/shell",
       "runtime/lib-shell",
       "runtime/ui",

@@ -10,7 +10,7 @@ import { repositoryFiles } from "./repository-files.ts";
 
 const roots = [
   "runtime/core/",
-  "runtime/row-client/",
+  "runtime/client/",
   "runtime/lib-shell/src/row/",
   "runtime/shell/src/row/",
   "base/pattern-language/",

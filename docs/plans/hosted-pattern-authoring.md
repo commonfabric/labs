@@ -121,10 +121,8 @@ and recovered after a service restart. No stage can publish source yet.
 - [ ] Add provider-independent fixtures for compile failure, test failure,
   repair followed by success, cancellation, and process recovery.
 
-The harness fabric session
-(`runtime/cf-harness/src/fabric-session.ts`) provides a host-side,
-authorization-verified runtime target with no fabric credential inside the
-sandbox; the adapter builds on it rather than constructing its own.
+Use the [Fabric provider](../../runtime/core/harness/fabric/) to authorize
+the target on the host. Keep the credential outside the sandbox.
 
 Success means a server-hosted session can produce a candidate and objective
 verification evidence. The target remains unchanged.
@@ -193,8 +191,8 @@ once and every failure leaves it unchanged.
 - [ ] Add one browser test and one CLI test that assert the same service request
   and final source revision.
 
-The harness handle table and diagnostic scrubber
-(`runtime/cf-harness/src/handle-table.ts`) redact fabric identifiers at the
+The harness [handle table](../../runtime/core/harness/loop/src/handles.rs)
+and diagnostic scrubber must redact fabric identifiers at the
 model boundary; the identifier-free progress events here are a separate
 person-facing projection, but they reuse that scrubber rather than
 reimplementing identifier detection.

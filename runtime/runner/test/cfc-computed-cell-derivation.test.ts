@@ -42,9 +42,6 @@ type StoredEntry = {
 //
 // `cfc-writer-fit.test.ts` holds the measurement's own cases, including the
 // control that an ordinary document takes the same join and still misfits.
-// The egress this exemption leaves to another gate is the host's: a tool
-// answering a model measures what it is about to release, in
-// `runtime/cf-harness/src/tools/run-pattern.ts`.
 //
 
 describe("CFC derivation into a computed cell", () => {

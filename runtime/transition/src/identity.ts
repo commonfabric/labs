@@ -22,7 +22,7 @@ import {
   parseDid,
   SigningKey,
   verifyControl,
-} from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/identity/mod.ts";
 
 /** Current pre-cutover record exported by the principal's Home memory service. */
 export interface Binding {

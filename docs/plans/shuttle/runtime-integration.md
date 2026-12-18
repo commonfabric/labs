@@ -31,16 +31,9 @@ The connection pushes. The `remoteClient` runtime preset opens a persistent
 a write landing on the server from anywhere reaches this process's cells and
 re-fires their sinks. `watch` needs no polling.
 
-Two existing long-lived holders show the lifecycle discipline:
-
-- `runtime/cf-harness`: `createHarnessFabricSessionFactory` builds one
-  controller and `cacheHarnessFabricSessionFactory` memoizes it so every
-  invocation of a run shares it. Its cache clears on a **rejected
-  construction** and nothing else — the `session === attempt` test guards
-  against evicting a newer attempt, and is not a health probe — so it
-  covers the connection that never opened, not one that later drops.
-- `runtime/fuse`: `CellBridge` takes an injectable `PiecesLoader` plus a
-  separate `reconnectPiecesLoader` for recovery.
+Cache a connected controller for the life of a run. A rejected construction
+must evict only its own attempt. Recovery after a dropped connection needs
+a separate reconnect path.
 
 `initialize` health-checks the server before it returns, so the first
 connection is proven live on the way up. What a long-lived process gives up is
@@ -379,8 +372,7 @@ Each of these is small and lands on its own; together they are what decision
    passes — it writes the same settings, and it is what a verb reaching an
    un-injected library function already does — so the posture and the two
    memos rest on the limit alone. And a connection opened through
-   `PiecesController.initialize` directly, as `runtime/fuse` and
-   `runtime/cf-harness` open one, passes no claim at all.
+   `PiecesController.initialize` directly passes no claim at all.
 
    Three declarations name it, all of them in `runtime/cli`: `quietMode`
    and `receipted` say what holds of them under it, and `loadPieces` says

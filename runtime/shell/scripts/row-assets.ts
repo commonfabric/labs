@@ -6,11 +6,8 @@ import { dirname, join, resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
 
-import { buildShell } from "../../row-client/src/boot/assets.ts";
-import {
-  assetPath,
-  buildManifest,
-} from "../../row-client/src/boot/manifest.ts";
+import { buildShell } from "../../client/src/boot/assets.ts";
+import { assetPath, buildManifest } from "../../client/src/boot/manifest.ts";
 
 const root = resolve(import.meta.dirname!, "../../..");
 const core = join(root, "runtime/core");
@@ -129,7 +126,7 @@ if (!watch) {
   const sources = [
     ...inputs,
     ...[
-      "runtime/row-client/src",
+      "runtime/client/src",
       "runtime/shell/src",
       "runtime/shell/scripts",
       "runtime/ui/src",

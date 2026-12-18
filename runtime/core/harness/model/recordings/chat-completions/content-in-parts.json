@@ -1,7 +1,7 @@
 {
   "about": "A message whose content is a list of parts: the text parts are the response's text, and a part that is not text is left out.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-compatible-gateway-chat.test.ts, \"chat responses with array content are flattened to text\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-chat.test.ts, \"chat responses with array content are flattened to text\"",
   "format": "chat-completions",
   "entry": {
     "stream": false

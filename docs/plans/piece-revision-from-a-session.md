@@ -31,10 +31,8 @@ CFC schema envelope stored on the argument document.
 [`setPattern`](../../runtime/piece/src/ops/piece-controller.ts#L4713)
 applies one, detaching the piece from any origin it follows and returning
 the accepted setup transaction's receipt: the content-addressed pointer, the
-source revision id, and the origin it detached. The harness already holds
-the controller that makes those calls — a fabric session is a connected
-`PiecesController`
-([`fabric-session.ts:21`](../../runtime/cf-harness/src/fabric-session.ts#L21)).
+source revision id, and the origin it detached. A host supporting this
+operation must supply the connected controller.
 
 Undo already has a face, and it is not the agent's. The piece menu that
 `cf-render` gives every host, the Weaver included, lists every recorded
@@ -50,16 +48,9 @@ selected pattern instance as an ordinary input cell —
 cfs #5722) — so a handle over the piece's root cell reaches the session
 today, and `describe_handle` answers shape, labels and fill over it.
 
-And the parent already cannot see what the child reads. The
-`pattern-author` profile's return contract is a discriminated union with,
-in its own words, "no field for source, in any encoding, because a parent
-has no use for source it should not be compiling"
-([`subagent.ts:251-306`](../../runtime/cf-harness/src/contracts/subagent.ts#L251-L306)),
-and the profile holds authority over that contract
-([`subagent.ts:509`](../../runtime/cf-harness/src/contracts/subagent.ts#L509)),
-so a delegation cannot widen it with a `returnSchema` of its own
-([`subagent.ts:560-566`](../../runtime/cf-harness/src/contracts/subagent.ts#L560-L566)).
-One test pins that this holds for a return carrying source.
+The `pattern-author` profile must prevent the parent from reading the
+child's source through its return contract. Pin the schema in the profile
+and test that a delegation cannot widen it with its own `returnSchema`.
 
 What that establishes is a property of the return contract, not of every
 route out of a child. The run artifact root holds each raw tool output and a
@@ -281,8 +272,7 @@ written down beside this. `run_pattern` accepts only inline `sourceText`; a
 workspace-file source is a trusted-host read channel whose compile
 diagnostics can exfiltrate file content, so it comes back only as a
 mediated capability, with reads routed through the same policy surface as
-`read_file` and CFC observation metadata on the source bytes
-([`ROADMAP.md` §5](../../runtime/cf-harness/docs/ROADMAP.md)). The other
+`read_file` and CFC observation metadata on the source bytes. The other
 shape is edits against a source the harness already holds host-side, which
 needs no new read channel at all. Both are CT-2299's to choose between.
 

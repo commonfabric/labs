@@ -53,7 +53,7 @@ same time.
 | Package | Needs | Owns |
 | --- | --- | --- |
 | C.0 What the other packages are built on | M2, and before M3.5 and M3.6 | The message envelope, the root instance's row, the outcome record, the role function, the identity library's use |
-| C.1 Vectors and the row-client driver | M1 | The vector files and a test driver |
+| C.1 Vectors and the client driver | M1 | The vector files and a test driver |
 | C.2 Sessions | M3, C.0, C.1 | The handshake in the server and the client transport |
 | C.3 Builds and assets | M8, C.2 | The manifest and the engine client's reload |
 | C.4 The address codec | M1 | One reader and writer per language |
@@ -68,7 +68,7 @@ same time.
 | C.13 The inspector and the mount | M2 for the inspector, C.6 and C.7 for the mount | `runtime/state-inspector/`, `runtime/fuse/` |
 | C.14 Across servers | M10, C.8, C.9 | The two-server cases |
 | C.15 The shell | M8, C.3, C.9, C.10 | Device keys, the join page, reload |
-| C.16 The agent harness | M9, C.6, C.7, C.9 | `runtime/cf-harness/` |
+| C.16 The agent harness | M9, C.6, C.7, C.9 | `runtime/core/harness/fabric/` |
 | C.17 The home pattern and the shipped protocols | M7, C.10 | The patterns that list a person's spaces and offers |
 | C.18 The conformance kit | C.2 to C.11 | A scripted run for clients outside this repository |
 | C.19 The deployed path | C.2 to C.18, C.20 | The server's one form, each surface's shipped entry point, and the removal of what only tests reach |
@@ -117,7 +117,7 @@ same time.
   function, and no verification of a signature outside the identity
   library.
 
-### C.1 Vectors and the row-client driver
+### C.1 Vectors and the client driver
 
 - [ ] **Goal.** One file of vectors for every message kind (including
       opening `micro` frames for both instance and complete rotated
@@ -145,7 +145,7 @@ same time.
       use to drive a server.
 - **Read first.** CONN-2, CONN-6, ADDR-13, IDENT-1, FOLLOW-3 to FOLLOW-6.
 - **Files owned.** `runtime/core/abi/vectors/`,
-  `runtime/row-client/src/driver/`.
+  `runtime/client/src/driver/`.
 - **Rules.** A vector is written before the code that reads it. The Swift
   reader is not in this repository. The kit of C.18 gives it the same
   files.
@@ -160,7 +160,7 @@ same time.
 - **Read first.** Connection and compatibility, to "Ending a session".
   Server host: "Transport", "Sessions".
 - **Files owned.** `runtime/core/server/src/session/`, the message kinds
-  in `runtime/core/abi/`, `runtime/row-client/src/host/transport.ts`.
+  in `runtime/core/abi/`, `runtime/client/src/host/transport.ts`.
 - **Rules.** Every message gains its kind, its length, and a list of
   tagged fields before any other package adds a message. No code path
   that decides compatibility reads a build identifier. C.2 runs with
@@ -185,7 +185,7 @@ same time.
 - **Read first.** Connection and compatibility: "Builds and assets".
   Client and rendering: "Pending events".
 - **Files owned.** The build script and the asset routes of the server,
-  `runtime/row-client/src/boot/`.
+  `runtime/client/src/boot/`.
 - **Tests.** T-CONN-8 to T-CONN-10.
 
 ### C.4 The address codec
@@ -195,7 +195,7 @@ same time.
       to ADDR-13, ADDR-20, ADDR-21).
 - **Read first.** Addresses, to "One encoding".
 - **Files owned.** `runtime/core/address/`,
-  `runtime/row-client/src/address/`.
+  `runtime/client/src/address/`.
 - **Rules.** `deno task check-address-examples` is taught the form of
   module 18 in the same change, so a document that writes an address is
   checked by the new reader.
@@ -236,7 +236,7 @@ same time.
 - **Read first.** Invocation and outcomes. Store and commit: "Events".
   Labels and policy: "Observations".
 - **Files owned.** `runtime/core/store/src/events/`, the outcome types in
-  `runtime/core/abi/`, `runtime/row-client/src/host/pending-events.ts`.
+  `runtime/core/abi/`, `runtime/client/src/host/pending-events.ts`.
 - **Rules.** The cases of T-CALL that need an effect are completed in
   [M9](m9-effects-and-agents.md), the authorized second-principal cases of
   T-CALL-2 and T-CALL-3 and the space member-removal case of T-CALL-6 in C.8
@@ -412,11 +412,10 @@ same time.
 - **Read first.** Surfaces: "The agent harness". Effects and agents:
   "The agent harness", "Tools". Identity and delegation: "Acting for a
   principal".
-- **Files owned.** `runtime/cf-harness/`.
-- **Tests.** The package's `deno task test` runs `src/row-adapter/`,
-  including the ordinary run on a signed deployment. Exercise the harness
-  cases of T-IDENT-4, T-IDENT-5 and T-CALL-4 through the harness. Check
-  that an absent or mismatched deployment fails before any model call.
+- **Files owned.** The [Fabric provider](harness-lane.md#h7-the-fabric-provider)
+  under `runtime/core/harness/fabric/`.
+- **Tests.** Run the binary's `fabric` integration tests against a signed
+  deployment. Check delegation and mismatched deployment identities.
 
 ### C.17 The home pattern and the shipped protocols
 
@@ -438,7 +437,7 @@ same time.
       outcome, create a space, invite and redeem, act under a
       delegation, and survive a restart and a changed generation.
 - **Read first.** Surfaces. Verification: VERIFY-18.
-- **Files owned.** `runtime/row-client/conformance/`, and a live document
+- **Files owned.** `runtime/client/conformance/`, and a live document
   that says how to run it.
 - **Rules.** The kit ships the vector files of C.1 unchanged. It tests a
   client's use of the contracts and nothing of the client's own

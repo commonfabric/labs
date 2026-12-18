@@ -3,11 +3,6 @@
  * tags, read from the entry file's doc comment, and its compiled program,
  * whose content-addressed entry identity is the id it publishes under.
  *
- * Two callers publish this way and have to agree, or the same source would
- * publish under two ids: `cf pattern publish`, for a person's pattern, and
- * cf-harness's `seed-pattern-index` script, for the building blocks the team
- * seeds.
- *
  * The compile runs in a runtime connected to a fabric deployment rather than
  * one built beside it. A runtime takes its experimental flags from the
  * deployment, and at least one of them (`contentAddressedSchemas`) bears on

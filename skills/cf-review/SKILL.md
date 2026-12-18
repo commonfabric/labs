@@ -134,16 +134,11 @@ module-graph cleanliness, "make invalid states unrepresentable") is a loud,
 Blocking finding even if the code "works." Fix what the diff touches; propose
 wider sweeps as follow-ups — don't boil the ocean.
 
-For `cf-harness` runtime-semantics changes, include the system map, which reads
-as authoritative but is never a source of truth, in that coherence sweep and
-follow its update procedure in `runtime/cf-harness/docs/system-map/README.md`.
-
 For a change under `runtime/runner/src/cfc/` or `runtime/runner/src/cfc.ts`, the
 CFC tests under `runtime/runner/test/`, the render boundaries in
 `runtime/html/src/worker/reconciler.ts`, `display-fit.ts` and
 `display-fit-atoms.ts`, the harness's CFC enforcement in
-`runtime/cf-harness/src/` (`cfc-*.ts`, `contracts/cfc-*.ts`,
-`sandbox/runsc-cfc-result.ts`), or a `docs/specs/cfc-*.md` document, classify it
+`runtime/core/harness/`, or a `docs/specs/cfc-*.md` document, classify it
 yourself by `docs/development/cfc-spec-correspondence.md` before reading the
 author's classification: host arrangement, conforming implementation, or
 semantic gap. A semantic gap with no linked specs pull request, a kernel

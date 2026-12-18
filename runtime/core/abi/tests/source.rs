@@ -1,4 +1,4 @@
-//! Golden session frames shared with row-client/test/protocol.test.ts.
+//! Golden session frames shared with client/test/protocol.test.ts.
 
 #![cfg(feature = "tooling")]
 

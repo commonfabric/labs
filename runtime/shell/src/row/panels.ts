@@ -8,14 +8,14 @@ import {
   type RowDriver,
   type RowSession,
 } from "@commonfabric/lib-shell/row";
-import type { ViewSubscription } from "@commonfabric/row-client";
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+import type { ViewSubscription } from "@commonfabric/client";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import {
   type Described,
   type ResultValue,
   spaceArguments,
   spaceVerbs,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import { action, element } from "./controls.ts";
 import {

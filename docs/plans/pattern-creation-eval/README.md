@@ -268,7 +268,7 @@ loop changes nothing on its own until all seven pass.
 
 1. **Unscreened label upgrade (infrastructure unblock).** Implement atomic
    monotone file-label upgrade and `--network=none` loopback exemption in
-   gVisor, emit `resultLabel` for all labeled jobs in `agent-runner`, admit web
+   gVisor, emit `resultLabel` for all labeled jobs in the job host, admit web
    caveats in `pattern_preview`, and persist `resultLabel` onto placed patterns
    in `looms/primary`.
 2. **Package and calibrate the judge.** Turn the separated sub-judges (including

@@ -1,8 +1,8 @@
 /** User consent in a shell-owned document, including embedded shells. */
 
-import type { Bytes, ReviewedVerb } from "@commonfabric/row-client/protocol";
+import type { Bytes, ReviewedVerb } from "@commonfabric/client/protocol";
 
-import { ask } from "../../../row-client/src/trusted/confirmation.ts";
+import { ask } from "../../../client/src/trusted/confirmation.ts";
 
 /** Requires the final gesture in a top-level window the host cannot overlay. */
 export async function confirmInShell(

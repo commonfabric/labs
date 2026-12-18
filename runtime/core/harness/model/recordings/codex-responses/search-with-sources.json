@@ -1,7 +1,7 @@
 {
   "about": "A search the service ran: the request offers the service's own search, and the response holds the search and a message that cites what it found.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/codex-native-search.test.ts, `searchOutput` sent as the test's `sse` helper sends it",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/codex-native-search.test.ts, `searchOutput` sent as the test's `sse` helper sends it",
   "format": "codex-responses",
   "entry": {
     "models": {

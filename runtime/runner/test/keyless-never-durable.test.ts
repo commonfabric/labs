@@ -191,12 +191,8 @@ describe("keyless identities never land durably (L3(a), RULED 2026-08-27)", () =
       store,
     });
     storageManager = EmulatedStorageManager.connectTo(server, { as: signer });
-    // The SESSION-side instantiation report must keep flowing even though
-    // the durable stamp is skipped: cf-harness's stranded-piece guard
-    // (`run_pattern` via `keylessSince`) exists to see exactly this
-    // evidence, and coupling the observer to the durable write makes it
-    // fail open. Collected here so the same test that proves the store
-    // stays clean proves the report still happens.
+    // A session-only pointer reaches the observer even when the durable
+    // stamp is skipped.
     const reportedIdentities: string[] = [];
     runtime = new Runtime({
       apiUrl: new URL(import.meta.url),

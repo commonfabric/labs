@@ -67,11 +67,9 @@ milestones 0 to 6.
       them, and gives clients outside this repository a kit.
 - [ ] [The harness lane](harness-lane.md), beside M1 to M12. The agent
       harness in Rust: the controls and floors, the records and their
-      schemas, the conformance kit with its first scenarios passing
-      against today's harness, the loop, the model gateway, the host
-      protocol, the providers, the worker, and the console as a client.
-      Most of it needs no engine. It replaces today's harness at the
-      cutover.
+      schemas, the conformance kit, the loop, the model gateway, the
+      host protocol, the providers, the worker and the console.
+      [Gate H](harness-lane.md#the-gate) is cleared.
 - [ ] [M7 The compiler](m7-compiler.md). Lowering to plans, the complete plan
       verifier, the plain-evaluation test, the four workload patterns
       compiled from source and holding Gate A's targets, and a pattern

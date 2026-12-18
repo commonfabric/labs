@@ -4,7 +4,7 @@ import {
   type ResultValue,
   spaceArguments,
   type StructuralType,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import type { HistoryDelivery } from "./history-scrubber.ts";
 

@@ -1,7 +1,7 @@
 {
   "about": "A status of 503 with the service's statement of an overload: the request may be sent again.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/provider-error.test.ts, \"reads type, code, and message from a nested `error` object\", as the body of a 503",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/provider-error.test.ts, \"reads type, code, and message from a nested `error` object\", as the body of a 503",
   "format": "responses",
   "entry": {
     "stream": false

@@ -6,10 +6,10 @@ import { join, resolve } from "@std/path";
 import {
   chrome,
   withShell,
-} from "../../../../runtime/row-client/integration/browser.ts";
-import { commitGesture } from "../../../../runtime/row-client/scripts/browser-transfers.ts";
-import { buildFixture } from "../../../../runtime/row-client/scripts/native-fixture.ts";
-import { decodeServerMessage } from "../../../../runtime/row-client/src/protocol/mod.ts";
+} from "../../../../runtime/client/integration/browser.ts";
+import { commitGesture } from "../../../../runtime/client/scripts/browser-transfers.ts";
+import { buildFixture } from "../../../../runtime/client/scripts/native-fixture.ts";
+import { decodeServerMessage } from "../../../../runtime/client/src/protocol/mod.ts";
 
 const dir = resolve(Deno.args[0]);
 const read = async (file: string) =>
@@ -28,7 +28,7 @@ const scratch = await Deno.makeTempDir();
 try {
   const { fixture } = await buildFixture(
     scratch,
-    resolve("runtime/row-client/demo/fixtures.rs"),
+    resolve("runtime/client/demo/fixtures.rs"),
   );
   // The shell reads the manifest beside the config. Keep the build reusable.
   await Deno.copyFile(
@@ -41,7 +41,7 @@ try {
   const path = join(scratch, "server.json");
   await Deno.writeTextFile(path, JSON.stringify(config));
   await withShell([
-    "runtime/row-client/demo/serve.ts",
+    "runtime/client/demo/serve.ts",
     "--dev-principals",
     "2",
     path,

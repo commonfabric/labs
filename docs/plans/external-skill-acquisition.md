@@ -122,17 +122,16 @@ below is what eventually does.
 
 ## Part 2 — Handle-load: the text never reaches the chooser
 
-**This part needs no new machinery.** CT-2084 landed on `main` (PR #6340,
-`85d4b6f4c9`) despite reading Triage in the tracker. What exists today:
+The proposed handle contract for the [skills provider](../../runtime/core/harness/skills/)
+has the following requirements.
 
 - `delegate_task` takes `skillHandle`, a token naming a cell whose value is
-  skill text (`runtime/cf-harness/src/prompt-loop.ts`).
+  skill text.
 - An acquired token carries the `skill-context` handle capability. Exactly the
   `delegate_task.skillHandle` slot may consume it; browser value bindings,
   `describe_handle`, generic tool-input swapping, delegation prose, and child
   returns refuse it or keep it opaque.
-- `resolveHandleValue` materializes it trusted-side
-  (`runtime/cf-harness/src/tools/handle-values.ts`): handle-table membership
+- The host resolves the value. Handle-table membership
   is mandatory, only a `string` resolves — a number or object is refused
   rather than stringified, "because a coerced rendering is the value by
   another name" — and a reference in another space is refused. Every failure
@@ -141,8 +140,7 @@ below is what eventually does.
 - `loadHarnessSkillContextFromText` wraps the payload in a
   `<skill_context source="handle:<token>">` block and returns an activation
   carrying the token, a sha256 digest of the exact text injected, and — for a
-  handle an acquisition minted — the pin that acquisition recorded
-  (`runtime/cf-harness/src/skills/registry.ts`).
+  handle an acquisition minted — the pin that acquisition recorded.
 - `scrubHandleSkillText` strips the payload from the child's final text
   **before** handle-token resolution, so the child cannot echo its skill back
   to the parent. The ordering is deliberate: resolving first would rewrite an

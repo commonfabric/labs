@@ -656,15 +656,11 @@ mail sender's domain in a declassifier, it asks the Weaver with `site-of`
 
 ### B. The wire between the browser host and the harness
 
-The files are labs
-[`runtime/cf-harness/src/contracts/browser-host.ts`](../../runtime/cf-harness/src/contracts/browser-host.ts)
-and the Weaver's `apple/PillCore/AgentBrowserProtocol.swift`, together with
-the channels that carry the wire: labs
-[`runtime/agent-runner/src/local-jobs/browser-host.ts`](../../runtime/agent-runner/src/local-jobs/browser-host.ts)
-and
-[`runtime/cf-harness/console/browser-host.ts`](../../runtime/cf-harness/console/browser-host.ts),
-the CFS relay (`src/lib/agent_jobs.py`, `/agent-job-browser`), and the
-Weaver's `AgentBrowserPump`.
+For the Rust provider, see the [browser host protocol](../../runtime/core/harness/browsing/README.md)
+and [host implementation](../../runtime/core/harness/browsing/src/host.rs).
+The Weaver integration described below requires a bridge to
+`apple/PillCore/AgentBrowserProtocol.swift` and `AgentBrowserPump` through
+the CFS relay (`src/lib/agent_jobs.py`, `/agent-job-browser`).
 
 **Requests.**
 `{ "id": string, "scope"?: string, "session"?: string, "holdsAccount"?: true, "operation": Operation }`.
@@ -1001,9 +997,7 @@ which the Weaver reads through `agent.job-status`:
 - each sign-in and each hand-off;
 - each proposed action, with every verdict and the outcome.
 
-The definition that counts is labs
-[`runtime/cf-harness/src/contracts/browsing-receipt.ts`](../../runtime/cf-harness/src/contracts/browsing-receipt.ts).
-Labs and CFS agree on this shape:
+The job host and CFS must agree on the receipt shape.
 
 - A job event kind `receipt`, sent one frame per receipt. The runner's job
   record holds `receipts: Receipt[]`. CFS's `agent.job-status` passes that
@@ -1075,10 +1069,8 @@ Labs and CFS each store copies of the person's words with every payment card
 number in them replaced by the same text, and CFS compares its masked copy of
 a want's words with the masked `request.task` the runner hands back. The
 replacement is therefore part of the contract between the two, and neither
-changes it without the other. The files are labs
-[`runtime/cf-harness/src/browsing/card-numbers.ts`](../../runtime/cf-harness/src/browsing/card-numbers.ts)
-(`describeCardNumbers`) and CFS's `src/lib/card_numbers.py`, which is tested
-against the same cases.
+changes it without the other. Check the host against the cases for
+CFS's `src/lib/card_numbers.py`.
 
 - A card number is replaced by exactly
   `[the payment card number the person wrote, ending NNNN]`, where `NNNN` is
@@ -1185,8 +1177,7 @@ nothing about a release.
 #### Intents in the runner
 
 The runner mints each intent over exactly the words that
-`context.directCommand` marks
-([`runtime/agent-runner/src/local-jobs/store.ts`](../../runtime/agent-runner/src/local-jobs/store.ts)).
+`context.directCommand` marks.
 An intent's id is `intent_` followed by 24 hex digits, and its record is
 `{ "id", "person", "promptDigest", "mintedAt" }`. `person` is the DID that
 `context.directCommand.person` names.
@@ -1222,8 +1213,7 @@ grant's want. Every agent's ceiling admits the run's `browser-task`.
 
 CFS tells the runner of each change to a want that has had a job with
 `POST /wants/<want id>/changed`, on the runner's socket and with its token,
-as every other request is
-([`runtime/agent-runner/src/local-jobs/api.ts`](../../runtime/agent-runner/src/local-jobs/api.ts)).
+as every other request is.
 The body is exactly `{ person, live, grant }`, and the runner refuses any
 other shape with 400 `invalid_request`. Each call is the want's whole state, so
 a repeated call changes nothing. The runner answers 200 whether or not it holds
@@ -1265,9 +1255,8 @@ Nothing decides, before a job starts, whether it will browse (BD33 of the CFC
 specification). A job runs as any job does, and its agent reads what its
 ceiling admits, the person's data included. Where the agent judges that the
 web would help with what the person asked, it **starts a browsing run** with
-the `start_browsing` tool
-([`runtime/cf-harness/src/tools/start-browsing.ts`](../../runtime/cf-harness/src/tools/start-browsing.ts),
-[`runtime/cf-harness/src/browsing/starter.ts`](../../runtime/cf-harness/src/browsing/starter.ts)).
+the `start_browsing` tool. The [Rust browsing provider](../../runtime/core/harness/browsing/README.md)
+uses `delegate` to start a child profile.
 The run's main agent is a child of the job's agent, which is the run's
 **starter**. The run's answer returns to the starter with its whole label,
 and the starter observes it only where its own read ceiling and observation
@@ -1381,7 +1370,6 @@ policy admit that label.
 #### The declassifiers and the release
 
 The main agent's `loom search` tool
-([`runtime/cf-harness/src/tools/loom-search-released.ts`](../../runtime/cf-harness/src/tools/loom-search-released.ts))
 names a locked-down session, and the release goes to the site that session
 reported. The harness calls `search.query` and passes each hit through the
 declassifiers. Each declassifier is a decision over the release (the site

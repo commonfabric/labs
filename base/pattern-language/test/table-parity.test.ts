@@ -158,7 +158,7 @@ function declarations(ts: typeof TS) {
     }
     ts.forEachChild(node, readSinks);
   }
-  readSinks(parse("runtime/row-client/src/render/sinks.ts"));
+  readSinks(parse("runtime/client/src/render/sinks.ts"));
   for (const tag of hostTags) expect(sinkTags.has(tag)).toBe(true);
   const jsx = parse("runtime/html/src/jsx.d.ts");
   const attrs = new Map<string, Record<string, string>>();

@@ -1740,9 +1740,7 @@ export class PatternIndexClient {
    * The calling identity's OWN events, newest first, from a deployment that
    * still keeps a per-author stream.
    *
-   * @deprecated A deployment that keeps none answers HTTP 410 (see "Index
-   *   service contract for authors" in the cf-harness console README), and
-   *   nothing in this checkout calls it.
+   * @deprecated A deployment without a per-author stream returns HTTP 410.
    */
   listEvents(
     request: PatternIndexListEventsRequest = {},

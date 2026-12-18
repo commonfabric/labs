@@ -2,8 +2,8 @@
 
 Common Fabric compiles patterns into plans. The engine executes them over
 labeled rows, and clients subscribe to projections of those rows. Start with
-`docs/specs/compiled-row-runtime/README.md` for the contracts. The Deno agent
-harness still loads the Cell runtime and its TypeScript compiler.
+`docs/specs/compiled-row-runtime/README.md` for the contracts. The Rust agent
+harness lives in `runtime/core/harness/`.
 
 ## Pace Layers
 
@@ -23,10 +23,9 @@ that runs against either order, and `deno task check-package-cycles` fails when
 two packages import each other.
 
 Inside `runtime/`, the shell uses `lib-shell`, the row client and UI controls.
-FUSE uses the row client. Keep the browser and mount independent of the
-harness's Cell stack. Within that stack, `runner` and `memory` sit below
-`piece`, `html` and `navigation`, which sit below `cf-harness`. Avoid imports
-from a lower layer into a higher one.
+FUSE uses the row client. Keep the browser and mount independent of the Cell
+stack. Within that stack, `runner` and `memory` sit below `piece`, `html` and
+`navigation`. Avoid imports from a lower layer into a higher one.
 
 When a module looks as though it belongs to a higher layer but something lower
 needs it, decide by what the module actually touches rather than by what it is
@@ -152,10 +151,7 @@ their tests (`runtime/memory/test/v2-cfc-*.test.ts` and
 `runtime/memory/test/v2-envelope-admission.test.ts`), the render boundaries in
 `runtime/html/src/worker/reconciler.ts`,
 `runtime/html/src/worker/display-fit.ts` and
-`runtime/html/src/worker/display-fit-atoms.ts`, the harness's CFC enforcement in
-`runtime/cf-harness/src/` (`cfc-*.ts`, `contracts/cfc-*.ts`,
-`sandbox/runsc-cfc-result.ts`), the harness console's display ceiling in
-`runtime/cf-harness/console/display-ceiling.ts`, the Rust harness sources and
+`runtime/html/src/worker/display-fit-atoms.ts`, the Rust harness sources and
 tests under `runtime/core/harness/` (including `loop/src/labels.rs`,
 `sandbox/src/cfc.rs`, the Fabric provider and the export audit), and every
 `docs/specs/cfc-*.md`; the harness audit's clause derivation is
@@ -189,12 +185,12 @@ On macOS, a command that can launch a browser needs unsandboxed execution. Your
 harness reports whether your session is sandboxed: if it is, request unsandboxed
 execution rather than trying the command there first. The browser-launching
 commands are the root `deno task test`; the unfiltered root
-`deno task integration`; unfiltered integration runs for `shell` and
-`row-client`; `deno task test-gap` when what it chose includes browser tests;
-`deno-web-test`; and focused or filtered tests whose setup launches Chrome
-through Astral or `ShellIntegration`. Deno's `-A` flag does not escape the outer
-sandbox, and a browser startup failure caused by that sandbox is not test
-evidence. The complete rule is in
+`deno task integration`; unfiltered integration runs for `shell` and `client`;
+`deno task test-gap` when what it chose includes browser tests; `deno-web-test`;
+and focused or filtered tests whose setup launches Chrome through Astral or
+`ShellIntegration`. Deno's `-A` flag does not escape the outer sandbox, and a
+browser startup failure caused by that sandbox is not test evidence. The
+complete rule is in
 [`docs/development/TESTING.md`](docs/development/TESTING.md#browser-tests-in-agent-sandboxes).
 
 #### Starting Chrome without the launcher

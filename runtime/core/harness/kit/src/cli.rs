@@ -13,16 +13,12 @@ use crate::{
     run::{Verdict, run},
     scenario::{Loaded, Tier, load_all, scenarios_directory},
     sweep::{self, Pace},
-    today::Today,
 };
 
 const USAGE: &str = "\
 usage:
   harness-kit list
-      Lists each scenario with its tier and whether today's harness has the
-      behavior.
-  harness-kit run --today [NAME...]
-      Runs the scenarios marked as kept against today's harness.
+      Lists each scenario with its tier and the requirements that changed it.
   harness-kit run --binary PATH [--fault FAULT] [NAME...]
       Runs the scenarios against the harness binary at PATH. `--fault` names
       a defect of a binary built with the feature `faults`.
@@ -110,17 +106,10 @@ fn all_with(
     summary
 }
 
-/// The harness a `run` command names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Harness {
-    Today,
-    Binary(PathBuf),
-}
-
 /// The options of a `run` command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RunOptions {
-    harness: Harness,
+    harness: PathBuf,
     tier: u8,
     names: Vec<String>,
     faults: Vec<String>,
@@ -128,7 +117,7 @@ struct RunOptions {
 }
 
 fn run_options(arguments: &[String]) -> Result<RunOptions, String> {
-    let mut harness: Option<Harness> = None;
+    let mut harness: Option<PathBuf> = None;
     let mut tier = 1;
     let mut names = Vec::new();
     let mut faults = Vec::new();
@@ -136,10 +125,9 @@ fn run_options(arguments: &[String]) -> Result<RunOptions, String> {
     let mut rest = arguments.iter();
     while let Some(argument) = rest.next() {
         let named = match argument.as_str() {
-            "--today" => Harness::Today,
             "--binary" => {
                 let path = rest.next().ok_or("`--binary` takes a path")?;
-                Harness::Binary(PathBuf::from(path))
+                PathBuf::from(path)
             }
             "--fault" => {
                 faults.push(rest.next().ok_or("`--fault` takes a name")?.to_owned());
@@ -173,11 +161,11 @@ fn run_options(arguments: &[String]) -> Result<RunOptions, String> {
             other => return Err(format!("`{other}` is not an option of `run`")),
         };
         if harness.replace(named).is_some() {
-            return Err("`run` takes one of `--today` and `--binary PATH`, once".into());
+            return Err("`run` takes `--binary PATH`, once".into());
         }
     }
     Ok(RunOptions {
-        harness: harness.ok_or("`run` takes `--today` or `--binary PATH`")?,
+        harness: harness.ok_or("`run` takes `--binary PATH`")?,
         tier,
         names,
         faults,
@@ -193,23 +181,12 @@ fn run_command(arguments: &[String], sweeps: bool) -> Result<bool, String> {
         faults,
         pace,
     } = run_options(arguments)?;
-    if sweeps && harness == Harness::Today {
-        // Nothing outside today's harness sees the moment it stores an
-        // event, and it has no option that ends it at one.
-        return Err("`sweep` takes `--binary PATH`".into());
-    }
     if !sweeps && pace != Pace::default() {
         return Err("`--delay` and `--pause` are of `sweep`".into());
     }
-    if harness == Harness::Today && !faults.is_empty() {
-        return Err("`--fault` is of a harness of `--binary PATH`".into());
-    }
-    // Against today's harness, a run of a whole tier is of the scenarios
-    // marked as kept (T-HTEST-7).
-    let kept_only = harness == Harness::Today;
-    let driver: Box<dyn Driver> = match harness {
-        Harness::Today => Box::new(Today::in_this_checkout()),
-        Harness::Binary(path) => Box::new(Binary { path, faults }),
+    let driver = Binary {
+        path: harness,
+        faults,
     };
     let all = load_all(&scenarios_directory()).map_err(|error| error.to_string())?;
     for name in &names {
@@ -222,16 +199,16 @@ fn run_command(arguments: &[String], sweeps: bool) -> Result<bool, String> {
         .filter(|loaded| {
             let scenario = &loaded.scenario;
             if names.is_empty() {
-                scenario.tier.number() == tier && (!kept_only || scenario.today.kept)
+                scenario.tier.number() == tier
             } else {
                 names.contains(&scenario.name)
             }
         })
         .collect();
     let summary = if sweeps {
-        sweep_all_at(&chosen, driver.as_ref(), pace)
+        sweep_all_at(&chosen, &driver, pace)
     } else {
-        run_all(&chosen, driver.as_ref())
+        run_all(&chosen, &driver)
     };
     Ok(summary.failed.is_empty() && summary.unsupported.is_empty())
 }
@@ -318,14 +295,14 @@ mod tests {
         assert_eq!(
             options(&["--binary", "bin/harness", "--tier", "2", "a-scenario"]),
             Ok(RunOptions {
-                harness: Harness::Binary("bin/harness".into()),
+                harness: "bin/harness".into(),
                 tier: 2,
                 names: vec!["a-scenario".into()],
                 faults: Vec::new(),
                 pace: Pace::default(),
             })
         );
-        assert_eq!(options(&["--today"]).unwrap().tier, 1);
+        assert_eq!(options(&["--binary", "b"]).unwrap().tier, 1);
     }
 
     #[test]
@@ -333,8 +310,6 @@ mod tests {
         let named = options(&["--binary", "bin/harness", "--fault", "a", "--fault", "b"]);
         assert_eq!(named.unwrap().faults, ["a", "b"]);
         assert!(options(&["--binary", "bin/harness", "--fault"]).is_err());
-        let today = run_command(&arguments(&["--today", "--fault", "a"]), false);
-        assert!(today.unwrap_err().contains("`--fault`"));
     }
 
     #[test]
@@ -349,22 +324,19 @@ mod tests {
 
     #[test]
     fn a_run_that_names_two_harnesses_or_none_is_refused() {
-        for arguments in [
-            &["--today", "--binary", "bin/harness"][..],
-            &["--binary", "bin/harness", "--today"],
-            &["--today", "--today"],
-        ] {
-            assert!(options(arguments).unwrap_err().contains("one of"));
-        }
+        assert!(options(&["--binary", "a", "--binary", "b"]).is_err());
         assert!(options(&["a-scenario"]).is_err());
     }
 
     #[test]
     fn a_tier_that_is_not_one_of_the_three_is_refused() {
         for tier in ["0", "4", "two", "-1"] {
-            assert!(options(&["--today", "--tier", tier]).is_err(), "{tier}");
+            assert!(
+                options(&["--binary", "b", "--tier", tier]).is_err(),
+                "{tier}"
+            );
         }
-        assert!(options(&["--today", "--tier"]).is_err());
+        assert!(options(&["--binary", "b", "--tier"]).is_err());
     }
 
     fn arguments(texts: &[&str]) -> Vec<String> {
@@ -373,10 +345,7 @@ mod tests {
 
     #[test]
     fn a_sweep_is_of_a_harness_binary() {
-        assert_eq!(
-            run_command(&arguments(&["--today"]), true),
-            Err("`sweep` takes `--binary PATH`".into())
-        );
+        assert!(run_command(&[], true).is_err());
     }
 
     #[cfg(unix)]

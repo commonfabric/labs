@@ -28,7 +28,6 @@ deployments that supply a real browser.
 | Scenario format and parser         | `src/scenario.rs`                |
 | Expectations                       | `src/expect.rs`                  |
 | Driver interface                   | `src/driver.rs`                  |
-| Adapter for today's harness        | `src/today.rs`                   |
 | Driver of the harness binary       | `src/binary.rs`                  |
 | Table of tool names (HTEST-16)     | `src/names.rs`                   |
 | Runner                             | `src/run.rs`                     |
@@ -79,11 +78,7 @@ Run each from `runtime/core`.
 ```sh
 # The kit's own tests, and the coverage script as one of them. Needs no Deno.
 cargo test --locked -p harness-kit
-
-# The scenarios marked as kept, against today's harness. Needs Deno.
-cargo test --locked -p harness-kit --test t_htest_7 -- --ignored
-cargo run -p harness-kit -- run --today            # the same, one line each
-cargo run -p harness-kit -- run --today NAME...    # the scenarios named
+cargo test --locked -p harness-binary --test scenarios
 
 # Every scenario of the first tier against a harness binary.
 cargo run -p harness-kit -- run --binary PATH
@@ -98,17 +93,16 @@ cargo run -p harness-kit -- wrap-runsc RECORD COMMAND [ARGUMENT...]
 # The coverage script, with its counts.
 cargo run -p harness-kit -- coverage
 
-# Each scenario with its tier and whether today's harness has the behavior.
+# Each scenario with its tier and whether it retains baseline behavior.
 cargo run -p harness-kit -- list
 ```
 
-`HARNESS_KIT_DENO` names the Deno binary when it is not the first `deno` on
-`PATH`. `HARNESS_KIT_DUMP=DIRECTORY` writes each request the gateway received
-and the events of each run into that directory, which is the quickest way to see
-what a harness sent while writing a scenario. A scenario of two worlds writes
-one set of files for each world, named `NAME-a-...` and `NAME-b-...`.
+`HARNESS_KIT_DUMP=DIRECTORY` writes each request the gateway received and the
+events of each run into that directory, which is the quickest way to see what a
+harness sent while writing a scenario. A scenario of two worlds writes one set
+of files for each world, named `NAME-a-...` and `NAME-b-...`.
 
-`run` takes one of `--today` and `--binary PATH`, and `--tier` takes 1, 2, or 3.
+`run` takes `--binary PATH`, and `--tier` takes 1, 2, or 3.
 
 ## A scenario
 
@@ -180,12 +174,10 @@ turn an expectation off.
 - **`tier`** is 1, 2, or 3 (HTEST-14). The first tier needs no sandbox and runs
   for every pull request. The second needs a real `runsc`. The third checks a
   gateway adapter against recorded traffic.
-- **`today`** says whether today's harness has the behavior (HTEST-16).
-  `{ "kept": true }` is a claim that the scenario passes against today's
-  harness, and T-HTEST-7 checks it. Otherwise the scenario names each
-  requirement that changes the behavior and says what today's harness does:
-  `{ "kept": false, "changed_by": ["AGENT-21"], "does": "..." }`. Both members
-  are required of a scenario that is not kept.
+- **`today`** records whether the scenario retains baseline behavior (HTEST-16).
+  T-HTEST-7 checks tool names for `{ "kept": true }`. Otherwise the scenario
+  names the requirements that change the behavior and describes the baseline in
+  `{ "kept": false, "changed_by": ["AGENT-21"], "does": "..." }`.
 - **`checks`** lists the clauses of the agent harness specifications and the
   requirements of modules 26 to 29 the scenario checks, and the tests of those
   modules it is a part of. List a clause or a requirement only where an
@@ -277,12 +269,11 @@ An expectation over a request reads the request as its wire format defines it,
 and states it without identifiers and times (HTEST-16). The kit reads each of
 the three formats into one view: the model, the tools offered, and the
 conversation as messages, calls, and outputs, with each output paired to its
-call. So the expectations of a scenario read the same in every format, and for
-today's harness and for the binary. A scenario runs under the one format its
-`gateway.format` states: a behavior to be checked under each format has one
-scenario for each. Tool names are this design's. The table in `src/names.rs`
-lists each name today's harness writes another way, and the kit applies it to
-the script's calls and to the requests it reads.
+call. So the expectations of a scenario read the same in every format. A
+scenario runs under the one format its `gateway.format` states: a behavior to be
+checked under each format has one scenario for each. Tool names are this
+design's. The table in `src/names.rs` lists the baseline names that retained
+scenarios must avoid.
 
 | Expectation     | States                                                                                                                                                                                                                                                                                                            |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -308,11 +299,10 @@ a text; `only`, the names an object's members are among; or `present`, whether
 anything is there. A condition with `"present": false` states nothing else.
 
 An event is the JSON the control protocol sends: `kind` and `body`, in the form
-of `SentEvent`. The adapter for today's harness sends the members today's event
-holds, so an expectation of a scenario marked as kept reads only those: the
-kind, a tool's name and its outcome's `disposition/state`, a run's terminal
-state and message, and token counts. The parser refuses a failure `class` in a
-scenario marked as kept, since today's harness names its failures another way.
+of `SentEvent`. An expectation of a scenario marked as kept reads only the kind,
+a tool's name and its outcome's `disposition/state`, a run's terminal state and
+message, and token counts. The parser refuses a failure `class` in a scenario
+marked as kept, since the baseline uses other failure names.
 
 ### Two worlds
 
@@ -335,45 +325,6 @@ the harness writes into a request is the same text in both. Three kinds of
 header are left out of the compared bytes, matched without regard to case:
 `host`, `content-length`, and the headers a driver says its harness mints for
 each run. Every other header is compared with its name as it was received.
-
-## Running against today's harness
-
-`src/today.rs` starts `runtime/cf-harness` with
-`deno run -A --frozen src/loom-local-host-main.ts interactive`, speaks its chat
-service over standard input and output, and points its gateway at the scripted
-gateway. Nothing in `runtime/cf-harness` is changed for it. The adapter and the
-`today` member of each scenario are deleted with today's harness.
-
-The adapter gives today's harness a private home, a store in the run's own
-directory, and a script in place of `runsc` that exits with 0. A turn therefore
-starts on any machine, and no tool runs in a sandbox: a scenario that needs one
-is of the second tier.
-
-A profile member today's harness cannot be given makes the run `unsupported`,
-which fails T-HTEST-7 for a scenario marked as kept. The adapter maps the model,
-the limit on model requests, the enforcement mode, the loop tools, the tools of
-built-in providers, and the child profiles. Today's harness holds its child
-profiles itself, so the adapter takes one child profile, `default`, and only as
-`scenarios/profiles/child.json` states it with the parent's enforcement mode. A
-`start_session` the chat service refuses is a session refused at open, with the
-service's error code as the class. Events are read from a position with
-`list_events`. A turn has one prompt part that is text, and any number that are
-images, which the adapter sends as the turn's `imageAttachments`.
-
-Today's harness checks a child's return against a schema that the parent's
-`delegate_task` call states, where this design takes the schema of the result
-the child's profile owes (AGENT-42). For a child profile that owes one result
-and states no reminder, the adapter writes that schema into each `delegate` call
-of the script as `returnSchema` (`Driver::adapt_call`). The other limits, the
-mounts, and the working directory cannot be given to today's harness, so the
-adapter takes those of `scenarios/profiles/base.json` as given and reports a
-profile that changes one of them as `unsupported`.
-
-Today's chat service sends no event for an attempt of a model request and no
-role for a prompt part, so no scenario marked as kept states either. Its
-`turn_usage` event is a running total for the turn, and the end of a turn holds
-the total with children and no figure without them, which the adapter writes as
-the report's `usage/with_children`.
 
 ## Running against a harness binary
 
@@ -422,7 +373,7 @@ the harness ends its own process when its store holds N events, the kit starts
 it again over the same store, and the run goes on. Nothing outside a harness
 sees the moment it stores an event, which is why the harness ends itself: a
 driver says through `halts_after_events` whether its harness can, and a sweep of
-a harness that cannot is `unsupported`. Today's harness cannot.
+a harness that cannot is `unsupported`.
 
 During such a run the runner starts the harness again whenever its process has
 ended, and reads from an export what the store held then. A request whose

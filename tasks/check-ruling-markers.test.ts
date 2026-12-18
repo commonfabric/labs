@@ -13,7 +13,7 @@ const rows = {
 describe("checkRulingMarkers()", () => {
   it("lists each site, counting repeated markers separately from files and requirements", () => {
     const rust = "runtime/core/kernel/src/lib.rs";
-    const client = "runtime/row-client/src/client.ts";
+    const client = "runtime/client/src/client.ts";
     const result = checkRulingMarkers([
       [rust, "// RULING-PENDING(LABEL-97)."],
       [client, "\r\n/** RULING-PENDING(SPACE-16) RULING-PENDING(LABEL-97) */"],
@@ -23,7 +23,7 @@ describe("checkRulingMarkers()", () => {
       uniqueRequirements: 2,
       fileCount: 2,
       requirements: ["LABEL-97", "SPACE-16"],
-      files: [rust, client],
+      files: [client, rust],
       sites: [
         { file: rust, line: 1, id: "LABEL-97" },
         { file: client, line: 2, id: "SPACE-16" },

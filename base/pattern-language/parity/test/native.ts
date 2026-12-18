@@ -99,7 +99,7 @@ export async function build(dir: string) {
     (_, path: string) => {
       const url = path.endsWith("/test/dom.ts")
         ? new URL(
-          "../../../../runtime/row-client/integration/parity-dom.ts",
+          "../../../../runtime/client/integration/parity-dom.ts",
           import.meta.url,
         )
         : new URL(path, renderer);
@@ -109,7 +109,7 @@ export async function build(dir: string) {
   await Deno.writeTextFile(join(support, "renderer.ts"), staged);
   // Include the browser fixture in a module so the harness can install
   // ordered rows with the same type checks and occurrence IDs as the demo.
-  const fixture = new URL("../row-client/demo/fixtures.rs", core);
+  const fixture = new URL("../client/demo/fixtures.rs", core);
   const rows = await Deno.readTextFile(fixture);
   // The staged include lives outside the demo. Resolve its Rust modules
   // relative to the fixture, just as rustc does for the standalone program.

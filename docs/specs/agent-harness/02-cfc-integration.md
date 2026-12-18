@@ -8,12 +8,8 @@ Control without becoming the source of authoritative CFC meaning. The
 enforcement-mode vocabulary. The clauses below are the complete harness-facing
 obligations; the runner owns broader label, policy, and release semantics.
 
-The public transport types include the
-[prompt-slot binding](../../../runtime/cf-harness/src/contracts/prompt-slot.ts),
-[invocation context](../../../runtime/cf-harness/src/contracts/cfc-invocation-context.ts),
-[mediated observation](../../../runtime/cf-harness/src/contracts/observation.ts),
-and [policy trace](../../../runtime/cf-harness/src/contracts/policy-trace.ts)
-contracts.
+The [harness records](../../../runtime/core/harness/records/README.md)
+define the wire types for the control protocol and exported runs.
 
 ## 1. Architectural split
 
