@@ -196,8 +196,17 @@ fn reviewed_with_card(
     let template_hash = template_hash(template).unwrap();
     let mut rows = commonfabric_core_protocol::wire::Reader::payload(&first.rows);
     let n = rows.u32().unwrap();
-    // The only confirmed storage rows on this surface are the rank window.
-    if plan.interface.requires.is_empty() {
+    use commonfabric_core_ir::plan::{RefKind, TypeDef};
+    let board = plan.inputs.values().any(|input| {
+        matches!(
+            plan.types[input.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Members { .. }
+            }
+        )
+    });
+    // Only the board with configured cards has a rank window.
+    if !board {
         assert_eq!(n, 0);
     } else {
         assert_eq!(n, 50);
@@ -280,7 +289,7 @@ fn reviewed_with_card(
         payload::{Edit, evidence, read_edits},
         wire::Writer,
     };
-    if burst.is_none() {
+    if board && burst.is_none() {
         let fields = projection
             .values()
             .flatten()
@@ -360,13 +369,7 @@ fn reviewed_with_card(
     let mut signed = wire::Signed {
         request_id: 43,
         session_slot: session.session_slot,
-        space: key(if plan.interface.requires.is_empty() {
-            10
-        } else {
-            7
-        })
-        .public_key()
-        .to_vec(),
+        space: key(if board { 7 } else { 10 }).public_key().to_vec(),
         signature: vec![],
         body: wire::Body::Invoke(wire::Invocation {
             client_event_id: key_bytes.to_vec(),
@@ -704,12 +707,15 @@ async fn streaming_journal_reads_are_constant_with_authority_and_claim_history()
     }
 }
 
-async fn instantiate(owner: &mut Socket, target: Space, lock: &[u8]) -> [u8; 32] {
+async fn instantiate(
+    owner: &mut Socket,
+    target: Space,
+    lock: &commonfabric_core_compiler::PlanLock,
+    nonce: u8,
+) -> [u8; 32] {
     use call::Value;
     use commonfabric_core_abi::space::arguments;
-    use commonfabric_core_compiler::PlanLock;
 
-    let lock = PlanLock::parse(std::str::from_utf8(lock).unwrap()).unwrap();
     let args = arguments(
         &[
             (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
@@ -721,7 +727,7 @@ async fn instantiate(owner: &mut Socket, target: Space, lock: &[u8]) -> [u8; 32]
     .unwrap();
     let created = invoke(
         owner,
-        event(target, 2, SpaceVerbId::Instantiate, args, None),
+        event(target, nonce, SpaceVerbId::Instantiate, args, None),
     )
     .await;
     let Outcome::Receipt(o) = &created.replies[0].kind else {
@@ -762,7 +768,16 @@ fn wire_bounds(bytes: &[u8]) {
     }
 }
 
-async fn burst(dir: &Path, paired: bool) {
+struct Editor {
+    server: Server,
+    owner: Socket,
+    target: Space,
+    lock: commonfabric_core_compiler::PlanLock,
+    plan: ExecutablePlan,
+    hash: [u8; 32],
+}
+
+async fn install_editor(dir: &Path, source: &str) -> Editor {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         source::{LockMode, SaveResult, SourceBundle, SourceMessage},
@@ -770,7 +785,7 @@ async fn burst(dir: &Path, paired: bool) {
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
     use commonfabric_core_ir::plan::decode_executable;
     let entry = "main.tsx".to_owned();
-    let modules = std::collections::BTreeMap::from([(entry.clone(), EDITOR.to_owned())]);
+    let modules = std::collections::BTreeMap::from([(entry.clone(), source.to_owned())]);
     let CompileResponse::Analyzed {
         executable: Some(compiled),
         ..
@@ -785,7 +800,6 @@ async fn burst(dir: &Path, paired: bool) {
     else {
         panic!("Expected an executable")
     };
-    let lock = compiled.updated_lock.clone();
     let hash = compiled.plan_hash;
     // Pin the lineage before startup so the saved plan has the configured hash.
     let bundle = SourceBundle {
@@ -808,7 +822,7 @@ async fn burst(dir: &Path, paired: bool) {
     };
     let server = Server::start_with(dir, 99, config).await;
     let (mut owner, target) = setup(&server).await;
-    let instance: [u8; 32] = {
+    let lock = {
         let save = SourceMessage::SavePattern {
             request_id: 4,
             space: target.0.to_vec(),
@@ -833,9 +847,28 @@ async fn burst(dir: &Path, paired: bool) {
             panic!("{response:?}")
         };
         assert_eq!(plan_hash, hash);
-        instantiate(&mut owner, target, &lock).await
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap()
     };
+    Editor {
+        server,
+        owner,
+        target,
+        lock,
+        plan,
+        hash,
+    }
+}
 
+async fn burst(dir: &Path, paired: bool) {
+    let Editor {
+        server,
+        mut owner,
+        target,
+        lock,
+        plan,
+        hash,
+    } = install_editor(dir, EDITOR).await;
+    let instance = instantiate(&mut owner, target, &lock, 2).await;
     exercise_burst(&server, dir, instance, &lock, &plan, hash, paired).await;
     server.stop().await;
 }
@@ -2294,6 +2327,84 @@ async fn reviewed_slice_after_space_member_departure() -> HostResult<()> {
     drop((browser, peer));
     server.stop().await;
     assert_original_disclosure(dir, 7, 79, 0, b"Shared")
+}
+
+#[tokio::test]
+async fn reviewed_slice_after_same_space_role_change() -> HostResult<()> {
+    use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let source = r#"
+import {pattern,handler,UI,myRole,type Default,type InstanceRef,type PatternState,
+ type TrustedActionWrite} from "@commonfabric/pattern-language";
+type Entry={piece:InstanceRef<{title:string}>};
+type State={entries:Default<Entry[],[]>;saved:TrustedActionWrite<Default<string,"">,typeof send>};
+const append=handler<Entry,Pick<State,"entries">>(({piece},s)=>{s.entries.push({piece});});
+const send=handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
+export const Board=pattern((s:PatternState<State>)=>({
+ title:"Board",append:append(s),send:send(s),saved:s.saved,
+ [UI]:<div>{s.entries.map(row=>{
+   const viewer=myRole(row.piece);
+   const role=viewer==="owner"?"Owner":viewer==="writer"?"Writer":"Other";
+   return <span>{role}<cf-input discloses={[role]} oncf-submit={send(s)}/></span>;
+ })}</div>
+}));
+"#;
+    let Editor {
+        server,
+        mut owner,
+        target,
+        lock,
+        plan,
+        hash,
+    } = install_editor(dir, source).await;
+    let instance = instantiate(&mut owner, target, &lock, 2).await;
+    let piece = instantiate(&mut owner, target, &lock, 3).await;
+    let args = encode_arguments(&[(0, Argument::Handle(piece))].into()).unwrap();
+    let mut append = event((target.0, instance), 4, SpaceVerbId::Leave, args, None);
+    append.handler = lock.exports.active["verb:entry#Board.append"];
+    append.plan = Some(hash);
+    let frame = invoke(&mut owner, append).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(2), core::Role::Owner),
+    )
+    .await;
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        target.0.to_vec(),
+        instance.to_vec(),
+        false,
+        lock.views.active["entry#Board.[UI]"],
+    )
+    .await;
+    assert_eq!(titles(&first.rows, false), ["Owner"]);
+    let stale = reviewed(&first, &session, instance, &plan, hash, 79, None);
+    commit(
+        &mut owner,
+        target,
+        6,
+        SpaceVerb::Grant(person(1), core::Role::Writer),
+    )
+    .await;
+    let frame = FrameMessage::decode_batch(&receive(&mut browser).await)?.0;
+    assert_eq!(titles(&frame.deltas[0].delta, true), ["Writer"]);
+    browser.send(Message::Binary(stale.into())).await?;
+    let outcome = socket::outcome(&mut browser, &[79; 32]).await;
+    assert!(
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == call::ReasonClass::Evidence),
+        "{outcome:?}"
+    );
+    drop((browser, owner));
+    server.stop().await;
+    assert_original_disclosure(dir, 10, 79, 0, b"Owner")
 }
 
 #[tokio::test]

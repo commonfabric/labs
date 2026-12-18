@@ -799,11 +799,13 @@ impl Live {
                 continue;
             };
             if installed.plan.reads_membership() {
+                // instance_plan checks live access. Same-space handles display
+                // the session's role and use its member snapshot at render time.
                 host.world.instance_roles.insert(
                     id,
                     (
                         current.session.principal.as_str().into(),
-                        self.core.role(peer.session.principal)?,
+                        current.policy.viewer_role?,
                     ),
                 );
             }
@@ -822,7 +824,9 @@ impl Live {
             }
             let provider = Program::load(self, &target)?;
             let pd = provider.declaration();
-            let mut nested = self.execution().composed(
+            let mut execution = self.execution();
+            execution.render_positions = current.historical.as_ref().map(|render| render.positions);
+            let mut nested = execution.composed(
                 peer,
                 *id.as_bytes(),
                 &target,
@@ -858,6 +862,11 @@ impl Live {
                             &host.session,
                         )
                         .ok()?;
+                    // project_reference installs the role it checked for access.
+                    // Only the audit projection needs the earlier display role.
+                    if current.historical.is_some() && installed.plan.reads_membership() {
+                        host.world.instance_roles.get_mut(&id)?.1 = current.policy.viewer_role?;
+                    }
                     continue;
                 }
                 let contract = d.plan.interface.requires.get(&interface)?;
