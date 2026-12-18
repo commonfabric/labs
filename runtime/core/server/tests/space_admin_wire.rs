@@ -976,7 +976,8 @@ export const List = pattern((s:PatternState<State>)=>({
 
 // LIFE-15 and the `instantiate` verb let a space hold many unowned instances
 // of one lineage. Each one keeps its own rows, takes its own events, and
-// serves its own UI view to a browser.
+// serves its own UI view to a browser. A write to one sends nothing to a held
+// view of the other, although both share the lineage's relation tables.
 #[tokio::test]
 async fn two_instances_of_one_lineage_are_independent() {
     const LIST: &str = r#"
@@ -1076,7 +1077,7 @@ export const List = pattern((s:PatternState<State>)=>({
     )
     .await;
     assert!(
-        matches!(delivered, Ok(ServerMessage::Delta(_))),
+        matches!(&delivered, Ok(ServerMessage::Frame(f)) if !f.deltas.is_empty()),
         "{delivered:?}"
     );
     let quiet = timeout(
@@ -1094,7 +1095,7 @@ export const List = pattern((s:PatternState<State>)=>({
     )
     .await;
     assert!(
-        matches!(delivered, Ok(ServerMessage::Delta(_))),
+        matches!(&delivered, Ok(ServerMessage::Frame(f)) if !f.deltas.is_empty()),
         "{delivered:?}"
     );
     server.stop().await;
