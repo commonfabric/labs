@@ -267,6 +267,7 @@ impl Read<'_> {
             let restrict_index = self.host.installations[&self.policy.instance]
                 .selection
                 .scoped();
+            let mut counters = EvalCounters::default();
             let walk = self.store.read_accounted(|snapshot| {
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
@@ -315,7 +316,6 @@ impl Read<'_> {
                 }
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
-                let mut counters = EvalCounters::default();
                 let walk = views::walk(plan, request, |id, window| {
                     view_id = id;
                     step = "window";
@@ -476,6 +476,14 @@ impl Read<'_> {
                     .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
             {
                 return Err(Box::new(MissingExport) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if matches!(walk, Err(Refusal::Refused))
+                && demand.projected_only
+                && counters
+                    .refused_wish
+                    .is_some_and(|id| demand.wishes.contains(&id))
+            {
+                return Err(Box::new(roots::WishRefused));
             }
             walk.map_err(|e| Failure::new(step, e).at("projection", view_id))?;
             let evaluator = Evaluator::new(

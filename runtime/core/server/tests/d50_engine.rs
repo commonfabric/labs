@@ -921,14 +921,19 @@ fn assert_subscription_end(
 
 #[test]
 fn export_only_refusal_ends_the_local_space_wish_and_keeps_its_sibling() -> HostResult<()> {
-    check_export_refusal(Pressure::None)
+    check_export_refusal(RefusalCase::Direct)
+}
+
+#[test]
+fn projected_wish_recovers_after_a_versioned_refusal() -> HostResult<()> {
+    check_export_refusal(RefusalCase::Projected)
 }
 
 #[test]
 fn backpressure_clears_a_refused_wish_and_resyncs_its_sibling() -> HostResult<()> {
-    check_export_refusal(Pressure::Full)?;
-    check_export_refusal(Pressure::AlreadyInvalidated)?;
-    check_export_refusal(Pressure::AfterRemoval)
+    check_export_refusal(RefusalCase::Full)?;
+    check_export_refusal(RefusalCase::AlreadyInvalidated)?;
+    check_export_refusal(RefusalCase::AfterRemoval)
 }
 
 #[test]
@@ -977,20 +982,21 @@ fn a_live_replacement_keeps_the_refused_window_request_consumed() {
 
 #[test]
 fn overflow_clears_the_confirmed_window_after_a_refused_move() -> HostResult<()> {
-    check_export_refusal(Pressure::DroppedRemoval {
+    check_export_refusal(RefusalCase::DroppedRemoval {
         refused_window: true,
     })
 }
 
 #[test]
 fn refusal_clears_both_items_after_overflow_drops_a_removal() -> HostResult<()> {
-    check_export_refusal(Pressure::DroppedRemoval {
+    check_export_refusal(RefusalCase::DroppedRemoval {
         refused_window: false,
     })
 }
 
-enum Pressure {
-    None,
+enum RefusalCase {
+    Projected,
+    Direct,
     DroppedRemoval { refused_window: bool },
     Full,
     AlreadyInvalidated,
@@ -1044,7 +1050,7 @@ fn wish_list(plan: &mut ExecutablePlan) -> ViewId {
     list
 }
 
-fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
+fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
     let dir = tempfile::tempdir()?;
     let principal = principal(1);
     let actor = ActingSession {
@@ -1057,8 +1063,37 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
         independent,
         producer_plan().interface.outputs.remove(&VIEW).unwrap(),
     );
-    let dropped = matches!(pressure, Pressure::DroppedRemoval { .. });
-    let resync = dropped || matches!(pressure, Pressure::AlreadyInvalidated);
+    // A title makes the entire plan projection-only, as in the directory.
+    if matches!(case, RefusalCase::Projected) {
+        let string = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::String);
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        let ty = FieldType {
+            optional: true,
+            ..field(string)
+        };
+        fields.insert(COUNT, ty.clone());
+        let relation = plan.relations.get_mut(&REL).unwrap();
+        let mut column = relation.fields[&KEY].clone();
+        column.ty = ty;
+        relation.fields.insert(COUNT, column);
+        plan.templates
+            .get_mut(&TemplateId(1))
+            .unwrap()
+            .holes
+            .insert(
+                HoleId(1),
+                Hole {
+                    field: COUNT,
+                    ty: string,
+                    sink: SinkClass::Title,
+                },
+            );
+    }
+    let dropped = matches!(case, RefusalCase::DroppedRemoval { .. });
+    let resync = dropped || matches!(case, RefusalCase::AlreadyInvalidated);
     let view = if dropped { wish_list(&mut plan) } else { VIEW };
     let mut db = Store::open(dir.path().join("space"))?;
     db.set_member(Subject::Principal(principal), Some(Role::Owner))?;
@@ -1182,29 +1217,31 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
         ..Default::default()
     };
     assert!(report.changed.is_empty());
-    let mut delivery = engine.row_committed(
-        SpaceResources {
-            sequencer: &mut seq,
-            labels: &mut labels,
-            worlds: &mut worlds,
-            admission_work: Default::default(),
-        },
-        &report,
-        [(
-            Text::from("count"),
-            PublishedExport {
-                export_rev: report.durable.batch + 1,
-                output: Err(UnavailableReason::Refused),
+    let mut publish = |export_rev, output| {
+        engine.row_committed(
+            SpaceResources {
+                sequencer: &mut seq,
+                labels: &mut labels,
+                worlds: &mut worlds,
+                admission_work: Default::default(),
             },
-        )]
-        .into(),
-    )?;
+            &report,
+            [(Text::from("count"), PublishedExport { export_rev, output })].into(),
+        )
+    };
+    let mut delivery = publish(report.durable.batch + 1, Err(UnavailableReason::Refused))?;
     assert!(delivery.disconnect.is_empty());
-    assert_subscription_end(&delivery, report.durable.generation, actor.id, 7)?;
+    let restored = if matches!(case, RefusalCase::Projected) {
+        assert!(delivery.refusals.is_empty());
+        Some(publish(report.durable.batch + 2, Ok(Default::default()))?)
+    } else {
+        assert_subscription_end(&delivery, report.durable.generation, actor.id, 7)?;
+        None
+    };
     let clear = &delivery.frames[&actor.id];
     assert_eq!(clear.deltas.len(), 1);
     assert_eq!(clear.deltas[0].sub_id, 1);
-    let (render, next_seq) = if matches!(pressure, Pressure::None) {
+    let (render, next_seq) = if matches!(case, RefusalCase::Direct | RefusalCase::Projected) {
         for (_, first) in baselines {
             assert!(paint(&mut browser, ServerMessage::First(first))?.len() > 14);
         }
@@ -1235,12 +1272,12 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
                 ..Default::default()
             }
         };
-        let queued = match pressure {
-            Pressure::DroppedRemoval { .. } => vec![prior.unwrap(), fill(), delivery],
-            Pressure::Full => vec![fill(), delivery],
-            Pressure::AlreadyInvalidated => vec![fill(), fill(), delivery],
-            Pressure::AfterRemoval => vec![delivery, fill(), fill()],
-            Pressure::None => unreachable!(),
+        let queued = match case {
+            RefusalCase::DroppedRemoval { .. } => vec![prior.unwrap(), fill(), delivery],
+            RefusalCase::Full => vec![fill(), delivery],
+            RefusalCase::AlreadyInvalidated => vec![fill(), fill(), delivery],
+            RefusalCase::AfterRemoval => vec![delivery, fill(), fill()],
+            RefusalCase::Direct | RefusalCase::Projected => unreachable!(),
         };
         let config = SpaceConfig {
             id: vec![8; 32],
@@ -1284,9 +1321,9 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
         }
         assert!(paint(&mut browser, messages.next().unwrap())?.len() > 14);
         let mut offset = 0;
-        if let Pressure::DroppedRemoval {
+        if let RefusalCase::DroppedRemoval {
             refused_window: true,
-        } = pressure
+        } = case
         {
             use commonfabric_core_server::protocol::{Refusal, RefusalMessage};
             let mut bytes = ServerMessage::Refusal(RefusalMessage {
@@ -1375,6 +1412,16 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
         assert_eq!(value, Scalar::Unit);
         cleared
     };
+
+    if let Some(mut restored) = restored {
+        assert!(restored.disconnect.is_empty() && restored.refusals.is_empty());
+        let frame = restored.frames.remove(&actor.id).unwrap();
+        assert_eq!(frame.deltas.len(), 1);
+        assert_eq!(frame.deltas[0].sub_id, 1);
+        let render = advance(&mut browser, next_seq, frame)?;
+        assert_eq!(hole_update(&render), (cleared, Scalar::Int(42)));
+        return Ok(());
+    }
 
     row.fields.insert(0, Value::Int(43));
     let (_, mut delivery) = engine.row_batch(

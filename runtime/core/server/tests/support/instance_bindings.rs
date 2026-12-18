@@ -627,6 +627,15 @@ async fn newly_granted_reader_sees_the_space_wish() {
 
 #[tokio::test]
 async fn direct_provider_tracks_home_on_the_same_socket() {
+    track_home(false).await;
+}
+
+#[tokio::test]
+async fn required_home_wish_recovers_on_the_same_socket() {
+    track_home(true).await;
+}
+
+async fn track_home(required: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (home, lock, home_space) = install_instance(
@@ -649,20 +658,28 @@ async fn direct_provider_tracks_home_on_the_same_socket() {
     };
     let home_id = instance_id.as_slice().try_into().unwrap();
     let (mut owner, target) = setup(&server).await;
-    let card = pattern(
-        &mut owner,
-        target,
+    let source = if required {
+        r#"
+import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{name:Wish<string,"home","title">}>)=>({
+    [UI]: <p>{s.name}</p>
+}));
+"#
+    } else {
         r#"
 import {pattern,type PatternState,type Wish} from "@commonfabric/pattern-language";
 export const Page = pattern((s:PatternState<{name?:Wish<string,"home","title">}>)=>({
     title:s.name ?? "missing"
 }));
-"#,
-        11,
-    )
-    .await;
+"#
+    };
+    let card = pattern(&mut owner, target, source, 11).await;
     let provider = instance(&mut owner, target, &card, 12, &[]).await;
-    let (app, page) = direct(&mut owner, target, provider).await;
+    let (app, page) = if required {
+        (provider, card)
+    } else {
+        direct(&mut owner, target, provider).await
+    };
     let mut reader = watch(&server, 1, app, &page, "initial").await;
     bind_title(&mut owner, home_space, home_id, &lock, 13, text("renamed")).await;
     assert_value(&direct_delta(&mut reader).await, text("renamed"));
@@ -697,7 +714,13 @@ export const Page = pattern((s:PatternState<{title:string}>):{title:Confidential
         };
         bytes = lock;
         let delta = direct_delta(&mut reader).await;
-        if rev == 1 {
+        if rev == 1 && required {
+            assert_removed(&delta);
+            assert!(matches!(
+                open(&server, 1, app, &page).await,
+                ServerMessage::Refusal(_)
+            ));
+        } else if rev == 1 {
             assert_value(&delta, text("missing"));
         } else {
             assert_value(&delta, text("renamed"));
@@ -708,17 +731,27 @@ export const Page = pattern((s:PatternState<{title:string}>):{title:Confidential
 
 #[tokio::test]
 async fn direct_provider_rebinds_and_withdraws_on_the_same_socket() {
+    check_provider_withdrawal(CARD, &[("title", text("original"))]).await;
+}
+
+#[tokio::test]
+async fn role_bound_provider_rebinds_and_withdraws_on_the_same_socket() {
+    let source = r#"
+import {pattern,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
+type State = {team:Principal[]; title:Confidential<string,readonly [UserRole<"team">]>};
+export const Page = pattern((s:PatternState<State>)=>({
+    title:s.title, [UI]: <p>{s.title}</p>
+}));
+"#;
+    let team = Value::Array(vec![Some(text(&did(&id(2))))]);
+    check_provider_withdrawal(source, &[("team", team), ("title", text("original"))]).await;
+}
+
+async fn check_provider_withdrawal(source: &str, bindings: &[(&str, Value)]) {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut owner, target, class) = private_space(dir.path()).await;
-    let card = pattern(&mut owner, target, CARD, 11).await;
-    let provider = instance(
-        &mut owner,
-        target,
-        &card,
-        12,
-        &[("title", text("original"))],
-    )
-    .await;
+    let card = pattern(&mut owner, target, source, 11).await;
+    let provider = instance(&mut owner, target, &card, 12, bindings).await;
     let (app, page) = direct(&mut owner, target, provider).await;
     let mut reader = watch(&server, 2, app, &page, "original").await;
     // The same peer can also have the provider's own page open.
@@ -727,9 +760,9 @@ async fn direct_provider_rebinds_and_withdraws_on_the_same_socket() {
     shows(ServerMessage::decode(&bytes).unwrap(), "original");
     let private = Value::Record([(1, text("hidden")), (2, Value::Int(class.into()))].into());
     bind_title(&mut owner, target, provider.1, &card, 13, private).await;
-    assert_both_pages(&mut reader, None).await;
+    assert_both_pages(&mut reader, view, None).await;
     bind_title(&mut owner, target, provider.1, &card, 14, text("restored")).await;
-    assert_both_pages(&mut reader, Some("restored")).await;
+    assert_both_pages(&mut reader, view, Some("restored")).await;
     result(
         &invoke(
             &mut owner,
@@ -737,15 +770,17 @@ async fn direct_provider_rebinds_and_withdraws_on_the_same_socket() {
         )
         .await,
     );
-    assert_both_pages(&mut reader, None).await;
+    assert_both_pages(&mut reader, view, None).await;
     server.stop().await;
 }
 
-async fn assert_both_pages(reader: &mut Socket, expected: Option<&str>) {
+async fn assert_both_pages(reader: &mut Socket, provider: u32, expected: Option<&str>) {
     let ServerMessage::Frame(frame) = ServerMessage::decode(&receive(reader).await).unwrap() else {
         panic!("Expected both subscriptions to update")
     };
-    assert_eq!(frame.deltas.len(), 2);
+    let mut subscriptions = frame.deltas.iter().map(|d| d.sub_id).collect::<Vec<_>>();
+    subscriptions.sort_unstable();
+    assert_eq!(subscriptions, [1, provider]);
     for delta in frame.deltas {
         match expected {
             Some(title) => assert_value(&delta.delta, text(title)),

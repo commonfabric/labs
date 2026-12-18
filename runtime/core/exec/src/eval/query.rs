@@ -115,6 +115,7 @@ pub(super) fn evaluate(
     let original = evaluator.mounted.map(|_| (counts.clone(), branch.clone()));
     counts.query_evaluations += 1;
     counts.unavailable = None;
+    counts.refused_wish = None;
     let mut read = Read {
         evaluator,
         observation: branch,
@@ -363,6 +364,15 @@ impl Read<'_, '_> {
                     .guards
                     .iter()
                     .any(|g| g.parameter == input.parameter && g.path == input.path)
+            })
+            .inspect(|entry| {
+                if entry.path.is_empty()
+                    && let ParameterSource::Input { input } = params[&entry.parameter].0.source
+                    && self.evaluator.plan.inputs[&input].wish.is_some()
+                    && !self.evaluator.world.inputs.contains_key(&input)
+                {
+                    self.counts.refused_wish = Some(input);
+                }
             })
             .filter_map(|input| crate::availability::Unavailable::from_datum(&input.reason));
         if let Some(reason) = crate::availability::Unavailable::first(reasons) {
@@ -998,7 +1008,12 @@ impl Read<'_, '_> {
                 }
                 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
                 if arguments.is_empty() && self.evaluator.plan.inputs[input].wish.is_some() {
-                    let output = self.evaluator.wish_rows(*input, self.labels)?;
+                    let output =
+                        self.evaluator
+                            .wish_rows(*input, self.labels)
+                            .inspect_err(|_| {
+                                self.counts.refused_wish = Some(*input);
+                            })?;
                     return self.bound_output(output);
                 }
                 let mut values = PlanTable::new();

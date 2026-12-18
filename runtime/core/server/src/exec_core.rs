@@ -1756,11 +1756,21 @@ impl BrowserBindings {
                 let unavailable = policy.is_none();
                 let mut policy = match policy {
                     Some(policy) => policy,
-                    // A peer can watch both a provider and its consumers. Withdraw
-                    // the provider without releasing its bindings or closing the peer.
                     None if demand.projected_only && request.is_none() => {
                         demand.targets_read.clear();
-                        self.base_policy(instance, labels, peer.actor, delivery_time)
+                        // Even an empty image must resolve every declared policy.
+                        // Reuse only the declarations already admitted for this
+                        // subscription. Access facts and inputs stay empty.
+                        let prior = peer
+                            .recipient
+                            .policy(sub)
+                            .ok_or("Missing previous policy")?;
+                        let mut empty =
+                            self.base_policy(instance, labels, peer.actor, delivery_time);
+                        empty.bindings.clone_from(&prior.bindings);
+                        empty.floors.clone_from(&prior.floors);
+                        empty.policy_space = prior.policy_space;
+                        empty
                     }
                     None => return Err("Instance input unavailable".into()),
                 };
@@ -1873,7 +1883,10 @@ impl BrowserBindings {
                         // Withdraw the old values, keeping the demand live so a
                         // restored export can populate the same window again.
                         Err(error)
-                            if request.is_none() && error.is::<projection::MissingExport>() =>
+                            if request.is_none()
+                                && (error.is::<projection::MissingExport>()
+                                    || (demand.projected_only
+                                        && error.is::<roots::WishRefused>())) =>
                         {
                             demand.cache.park();
                             demand.links = Default::default();

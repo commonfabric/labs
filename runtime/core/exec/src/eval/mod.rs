@@ -60,6 +60,8 @@ pub struct EvalCounters {
     /// It depends on everything the evaluation read.
     pub limit: Option<(Limit, u64)>,
     pub(crate) observations: Option<crate::runtime::Observations>,
+    /// An unguarded wish that prevented the query from producing a result.
+    pub refused_wish: Option<InputId>,
     pub(crate) unavailable: Option<crate::availability::Unavailable>,
     pub(crate) query_fault_label: Option<TimedLabel>,
 }

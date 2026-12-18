@@ -117,9 +117,14 @@ impl Recipient {
         self.events.get(id).copied()
     }
 
+    /// Policy evidence for the last successfully admitted image.
+    pub fn policy(&self, id: u32) -> Option<&BrowserPolicy> {
+        Some(&self.subscriptions.get(&id)?.policy)
+    }
+
     /// The position of the last successfully admitted image.
     pub fn policy_position(&self, id: u32) -> Option<MemoPosition> {
-        Some(self.subscriptions.get(&id)?.policy.position)
+        Some(self.policy(id)?.position)
     }
 
     /// Share identical checked images, including labels, support and order.
