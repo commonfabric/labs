@@ -60,11 +60,17 @@ when it acknowledges the VFS notification over a separate socket. Replay uses
 the deployed Unix socket. Each of 100 concurrent sessions runs at least three
 steps and keeps running until all 300 samples have arrived.
 
-The T-HTEST-4 memory figures include the numeric `limit` and a `pass` flag.
+The T-HTEST-4 memory figures include the numeric `limit` and a `pass` flag. A
+timing figure needs a measured median and p95 to report a pass. A missing p95
+leaves the result null unless the median already exceeds its target. The command
+prints the report and exits nonzero if any measured target is missed. A figure
+over five times its floor is flagged for investigation.
 [The WAL test](../store/tests/group_commit.rs) holds a real sync open while
 concurrent sessions wait and counts the syncs that release them. The
 [T-HTEST-3 growth test](../cf-harness/tests/t_htest_3.rs) checks a read step at
-all nine combinations of session length and store size.
+all nine combinations of session length and store size. It bounds writes for the
+live step and for 100 repetitions of its two store batches, including checkpoint
+writes in the 100-step window.
 
 ## Commands
 

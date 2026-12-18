@@ -4746,3 +4746,35 @@ async fn withdrawing_a_sink_removes_the_offer_across_restore() {
         .await;
     assert!(world.kit.invoked_of("change").is_empty());
 }
+
+#[tokio::test]
+async fn a_concurrent_read_can_withdraw_a_sink_before_the_next_call() {
+    let mut p = profile();
+    p.prompt_confidentiality = Some(sink(Label::default()).confidentiality);
+    let mut descriptor_read = descriptor("read", ToolEffect::Read);
+    descriptor_read.concurrent = true;
+    let read = tool_with(descriptor_read, |_| {
+        let mut value = outcome("catalog changed", Some(Label::default()));
+        value
+            .described
+            .push(descriptor("change", ToolEffect::Change).into());
+        Ok(value)
+    });
+    let world = World::new(p, vec![change(), read]);
+    world
+        .kit
+        .sinks
+        .lock()
+        .unwrap()
+        .insert("change".into(), sink(Label::default()));
+    let session = world.open("read").await;
+    world.script.push([
+        calls(&[("read", json!({})), ("change", json!({}))]),
+        says("done"),
+    ]);
+    world
+        .turn(&session, vec![part(PromptRole::Context, "look")])
+        .await;
+    assert_eq!(world.kit.invoked_of("read").len(), 1);
+    assert!(world.kit.invoked_of("change").is_empty());
+}

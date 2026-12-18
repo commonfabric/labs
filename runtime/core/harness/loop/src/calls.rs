@@ -286,6 +286,16 @@ impl Run {
                 self.settle(&head, group).await?;
                 return Err(Stop::Fail(failure::limit(LimitName::ToolCalls)));
             }
+            // A read can withdraw a later command. Settle the group before
+            // looking up any call that could write, including ByInput tools.
+            if !group.is_empty()
+                && !self.live.tool(&call.tool).is_some_and(|tool| {
+                    tool.descriptor.concurrent && tool.descriptor.effect == ToolEffect::Read
+                })
+            {
+                self.settle(&head, std::mem::take(&mut group)).await?;
+                self.check_running()?;
+            }
             let prepared = self.prepare(&head, ordinal, call, self.resumed).await?;
             let read = prepared.effect == Some(EffectClass::Read);
             let beside = match &prepared.action {
@@ -678,8 +688,12 @@ impl Run {
             let mut input = labels::write_label(
                 &head.conversation,
                 snapshot.profile.prompt_confidentiality.as_ref(),
-                head.label_assumed,
-                &self.evidence(),
+                head.label_assumed
+                    || prepared
+                        .references
+                        .iter()
+                        .any(|r| r.held.as_ref().is_some_and(|h| h.label_assumed)),
+                self.bindings(),
             );
             for reference in &prepared.references {
                 if let Some(label) = reference
@@ -1313,10 +1327,7 @@ impl Run {
                 receipts = outcome.receipts.clone();
                 let described = outcome.described.clone();
                 let usage = outcome.usage.clone();
-                let mediated = self.mediate(prepared, outcome, assigned).await?;
-                if assumed && !matches!(mediated.shown.disposition, Disposition::Withheld { .. }) {
-                    self.live.assume_label();
-                }
+                let mediated = self.mediate(prepared, outcome, assigned, assumed).await?;
                 if let (Some(usage), Some(provider)) = (usage, &provider) {
                     self.push(
                         EventBody::Usage(UsageRecord {
@@ -1333,7 +1344,7 @@ impl Run {
                 mediated
             }
             Performed::Labeled { outcome, label } => {
-                self.mediate(prepared, *outcome, Some(label)).await?
+                self.mediate(prepared, *outcome, Some(label), false).await?
             }
         };
 
@@ -1447,6 +1458,7 @@ impl Run {
         prepared: &mut Prepared,
         outcome: ToolOutcome,
         assigned: Option<Label>,
+        assumed: bool,
     ) -> Step<Mediated> {
         let mode = self.mode();
         let ceiling = self.live.profile().ceiling.clone();
@@ -1505,6 +1517,7 @@ impl Run {
                             },
                             HandleSource::Outcome(call.clone()),
                             Some(HeldValue {
+                                label_assumed: assumed,
                                 label: label.clone(),
                                 content: self.content(&held).await?,
                             }),
@@ -1532,6 +1545,12 @@ impl Run {
                     kept: Some(self.keep(outcome, None).await?),
                 });
             }
+        }
+
+        // Only the ceiling branch above replaces the view. A provider's
+        // disposition cannot hide text that reaches the model.
+        if assumed {
+            self.live.assume_label();
         }
 
         // A handle is minted for each referent the outcome lists, and for
@@ -1609,10 +1628,10 @@ impl Run {
             .and_then(|tool| tool.descriptor.view_bytes)
             .unwrap_or(self.h.setup().options.view_bytes);
         let cut = cut(&mut text, &mut fields, bound);
-        let kept = self.keep(outcome.clone(), Some(&text)).await?;
+        let kept = self.keep(outcome, Some(&text)).await?;
         Ok(Mediated {
             shown: ShownOutcome {
-                disposition: outcome.disposition,
+                disposition: kept.disposition.clone(),
                 view: Some(ShownView {
                     text,
                     fields,
@@ -1663,11 +1682,11 @@ impl Run {
         }
         let inline = self.h.setup().options.inline_bytes;
         if let Some(view) = &outcome.view {
-            let whole = serde_json::to_value(view)
+            let encoded = serde_json::to_vec(view)
                 .map_err(|error| Stop::Fail(failure::corrupt(error.to_string())))?;
-            if whole.to_string().len() as u64 > inline {
+            if encoded.len() as u64 > inline {
                 if outcome.raw.is_none() {
-                    outcome.raw = Some(self.content(&whole).await?);
+                    outcome.raw = Some(self.json_file(encoded).await?);
                 }
                 outcome.view = Some(ModelView {
                     text: vec![Span::Text(shown.unwrap_or_default().into())],

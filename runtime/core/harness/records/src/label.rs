@@ -15,7 +15,22 @@ use serde_json::{Value, json};
 /// A label: the kernel's `Label`, in the kernel's serialized form (AGENT-3).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Label(pub kernel::Label);
+pub struct Label(#[serde(deserialize_with = "label_object")] pub kernel::Label);
+
+// JSON structs also accept positional arrays unless the decoder requires a map.
+fn label_object<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<kernel::Label, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = kernel::Label;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a label object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+            kernel::Label::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    decoder.deserialize_struct("Label", &["confidentiality", "integrity"], Object)
+}
 
 impl Label {
     /// Whether this is the public label: no confidentiality clause and no
@@ -408,11 +423,31 @@ pub(crate) fn prompt<'de, D: serde::Deserializer<'de>>(
 /// A command's target. The host checks this promise at the actual write,
 /// stores the input label and returns it on subsequent reads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "Value")]
 pub struct Sink {
     pub confidentiality: Confidentiality,
-    #[serde(default)]
     pub integrity: Vec<kernel::IntegrityAtom>,
+}
+
+impl TryFrom<Value> for Sink {
+    type Error = serde_json::Error;
+
+    fn try_from(mut value: Value) -> Result<Self, Self::Error> {
+        use serde::de::Error;
+        // A sink is a label object whose integrity floor defaults to empty.
+        let fields = value
+            .as_object_mut()
+            .ok_or_else(|| Self::Error::custom("expected a sink object"))?;
+        fields.entry("integrity").or_insert_with(|| json!([]));
+        let Label(label) = serde_json::from_value(value)?;
+        if label.confidentiality.iter().any(Vec::is_empty) {
+            return Err(Self::Error::custom("an empty sink confidentiality clause"));
+        }
+        Ok(Self {
+            confidentiality: Confidentiality(label.confidentiality),
+            integrity: label.integrity,
+        })
+    }
 }
 
 impl JsonSchema for Sink {

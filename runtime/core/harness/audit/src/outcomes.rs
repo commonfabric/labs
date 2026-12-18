@@ -148,6 +148,7 @@ impl Records {
                 "AGENT-28: synthetic result label",
             );
         };
+        let mut assumed = false;
         if let Some(provider) = &record.provider {
             let entry = self
                 .snapshot
@@ -170,17 +171,13 @@ impl Records {
                     )?;
                 }
             }
-            if returned.view.is_some()
-                && !matches!(shown.disposition, Disposition::Withheld { .. })
+            // Revision 3 predates the marker. A resumed session can mix
+            // old events with new ones, so check each writer's revision.
+            assumed = returned.view.is_some()
                 && (returned.label_assumed
-                    || raw.label.is_none()
-                    || (entry.trust == TrustKind::Unvouched && returned.label.is_none()))
-            {
-                require(
-                    event.labels.as_ref().is_some_and(|l| l.label_assumed),
-                    "AUD-8: missing assumed label",
-                )?;
-            }
+                    || (event.schema.revision >= 4
+                        && (raw.label.is_none()
+                            || (entry.trust == TrustKind::Unvouched && returned.label.is_none()))));
             if entry.trust == TrustKind::Unvouched {
                 for minimum in entry.default_label.iter().chain(&returned.label) {
                     require(
@@ -216,6 +213,10 @@ impl Records {
                     "AH-CFC-19: withheld handle",
                 )?;
                 if let Some(value) = held.and_then(|e| e.held.as_ref()) {
+                    require(
+                        value.label_assumed == assumed,
+                        "AUD-8: held label assumption",
+                    )?;
                     let kept = self.value(&value.content)?;
                     // A large view is replaced in the event by an empty
                     // text span. Its uncut value remains behind the handle.
@@ -237,6 +238,10 @@ impl Records {
                 );
             }
         }
+        require(
+            !assumed || event.labels.as_ref().is_some_and(|l| l.label_assumed),
+            "AUD-8: missing assumed label",
+        )?;
         require(
             shown.disposition == returned.disposition
                 && shown.view.is_some() == returned.view.is_some()
@@ -305,16 +310,18 @@ impl Records {
                         if out.record.call != *call {
                             return false;
                         }
+                        let withheld =
+                            out.record.decisions.iter().any(|d| {
+                                d.check == Check::Ceiling && d.verdict == Verdict::Withheld
+                            });
                         if entry.held.is_some() {
-                            return matches!(
-                                out.record.outcome.disposition,
-                                Disposition::Withheld { .. }
-                            ) && entry.referent.identity == HeldValue::identity(call);
+                            return withheld
+                                && entry.referent.identity == HeldValue::identity(call);
                         }
                         let Some(value) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) else {
                             return false;
                         };
-                        !matches!(out.record.outcome.disposition, Disposition::Withheld { .. })
+                        !withheld
                             && value.referents.iter().any(|r| {
                                 r.identity == entry.referent.identity
                                     && r.kind == entry.referent.kind
@@ -349,10 +356,10 @@ impl Records {
                             .as_ref()
                             .is_some_and(|p| p.call == *call)
                             && parent.is_none_or(|p| {
-                                p.handles
-                                    .entries
-                                    .iter()
-                                    .any(|held| held.referent.identity == entry.referent.identity)
+                                p.handles.entries.iter().any(|held| {
+                                    held.referent.identity == entry.referent.identity
+                                        && held.held == entry.held
+                                })
                             }),
                         "AGENT-40: inherited handle",
                     )?;

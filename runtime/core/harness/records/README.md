@@ -82,9 +82,16 @@ offer. See [the catalog example](examples/ToolList.notes.json).
 The profile's `prompt_confidentiality` is fixed across resumes. An empty array
 declares public text. An omitted declaration or an observation with
 `label_assumed` leaves the input label incomplete. The harness carries this
-uncertainty across turns and through delegation. For a tool with a sink, the
-[call request](examples/CallRequest.note.json) carries the known label in `ifc`.
-An incomplete label has `complete: false` and no integrity evidence. The
+uncertainty across turns and through delegation. When the harness replaces a
+view with a withholding notice, the assumption stays on the held value. A write
+that references its handle has an incomplete label. A provider's own `withheld`
+disposition still lets its view enter the conversation.
+
+For a tool with a sink, the [call request](examples/CallRequest.note.json)
+carries the known label in `ifc`. A complete label includes the verified prompt
+slots' influence in `integrity`. Only a direct command supplies command
+authority. An incomplete label has `complete: false` and no integrity evidence.
+The
 [conformance statement](../../../../docs/specs/compiled-row-runtime/conformance-statement.md#deviations-and-retirement)
 describes the host's obligations and the provisional gate.
 

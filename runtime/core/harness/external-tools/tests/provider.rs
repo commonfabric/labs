@@ -364,6 +364,7 @@ async fn agent_38_a_value_passed_by_handle_is_sent_with_its_label_and_no_address
         "confidentiality": [[{ "user": "did:key:z6MkAda" }]], "integrity": [],
     }));
     let held = HeldValue {
+        label_assumed: false,
         label: label.clone(),
         content: Content::Inline(json!({
             "view": {

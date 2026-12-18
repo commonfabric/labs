@@ -620,13 +620,13 @@
   },
   {
     "id": "AGENT-45",
-    "check": "T-HTEST-3 in harness-binary/tests/t_htest_3.rs measures work across session lengths and store sizes. harness-store/tests/write_budget.rs checks write amplification.",
+    "check": "T-HTEST-3 in harness-binary/tests/t_htest_3.rs checks the write budget across session lengths and store sizes. harness-store/tests/write_budget.rs also checks 100 steps including checkpoint writes.",
     "package": "H.15"
   },
   {
     "id": "AGENT-46",
     "part": "One durable sync covers all waiting sessions.",
-    "check": "T-HTEST-4 in harness-store/tests/group_commit.rs blocks the WAL sync and checks all waiters. The concurrent floors run measures resident memory.",
+    "check": "harness-store/tests/group_commit.rs blocks the WAL sync and checks all waiters. The floors run checks the T-HTEST-4 resident memory limits and the timing targets.",
     "package": "H.15"
   },
   {

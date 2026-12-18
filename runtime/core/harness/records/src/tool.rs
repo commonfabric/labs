@@ -455,11 +455,8 @@ impl From<CatalogRow> for DescribedTool {
     fn from(row: CatalogRow) -> Self {
         let sink = row
             .sink
-            .and_then(|value| serde_json::from_value::<crate::Sink>(value).ok())
-            .filter(|s| {
-                row.descriptor.effect == ToolEffect::Change
-                    && !s.confidentiality.0.iter().any(Vec::is_empty)
-            });
+            .filter(|_| row.descriptor.effect == ToolEffect::Change)
+            .and_then(|value| crate::Sink::try_from(value).ok());
         Self {
             descriptor: row.descriptor,
             label: row.label,

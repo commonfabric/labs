@@ -528,6 +528,9 @@ pub enum HandleSource {
 /// a withheld result, or a child's return (AGENT-38).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct HeldValue {
+    /// Whether the harness had to assume the confidentiality of the value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label_assumed: bool,
     /// The value's label.
     pub label: Label,
     /// The value.

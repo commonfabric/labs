@@ -3073,6 +3073,10 @@
         "label": {
           "$ref": "#/$defs/Label",
           "description": "The value's label."
+        },
+        "label_assumed": {
+          "description": "Whether the harness had to assume the confidentiality of the value.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -4696,11 +4700,11 @@
       "type": "object"
     },
     "PromptEvidence": {
-      "description": "Evidence that a surface captured a direct command: the fields of the kernel's `PromptSlotBound` record (AGENT-50, AH-CFC-3).",
+      "description": "Evidence that a surface captured a prompt part: the fields of the kernel's `PromptSlotBound` record (AGENT-50, AH-CFC-3).",
       "properties": {
         "influence": {
           "$ref": "#/$defs/PromptSlotInfluence",
-          "description": "The kernel's name, the subject who gave the command, the surface, the role, and the digest of the part's bytes."
+          "description": "The kernel's name, the subject, the surface, the role, and the digest of the part's bytes."
         },
         "label": {
           "$ref": "#/$defs/Label",
@@ -4767,7 +4771,7 @@
               "type": "null"
             }
           ],
-          "description": "The evidence of a direct command."
+          "description": "The binding of this part to a captured prompt slot."
         },
         "label": {
           "anyOf": [
@@ -4782,7 +4786,7 @@
         },
         "role": {
           "$ref": "#/$defs/PromptRole",
-          "description": "The role the sender states. The loop gives a part with no accepted evidence the role `context`, whatever is stated here."
+          "description": "A direct command without an accepted binding becomes context."
         }
       },
       "required": [

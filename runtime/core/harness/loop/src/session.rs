@@ -14,11 +14,11 @@ use harness_records::{
     DecisionBasis, DescribedTool, Digest, EnforcementMode, Event, EventBody, EventLabels, Failure,
     IdempotencyKey, Label, LabelRole, LoopClass, LoopTool, MessageSource, ModelSnapshot,
     NetworkPosture, ParentRef, Profile, ProfileChoice, ProfileName, ProfileOwed, PromptEvidence,
-    PromptPart, PromptRole, ProviderName, ProviderSnapshot, ProviderState, RecordedPart,
-    RecordedPartRaw, ReducedAssurance, RunId, RunStatus, SecretDigest, SecretValue, SessionClosed,
-    SessionId, SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp, Subject,
-    TerminalReport, ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage, TurnStarted,
-    Verdict, run::ComparedLabel,
+    PromptPart, ProviderName, ProviderSnapshot, ProviderState, RecordedPart, RecordedPartRaw,
+    ReducedAssurance, RunId, RunStatus, SecretDigest, SecretValue, SessionClosed, SessionId,
+    SessionOpened, SessionStatus, Snapshot, SnapshotProfile, Stamp, Subject, TerminalReport,
+    ToolDescriptor, ToolEffect, TrustKind, TurnId, TurnMessage, TurnStarted, Verdict,
+    run::ComparedLabel,
 };
 use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, digest};
 
@@ -1199,13 +1199,10 @@ impl Harness {
                     }),
                 });
             }
-            // Evidence counts only for a part its sender stated as a direct
-            // command, from a surface the configuration names, over the
-            // bytes of this part, and only where it names the surface's
-            // capture and no other turn was started with that capture.
+            // A slot binding must come from a configured surface, cover the
+            // bytes of this part, and name a capture unused by other turns.
             let evidence = part
                 .evidence
-                .filter(|_| part.role == PromptRole::DirectCommand)
                 .filter(|evidence| {
                     evidence
                         .capture()
@@ -1218,6 +1215,7 @@ impl Harness {
                         .is_some_and(|capture| {
                             labels::accepts(
                                 evidence,
+                                part.role,
                                 &capture,
                                 part.content.digest().to_bytes(),
                                 ceiling,
@@ -2017,8 +2015,7 @@ fn joined(parts: &[Accepted]) -> Option<Label> {
     label
 }
 
-/// The captures of the commands whose evidence `parts` were accepted with
-/// (AGENT-50).
+/// The captures of the accepted prompt bindings (AGENT-50).
 fn captures_of(parts: &[Accepted]) -> Vec<String> {
     parts
         .iter()
@@ -2027,10 +2024,9 @@ fn captures_of(parts: &[Accepted]) -> Vec<String> {
         .collect()
 }
 
-/// The evidence of the direct commands among `parts` (AGENT-30).
+/// All accepted prompt bindings, including non-authorizing influences.
 pub(crate) fn evidence_of(parts: &[RecordedPart]) -> impl Iterator<Item = PromptEvidence> + '_ {
     parts
         .iter()
-        .filter(|part| part.role == PromptRole::DirectCommand)
         .filter_map(|part| part.raw.as_ref()?.evidence.clone())
 }

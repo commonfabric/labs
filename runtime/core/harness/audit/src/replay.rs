@@ -47,7 +47,7 @@ impl Records {
     /// A message arriving while the model is answering cannot authorize
     /// the calls in that answer. A child receives the parent's authority
     /// at the response that delegated to it, even in a live export.
-    pub(super) fn authority(&self, call: &CallId) -> Result<Vec<PromptEvidence>> {
+    pub(super) fn bindings(&self, call: &CallId) -> Result<Vec<PromptEvidence>> {
         if let Some(grant) = &self.grant {
             return Ok(grant.clone());
         }
@@ -158,7 +158,7 @@ impl Records {
         let mut records = Vec::new();
         for (i, event) in self.events.iter().enumerate() {
             require(
-                event.schema == Stamp::current()
+                matches!(event.schema.revision, 3 | 4)
                     && event.session == snapshot.session
                     && event.position == i as u64
                     && (i == 0 || self.events[i - 1].time <= event.time)
@@ -269,14 +269,14 @@ impl Records {
                             |l| Label(kernel::join_labels(&l.0, &raw.label.0)),
                         ));
                         require(
-                            (part.role == PromptRole::DirectCommand) == raw.evidence.is_some(),
+                            part.role != PromptRole::DirectCommand || raw.evidence.is_some(),
                             "AUD-22: command without evidence",
                         )?;
                         if let Some(binding) = &raw.evidence {
                             let influence = &binding.influence.0;
                             require(
-                                raw.stated_role == PromptRole::DirectCommand
-                                    && influence.role == kernel::PromptSlotRole::DirectCommand
+                                raw.stated_role == part.role
+                                    && influence.role == part.role.into()
                                     && [
                                         &binding.source,
                                         &influence.kernel_name,
@@ -388,15 +388,16 @@ impl Records {
                     {
                         let prompt = &child.snapshot.profile.prompt_confidentiality;
                         require(
-                            prompt.as_ref().map_or(label.label_assumed, |c| {
-                                kernel::within_ceiling(
-                                    &kernel::Label {
-                                        confidentiality: c.0.clone(),
-                                        integrity: vec![],
-                                    },
-                                    &label.conversation.0,
-                                )
-                            }),
+                            event.schema.revision == 3
+                                || prompt.as_ref().map_or(label.label_assumed, |c| {
+                                    kernel::within_ceiling(
+                                        &kernel::Label {
+                                            confidentiality: c.0.clone(),
+                                            integrity: vec![],
+                                        },
+                                        &label.conversation.0,
+                                    )
+                                }),
                             "AUD-8: missing child prompt label",
                         )?;
                         require(
@@ -570,7 +571,7 @@ impl Records {
             }
         }
         let mut known = !labels.label_assumed && profile.prompt_confidentiality.is_some();
-        if known && d.reason.as_deref() == Some(reason::UNKNOWN) {
+        if known {
             // A reference position can carry an input that was never
             // displayed to the model. Check that source independently.
             let (ordinal, raw) = self
@@ -598,9 +599,26 @@ impl Records {
                 &self.value(&raw.input)?,
                 &mut passed,
             )?;
-            known = passed
-                .iter()
-                .all(|entry| entry.held.is_some() || entry.referent.label.is_some());
+            known = passed.iter().all(|entry| {
+                entry
+                    .held
+                    .as_ref()
+                    .map_or(entry.referent.label.is_some(), |h| !h.label_assumed)
+            });
+        }
+        if self.snapshot.parent.is_none() || self.grant.is_some() {
+            let mut integrity = Vec::new();
+            if known {
+                integrity = self
+                    .bindings(call)?
+                    .into_iter()
+                    .map(|e| kernel::IntegrityAtom::PromptSlotInfluence(Box::new(e.influence.0)))
+                    .collect();
+            }
+            require(
+                sent.0.integrity == integrity,
+                "AUD-3: incorrect write influence",
+            )?;
         }
         let expected = if !declared {
             reason::DIRECT
@@ -649,7 +667,12 @@ impl Records {
                 };
                 require(
                     self.snapshot.parent.is_some() && self.grant.is_none()
-                        || basis.evidence == self.authority(call)?,
+                        || basis
+                            .evidence
+                            .iter()
+                            .eq(self.bindings(call)?.iter().filter(|e| {
+                                e.influence.0.role == kernel::PromptSlotRole::DirectCommand
+                            })),
                     "AGENT-30: unbound authority",
                 )?;
                 if !basis.evidence.is_empty() {

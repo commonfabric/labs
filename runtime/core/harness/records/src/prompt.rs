@@ -25,13 +25,23 @@ pub enum PromptRole {
     Quote,
 }
 
-/// Evidence that a surface captured a direct command: the fields of the
+impl From<PromptRole> for kernel::PromptSlotRole {
+    fn from(role: PromptRole) -> Self {
+        match role {
+            PromptRole::DirectCommand => Self::DirectCommand,
+            PromptRole::Context => Self::Context,
+            PromptRole::Quote => Self::Quote,
+        }
+    }
+}
+
+/// Evidence that a surface captured a prompt part: the fields of the
 /// kernel's `PromptSlotBound` record (AGENT-50, AH-CFC-3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PromptEvidence {
     /// The source the surface captured the value at.
     pub source: String,
-    /// The kernel's name, the subject who gave the command, the surface, the
+    /// The kernel's name, the subject, the surface, the
     /// role, and the digest of the part's bytes.
     pub influence: PromptInfluence,
     /// The label of the captured value.
@@ -193,8 +203,7 @@ impl From<String> for PartContent {
 /// `turn.message` (RUN-7, AGENT-50).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PromptPart {
-    /// The role the sender states. The loop gives a part with no accepted
-    /// evidence the role `context`, whatever is stated here.
+    /// A direct command without an accepted binding becomes context.
     pub role: PromptRole,
     /// The part's text or its image. The evidence's digest is of the bytes
     /// of either.
@@ -204,7 +213,7 @@ pub struct PromptPart {
     /// the default label of the connection (RUN-26).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<Label>,
-    /// The evidence of a direct command.
+    /// The binding of this part to a captured prompt slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<PromptEvidence>,
     /// For a part that is an image: the image's bytes. A sender leaves them

@@ -72,12 +72,13 @@ pub(crate) fn ingest(stated: &StatedOrigin, default: Option<&Label>) -> Option<L
     kernel::external_ingest_label(&stated.origin.clone().into(), &stamp).map(Label)
 }
 
-/// Whether the kernel accepts `evidence` as the binding of a direct command
+/// Whether the kernel accepts `evidence` as the binding of a prompt part
 /// whose bytes have the digest `digest`, against the capture the host made
 /// on the surface, for a session whose ceiling is `ceiling`.
 /// RULING-PENDING(LABEL-101) covers the kernel's function (AGENT-50).
 pub(crate) fn accepts(
     evidence: &PromptEvidence,
+    role: PromptRole,
     capture: &Capture,
     digest: [u8; 32],
     ceiling: &Label,
@@ -87,7 +88,7 @@ pub(crate) fn accepts(
         && kernel::verify_prompt_slot_bound(
             &presented,
             Some(&capture.bound),
-            kernel::PromptSlotRole::DirectCommand,
+            role.into(),
             &ceiling.0,
             &capture.floor,
         )
@@ -103,13 +104,13 @@ pub(crate) fn role(stated: PromptRole, accepted: bool) -> PromptRole {
     }
 }
 
-/// The host declaration contributes confidentiality only. Only accepted
-/// prompt evidence can vouch for the invocation.
+/// Every verified prompt slot contributes provenance to a complete write.
+/// Command authority is checked separately.
 pub(crate) fn write_label(
     conversation: &Label,
     prompt: Option<&harness_records::Confidentiality>,
     assumed: bool,
-    evidence: &[PromptEvidence],
+    bindings: &[PromptEvidence],
 ) -> harness_records::WriteLabel {
     let mut label = Label::default();
     include_inputs(&mut label, conversation);
@@ -124,7 +125,7 @@ pub(crate) fn write_label(
     }
     let known = prompt.is_some() && !assumed;
     if known {
-        label.0.integrity = evidence
+        label.0.integrity = bindings
             .iter()
             .map(|p| kernel::IntegrityAtom::PromptSlotInfluence(Box::new(p.influence.0.clone())))
             .collect();

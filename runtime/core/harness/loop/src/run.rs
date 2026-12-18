@@ -54,8 +54,8 @@ const NOT_RUN: &str = "The call was not run, because its run ended first.";
 pub(crate) struct Grant {
     /// A child must stop by its parent's deadline, even when it starts later.
     pub(crate) deadline: Timestamp,
-    /// The evidence of the direct commands of the parent's turn.
-    pub(crate) evidence: Vec<PromptEvidence>,
+    /// The parent's released prompt bindings.
+    pub(crate) bindings: Vec<PromptEvidence>,
     /// The `delegate` call.
     pub(crate) delegate: CallId,
     /// The effect class the `delegate` call passed the gate as: the widest
@@ -92,8 +92,8 @@ pub(crate) struct Response {
 pub(crate) struct RunState {
     /// When the turn started.
     pub(crate) started: Option<Timestamp>,
-    /// The evidence of the turn's direct commands (AGENT-30).
-    pub(crate) evidence: Vec<PromptEvidence>,
+    /// The turn's released prompt bindings (AGENT-54).
+    pub(crate) bindings: Vec<PromptEvidence>,
     /// The evidence of the parts a caller added that no response of the
     /// model has followed yet, each with the position of its event. A
     /// command authorizes the calls of a response to a request that held
@@ -173,7 +173,7 @@ impl RunState {
         match &event.body {
             EventBody::TurnStarted(started) => {
                 self.started = Some(event.time);
-                self.evidence.extend(evidence_of(&started.parts));
+                self.bindings.extend(evidence_of(&started.parts));
             }
             EventBody::TurnMessage(message) => match message.source {
                 MessageSource::Caller => {
@@ -238,7 +238,7 @@ impl RunState {
                         .iter()
                         .take_while(|(position, _)| *position < through)
                         .count();
-                    self.evidence
+                    self.bindings
                         .extend(self.arrived.drain(..held).map(|(_, evidence)| evidence));
                 }
                 self.step += 1;
@@ -645,13 +645,21 @@ impl Run {
         *conversation = labels::join(&conversation, label);
     }
 
-    /// The evidence that authorizes the run's calls: its own turn's, or for
-    /// a child the evidence of its parent's turn (AGENT-30, AGENT-55).
-    pub(crate) fn evidence(&self) -> Vec<PromptEvidence> {
+    /// The slots that influenced this response, inherited on delegation.
+    pub(crate) fn bindings(&self) -> &[PromptEvidence] {
         match &self.grant {
-            Some(grant) => grant.evidence.clone(),
-            None => self.state.evidence.clone(),
+            Some(grant) => &grant.bindings,
+            None => &self.state.bindings,
         }
+    }
+
+    /// Only verified direct commands authorize calls (AGENT-30, AGENT-55).
+    pub(crate) fn evidence(&self) -> Vec<PromptEvidence> {
+        self.bindings()
+            .iter()
+            .filter(|e| e.influence.0.role == PromptRole::DirectCommand.into())
+            .cloned()
+            .collect()
     }
 
     /// Adds an event to those the run appends next. `label` is the label of
@@ -746,6 +754,11 @@ impl Run {
         if bytes.len() as u64 <= self.h.setup().options.inline_bytes {
             return Ok(Content::Inline(value.clone()));
         }
+        self.json_file(bytes).await
+    }
+
+    /// Stores an already encoded JSON value above the inline limit.
+    pub(crate) async fn json_file(&self, bytes: Vec<u8>) -> Step<Content> {
         let file = self
             .files
             .store

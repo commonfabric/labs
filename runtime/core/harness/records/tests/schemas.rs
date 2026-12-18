@@ -2373,7 +2373,10 @@ fn only_writes_can_declare_a_well_formed_sink() {
                 .is_none()
         );
     }
+    assert!(serde_json::from_value::<harness_records::Sink>(json!([[]])).is_err());
+    assert!(serde_json::from_value::<Label>(json!([[], []])).is_err());
     for invalid in [
+        json!([[]]),
         json!(false),
         json!({}),
         json!({"confidentiality":[[]]}),
