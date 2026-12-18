@@ -29,14 +29,39 @@ if __name__ == "__main__":
     assert call("identity")["status"] == "identity"
     space = call("create")["address"]
     lineage = install(space, D / "snapshot/patterns/apps/topics/ui.tsx", "provider")
-    board = call("instantiate", space, lineage)["instance"]
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--snapshot")
+    parser.add_argument("--count", type=int)
+    parser.add_argument("--gpu", action="store_true")
+    options = parser.parse_args()
+    rows = None
+    bindings = {}
+    if options.snapshot and (not options.gpu or options.count is not None):
+        from snapshot import sample
+
+        rows = sample(
+            options.snapshot, options.count if options.count is not None else 300
+        )
+        bindings["lastNumber"] = rows[0]["numericId"] - 1
+    board = call("instantiate", space, lineage, "--bindings", json.dumps(bindings))[
+        "instance"
+    ]
     (D / "target.json").write_text(json.dumps(dict(space=space, board=board)))
     description = call("describe", board)
     (D / "interface.json").write_text(json.dumps(description))
+    if rows:
+        from snapshot import replay
+
+        replay(board, rows)
+        directory = [[row["numericId"], row["title"]] for row in reversed(rows)]
+        (D / "directory.json").write_text(json.dumps(directory))
+        sys.exit(0)
     print("Exports:", [e["name"] for e in description["exports"]])
-    if "--snapshot" in sys.argv:
+    if options.snapshot:
         sp.run(
-            [sys.executable, "populate.py", sys.argv[sys.argv.index("--snapshot") + 1]],
+            [sys.executable, "populate.py", options.snapshot],
             check=True,
         )
         sys.exit()
@@ -58,7 +83,7 @@ if __name__ == "__main__":
         ),
     ]
     seed = []
-    if "--gpu" in sys.argv or "--verify-gpu" in sys.argv:
+    if options.gpu:
         seed = json.loads((E / "sample.json").read_text())
         sample = [item[:3] for item in seed]
     directory = [[i, t] for i, (_, t, _) in enumerate(sample, 1)]

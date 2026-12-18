@@ -104,8 +104,29 @@ fn line(n: &Value) -> Vec<Line<'static>> {
         })
         .collect()
 }
+// Keep focus by key when a new activity frame reorders the list.
+#[derive(Default)]
+struct Navigation {
+    focus: Option<String>,
+    digits: Option<String>,
+}
+fn list(n: &Value) -> Option<&[Value]> {
+    if n["kind"] == "tui-pane" && n["style"] == "list" {
+        return Some(children(n));
+    }
+    children(n).iter().find_map(list)
+}
+impl Navigation {
+    fn index(&self, items: &[Value]) -> usize {
+        self.focus
+            .as_ref()
+            .and_then(|key| items.iter().position(|n| n["key"] == key.as_str()))
+            .or_else(|| items.iter().position(|n| n["style"] == "active"))
+            .unwrap_or(0)
+    }
+}
 type Draft = Option<(String, String)>;
-fn draw(f: &mut Frame, area: Rect, n: &Value, draft: &Draft, scroll: u16) {
+fn draw(f: &mut Frame, area: Rect, n: &Value, draft: &Draft, scroll: u16, nav: &Navigation) {
     let items = children(n);
     match string(n, "kind") {
         "tui-stack" | "tui-split" => {
@@ -126,7 +147,7 @@ fn draw(f: &mut Frame, area: Rect, n: &Value, draft: &Draft, scroll: u16) {
                 }))
                 .split(area);
             for (child, r) in items.iter().zip(rects.iter()) {
-                draw(f, *r, child, draft, scroll)
+                draw(f, *r, child, draft, scroll, nav)
             }
         }
         "trusted-tui-button" => {
@@ -139,6 +160,35 @@ fn draw(f: &mut Frame, area: Rect, n: &Value, draft: &Draft, scroll: u16) {
                     "Enlarge to review".into()
                 })
                 .block(panel),
+                area,
+            );
+        }
+        "tui-pane" if n["style"] == "list" => {
+            let visible = usize::from(area.height.saturating_sub(2) / 2).max(1);
+            let pos = nav.index(items);
+            let start = pos
+                .saturating_sub(visible / 2)
+                .min(items.len().saturating_sub(visible));
+            let mut rows = Vec::new();
+            for (i, c) in items.iter().enumerate().skip(start).take(visible) {
+                let text = clean(string(c, "text"));
+                let mut parts = text.lines();
+                let marker = if pos == i { "›" } else { " " };
+                let title = Line::from(format!("{} {}", marker, parts.next().unwrap_or_default()));
+                rows.push(if i == pos {
+                    title.black().on_light_cyan()
+                } else {
+                    title
+                });
+                rows.push(Line::from(parts.last().unwrap_or_default().to_owned()).dark_gray());
+            }
+            let title = nav
+                .digits
+                .as_ref()
+                .map(|d| format!(" Open #{}▏ ", d))
+                .unwrap_or_else(|| format!(" {} ", clean(string(n, "text"))));
+            f.render_widget(
+                Paragraph::new(rows).block(Block::bordered().title(title)),
                 area,
             );
         }
@@ -202,8 +252,17 @@ fn main() -> io::Result<()> {
         }
         loop {
             let mut term = Terminal::new(TestBackend::new(86, 22)).unwrap();
-            term.draw(|f| draw(f, f.area(), &screen["root"], &None, 0))
-                .unwrap();
+            term.draw(|f| {
+                draw(
+                    f,
+                    f.area(),
+                    &screen["root"],
+                    &None,
+                    0,
+                    &Navigation::default(),
+                )
+            })
+            .unwrap();
             let image = term
                 .backend()
                 .buffer()
@@ -250,6 +309,7 @@ fn main() -> io::Result<()> {
     ratatui::run(|t| {
         let mut draft: Draft = None;
         let mut scroll = 0;
+        let mut nav = Navigation::default();
         loop {
             match stream.frames.try_recv() {
                 Ok(next) => {
@@ -269,7 +329,7 @@ fn main() -> io::Result<()> {
                 _ => (),
             }
             let root = &screen["root"];
-            t.draw(|f| draw(f, f.area(), root, &draft, scroll))?;
+            t.draw(|f| draw(f, f.area(), root, &draft, scroll, &nav))?;
             if !event::poll(Duration::from_millis(50))? {
                 continue;
             }
@@ -294,6 +354,60 @@ fn main() -> io::Result<()> {
                     _ => (),
                 }
                 continue;
+            }
+            if let Some(items) = list(root).filter(|a| !a.is_empty()) {
+                if let Some(digits) = &mut nav.digits {
+                    match k.code {
+                        K::Esc => nav.digits = None,
+                        K::Backspace => {
+                            digits.pop();
+                        }
+                        K::Char(c) if c.is_ascii_digit() && digits.len() < 16 => digits.push(c),
+                        K::Enter => {
+                            if let Some(item) = items
+                                .iter()
+                                .find(|n| n["key"] == digits.as_str() && n["action"] == "select")
+                            {
+                                stream.send(item, "")?;
+                                nav = Navigation::default();
+                                scroll = 0;
+                            }
+                        }
+                        _ => (),
+                    }
+                    continue;
+                }
+                let i = nav.index(items);
+                match k.code {
+                    K::Up | K::Down | K::Home | K::End => {
+                        let j = match k.code {
+                            K::Up => i.saturating_sub(1),
+                            K::Down => (i + 1).min(items.len() - 1),
+                            K::Home => 0,
+                            _ => items.len() - 1,
+                        };
+                        nav.focus = Some(string(&items[j], "key").to_owned());
+                        continue;
+                    }
+                    K::Enter if items[i]["action"] == "select" => {
+                        stream.send(&items[i], "")?;
+                        nav.focus = None;
+                        scroll = 0;
+                        continue;
+                    }
+                    K::Char('#') => {
+                        nav.digits = Some(String::new());
+                        continue;
+                    }
+                    K::Char(c)
+                        if c.is_ascii_digit()
+                            && items.iter().any(|n| string(n, "key").len() > 1) =>
+                    {
+                        nav.digits = Some(c.to_string());
+                        continue;
+                    }
+                    _ => (),
+                }
             }
             match k.code {
                 K::Char('q') => return Ok(()),

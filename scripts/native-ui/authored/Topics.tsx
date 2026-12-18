@@ -10,6 +10,8 @@ import {
   type Verb,
 } from "@commonfabric/pattern-language";
 
+import { constellation } from "./Constellation.tsx";
+
 // The public contract names the nested slots that describe returns by position.
 interface Summary {
   author: string;
@@ -70,6 +72,7 @@ interface View {
   author: string;
   body: string;
   items: Summary[];
+  stars: Summary[];
   replies: {
     value: { author: string; continuation: string[]; text: string };
   }[];
@@ -79,8 +82,9 @@ interface View {
 
 export default pattern(
   ({ page }: PatternState<{ page: InstanceRef<Provider> }>) => {
-    const items = page.activity.slice(0, 50);
+    const items = page.activity.slice(0, 512);
     const selected = cursor(items[0].number);
+    const stars = windowOf(items, "number", selected, 7);
     const detail = page.detail({ number: selected, start: 0 });
     const topic = detail.threads[0];
     const rename = (text: string) =>
@@ -103,6 +107,7 @@ export default pattern(
       });
     const view: View = {
       items,
+      stars,
       selected,
       replies: detail.replies,
       title: topic.value.title,
@@ -121,7 +126,11 @@ export default pattern(
               String(page.revision)}
           />
           <tui-split>
-            <tui-pane size={35} text="Threads">
+            <tui-pane
+              size={35}
+              style="list"
+              text={"Threads · " + String(view.items.length)}
+            >
               {view.items.map((item) => (
                 <tui-button
                   action={select}
@@ -137,10 +146,8 @@ export default pattern(
             </tui-pane>
             <tui-pane text="Discussion">
               <tui-text style="gold" text={view.title} />
-              <tui-text
-                text={view.author + "  /  " + view.body +
-                  view.continuation.join("")}
-              />
+              <tui-text text={view.author + "  /  " + view.body} />
+              {view.continuation.map((part) => <tui-text text={part} />)}
               {view.replies.map((r) => (
                 <tui-text
                   style="accent"
@@ -156,7 +163,7 @@ export default pattern(
             action={post}
             value={view.selected}
             key="c"
-            text="[c] Reply    [1–3] Open    Live    [PgUp/Dn] Scroll    [q] Quit"
+            text="[↑↓] Browse   [Enter] Open   [#] Number   [c] Reply   [PgUp/Dn] Read   [q] Quit"
           />
         </tui-stack>
       ),
@@ -174,9 +181,22 @@ export default pattern(
                 text={"Live · " + String(page.revision)}
               />
             </swift-hstack>
+            <swift-picker
+              text={"Browse " + String(view.items.length) + " discussions"}
+            >
+              {view.items.map((item) => (
+                <swift-button
+                  text={item.title + "  ›"}
+                  action={select}
+                  value={item.number}
+                />
+              ))}
+            </swift-picker>
+            {constellation(view)}
             <swift-text style="title" text={view.title} />
             <swift-text style="muted" text={"Started by " + view.author} />
-            <swift-text text={view.body + view.continuation.join("")} />
+            <swift-text text={view.body} />
+            {view.continuation.map((part) => <swift-text text={part} />)}
             <swift-divider />
             <swift-text
               style="headline"
@@ -197,84 +217,63 @@ export default pattern(
               value={view.selected}
               text="Write a reply…"
             />
-            <swift-divider />
-            <swift-text style="muted" text="Other discussions" />
-            {view.items.filter((item) => item.number !== view.selected).map((
-              item,
-            ) => (
-              <swift-button
-                text={item.title + "  ›"}
-                action={select}
-                value={item.number}
-              />
-            ))}
           </swift-vstack>
         </swift-scroll>
       ),
-      [UIgpu]: (
-        <gpu-scene
-          style={bundle("design.json")}
+      [UIgpu]: constellation(view),
+      webPanel: (
+        <web-page
+          style="split"
           text="Topics · Constellations"
           value={page.revision}
         >
-          <gpu-group style="atlas">
-            <gpu-surface style="sky" text="Explore discussions">
-              {view.items.map((item) => (
-                <gpu-point
-                  action={select}
-                  value={item.number}
-                  size={item.count}
-                  style={item.number === view.selected ? "active" : "normal"}
-                  text={item.title}
-                  key={"top/" + String(item.number) + " · " + (item.count === 1
-                    ? "1 reply"
-                    : String(item.count) + " replies")}
-                />
-              ))}
-            </gpu-surface>
-            <gpu-group style="brand">
-              <gpu-text style="mark" text="✧" />
-              <gpu-heading style="wordmark" text="Topics" />
-              <gpu-text style="edition" text="Constellations" />
-            </gpu-group>
-            <gpu-browser
+          <web-group style="atlas">
+            {constellation(view)}
+            <web-group style="brand">
+              <web-text style="mark" text="✧" />
+              <web-heading style="wordmark" text="Topics" />
+              <web-text style="edition" text="Constellations" />
+            </web-group>
+            <web-browser
               style="finder"
               text="Find by title or number"
               key="top/"
               size={7}
               value={view.selected}
             />
-            <gpu-group style="tools">
-              <gpu-button
+            <web-group style="tools">
+              <web-link key="card" text="Card" />
+              <web-link key="scene" text="Expand" />
+              <web-button
                 key="pause"
                 text="Pause motion"
                 style="Resume motion"
               />
-              <gpu-button key="home" text="Reset view" />
-              <gpu-button key="minus" text="Zoom out" />
-              <gpu-button key="plus" text="Zoom in" />
-            </gpu-group>
-            <gpu-group style="legend">
-              <gpu-text
+              <web-button key="home" text="Reset view" />
+              <web-button key="minus" text="Zoom out" />
+              <web-button key="plus" text="Zoom in" />
+            </web-group>
+            <web-group style="legend">
+              <web-text
                 style="main"
                 text="Select a star to read"
               />
-              <gpu-text style="moon" text="Orbiting lights are replies" />
-            </gpu-group>
-          </gpu-group>
-          <gpu-group style="sheet">
-            <gpu-group style="band">
-              <gpu-text
+              <web-text style="moon" text="Orbiting lights are replies" />
+            </web-group>
+          </web-group>
+          <web-group style="sheet">
+            <web-group style="band">
+              <web-text
                 style="folio"
                 text={"top/" + String(view.selected)}
               />
-              <gpu-status
+              <web-status
                 style="signal"
                 text="Local copy · edits stay here"
               />
-            </gpu-group>
-            <gpu-group style="scroll">
-              <gpu-heading
+            </web-group>
+            <web-group style="scroll">
+              <web-heading
                 style="title"
                 text={view.title}
                 action={rename}
@@ -282,14 +281,14 @@ export default pattern(
                 key="Rename locally"
                 size={96}
               />
-              <gpu-text style="byline" text={view.author} />
-              <gpu-group style="lead">
-                <gpu-text style="run" text={view.body} />
+              <web-text style="byline" text={view.author} />
+              <web-group style="lead">
+                <web-text style="run" text={view.body} />
                 {view.continuation.map((part) => (
-                  <gpu-text style="run" text={part} />
+                  <web-text style="run" text={part} />
                 ))}
-              </gpu-group>
-              <gpu-text
+              </web-group>
+              <web-text
                 style="divider"
                 text={view.replies.length === 128
                   ? "First 128 replies"
@@ -298,26 +297,26 @@ export default pattern(
                   : String(view.replies.length) + " replies"}
               />
               {view.replies.map((r) => (
-                <gpu-group style="entry">
-                  <gpu-text style="who" text={r.value.author} />
-                  <gpu-group style="copy">
-                    <gpu-text style="run" text={r.value.text} />
+                <web-group style="entry">
+                  <web-text style="who" text={r.value.author} />
+                  <web-group style="copy">
+                    <web-text style="run" text={r.value.text} />
                     {r.value.continuation.map((part) => (
-                      <gpu-text style="run" text={part} />
+                      <web-text style="run" text={part} />
                     ))}
-                  </gpu-group>
-                </gpu-group>
+                  </web-group>
+                </web-group>
               ))}
-            </gpu-group>
-            <gpu-input
+            </web-group>
+            <web-input
               action={post}
               value={view.selected}
               style="answer"
               text="Write a local reply…"
               key="Reply locally"
             />
-          </gpu-group>
-        </gpu-scene>
+          </web-group>
+        </web-page>
       ),
     };
   },

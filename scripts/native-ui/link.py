@@ -43,11 +43,13 @@ def register(grant, alias, catalog):
     require(one(read(local["owner"]["address"])) == grant["source"], "Invalid owner")
     require(one(read(local["[UI]"]["address"])) == grant["source"], "Changed web mount")
     composed = {name: item["address"] for name, item in original.items()}
-    routes = [("terminal", "[UIterminal]"), ("swiftUI", "[UIswift]")]
-    if "[UIgpu]" in local:
-        routes.append(("gpu", "[UIgpu]"))
-    if "webPanel" in local:
-        routes.append(("web", "webPanel"))
+    routes = [
+        ("terminal", "[UIterminal]"),
+        ("swiftUI", "[UIswift]"),
+        ("gpu", "[UIgpu]"),
+        ("web", "webPanel"),
+    ]
+    routes = [(target, key) for target, key in routes if key in local]
     for _, key in routes:
         require(key not in composed, "Would shadow provider export")
         composed[key] = local[key]["address"]
@@ -65,7 +67,7 @@ def register(grant, alias, catalog):
                 by_name = {c["name"]: c for c in columns}
                 for name, s in fields(args[0]):
                     signature(s, by_name[name]["type"])
-                require(0 < args[1] <= 50, "Invalid limit")
+                require(0 < args[1] <= 512, "Invalid limit")
             else:
                 (column,) = columns
                 signature(args[0], column["type"])
@@ -84,8 +86,8 @@ def register(grant, alias, catalog):
     for i, (target, slot) in enumerate(routes):
         if not advertised:
             require(
-                catalog["external"][grant["source"]][target]
-                == call("describe", grant["address"])["lineage"],
+                call("describe", grant["address"])["lineage"]
+                in catalog["external"][grant["source"]][target],
                 "No registered presentation",
             )
         if advertised:

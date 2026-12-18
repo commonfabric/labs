@@ -115,7 +115,7 @@ def shell(tree, cfg, receipt):
 
 
 def stream(app, target, focus="0"):
-    if focus != "0" and target != "gpu":
+    if focus != "0" and target not in ("gpu", "web"):
         raise ValueError("Unexpected focus")
     if not app.isalnum() or target not in ("terminal", "swiftUI", "web", "gpu"):
         raise ValueError("Unknown target")

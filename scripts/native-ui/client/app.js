@@ -1,13 +1,15 @@
 const root = document.getElementById("root");
 const $ = (name) => document.createElement(name);
-let stream, surface, current, serial = 0, shown = 0, changing = false;
+const surfaces = new Map();
+let stream, current, serial = 0, shown = 0, changing = false;
 
 const drafts = new Map();
 
-document.getElementById("design").textContent = DATA.files[DATA.design.css];
+document.getElementById("design").textContent = DATA.css;
 function fail(problem) {
   stream?.close();
-  surface?.dispose();
+  for (const surface of surfaces.values()) surface.dispose();
+  surfaces.clear();
   root.replaceChildren();
   const error = document.getElementById("failure");
   error.textContent = String(problem);
@@ -32,7 +34,7 @@ function activate(n, text = "") {
   }).catch(fail);
 }
 function render(tree) {
-  if (tree.kind !== "gpu-scene" || tree.style !== DATA.digest) {
+  if (tree.kind !== "web-page" && tree.kind !== "gpu-surface") {
     throw Error("Unrecognized scene package.");
   }
   document.body.classList.remove("waiting");
@@ -50,38 +52,55 @@ function render(tree) {
   });
   const switched = selection !== shown;
   if (old) drafts.set(shown, old.value);
+  const mounted = new Set();
   function draw(n) {
     let el;
     switch (n.kind) {
-      case "gpu-browser":
+      case "web-browser":
         el = directoryControl(n);
         break;
-      case "gpu-group":
+      case "web-group":
         el = $("div");
         break;
-      case "gpu-heading":
+      case "web-heading":
         el = $("h2");
         break;
-      case "gpu-text":
+      case "web-text":
         el = $("p");
         break;
-      case "gpu-status":
+      case "web-status":
         el = $("span");
         el.setAttribute("role", "status");
         el.textContent = n.text;
         break;
+      case "web-link": {
+        if (!["scene", "card", "split"].includes(n.key)) {
+          throw Error("Unknown destination");
+        }
+        el = $("a");
+        el.href = "#" + n.key + "/" + selection;
+        el.textContent = n.text;
+        break;
+      }
       case "gpu-surface": {
+        if (n.style !== DATA.digest || !n.key || mounted.has(n.key)) {
+          throw Error("Invalid surface");
+        }
+        mounted.add(n.key);
+        let surface = surfaces.get(n.key);
         if (!surface) {
           el = $("div");
-          el.className = n.style;
+          el.className = "sky";
           el.role = "group";
-          el.ariaLabel = n.text;
           surface = new Surface(el, DATA, activate);
+          surfaces.set(n.key, surface);
         }
+        surface.host.ariaLabel = n.text;
+        surface.host.style.setProperty("--height", n.size + "px");
         surface.update(n.children);
         return surface.host;
       }
-      case "gpu-input": {
+      case "web-input": {
         el = $("form");
 
         const input = $("input"), button = $("button");
@@ -108,8 +127,9 @@ function render(tree) {
         };
         break;
       }
-      case "gpu-button": {
+      case "web-button": {
         el = $("button");
+        const surface = surfaces.values().next().value;
         el.dataset.key = n.key;
         el.title = n.text;
         const update = () => {
@@ -130,10 +150,10 @@ function render(tree) {
         throw Error("Unsupported component " + n.kind);
     }
     el.className = n.style;
-    if (n.kind === "gpu-heading" || n.kind === "gpu-text") {
+    if (n.kind === "web-heading" || n.kind === "web-text") {
       el.textContent = n.text;
     }
-    if (n.kind === "gpu-heading" && n.action) {
+    if (n.kind === "web-heading" && n.action) {
       const button = $("button");
       button.title = n.key;
       button.setAttribute("aria-label", n.key);
@@ -161,10 +181,29 @@ function render(tree) {
       el.append(button);
     }
     for (const c of n.children) el.append(draw(c));
-    if (el.matches(DATA.design.scroll || ":not(*)")) el.dataset.scroll = "";
+    if (el.matches(".scroll")) el.dataset.scroll = "";
     return el;
   }
-  root.replaceChildren(...tree.children.map(draw));
+  const solo = tree.kind === "gpu-surface";
+  const mode = solo ? "solo" : tree.style;
+  if (root.className !== mode) {
+    for (const surface of surfaces.values()) surface.tool("home");
+  }
+  root.className = mode;
+  root.replaceChildren(...(solo ? [tree] : tree.children).map(draw));
+  if (solo) {
+    const back = $("a");
+    back.href = "#split/" + selection;
+    back.textContent = "↙ Discussions";
+    root.append(back);
+  }
+  for (const [key, surface] of surfaces) {
+    if (!mounted.has(key)) {
+      surface.dispose();
+      surfaces.delete(key);
+    }
+  }
+
   if (!switched) {
     const scroller = root.querySelector("[data-scroll]");
     if (scroller) {
@@ -185,16 +224,27 @@ function render(tree) {
   root.dataset.frame = String(++serial);
 }
 let session = crypto.randomUUID();
-function gotoItem(id) {
+function gotoItem(id, mode = "split") {
   stream?.close();
   session = crypto.randomUUID();
   changing = true;
   document.body.classList.add("waiting");
-  stream = new EventSource("stream/" + id + "/" + session);
+  stream = new EventSource("stream/" + mode + "/" + id + "/" + session);
   stream.onmessage = (e) => render(JSON.parse(e.data));
   stream.onerror = () => fail("The subscription closed. Reopen the view.");
 }
-gotoItem(DATA.directory[0][0]);
+function navigate() {
+  const [, mode, raw] = /^#(card|split|scene)\/(\d+)$/.exec(location.hash) ||
+    [];
+  gotoItem(
+    DATA.directory.some(([id]) => id === Number(raw))
+      ? Number(raw)
+      : DATA.directory[0][0],
+    mode,
+  );
+}
+addEventListener("hashchange", navigate);
+navigate();
 function directoryControl(n) {
   const bar = $("div"),
     search = $("input"),
@@ -215,7 +265,7 @@ function directoryControl(n) {
   const go = (id) => {
     if (changing || !id) return;
     results.hidden = true;
-    surface.tool("home");
+    for (const surface of surfaces.values()) surface.tool("home");
     gotoItem(id);
   };
   const arrow = (label, icon, pos) => {

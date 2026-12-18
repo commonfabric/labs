@@ -4,21 +4,32 @@ from package_ui import html, package, E
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import json, subprocess as sp, sys, secrets, threading, queue, re
 
-
 alias = sys.argv[1]
 asset = package(sys.argv[2])
 asset["directory"] = json.loads((E.parent / "directory.json").read_text())
 allowed = {e[0] for e in asset["directory"]}
+routes = {"split": (alias, "web"), "card": ("card", "web"), "scene": (alias, "gpu")}
+if package("card/main.tsx.assets")["digest"] != asset["digest"]:
+    raise ValueError("Mismatched scene packages")
+asset["css"] = (E / "sky.css").read_text()
 page = html(asset)
 channels = {}
 lock = threading.Lock()
 prefix = "/" + secrets.token_urlsafe(20) + "/"
 
 
+def valid(node):
+    if node["kind"] == "gpu-surface":
+        return node["style"] == asset["digest"] and all(
+            c["kind"] == "gpu-point" for c in node["children"]
+        )
+    return node["kind"].startswith("web-") and all(valid(c) for c in node["children"])
+
+
 class Connection:
-    def __init__(self, focus):
+    def __init__(self, focus, mode):
         self.stream = sp.Popen(
-            [sys.executable, "render.py", alias, "gpu", str(focus)],
+            [sys.executable, "render.py", *routes[mode], str(focus)],
             cwd=E,
             stdin=sp.PIPE,
             stdout=sp.PIPE,
@@ -41,7 +52,7 @@ class Connection:
         try:
             for raw in self.stream.stdout:
                 frame = json.loads(raw)["root"]
-                if frame["style"] != asset["digest"]:
+                if not valid(frame):
                     break
                 self.enqueue(frame)
         finally:
@@ -51,7 +62,7 @@ class Connection:
         actions = {}
 
         def rewrite(n):
-            if n["kind"] == "gpu-text" and re.fullmatch(
+            if n["kind"] == "web-text" and re.fullmatch(
                 r"\[local attachment [a-f0-9]{64}\]", n["text"]
             ):
                 path = E.parent / "attachments" / n["text"]
@@ -115,13 +126,13 @@ class Handler(BaseHTTPRequestHandler):
             self.start("text/html; charset=utf-8")
             self.wfile.write(page)
             return
-        m = self.matches("stream/([0-9]{1,9})")
-        if not m or int(m[1]) not in allowed:
+        m = self.matches("stream/(split|card|scene)/([0-9]{1,9})")
+        if not m or int(m[2]) not in allowed:
             return self.send_error(404)
         with lock:
-            if m[2] in channels or len(channels) >= 8:
+            if m[3] in channels or len(channels) >= 8:
                 return self.send_error(409)
-            c = channels[m[2]] = Connection(int(m[1]))
+            c = channels[m[3]] = Connection(int(m[2]), m[1])
         try:
             self.start("text/event-stream")
             while True:
@@ -138,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             with lock:
-                channels.pop(m[2], None)
+                channels.pop(m[3], None)
             c.close()
 
     def do_POST(self):

@@ -368,7 +368,10 @@ fn compose(
                 scope.see(&result.existence)?;
                 if e[0] == "rows" {
                     let mut rows = vec![];
-                    let limit = e[3].as_u64()?.min(50) as usize;
+                    let limit = usize::try_from(e[3].as_u64()?).ok()?;
+                    if !(1..=512).contains(&limit) {
+                        return None;
+                    }
                     let mut window = Vec::new();
                     // An imported fixture keeps its public navigation order even
                     // when replay gives its rows new activity timestamps.
@@ -427,6 +430,31 @@ fn compose(
                     }
                     scope.unpack(row.field(columns.values().next()?.field).ok()?, &e[2])?
                 }
+            }
+            // Page an already disclosed collection. Unpacking the list observed
+            // membership, order and field labels before we inspect any keys.
+            "window" => {
+                let Slot::List(items) = path(&vars, x)? else {
+                    return None;
+                };
+                let size = usize::try_from(e[4].as_u64()?).ok()?;
+                if !(1..=512).contains(&size) {
+                    return None;
+                }
+                let number = |slot: &Slot| {
+                    let Slot::Leaf(datum) = slot else { return None };
+                    let Value::Number(n) = &*datum.value else {
+                        return None;
+                    };
+                    Some(n.bits())
+                };
+                let selected = number(path(&vars, &e[3])?)?;
+                let page = items.chunks(size).find(|group| {
+                    group
+                        .iter()
+                        .any(|item| item.at(&e[2]).and_then(number) == Some(selected))
+                })?;
+                Slot::List(page.to_vec())
             }
             "cursor" => Slot::Leaf(if let Some(n) = cursor {
                 Datum::new(Value::Number(n), scope.mark.clone())

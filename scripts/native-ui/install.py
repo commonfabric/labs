@@ -16,19 +16,32 @@ def create(lineage, bindings):
     ]
 
 
-adapters = {app: save(app) for app in ["presentation", "control"]}
+adapters = {app: save(app) for app in ["presentation", "control", "card"]}
 lamp = save("lamp")
 providers = {
     "topics": target["board"],
+    "card": target["board"],
     "studio": create(lamp, {"level": 20, "presenter": adapters["control"]}),
 }
 catalog = {
     "sources": providers,
     "trusted": {},
-    "external": {},
-    "names": {"terminal": "Noor", "swiftUI": "Eli", "web": "Ada", "gpu": "You (local)"},
+    "external": {
+        target["board"]: {
+            "terminal": [adapters["presentation"]],
+            "swiftUI": [adapters["presentation"]],
+            "gpu": [adapters["presentation"]],
+            "web": [adapters["presentation"], adapters["card"]],
+        }
+    },
+    "names": {
+        "terminal": "Noor",
+        "swiftUI": "Eli",
+        "web": "You (local)",
+        "gpu": "You (local)",
+    },
 }
-apps = [("topics", "presentation"), ("studio", "control")]
+apps = [("topics", "presentation"), ("card", "card"), ("studio", "control")]
 if "--verify" in sys.argv:
     for alias in ("desk", "office"):
         providers[alias] = create(lamp, {"level": 20, "presenter": adapters["control"]})
@@ -45,22 +58,24 @@ for alias, app in apps:
         "source": source,
         "plan": desc["plan_hash"],
         "providerPlan": call("describe", source)["plan_hash"],
-        "verbs": ["comment", "update"] if alias == "topics" else ["setLevel", "lock"],
+        "verbs": (
+            ["comment", "update"]
+            if alias == "topics"
+            else [] if alias == "card" else ["setLevel", "lock"]
+        ),
     }
     catalog["trusted"].setdefault(lineage, grant)
-    if alias == "topics":
+    if alias in ("topics", "card"):
         directory = json.loads((D / "directory.json").read_text())
-        grant["windows"] = {
-            "[UIgpu]": {
-                "view": "activity",
-                "field": "number",
-                "order": [row[0] for row in directory],
-                "size": 7,
-            }
+        window = {
+            "view": "activity",
+            "field": "number",
+            "order": [row[0] for row in directory],
+            "size": 7,
         }
-        catalog["external"][source] = {
-            key: lineage for key in ["terminal", "swiftUI", "gpu"]
-        }
+        grant["windows"] = {"webPanel": window}
+        if alias == "topics":
+            grant["windows"]["[UIgpu]"] = window
     (D / "catalog.json").write_text(json.dumps(catalog))
     from link import register
 

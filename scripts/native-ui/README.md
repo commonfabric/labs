@@ -1,10 +1,10 @@
 # Native UI subscription experiment
 
 This local demo runs the compiled row server, Ratatui and macOS SwiftUI on
-fictional data by default. Studio light also opens a loopback web panel. Both
-native clients follow a single native view on a separate presentation pattern.
-Topics keeps its original exports and web UI. Studio light announces its
-preferred presentation.
+fictional data or a local Topics snapshot. Studio light also opens a loopback
+web panel. Both native clients follow a single native view on a separate
+presentation pattern. Topics keeps its original exports and web UI. Studio light
+announces its preferred presentation.
 
 ## Run
 
@@ -34,13 +34,41 @@ changed disclosures, template replacements, switched providers, stale frames,
 other sessions, read-only access and restricted fields cannot complete the lock.
 The temporary directory and snapshots disappear on exit.
 
-## Topics in WebGL
+## Try a local Topics snapshot
 
-Run the constellation view with a WebGL 2 browser. The demo starts with seven
-fictional discussions. Select a star or use the search field. Edit the heading
-with the pencil and press Return, or send a reply to add an orbiting light.
-Control-C closes the disposable server. Use `--no-open` to print the local URL
-without launching a browser.
+Run either command after preparing the clients. The first opens the board in
+Ratatui and SwiftUI. The second verifies the import and sends a test reply only
+on a disposable copy.
+
+```sh
+bash scripts/native-ui/Demo.command --snapshot ~/cf-snapshots/topics-board-snapshot.json --count 300
+bash scripts/native-ui/Demo.command --snapshot ~/cf-snapshots/topics-board-snapshot.json --verify
+```
+
+The loader reads the newest 300 numbered filings by default. Choose 1 to 512
+consecutive topics marked public. Use only an export you can display locally.
+The installed provider is `patterns/apps/topics/ui.tsx`. The loader sets the
+starting number, calls the public filing, link, comment and mention verbs and
+checks the returned rows. It preserves display names and topic numbers. The
+signer and timestamps belong to the local replay, which changes activity order.
+References outside the sample are skipped. The original file stays untouched.
+
+Use the arrow keys and Return to open a discussion in Ratatui, or enter its
+number and press Return. Page Up and Page Down scroll the discussion. In
+SwiftUI, Browse filters the list by title or number. Each host follows one view
+with up to 512 choices and the first 128 replies. Links and mentions are stored
+on the board but omitted from these views. These commands open the native Topics
+demo. Press q in the terminal to exit.
+
+## One scene in WebGL and Metal
+
+Run the constellation with a WebGL 2 browser. On macOS the launcher also opens
+SwiftUI on the same board. Select a star in either client. Try Card and Expand
+in the browser, or the expand button in the native panel. Browser links carry
+the current topic number across views. Each client owns its selection. Edit the
+heading with the pencil and press Return, or send a reply to add an orbiting
+light. Control-C closes the disposable server. Use `--no-open` to print the
+private local URL without opening either client.
 
 ```sh
 bash scripts/native-ui/prepare.sh
@@ -48,41 +76,65 @@ bash scripts/native-ui/Demo.command --gpu
 bash scripts/native-ui/Demo.command --verify-gpu
 ```
 
-The verification command checks two independent subscriptions, live edits and
-rejection of expired or cross-session actions. It exercises the browser bridge
-without running a GPU.
+The verification command follows two split views, a card and a standalone scene
+through the browser bridge. It checks live edits and rejection of expired and
+cross-session actions. With the macOS client and the fictional fixture it also
+drives native selection and captures Metal frames on each update. The bridge
+test does not launch a browser.
 
-To try a larger board, supply a trusted local export containing only public
-Topics with contiguous numbers. The importer calls the provider's verbs on a
-fresh loopback space. It assigns new timestamps and uses the export's original
-activity order for navigation. The title index and oversize reply attachments
-are public fixture data outside the signed subscription. Never use private data
-with this importer. A reply that exceeds the single-event fuel budget gets a
-content-addressed placeholder in the board, expanded locally by the GPU host.
+With `--gpu --snapshot`, omit `--count` to load the full board or pass it to use
+the bounded native sample described above. For the full board, supply a trusted
+local export containing only public Topics with contiguous numbers. The importer
+calls the provider's verbs on a fresh loopback space. It assigns new timestamps
+and uses the export's original activity order for navigation. The title index
+and oversize reply attachments are public fixture data outside the signed
+subscription. Never use private data with this importer. A reply that exceeds
+the single-event fuel budget gets a content-addressed placeholder in the board,
+expanded locally by the GPU host.
 
 ```sh
 bash scripts/native-ui/prepare.sh --release
 bash scripts/native-ui/Demo.command --gpu --release --snapshot "$HOME/cf-snapshots/topics-board-snapshot.json"
 ```
 
-`authored/Topics.tsx` defines `[UIgpu]` next to the terminal and SwiftUI
-presentations. The scene pins a bundle of pass definitions, shaders and CSS from
-`authored/`. The generic client rasterizes text into textures and exposes
-focusable controls for the points. The browser follows one seven-item window at
-a time. Paging or searching starts a new subscription. Titles refresh when their
-window is displayed. Detail shows the first 128 replies. The GPU bridge supports
-ordinary actions only.
+### Authoring and host boundaries
+
+[Constellation](authored/Constellation.tsx) defines the surface, its points,
+their accessible labels and the select actions. The local lowering pass inlines
+a named arrow function taking `view` and returning a surface. It hashes the
+layout, ordered passes and GLSL files in one local package. Each mounted surface
+carries that SHA-256 digest. CSS belongs to the browser host.
+
+- [Topics](authored/Topics.tsx) mounts `constellation(view)` inside the
+  `webPanel` split layout and the `[UIswift]` scroll view. Its `[UIgpu]` root is
+  just that call. The original `[UI]` forwards to the provider.
+- [Card](authored/Card.tsx) is a separate presentation with its own installation
+  and subscription. It consumes activity and revision only and has no write
+  grants. Selecting a point changes the cursor.
+- The server evaluates `windowOf(items, "number", selected, 7)` over the
+  authorized rows. The native picker follows up to 512 items in live activity
+  order. The browser uses the fixture directory to request one page of seven at
+  a time. Paging or searching starts a new subscription. Displayed titles
+  refresh live. A full import can therefore show different neighbors in the two
+  clients. Detail includes the first 128 replies.
+- [WebGL](client/gpu.js) and [Metal](swift/Scene.swift) run the same quad,
+  background, edge, point and label programs. Both shape text locally and expose
+  real buttons over the points. SwiftUI expands inside its window. Pan, zoom and
+  hover effects are browser features. The Metal wrapper supports the example's
+  GLSL subset and fixed uniforms. It is not a GLSL compiler. The demo trusts one
+  locally installed package. Never load untrusted shader code. The scene carries
+  ordinary actions only.
 
 ## Scope
 
 - The authored TSX in `authored/` goes through `lower.ts`. The generated
-  patterns in `control/` and `presentation/` contain the views and a closed
-  graph. The demo supports a single same-space provider, a nonempty first window
-  and a numeric cursor. Zero requests the authored default.
+  patterns in `control/`, `card/` and `presentation/` contain the views and a
+  closed graph. The demo supports a single same-space provider, a nonempty first
+  window and a numeric cursor. Zero requests the authored default.
 - The installer checks public contracts and writes trusted metadata for this
   private server. The server reads the graph on each evaluation. Treat this
-  directory as server code. Use only trusted local fixtures. The public schema
-  still describes an internal record.
+  directory as server code. Keep the catalog local. The public schema still
+  describes an internal record.
 - `runtime/core/server/src/directory/application/native.rs` evaluates provider
   queries under the caller and transfers labeled data into the presenter. A
   provider change recomputes each subscribed root. The generic host transport in
@@ -120,4 +172,5 @@ closed. The installer, local renderer, signing process and their files are
 trusted. The protocol cannot prove that the signer drew the approved pixels or
 that someone pressed the control. Production use needs authenticated
 installation metadata, an isolated trusted surface, protected signing keys,
-review renewal and labeled capture support. Use fictional data only.
+review renewal and labeled capture support. Use fictional data for the trusted
+action.

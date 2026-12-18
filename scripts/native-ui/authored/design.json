@@ -1,6 +1,5 @@
 {
-  "css": "sky.css",
-  "scroll": ".scroll",
+  "embeddedInsets": [14, 10, 22, 10],
   "layout": {
     "points": [
       [

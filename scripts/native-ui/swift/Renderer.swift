@@ -2,7 +2,14 @@ import SwiftUI
 import AppKit
 
 struct Node: Decodable, Sendable {
-    let action, kind, style, text: String
+    let action, kind, style, text, key: String
+    func scene(_ id:String) -> Node? {
+        if kind=="gpu-surface" && key==id { return self }
+        for child in children {
+            if let match=child.scene(id) { return match }
+        }
+        return nil
+    }
     let size, value: Int
     let children: [Node]
 
@@ -99,6 +106,47 @@ struct Input: View {
     }
 }
 
+struct Choices: View {
+    let node: Node
+    let send: (Event) -> Void
+    @State private var open = false
+    @State private var filter = ""
+
+    var body: some View {
+        Button {
+            filter = ""
+            open = true
+        } label: {
+            Label(node.text, systemImage: "list.bullet")
+        }
+        .foregroundStyle(accent)
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading) {
+                TextField("Filter by name or number", text: $filter)
+                    .textFieldStyle(.roundedBorder)
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(node.children.filter {
+                            filter.isEmpty || $0.text.localizedCaseInsensitiveContains(filter)
+                                || String($0.value).contains(filter)
+                        }, id: \.value) { entry in
+                            Button {
+                                open = false
+                                send(Event(entry))
+                            } label: {
+                                HStack(alignment: .top) {
+                                    Text("#" + String(entry.value)).monospacedDigit().foregroundStyle(accent)
+                                    Text(entry.text).lineLimit(3).multilineTextAlignment(.leading)
+                                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain).disabled(entry.action.isEmpty)
+                        }
+                    }
+                }
+            }.padding(12).frame(width: 360, height: 410)
+        }
+    }
+}
+
 struct Render: View {
     let node: Node
     let snapshot: Bool
@@ -122,6 +170,7 @@ struct Render: View {
     }
     var body: some View {
         switch node.kind {
+        case "gpu-surface": ScenePanel(node:node,snapshot:snapshot,send:send)
         case "swift-scroll":
             if snapshot { children } else { ScrollView { children } }
         case "swift-vstack":
@@ -145,6 +194,9 @@ struct Render: View {
             .frame(maxWidth: .infinity, alignment: .leading).padding(14)
             .background(Color.teal.opacity(0.11), in: RoundedRectangle(cornerRadius: 14))
             .fixedSize(horizontal: false, vertical: true)
+        case "swift-picker":
+            if snapshot { Text(node.text).foregroundStyle(accent) }
+            else { Choices(node: node, send: send) }
         case "swift-button":
             Button(node.text) { send(Event(node)) }.foregroundStyle(accent).disabled(node.action.isEmpty)
         case "swift-field": Input(node: node, snapshot: snapshot, send: send).id(node.action).disabled(node.action.isEmpty)
@@ -164,6 +216,7 @@ struct Surface: View {
 }
 
 struct Reader: View {
+    @StateObject private var mode=SceneMode()
     @State private var screen: Screen?
     @State private var problem = false
     @State private var feed: Feed?
@@ -174,9 +227,13 @@ struct Reader: View {
         VStack {
             if problem { Text("Subscription ended. Reopen this window.") }
             else if let screen {
-                Surface(root: screen.root, snapshot: false, send: send).id(screen.cursor)
+                if let key=mode.expanded, let scene=screen.root.scene(key) {
+                    ScenePanel(node:scene,snapshot:false,send:send,expanded:true)
+                } else {
+                    Surface(root: screen.root, snapshot: false, send: send)
+                }
             } else { ProgressView() }
-        }.task {
+        }.environmentObject(mode).task {
             do {
                 let source = try Feed()
                 feed = source
@@ -191,15 +248,36 @@ struct Reader: View {
     }
 }
 
-struct Desktop: App {
-    var body: some Scene { WindowGroup { Reader() }.defaultSize(width: 400, height: 740) }
+// A CLI executable has no application bundle to create the initial window.
+@MainActor private func desktop() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 460, height: 700),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        backing: .buffered, defer: false
+    )
+    window.isReleasedWhenClosed = false
+    window.title = "Common Fabric · SwiftUI"
+    let host = NSHostingView(rootView: Reader())
+    host.sizingOptions = []
+    window.contentView = host
+    window.contentMinSize = NSSize(width: 380, height: 320)
+    window.center()
+    let observer = NotificationCenter.default.addObserver(
+        forName: NSWindow.willCloseNotification, object: window, queue: .main
+    ) { _ in NSApplication.shared.terminate(nil) }
+    window.makeKeyAndOrderFront(nil)
+    app.activate(ignoringOtherApps: true)
+    app.run()
+    NotificationCenter.default.removeObserver(observer)
 }
 
 @main struct Renderer {
     @MainActor static func main() async throws {
         let args = CommandLine.arguments
         guard args.count >= 2 else { throw CocoaError(.fileReadInvalidFileName) }
-        if args.count == 2 { Desktop.main(); return }
+        if args.count == 2 { desktop(); return }
         NSApplication.shared.setActivationPolicy(.prohibited)
         let watch = args[2] == "--watch"
         let source = try Feed(commands: watch)
@@ -232,6 +310,7 @@ struct Desktop: App {
         try source.send(Event(node, text))
     }
     @MainActor static func capture(_ screen: Screen, _ path: String) throws {
+        try ScenePanel.check(screen.root)
         let view = Surface(root: screen.root, snapshot: true, send: { _ in })
             .frame(width: 390).background(Color.white).environment(\.colorScheme, .light)
         let image = ImageRenderer(content: view)

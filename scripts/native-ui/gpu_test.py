@@ -1,6 +1,9 @@
 """Check live edits across client sessions on a fresh loopback fixture."""
 
 import json
+import select
+import subprocess
+from contextlib import contextmanager
 import sys
 import time
 import uuid
@@ -16,8 +19,8 @@ first = directory[0][0]
 session = str(uuid.uuid4())
 
 
-def follow(item, key):
-    return urlopen(f"{base}stream/{item}/{key}", timeout=45)
+def follow(item, key, mode="split"):
+    return urlopen(f"{base}stream/{mode}/{item}/{key}", timeout=45)
 
 
 def frame(response):
@@ -28,7 +31,7 @@ def frame(response):
             raise AssertionError("Subscription ended")
         if line.startswith(b"data: "):
             root = json.loads(line[6:])
-            assert root["kind"] == "gpu-scene"
+            assert root["kind"] in ("web-page", "gpu-surface")
             return list(walk(root))
     raise TimeoutError("Missing GPU frame")
 
@@ -53,27 +56,82 @@ def send(node, text, expected=204):
         assert error.code == expected
 
 
-with follow(first, session) as a, follow(first, str(uuid.uuid4())) as b:
+@contextmanager
+def native():
+    if "--swift" not in sys.argv:
+        yield None
+        return
+    with subprocess.Popen(
+        ["../build/fabric-swift", "topics", "--watch", "../metal"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            yield proc
+        finally:
+            proc.terminate()
+
+
+def capture(proc, index):
+    assert select.select([proc.stdout], [], [], 45)[0], "No SwiftUI frame"
+    frame = json.loads(proc.stdout.readline())
+    assert Path(f"../metal-{index}.png").stat().st_size > 1000
+    return frame
+
+
+with native() as swift, follow(first, session) as a, follow(
+    first, str(uuid.uuid4())
+) as b, follow(first, str(uuid.uuid4()), "card") as card, follow(
+    first, str(uuid.uuid4()), "scene"
+) as scene:
     initial = frame(a)
     points = [n for n in initial if n["kind"] == "gpu-point"]
     assert [n["value"] for n in points] == [row[0] for row in directory[:7]]
-    title = next(n for n in initial if n["kind"] == "gpu-heading" and n["action"])
+    surface = next(n for n in initial if n["kind"] == "gpu-surface")
+    for stream in (card, scene):
+        nodes = frame(stream)
+        if stream is scene:
+            assert nodes[0]["kind"] == "gpu-surface"
+        else:
+            assert nodes[0]["style"] == "digest" and all(
+                not n["action"] or n["kind"] == "gpu-point" for n in nodes
+            )
+        assert (
+            next(n for n in nodes if n["kind"] == "gpu-surface")["style"]
+            == surface["style"]
+        )
+        assert [n["text"] for n in nodes if n["kind"] == "gpu-point"] == [
+            n["text"] for n in points
+        ]
+    title = next(n for n in initial if n["kind"] == "web-heading" and n["action"])
     assert title["value"] == first
-    other = next(n for n in frame(b) if n["kind"] == "gpu-input")
+    other = next(n for n in frame(b) if n["kind"] == "web-input")
+    if swift:
+        labels = capture(swift, 1)
+        assert all(point["text"] in labels for point in points)
+        print(points[0]["text"], file=swift.stdin, flush=True)
+        assert f"Topics   /   #{first}" in capture(swift, 2)
     send(other, "Wrong session", 409)
     send(title, "Drafts in orbit · 月")
-    for response in (a, b):
+    for response in (a, b, card, scene):
         updated = frame(response)
         assert any(
             n["kind"] == "gpu-point" and n["text"] == "Drafts in orbit · 月"
             for n in updated
         )
         if response is a:
-            composer = next(n for n in updated if n["kind"] == "gpu-input")
+            composer = next(n for n in updated if n["kind"] == "web-input")
+    if swift:
+        assert "Drafts in orbit · 月" in capture(swift, 3)
     send(title, "Expired", 409)
     send(composer, "Reply from the GPU 🌙")
-    for response in (a, b):
+    for response in (a, b, card, scene):
         updated = frame(response)
+        if response in (a, b) and points[0]["size"] < 128:
+            assert any(
+                n["style"] == "who" and n["text"] == "You (local)" for n in updated
+            )
         assert any(
             n["kind"] == "gpu-point"
             and n["value"] == first
@@ -81,6 +139,9 @@ with follow(first, session) as a, follow(first, str(uuid.uuid4())) as b:
             for n in updated
         )
 
+    if swift:
+        assert "Reply from the GPU 🌙" in capture(swift, 4)
+        print("Verified Metal selection and cross-client updates.")
 if len(directory) > 7:
     with follow(directory[7][0], str(uuid.uuid4())) as c:
         assert [n["value"] for n in frame(c) if n["kind"] == "gpu-point"] == [

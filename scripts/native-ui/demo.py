@@ -1,17 +1,35 @@
 """Launch a private pair of native clients on a fresh local fixture."""
 
 from pathlib import Path
-import os, shutil, subprocess as sp, sys, tempfile, time
+import argparse, os, shutil, subprocess as sp, sys, tempfile, time
+
+parser = argparse.ArgumentParser(description=__doc__)
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--verify", action="store_true")
+mode.add_argument("--test", action="store_true")
+mode.add_argument("--gpu", action="store_true")
+mode.add_argument("--verify-gpu", action="store_true")
+parser.add_argument("--release", action="store_true")
+parser.add_argument("--no-open", action="store_true")
+parser.add_argument("--snapshot", type=Path, help="Local Topics board snapshot")
+parser.add_argument(
+    "--count", type=int, help="Newest numbered topics (1–512, native default 300)"
+)
+options = parser.parse_args()
+gpu = options.gpu or options.verify_gpu
+seed = []
+if options.snapshot:
+    source = options.snapshot.expanduser().resolve(strict=True)
+    seed = ["--snapshot", str(source)]
+    if not gpu or options.count is not None:
+        if options.count is None:
+            options.count = 300
+        seed.extend(["--count", str(options.count)])
+
 
 base = Path(__file__).resolve().parent
 root = base.parents[1]
-gpu = "--gpu" in sys.argv or "--verify-gpu" in sys.argv
-if "--snapshot" in sys.argv:
-    if not gpu:
-        sys.exit("Use --gpu with --snapshot")
-    i = sys.argv.index("--snapshot") + 1
-    sys.argv[i] = str(Path(sys.argv[i]).resolve(strict=True))
-bin = base / "target" / ("release" if "--release" in sys.argv else "debug")
+bin = base / "target" / ("release" if options.release else "debug")
 swift = base / "target/fabric-swift"
 term = bin / "fabric-tui"
 if not all(p.is_file() for p in [bin / "cf", bin / "commonfabric-row-server"]) or (
@@ -21,6 +39,7 @@ if not all(p.is_file() for p in [bin / "cf", bin / "commonfabric-row-server"]) o
 
 
 def constellation():
+    ui = None
     with sp.Popen(
         [sys.executable, "gpu.py", "topics", "presentation/main.tsx.assets"],
         stdout=sp.PIPE,
@@ -31,11 +50,18 @@ def constellation():
             url = browser.stdout.readline().strip()
             if not url.startswith("http://127.0.0.1:"):
                 raise RuntimeError("GPU host did not start")
-            if "--verify-gpu" in sys.argv:
-                sp.run([sys.executable, "gpu_test.py", url], check=True)
+            if options.verify_gpu:
+                native = (
+                    ["--swift"]
+                    if not seed and sys.platform == "darwin" and swift.is_file()
+                    else []
+                )
+                sp.run([sys.executable, "gpu_test.py", url, *native], check=True)
                 return
             print(url, flush=True)
-            if "--no-open" not in sys.argv:
+            if not options.no_open:
+                if sys.platform == "darwin" and swift.is_file():
+                    ui = sp.Popen([swift, "topics"], start_new_session=True)
                 sp.run(
                     ["open" if sys.platform == "darwin" else "xdg-open", url],
                     check=True,
@@ -45,6 +71,9 @@ def constellation():
         except KeyboardInterrupt:
             pass
         finally:
+            if ui and ui.poll() is None:
+                ui.terminate()
+                ui.wait(timeout=10)
             (Path.cwd().parent / "close").touch()
             browser.wait(timeout=15)
 
@@ -88,12 +117,22 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
     work.mkdir()
     shutil.copy(base / "web.html", work)
     shutil.copy(base / "sample.json", work)
+    shutil.copy(base / "authored/sky.css", work)
+    shutil.copy(base / "presentation/main.tsx.assets", work / "scene.assets")
     for script in base.glob("*.py"):
         shutil.copy(script, work / script.name)
-    for folder in ["lamp", "presentation", "control", "trusted", "client"]:
+    for folder in ["lamp", "presentation", "card", "control", "trusted", "client"]:
         shutil.copytree(base / folder, work / folder)
     os.chdir(work)
-    print("Installing a disposable board and light on loopback…", flush=True)
+    if seed and gpu and options.count is None:
+        print("Replaying the public board into a disposable local space.", flush=True)
+    elif seed:
+        print(
+            f"Replaying {options.count} public topics into a disposable local board. Signer and timestamps are local.",
+            flush=True,
+        )
+    else:
+        print("Installing a disposable board and light on loopback…", flush=True)
     with sp.Popen(
         [sys.executable, "server.py"], start_new_session=True, stdout=sp.DEVNULL
     ) as proc:
@@ -103,25 +142,39 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
                 if proc.poll() is not None or time.monotonic() > end:
                     raise RuntimeError("Server did not start")
                 time.sleep(0.1)
-            for script in ["lab.py", "install.py"]:
-                sp.run(
-                    [sys.executable, script, *sys.argv[1:]],
-                    check=True,
-                    stdout=None if "--snapshot" in sys.argv else sp.DEVNULL,
-                )
+            sp.run(
+                [sys.executable, "lab.py", *seed, *(["--gpu"] if gpu else [])],
+                check=True,
+                stdout=None if seed else sp.DEVNULL,
+            )
+            verify = ["--verify"] if options.verify and not seed else []
+            sp.run(
+                [sys.executable, "install.py", *verify], check=True, stdout=sp.DEVNULL
+            )
             if gpu:
                 constellation()
-            elif "--verify" in sys.argv:
-                sp.run([sys.executable, "exercise.py"], check=True)
-            elif "--test" in sys.argv:
+            elif options.verify:
+                if seed:
+                    sp.run([sys.executable, "snapshot_test.py", *seed], check=True)
+                else:
+                    sp.run([sys.executable, "exercise.py"], check=True)
+            elif options.test:
                 for name in ["topics", "studio"]:
                     result = sp.check_output([term, name, "--snapshot"], text=True)
                     assert len(result) > 80
                     sp.run(
-                        [swift, name, "--snapshot", fresh / (name + ".png")], check=True
+                        [swift, name, "--snapshot", fresh / (name + ".png")],
+                        check=True,
+                        stdout=sp.DEVNULL,
                     )
                     assert (fresh / (name + ".png")).stat().st_size > 1000
                 print("Captured both providers in both clients")
+            elif seed:
+                print(
+                    "Local copy only. Use arrows and Return, or type a number and Return. Press q to exit.",
+                    flush=True,
+                )
+                launch("topics")
             else:
                 print(
                     "Fictional data only. Use an 86 × 22 or larger terminal.\nSelect 1–3, c to reply. For the light use h or l. Press k to lock the displayed level."

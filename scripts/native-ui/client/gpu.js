@@ -86,7 +86,8 @@ globalThis.Surface = class Surface {
     const ratio = Math.min(2, devicePixelRatio, 2400 / Math.max(1, w, h));
     this.canvas.width = Math.max(1, w * ratio);
     this.canvas.height = Math.max(1, h * ratio);
-    this.small = w < this.layout.compactAt;
+    this.embedded = getComputedStyle(this.host).position !== "absolute";
+    this.small = w < this.layout.compactAt || h < 500;
     this.dirty = true;
   }
   update(nodes) {
@@ -150,7 +151,7 @@ globalThis.Surface = class Surface {
     };
     h.onpointercancel = h.onpointerup = () => this.drag = null;
     h.onwheel = (e) => {
-      if (e.ctrlKey || !this.small) {
+      if (e.ctrlKey || (!this.small && !this.embedded)) {
         e.preventDefault();
         this.magnify(Math.exp(-e.deltaY * .0018));
       }
@@ -234,7 +235,9 @@ globalThis.Surface = class Surface {
     if (!w || !h) return;
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    const [top, right, bottom, left] = this.small
+    const [top, right, bottom, left] = this.embedded
+      ? this.asset.design.embeddedInsets
+      : this.small
       ? layout.mobileInsets
       : layout.insets;
     const positions = this.small ? layout.mobile : layout.points;

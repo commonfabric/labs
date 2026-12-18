@@ -34,13 +34,17 @@ def controls(n):
 
 
 def restrict():
+    check_presentation("topics", ["terminal", "swiftUI", "gpu", "web"])
+    check_presentation("card", ["web"])
+
+
+def check_presentation(alias, targets):
     owner = call("identity")["did"]
     catalog = json.loads((D / "catalog.json").read_text())
     board = catalog["sources"]["topics"]
     lamp = catalog["sources"]["studio"]
     addrs = [
-        json.loads((D / f"topics-{t}.json").read_text())["follow"]
-        for t in ["terminal", "swiftUI", "gpu"]
+        json.loads((D / f"{alias}-{t}.json").read_text())["follow"] for t in targets
     ]
     file = D / "native" / addrs[0].split("cfrow1:")[1].split("/")[0]
     original = file.read_text()
@@ -52,7 +56,9 @@ def restrict():
         for addr in addrs:
             check(response(addr, outside))
             check(response(addr, env, {"forged": 3}))
-        print("Unrelated signer and client-supplied view rejected on all Topics targets")
+        print(
+            "Unrelated signer and client-supplied view rejected on all Topics targets"
+        )
         check(
             response(
                 lamp + "/setLevel",
@@ -63,11 +69,14 @@ def restrict():
             )
         )
         print("Unrelated signer cannot write through the provider")
-        for addr in addrs:
+        for target, addr in zip(targets, addrs):
             r = response(addr, env, scope={"role": "reader"})
             assert r["status"] == "first"
             update = next(e for e in r["edits"] if e["op"] == "update")
             tree = decode(next(iter(update["fields"].values())))
+            if target == "gpu" or alias == "card":
+                assert set(controls(tree)) == {"", "select"}
+                continue
             binding = json.loads(next(a for a in controls(tree) if a.startswith("{")))
             payload = fill(binding["args"], {"text": "Must not appear"}, "Test")
             for scope in [{"role": "reader"}, {"verbs": []}]:

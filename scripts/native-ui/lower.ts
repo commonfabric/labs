@@ -3,19 +3,19 @@
 import ts from "typescript";
 
 const targets: Record<string, [string, string[]]> = {
-  "[UIgpu]": ["[UIgpu]", [
-    "gpu-scene",
-    "gpu-surface",
-    "gpu-browser",
-    "gpu-point",
-    "gpu-group",
-    "gpu-text",
-    "gpu-heading",
-    "gpu-button",
-    "gpu-input",
-    "gpu-status",
+  "[UIgpu]": ["[UIgpu]", []],
+  webPanel: ["webPanel", [
+    "web-stack",
+    "web-page",
+    "web-browser",
+    "web-group",
+    "web-text",
+    "web-heading",
+    "web-button",
+    "web-input",
+    "web-status",
+    "web-link",
   ]],
-  webPanel: ["webPanel", ["web-stack", "web-text", "web-button"]],
   "[UIterminal]": ["[UIterminal]", [
     "tui-stack",
     "tui-split",
@@ -26,6 +26,7 @@ const targets: Record<string, [string, string[]]> = {
   ]],
   "[UIswift]": ["[UIswift]", [
     "swift-scroll",
+    "swift-picker",
     "swift-vstack",
     "swift-hstack",
     "swift-text",
@@ -42,13 +43,12 @@ async function bundleScene() {
   const files: Record<string, string> = {};
   for (
     const name of [
-      design.css,
       ...design.passes.flatMap((
         p: { vertex: string; fragment: string },
       ) => [p.vertex, p.fragment]),
     ]
   ) {
-    if (!/^[a-zA-Z0-9_.-]+\.(css|glsl)$/.test(name)) {
+    if (!/^[a-zA-Z0-9_.-]+\.glsl$/.test(name)) {
       throw Error("Invalid asset");
     }
     files[name] = Deno.readTextFileSync(base + name);
@@ -63,7 +63,7 @@ async function bundleScene() {
   return digest;
 }
 const input = Deno.readTextFileSync(src);
-const digest = input.includes("[UIgpu]") ? await bundleScene() : undefined;
+
 const file = ts.createSourceFile(
   src,
   input,
@@ -71,10 +71,64 @@ const file = ts.createSourceFile(
   true,
   ts.ScriptKind.TSX,
 );
+// Inline a local scene component without running the imported module. The
+// component receives the same view and action bindings as its enclosing target.
+const components = new Map<string, ts.Expression>();
+for (const decl of file.statements) {
+  if (
+    !ts.isImportDeclaration(decl) || !ts.isStringLiteral(decl.moduleSpecifier)
+  ) continue;
+  const path = decl.moduleSpecifier.text;
+  if (!/^\.\/[A-Za-z]+\.tsx$/.test(path)) continue;
+  const names = decl.importClause?.namedBindings;
+  if (!names || !ts.isNamedImports(names)) {
+    throw Error("Expected named components");
+  }
+  const module = ts.createSourceFile(
+    path,
+    Deno.readTextFileSync(src.slice(0, src.lastIndexOf("/") + 1) + path),
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  for (const item of names.elements) {
+    const name = item.name.text;
+    const def = module.statements.filter(ts.isVariableStatement)
+      .flatMap((s) => [...s.declarationList.declarations]).find((d) =>
+        d.name.getText() === name
+      )?.initializer;
+    if (
+      item.propertyName || !def || !ts.isArrowFunction(def) ||
+      def.parameters.length !== 1 ||
+      def.parameters[0].name.getText() !== "view" || ts.isBlock(def.body)
+    ) throw Error("Expected a scene component taking view");
+    const body = ts.isParenthesizedExpression(def.body)
+      ? def.body.expression
+      : def.body;
+    if (
+      !ts.isJsxElement(body) ||
+      body.openingElement.tagName.getText() !== "gpu-surface"
+    ) throw Error("Expected a surface");
+    components.set(name, body);
+  }
+}
+const digest = components.size ? await bundleScene() : undefined;
+const sceneTags = ["gpu-surface", "gpu-point"];
 const mounts: Record<string, string> = {};
 let active = "";
 let root: ts.Node;
 function emit(n: ts.Node, tags?: string[]): string {
+  const file = n.getSourceFile();
+  const input = file.text;
+  if (
+    tags && ts.isCallExpression(n) && components.has(n.expression.getText())
+  ) {
+    if (
+      active === "[UIterminal]" || tags === sceneTags ||
+      n.arguments.length !== 1 || n.arguments[0].getText() !== "view"
+    ) throw Error("Invalid scene mount");
+    return emit(components.get(n.expression.getText())!, sceneTags);
+  }
   if (tags && (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n))) {
     const tag = ts.isJsxElement(n) ? n.openingElement : n;
     const kind = tag.tagName.getText(file);
@@ -120,7 +174,7 @@ function emit(n: ts.Node, tags?: string[]): string {
       else if (ts.isJsxExpression(init) && init.expression) {
         const exp = init.expression;
         if (
-          kind === "gpu-scene" && name === "style" &&
+          kind === "gpu-surface" && name === "style" &&
           exp.getText(file) === 'bundle("design.json")'
         ) {
           attrs[name] = JSON.stringify(digest);
@@ -258,6 +312,22 @@ function expr(e: ts.Expression): unknown {
   ) return ["add", expr(e.left), expr(e.right)];
   if (ts.isCallExpression(e)) {
     const fn = e.expression;
+    if (fn.getText() === "windowOf") {
+      const [items, field, selected, size] = e.arguments;
+      if (
+        e.arguments.length !== 4 || !ts.isIdentifier(items) ||
+        !ts.isStringLiteral(field) || !ts.isIdentifier(selected) ||
+        !ts.isNumericLiteral(size) || !Number.isInteger(Number(size.text)) ||
+        Number(size.text) < 1 || Number(size.text) > 512
+      ) throw Error("Invalid selection window");
+      return [
+        "window",
+        expr(items),
+        field.text,
+        expr(selected),
+        Number(size.text),
+      ];
+    }
     if (fn.getText() === "cursor") return ["cursor", expr(e.arguments[0])];
     if (ts.isPropertyAccessExpression(fn)) {
       if (fn.name.text === "join") {

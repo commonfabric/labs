@@ -142,7 +142,8 @@ with contextlib.closing(Pair("topics")) as pair:
     pair.frame("3", "Let’s save it locally")
     for n, title in [(2, "Reading on a train"), (1, "Notes from the field")]:
         write(pair.t, str(n))
-        write(pair.s, title + "  ›")
+        # Exercise the scene's action, then the native picker.
+        write(pair.s, title if n == 2 else title + "  ›")
         pair.frame("other" + str(n), "› #" + str(n), "Topics   /   #" + str(n))
     assert (
         "Noor >" in (out / "3.txt").read_text()

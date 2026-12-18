@@ -48,9 +48,15 @@ input:focus-visible {
   min-width: 0;
   min-height: 0;
 }
-.sky {
+.atlas > .sky,
+.solo > .sky {
   position: absolute;
   inset: 0;
+  height: auto;
+}
+.sky {
+  position: relative;
+  height: var(--height);
   overflow: hidden;
   touch-action: none;
   user-select: none;
@@ -633,4 +639,77 @@ body.waiting:after {
 }
 .finder {
   z-index: 8;
+}
+a {
+  color: inherit;
+  font: 500 13px/1.4 -apple-system, sans-serif;
+  text-underline-offset: 4px;
+}
+.tools a {
+  padding: 6px 8px;
+  color: #c1d0ef;
+  text-decoration: none;
+}
+.tools a:hover {
+  color: var(--amber);
+}
+#root.solo {
+  display: block;
+  position: relative;
+  height: 100dvh;
+}
+.solo a {
+  position: absolute;
+  top: 24px;
+  left: 24px;
+  padding: 9px 15px;
+  background: #0b132aa6;
+  border: 1px solid var(--rule);
+  border-radius: 16px;
+}
+#root.digest {
+  display: grid;
+  grid-template-columns: minmax(0, 540px);
+  place-content: center;
+  background: #e7e6dc;
+  color: #151930;
+  min-height: 100dvh;
+  height: auto;
+  padding: 20px 10px;
+}
+.postcard {
+  border: 1px solid #c7c5bc;
+  background: #fffcf4;
+  box-shadow: 0 18px 48px #191c311a;
+  padding: clamp(10px, 3vw, 26px);
+  border-radius: 20px;
+}
+.postcard .sky {
+  border-radius: 12px;
+}
+.mast,
+.caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.caption {
+  margin-top: 16px;
+}
+.issue,
+.caption span {
+  font: 11px/1.5 ui-monospace, monospace;
+  letter-spacing: .08em;
+}
+.cover {
+  margin: 24px 0 18px;
+  font: 400 clamp(32px, 7vw, 52px)/1 Georgia, serif;
+  letter-spacing: -.04em;
+}
+@media (max-width: 525px), (min-width: 791px) and (max-width: 900px) {
+  .edition,
+  .legend {
+    display: none;
+  }
 }
