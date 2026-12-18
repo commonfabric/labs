@@ -5373,6 +5373,10 @@ fn text_control(scope: Scope, tag: &str, shared: bool) -> (ExecutablePlan, Relat
 mod editors;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "execution/session_draft.rs"]
+mod session_draft;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "execution/lookup.rs"]
 mod lookup;
 

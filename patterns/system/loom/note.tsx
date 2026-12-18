@@ -16,7 +16,7 @@ interface NoteInput {
   text: Default<string, "">;
 }
 
-/** What a Loom reads of a panel's piece. */
+/** The note exposes its own title independently of the panel label. */
 interface Shown {
   title: string;
 }

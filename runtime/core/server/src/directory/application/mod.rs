@@ -5,6 +5,7 @@ mod compose;
 pub use compose::Child;
 mod context;
 mod demand;
+mod editor;
 pub(super) mod inputs;
 mod pattern;
 pub(super) use context::Edit;

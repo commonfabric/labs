@@ -274,6 +274,7 @@ type CompiledRegexes = PlanTable<ConstantId, CompiledRegex>;
 type PersonInputs = PlanTable<(HandlerId, FieldId), bool>;
 
 struct Artifacts {
+    parameter_reads: Vec<u64>,
     person_inputs: PersonInputs,
     endorsed: PlanKeys<FunctionId>,
     regexes: CompiledRegexes,
@@ -358,6 +359,11 @@ impl<'a> PlanSchema<'a> {
 }
 
 impl<'a> VerifiedPlan<'a> {
+    /// Whether the function uses the entry slot, including passing it to another block.
+    pub fn reads_parameter(&self, function: FunctionId, parameter: ParameterId) -> bool {
+        self.checks.get().parameter_reads[function.0 as usize] & (1 << parameter.0) != 0
+    }
+
     /// Resolves the handlers a session may submit to (CORE-108).
     pub fn session_handler(&self, id: HandlerId) -> Option<&'a HandlerDef> {
         self.plan
@@ -665,6 +671,11 @@ fn check_sections(
     schema.policies_and_labels()?;
     let labels = schema.static_flows()?;
     Ok(Artifacts {
+        parameter_reads: schema
+            .parameter_reads
+            .into_iter()
+            .map(std::cell::Cell::into_inner)
+            .collect(),
         endorsed: Default::default(),
         regexes,
         labels,

@@ -114,8 +114,77 @@ impl ExecSpaceCore {
         let dictionary = &mut projection.dictionary;
         let (_, viewer) =
             checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
-        let world = &projection.world;
-        if !world.may_receive_presence(dictionary, &viewer, input) {
+        let mut reader = read.sequencer.store().reader()?;
+        EditorProjection {
+            labels: read.labels,
+            world: &projection.world,
+            dictionary,
+            viewer: &viewer,
+            plan,
+            instance: policy.instance,
+            hash,
+            principal: actor.principal,
+            generation: read.sequencer.durable().generation,
+            auth: host.roots.sessions.get(&actor.id),
+        }
+        .read(
+            &mut reader,
+            input,
+            editor,
+            cursor,
+            |s, generation, retry| {
+                let mut owner = self.receipts.handle.lock().expect("receipt reader");
+                let mut local = ReceiptIndex::default();
+                owner
+                    .as_mut()
+                    .map_or(&mut local, |r| &mut r.index)
+                    .lookup(s, generation, retry)
+            },
+        )
+    }
+}
+
+/// The viewer's current image and authority, resolved by the owner of the subscription.
+pub(crate) struct EditorProjection<'a> {
+    pub labels: &'a LabelStore,
+    pub world: &'a commonfabric_core_exec::World,
+    pub dictionary: &'a mut commonfabric_core_kernel::LabelDictionary,
+    pub viewer: &'a commonfabric_core_kernel::Clearance,
+    pub plan: &'a ExecutablePlan,
+    pub instance: [u8; 32],
+    pub hash: PlanHash,
+    pub principal: PrincipalId,
+    pub generation: u64,
+    pub auth: Option<&'a crate::lifecycle::chain::Verified>,
+}
+
+impl EditorProjection<'_> {
+    pub(crate) fn read(
+        self,
+        reader: &mut binding::Reader,
+        input: InputId,
+        editor: Editor,
+        cursor: Cursor<'_>,
+        lookup: impl FnOnce(
+            &binding::Snapshot<'_>,
+            u64,
+            Retry,
+        )
+            -> binding::Result<Option<commonfabric_core_store::log::LoggedEvent>>,
+    ) -> HostResult<Stream> {
+        let Self {
+            labels,
+            world,
+            dictionary,
+            viewer,
+            plan,
+            instance,
+            hash,
+            principal,
+            generation,
+            auth,
+        } = self;
+        if !world.may_receive_presence(dictionary, viewer, input) {
             return Err("Text withheld".into());
         }
         let (row, column) = &world.inputs[&input];
@@ -123,7 +192,6 @@ impl ExecSpaceCore {
         let Value::Text(value) = &*world.rows[row].fields[column].value else {
             return Err("Expected text".into());
         };
-        let mut reader = read.sequencer.store().reader()?;
         let (version, edits, ack) = reader.read(|s| {
             let version = history::version(s, field)?;
             let Cursor {
@@ -144,19 +212,16 @@ impl ExecSpaceCore {
                 && version > base.unwrap_or_default()
             {
                 let target = commonfabric_core_store::events::EventTarget {
-                    instance: policy.instance,
+                    instance,
                     handler: EDIT,
                     owning_row: None,
                 };
                 let retry = Retry::new(
-                    actor.principal.0,
+                    principal.0,
                     commonfabric_core_ir::bundle::content_hash(&target.encode()),
                     id,
                 );
-                let mut owner = self.receipts.handle.lock().expect("receipt reader");
-                let mut local = ReceiptIndex::default();
-                let index = owner.as_mut().map_or(&mut local, |r| &mut r.index);
-                if let Some(event) = index.lookup(s, read.sequencer.durable().generation, retry)?
+                if let Some(event) = lookup(s, generation, retry)?
                     && event.plan_hash == hash.0
                     && let Some(submitted) = event
                         .arguments
@@ -177,19 +242,13 @@ impl ExecSpaceCore {
             let edits = edits.filter(|list| {
                 list.iter().all(|e| {
                     let Ok(mark) = collaborative::resolve_class(
-                        read.labels,
-                        s,
-                        &mut timed,
-                        field,
-                        e.label,
-                        dictionary,
+                        labels, s, &mut timed, field, e.label, dictionary,
                     ) else {
                         return false;
                     };
-                    may_read_text(dictionary, &viewer, &mark)
-                        && host.roots.sessions.get(&actor.id).is_none_or(|auth| {
-                            portable_class(read.labels, e.label)
-                                .is_ok_and(|l| auth.admits_label(&l))
+                    may_read_text(dictionary, viewer, &mark)
+                        && auth.is_none_or(|auth| {
+                            portable_class(labels, e.label).is_ok_and(|l| auth.admits_label(&l))
                         })
                 })
             });
@@ -211,7 +270,7 @@ impl ExecSpaceCore {
                     version: e.version,
                     event: ack
                         .as_ref()
-                        .filter(|(v, _)| *v == e.version && e.principal == actor.principal.0)
+                        .filter(|(v, _)| *v == e.version && e.principal == principal.0)
                         .map(|(_, id)| id.clone()),
                     changes: e.edit.changes().to_vec(),
                 })
@@ -223,5 +282,16 @@ impl ExecSpaceCore {
             len,
             updates,
         })
+    }
+}
+
+impl Receipts {
+    pub(crate) fn editor_event(
+        &mut self,
+        snapshot: &binding::Snapshot<'_>,
+        generation: u64,
+        key: Retry,
+    ) -> binding::Result<Option<commonfabric_core_store::log::LoggedEvent>> {
+        self.index.lookup(snapshot, generation, key)
     }
 }

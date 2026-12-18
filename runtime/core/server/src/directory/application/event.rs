@@ -13,6 +13,7 @@ use crate::{
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, call},
     queue::{FrameDelivery, rejected},
 };
+use commonfabric_core_abi::collaborative::EDIT;
 use commonfabric_core_exec::{
     Datum, Value,
     client::{self, BrowserSession},
@@ -813,7 +814,8 @@ impl Live {
                 .is_some_and(|w| w.source == WishSource::Home)
         });
         let bound = peer.verified.write_bound();
-        let direct_prompt = !peer.session.acts_for
+        let direct_prompt = message.handler != EDIT
+            && !peer.session.acts_for
             && bound.is_none()
             && installed.plan.handlers[&handler]
                 .effects
@@ -999,7 +1001,7 @@ impl Live {
                 });
                 let resolved = if let Some(resolved) = resolved_pair {
                     Ok(resolved)
-                } else if compatible {
+                } else if compatible && message.handler != EDIT {
                     self.resolve_arguments(peer, message, &installed, handler)
                 } else {
                     Ok(message.clone())
@@ -1404,6 +1406,13 @@ impl Live {
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             changed |= issued;
         }
+        if message.handler == EDIT {
+            self.editors.settle(peer.id, message, &outcome);
+            if let Outcome::Receipt(receipt) = &mut outcome {
+                crate::exec_core::hide_version(receipt);
+            }
+            self.refresh_editors();
+        }
         self.application
             .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
         if opened {
@@ -1537,6 +1546,14 @@ impl Live {
         let instance = m.instance.as_slice().try_into().ok()?;
         let mut installed = self.instance_plan(peer, instance, branch)?;
         let bound = HandlerId(m.handler);
+        if m.handler == EDIT {
+            if branch.is_some() || peer.verified.paired(m).is_some() {
+                return None;
+            }
+            self.editor_submission(peer, m)?;
+            installed.ui = Some(Ui::load(self.core.store(), &installed.plan, instance)?);
+            return Some((instance, installed, bound, Role::Writer));
+        }
         let (handler, required) = if peer.engine
             && (branch.is_some()
                 || crate::exec_core::is_refresh(m)
@@ -1871,27 +1888,31 @@ impl Execution<'_> {
             };
             Ok((EventOverlay::new(outcome), vec![], Effects::default()))
         };
-        let (peer, definition, required) = match input {
+        let (peer, required) = match input {
             Input::Verb(peer, m, required, _) => {
-                let definition = verified
-                    .session_handler(handler)
-                    .ok_or(ReasonClass::NotFound)?;
                 if m.plan.is_some_and(|hash| hash != installed.hash.0) {
                     return declined(Disposition::PlanChanged);
                 }
-                (Some(peer), definition, required)
+                (Some(peer), required)
             }
-            Input::Issue(peer, _, _, _, _) => (
-                peer,
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
-                verb_role(plan, handler).max(Role::Writer),
-            ),
-            Input::Response(_) | Input::Member(..) | Input::Demand(..) | Input::Notice(..) => (
-                None,
-                plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
-                verb_role(plan, handler).max(Role::Writer),
-            ),
+            Input::Issue(peer, ..) => (peer, verb_role(plan, handler).max(Role::Writer)),
+            _ => (None, verb_role(plan, handler).max(Role::Writer)),
         };
+        let editor = match input {
+            Input::Verb(peer, m, _, Origin::Live(_)) if m.handler == EDIT => Some(
+                self.live
+                    .and_then(|live| live.editor_submission(peer, m))
+                    .ok_or(ReasonClass::NotFound)?,
+            ),
+            _ => None,
+        };
+        let definition = match input {
+            Input::Verb(..) => verified.session_handler(handler),
+            _ => plan.handlers.get(&handler),
+        };
+        if editor.is_none() && definition.is_none() {
+            return Err(ReasonClass::NotFound);
+        }
         // An exact view and its writer see the same rows in this turn. Run
         // the display admission checks even when the writer can share them.
         let reviewed =
@@ -1910,7 +1931,10 @@ impl Execution<'_> {
             Some((live, peer)) => {
                 // Reviewing the action evaluates the mounted template, which
                 // reads relations the handler's effects do not name.
-                let named = if !full && let Input::Verb(_, message, ..) = input {
+                let named = if !full
+                    && let Some(definition) = definition
+                    && let Input::Verb(_, message, ..) = input
+                {
                     // Admission checks the existence of every reference, even
                     // when the handler never reads any of the row's fields.
                     let argument = commonfabric_core_abi::Core::pending_arguments(
@@ -2111,7 +2135,10 @@ impl Execution<'_> {
         };
         let mut external = BTreeMap::new();
         let mut supplied = None;
-        if let Input::Verb(peer, m, ..) = input {
+        if let Input::Verb(peer, m, ..) = input
+            && let Some(definition) = definition
+            && editor.is_none()
+        {
             let class = logged_label(0)?;
             let mut argument = commonfabric_core_abi::Core::pending_arguments(
                 &m.arguments,
@@ -2285,6 +2312,8 @@ impl Execution<'_> {
         let mut values = BTreeMap::new();
         let allocations = Default::default();
         if installed.ui.is_some()
+            && let Some(definition) = definition
+            && editor.is_none()
             && let Input::Verb(_, m, ..) = input
         {
             if template.is_none()
@@ -2330,137 +2359,167 @@ impl Execution<'_> {
             evaluator.session_inputs = Some(&values);
             evaluator.allocations = Some(&allocations);
         }
-        let mut fuel = 1_000_000;
-        let argument = match input {
-            Input::Notice(fields) => Datum::new(
-                Value::Record(
-                    fields
-                        .iter()
-                        .map(|(&slot, text)| {
-                            (
-                                slot,
-                                Datum::new(Value::Text(text.as_str().into()), labels.public()),
-                            )
-                        })
-                        .collect(),
-                ),
-                labels.public(),
-            ),
-            Input::Issue(peer, id, _, arg, source) => {
-                let rule = &plan.rules[&id];
-                fuel = rule.budget.fuel;
-                let live = self.live.ok_or(ReasonClass::Policy)?;
-                let creator = live
-                    .core
-                    .instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
-                    .ok_or(ReasonClass::Policy)?;
-                if !live.core.role(creator).is_some_and(Role::can_write)
-                    || !live.core.admits_verb(actor, Some(required))
-                    || plan.interface.trusted_actions.contains_key(&handler)
-                    || plan.interface.reviewed_writers.contains(&handler)
-                    || peer.is_some_and(|peer| {
-                        peer.access(live).is_none_or(|role| role < required)
-                            || !peer.active()
-                            || peer.verified.live(now()).is_err()
-                            || ((peer.session.acts_for || peer.verified.restricts_verbs())
-                                && definition.exported_verb.is_none_or(|v| {
-                                    verb_access(peer, v.0, plan, self.core).is_none()
-                                }))
-                    })
-                {
-                    return Err(ReasonClass::Policy);
-                }
-                let arg = commonfabric_core_exec::across::transfer(arg, source, &mut labels)?;
-                trigger = commonfabric_core_exec::outbox::native::disclosure(&arg, &mut labels)
-                    .ok_or(ReasonClass::Policy)?;
-                evaluator.trigger = Some(&trigger);
-                arg
+        let (execution, observation) = if let Some((submission, input)) = editor {
+            if !world.may_receive_presence(&mut labels, &display, input) {
+                return Err(ReasonClass::Policy);
             }
-            Input::Member(id, key) => {
-                let rule = &plan.rules[&id];
-                fuel = rule.budget.fuel;
-                let mut counters = Default::default();
-                let output = evaluator.query(rule.query, &[], &mut labels, fuel, &mut counters)?;
-                fuel = fuel.saturating_sub(counters.fuel_used);
-                output
-                    .rows
-                    .into_iter()
-                    .find(|row| row.id == key)
-                    .ok_or(ReasonClass::NotFound)?
-                    .record
-            }
-            Input::Demand(viewer, activation) => {
-                fuel = plan.rules[&activation.id].budget.fuel;
-                activation.argument(self, viewer, &mut labels, &mut fuel)?
-            }
-            Input::Verb(..) => {
-                let mut argument = supplied.ok_or(ReasonClass::Invalid)?;
-                crate::directory::files::admit(
-                    &mut argument,
-                    actor,
-                    self.core.map(|c| c.store()),
-                    &mut labels,
-                )
-                .ok_or(ReasonClass::Invalid)?;
-                if let Some((_, template)) = template {
-                    let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
-                        return Err(ReasonClass::Invalid);
-                    };
-                    fields.extend(template.captures);
-                }
-                client::event_relations(plan, definition.argument_row_type, &argument)
-                    .ok_or(ReasonClass::Invalid)?;
-                argument
-            }
-            Input::Response(response) => {
-                let shape = classes
-                    .class_shape(response.label)
-                    .filter(|l| l.exchange_units().is_empty())
-                    .ok_or(ReasonClass::Policy)?;
-                let label = labels
-                    .intern(commonfabric_core_kernel::Label {
-                        confidentiality: shape.confidentiality().to_vec(),
-                        integrity: shape.integrity().to_vec(),
-                    })
-                    .map_err(|_| ReasonClass::Policy)?;
-                let (status, bytes) = match &response.response {
-                    OutboxResponse::Ok(bytes) => (0, bytes.clone()),
-                    OutboxResponse::Error(_) => (1, vec![]),
-                    OutboxResponse::Unknown => (2, vec![]),
-                };
-                Datum::new(
+            let (run, version) = crate::exec_core::composition::mapped_edit(
+                &evaluator,
+                &mut labels,
+                input,
+                (submission.base, submission.changes),
+            )?;
+            (
+                Ok((
+                    run,
+                    Disposition::Committed {
+                        positions: call::Positions {
+                            space: positions.space,
+                            user: None,
+                        },
+                        result: call::Shown::Value(call::Value::Int(
+                            version.try_into().map_err(|_| ReasonClass::Invalid)?,
+                        )),
+                        minted: vec![],
+                    },
+                )),
+                None,
+            )
+        } else {
+            let definition = definition.ok_or(ReasonClass::NotFound)?;
+            let mut fuel = 1_000_000;
+            let argument = match input {
+                Input::Notice(fields) => Datum::new(
                     Value::Record(
-                        [
-                            (0, Datum::new(Value::Int(status), label.clone())),
-                            (1, Datum::new(Value::Bytes(Bytes(bytes)), label.clone())),
-                        ]
-                        .into(),
+                        fields
+                            .iter()
+                            .map(|(&slot, text)| {
+                                (
+                                    slot,
+                                    Datum::new(Value::Text(text.as_str().into()), labels.public()),
+                                )
+                            })
+                            .collect(),
                     ),
-                    label,
-                )
-            }
-        };
-        let mut argument = argument;
-        if let Some(floors) = plan.interface.event_floors.get(&handler) {
-            let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
-                return Err(ReasonClass::Invalid);
+                    labels.public(),
+                ),
+                Input::Issue(peer, id, _, arg, source) => {
+                    let rule = &plan.rules[&id];
+                    fuel = rule.budget.fuel;
+                    let live = self.live.ok_or(ReasonClass::Policy)?;
+                    let creator = live
+                        .core
+                        .instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
+                        .ok_or(ReasonClass::Policy)?;
+                    if !live.core.role(creator).is_some_and(Role::can_write)
+                        || !live.core.admits_verb(actor, Some(required))
+                        || plan.interface.trusted_actions.contains_key(&handler)
+                        || plan.interface.reviewed_writers.contains(&handler)
+                        || peer.is_some_and(|peer| {
+                            peer.access(live).is_none_or(|role| role < required)
+                                || !peer.active()
+                                || peer.verified.live(now()).is_err()
+                                || ((peer.session.acts_for || peer.verified.restricts_verbs())
+                                    && definition.exported_verb.is_none_or(|v| {
+                                        verb_access(peer, v.0, plan, self.core).is_none()
+                                    }))
+                        })
+                    {
+                        return Err(ReasonClass::Policy);
+                    }
+                    let arg = commonfabric_core_exec::across::transfer(arg, source, &mut labels)?;
+                    trigger = commonfabric_core_exec::outbox::native::disclosure(&arg, &mut labels)
+                        .ok_or(ReasonClass::Policy)?;
+                    evaluator.trigger = Some(&trigger);
+                    arg
+                }
+                Input::Member(id, key) => {
+                    let rule = &plan.rules[&id];
+                    fuel = rule.budget.fuel;
+                    let mut counters = Default::default();
+                    let output =
+                        evaluator.query(rule.query, &[], &mut labels, fuel, &mut counters)?;
+                    fuel = fuel.saturating_sub(counters.fuel_used);
+                    output
+                        .rows
+                        .into_iter()
+                        .find(|row| row.id == key)
+                        .ok_or(ReasonClass::NotFound)?
+                        .record
+                }
+                Input::Demand(viewer, activation) => {
+                    fuel = plan.rules[&activation.id].budget.fuel;
+                    activation.argument(self, viewer, &mut labels, &mut fuel)?
+                }
+                Input::Verb(..) => {
+                    let mut argument = supplied.ok_or(ReasonClass::Invalid)?;
+                    crate::directory::files::admit(
+                        &mut argument,
+                        actor,
+                        self.core.map(|c| c.store()),
+                        &mut labels,
+                    )
+                    .ok_or(ReasonClass::Invalid)?;
+                    if let Some((_, template)) = template {
+                        let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value)
+                        else {
+                            return Err(ReasonClass::Invalid);
+                        };
+                        fields.extend(template.captures);
+                    }
+                    client::event_relations(plan, definition.argument_row_type, &argument)
+                        .ok_or(ReasonClass::Invalid)?;
+                    argument
+                }
+                Input::Response(response) => {
+                    let shape = classes
+                        .class_shape(response.label)
+                        .filter(|l| l.exchange_units().is_empty())
+                        .ok_or(ReasonClass::Policy)?;
+                    let label = labels
+                        .intern(commonfabric_core_kernel::Label {
+                            confidentiality: shape.confidentiality().to_vec(),
+                            integrity: shape.integrity().to_vec(),
+                        })
+                        .map_err(|_| ReasonClass::Policy)?;
+                    let (status, bytes) = match &response.response {
+                        OutboxResponse::Ok(bytes) => (0, bytes.clone()),
+                        OutboxResponse::Error(_) => (1, vec![]),
+                        OutboxResponse::Unknown => (2, vec![]),
+                    };
+                    Datum::new(
+                        Value::Record(
+                            [
+                                (0, Datum::new(Value::Int(status), label.clone())),
+                                (1, Datum::new(Value::Bytes(Bytes(bytes)), label.clone())),
+                            ]
+                            .into(),
+                        ),
+                        label,
+                    )
+                }
             };
-            for (id, policy) in floors {
-                let v = fields.get_mut(&id.0).ok_or(ReasonClass::Invalid)?;
-                v.label = labels
-                    .join_ids(&v.label, &world.policies[policy])
-                    .map_err(|_| ReasonClass::Policy)?;
+            let mut argument = argument;
+            if let Some(floors) = plan.interface.event_floors.get(&handler) {
+                let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
+                    return Err(ReasonClass::Invalid);
+                };
+                for (id, policy) in floors {
+                    let v = fields.get_mut(&id.0).ok_or(ReasonClass::Invalid)?;
+                    v.label = labels
+                        .join_ids(&v.label, &world.policies[policy])
+                        .map_err(|_| ReasonClass::Policy)?;
+                }
             }
-        }
-        let mut args = vec![argument];
-        for &input in definition.state.values() {
-            args.push(match home_inputs.get(&input) {
-                Some(value) => value.clone(),
-                None => evaluator.input(input, &mut labels)?,
-            })
-        }
-        let (execution, observation) =
-            evaluator.invoke_labeled(handler, args, event.ingress, &mut labels, fuel, &display);
+            let mut args = vec![argument];
+            for &input in definition.state.values() {
+                args.push(match home_inputs.get(&input) {
+                    Some(value) => value.clone(),
+                    None => evaluator.input(input, &mut labels)?,
+                })
+            }
+            evaluator.invoke_labeled(handler, args, event.ingress, &mut labels, fuel, &display)
+        };
         let (mut run, mut disposition) = match execution {
             Ok(run) => run,
             Err(d) => {
@@ -2545,8 +2604,10 @@ impl Execution<'_> {
             };
             let ty = fields.get(&2).ok_or(ReasonClass::Invalid)?.ty;
             let value = run.result.as_ref().map_err(|_| ReasonClass::Invalid)?;
-            let result = if matches!(plan.types[definition.result.0 as usize], TypeDef::Unit)
-                && matches!(plan.types[ty.0 as usize], TypeDef::Bool)
+            let result = if matches!(
+                plan.types[definition.ok_or(ReasonClass::NotFound)?.result.0 as usize],
+                TypeDef::Unit
+            ) && matches!(plan.types[ty.0 as usize], TypeDef::Bool)
             {
                 commonfabric_core_store::schema::Value::Bool(true)
             } else {

@@ -2,7 +2,7 @@
 
 mod admission;
 mod worker;
-pub(crate) use worker::{Paused, Running, journal};
+pub(crate) use worker::{Paused, Running, editors, journal};
 
 use std::{
     collections::{HashMap, VecDeque},

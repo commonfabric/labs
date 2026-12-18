@@ -1,7 +1,7 @@
 //! Owns the space store and crosses into the core once per turn.
 
 #[path = "editors.rs"]
-mod editors;
+pub(crate) mod editors;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},

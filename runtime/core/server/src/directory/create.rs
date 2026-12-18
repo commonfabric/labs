@@ -113,6 +113,7 @@ pub(super) struct Live {
     pub stages: BTreeMap<SpaceId, space_instance::following::Stage>,
     pub consumers: Vec<super::follow::Subscription>,
     pub engine: Option<super::engine::Engine>,
+    pub editors: crate::queue::editors::Relay<super::Peer>,
     pub core: SpaceInstance,
     pub application: super::application::Worker,
 
@@ -168,6 +169,7 @@ impl Live {
             stages: Default::default(),
             consumers: vec![],
             engine: None,
+            editors: Default::default(),
             position: 1,
             subscribers: BTreeMap::new(),
         }
