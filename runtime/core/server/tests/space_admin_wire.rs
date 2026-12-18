@@ -3189,7 +3189,7 @@ async fn t_conn_13_one_form() {
     let config = json!({"listen":"127.0.0.1:0","static_dir":public,"data_dir":data});
     fs::write(
         data.join("creation.json"),
-        json!({"creators":{(did(&id(1))):3},"invitation_lifetime_ms":60000}).to_string(),
+        json!({"creators":{(did(&id(1))):4},"invitation_lifetime_ms":60000}).to_string(),
     )
     .unwrap();
     let command = || {
@@ -3260,6 +3260,7 @@ async fn t_conn_13_one_form() {
             .result,
         CreateResult::Refused
     ));
+    create(&mut owner, &genesis(1, 1, 7)).await;
     let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let invitation = [7; 16];
     let gift = SpaceVerb::Invite(core::Invite {

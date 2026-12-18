@@ -73,8 +73,12 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
             instance: string;
             position: bigint;
           }[] = [];
+          let visiting = false;
           page.on("websocket", (socket) => {
             socket.on("socketerror", (e) => errors.push(String(e)));
+            // The invitation preview carries row bindings in its first frame.
+            // Only the root visit and reload carry session identifiers.
+            if (!visiting) return;
             socket.on("framereceived", ({ payload }) => {
               if (typeof payload === "string") return;
               const msg = decodeServerMessage(new Uint8Array(payload));
@@ -146,6 +150,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
           return {
             space,
             visit: async () => {
+              visiting = true;
               const [socket] = await Promise.all([
                 page.waitForEvent("websocket"),
                 page.goto(root.href),
