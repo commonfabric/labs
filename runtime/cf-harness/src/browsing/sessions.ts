@@ -27,6 +27,7 @@ import {
 import type { BrowsingReceipt } from "../contracts/browsing-receipt.ts";
 import type { BrowsingConsent, BrowsingIntent } from "./agents.ts";
 import {
+  type BrowserObservedPassageAtom,
   type BrowsingCeiling,
   browsingCeilingAdmits,
   browsingHoldsPersonsState,
@@ -163,11 +164,14 @@ export interface BrowsingCardRef {
 
 /**
  * A run of page text a subagent selected for the person to be shown (CFC
- * BD34). Only the person's display resolves it: no model, site, session or
- * other job reads its text.
+ * BD34). In the run only the person's display resolves it: no model, site
+ * or session reads its text. After the run, a later job of the same person
+ * reads it where its ceiling admits `confidentiality` (CFC BD35).
  */
 export interface BrowsingPassageRef {
   kind: "passage";
+
+  /** The text, as the read showed it, line breaks included. */
   text: string;
 
   /** The site of the page the text was selected from. */
@@ -175,6 +179,32 @@ export interface BrowsingPassageRef {
 
   /** What the subagent had read when it selected the text. */
   confidentiality: readonly CfcConfClause[];
+
+  /**
+   * Present where the subagent's context held an assumed label
+   * (`harnessCfcModelContextLabelAssumed`) when it selected the text:
+   * `confidentiality`, and so the address's, is then only what is known of
+   * the label, not the label.
+   */
+  labelAssumed?: true;
+
+  /**
+   * What the text lets a reader believe of where it came from: absent where,
+   * before the read, an agent of the run had run a script in the session,
+   * given it input or handed it to the person, or the run had taken it over
+   * from an earlier job, since the text may then be the run's own (CFC BD34).
+   */
+  observed?: BrowserObservedPassageAtom;
+
+  /**
+   * The address of the page the text was read on, without its fragment or
+   * any user name or password, under `confidentiality` and the address's own
+   * clause, which the person's display admits and no other reader does (CFC
+   * BD24, BD34). Absent where the host reported the page by its origin
+   * alone, as it does a document opened from a handle's value, and where
+   * the harness could not parse the address.
+   */
+  address?: { url: string; confidentiality: readonly CfcConfClause[] };
 }
 
 /** One reference an agent holds by its token. */
@@ -311,6 +341,14 @@ export class BrowsingSessions {
   #heldForSites = new Map<string, BrowsingHeldValue[]>();
 
   /**
+   * The sessions that an agent of the run ran a script in, gave input or
+   * handed to the person, and those it took over from an earlier job (CFC
+   * BD34). Each stays here for the rest of its life, since a page can bring
+   * back what was entered from its history or from the session's storage.
+   */
+  #written = new Set<string>();
+
+  /**
    * Constructs the record of a scope whose sessions `host` holds. It adopts
    * the sessions the scope's earlier jobs left open, which therefore hold the
    * person's account data.
@@ -350,6 +388,7 @@ export class BrowsingSessions {
       const session = newRecord(name, "locked-down", site);
       this.#sessions.set(name, session);
       this.holdAccountData(session);
+      this.#written.add(name);
     }
   }
 
@@ -659,6 +698,7 @@ export class BrowsingSessions {
         message: "the person has been asked to act in the session",
       };
     }
+    if (writesInto(operation)) this.#written.add(session);
     const sent = send({
       session,
       ...(this.#holdsAccountData(session)
@@ -682,6 +722,7 @@ export class BrowsingSessions {
     ) {
       this.#sessions.delete(session);
       this.#record.closed(session);
+      this.#written.delete(session);
       return result;
     }
     if ("session" in result) {
@@ -711,6 +752,15 @@ export class BrowsingSessions {
       this.#notePage(noted, result.page);
     }
     return result;
+  }
+
+  /**
+   * Whether an agent of the run ran a script in the session named `name`,
+   * gave it input or handed it to the person, or the run took it over from an
+   * earlier job, so that text read in it may be the run's own (CFC BD34).
+   */
+  wroteInto(name: string): boolean {
+    return this.#written.has(name);
   }
 
   /**
@@ -1032,6 +1082,15 @@ export class BrowsingSessions {
     });
   }
 }
+
+/**
+ * Whether `operation` may put text into its session that the site did not:
+ * a script, input, or a hand-off to the person.
+ */
+const writesInto = (operation: BrowserHostOperation): boolean =>
+  operation.action === "evaluate" || operation.action === "fill" ||
+  operation.action === "type" || operation.action === "select" ||
+  operation.action === "press" || asksThePerson(operation);
 
 /** Whether `operation` asks the person to do something, and waits for them. */
 export const asksThePerson = (operation: BrowserHostOperation): boolean =>

@@ -137,6 +137,7 @@ const createContext = (options: ContextOptions): HarnessToolContext => {
   let sequence = 0;
   return {
     runId: "run-1",
+    cfcLabelAssumed: () => false,
     cfcEnforcementMode: "observe",
     workspaceHostPath: "/tmp/cf-harness-workspace",
     skillActivations: options.skillActivations,

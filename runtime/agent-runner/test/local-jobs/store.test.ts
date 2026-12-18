@@ -537,6 +537,50 @@ describe("local-jobs/store", () => {
       }
     });
 
+    it("lists a job's passages as they were stored, one kept before passages carried their page's address beside one that carries it", () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "cited", request());
+        store.claimNext();
+        const earlier = {
+          ref: "passage-1",
+          site: "https://dentists.example",
+          text: "Dr. Lee, 1 Main St",
+          label: { confidentiality: [] },
+        };
+        const later = {
+          ...earlier,
+          ref: "passage-2",
+          label: {
+            confidentiality: [],
+            integrity: [{
+              type: "https://commonfabric.org/cfc/atom/browser/BrowserObserved",
+              view: "passage",
+              viewDigest: "sha256:text",
+              site: "https://dentists.example",
+              credentialed: false,
+              observedAt: "2026-12-15T10:00:00.000Z",
+              harness: {
+                type: "https://commonfabric.org/cfc/atom/Builtin",
+                name: "browser-passage-v1",
+              },
+            }],
+          },
+          address: {
+            url: "https://dentists.example/near",
+            label: { confidentiality: [] },
+          },
+        };
+
+        store.report("job-1", "passage", earlier);
+        store.report("job-1", "passage", later);
+
+        expect(store.get("job-1")?.passages).toEqual([earlier, later]);
+      } finally {
+        store.close();
+      }
+    });
+
     it("gives a follow-up job the intent minted over the message that opened it, and neither the earlier task's command nor its grant", async () => {
       const store = openStore();
       try {

@@ -16,7 +16,7 @@ import type { Need, NeedSchema } from "./needs.ts";
 import type { ReadingSlot } from "./reading.ts";
 import type { BrowsingScopeRecord } from "./scope-record.ts";
 import { BrowsingSessions } from "./sessions.ts";
-import type { TypedAnswerSchema } from "./typed-answer.ts";
+import { MAX_PASSAGE_LENGTH, type TypedAnswerSchema } from "./typed-answer.ts";
 
 /**
  * The answer a browsing subagent owes, and what it has seen that its answer
@@ -28,11 +28,7 @@ export class BrowsingAnswerSlot {
   #answer: { value: unknown } | undefined;
   #sites = new Set<string>();
   #urlTokens = new Set<string>();
-  #texts: {
-    text: string;
-    site: string;
-    confidentiality: readonly CfcConfClause[];
-  }[] = [];
+  #texts: (BrowsingPageRead & { text: string })[] = [];
 
   /** Constructs a slot for an answer of `schema`. */
   constructor(schema: TypedAnswerSchema) {
@@ -62,35 +58,73 @@ export class BrowsingAnswerSlot {
   }
 
   /**
-   * Records `text`, which a read of `page`'s content showed the agent, under
-   * `confidentiality`, so that a passage the agent selects from it can be
-   * found, when the page is on one site and has no frame of another, so that
-   * the text is that site's.
+   * Records `text`, which a read of `page`'s content showed the agent at
+   * `observedAt`, under `confidentiality`, so that a passage the agent
+   * selects from it can be found, when the page is on one site and has no
+   * frame of another, so that the text is that site's. `credentialed` says
+   * whether the session is locked-down, and `written` whether an agent of the
+   * run may have put text into the session. The page's address and whether it
+   * loaded securely are the host's, as the result reported them; an address
+   * the host gave by its origin alone is none.
    */
   notePageText(
     page: BrowserHostPage,
     text: string,
     confidentiality: readonly CfcConfClause[],
+    { credentialed, observedAt, written }: {
+      credentialed: boolean;
+      observedAt: string;
+      written: boolean;
+    },
   ): void {
     const { site } = page;
     if (
       site !== null && site !== undefined &&
       (page.sites ?? [site]).every((each) => each === site)
     ) {
-      this.#texts.push({ text: spaced(text), site, confidentiality });
+      // A host reports a document opened from a handle's value by its origin
+      // alone, which is no address of the page.
+      const shown = page.url.split("#")[0];
+      const url = URL.parse(shown)?.origin === shown
+        ? undefined
+        : addressOf(page.url);
+      this.#texts.push({
+        text,
+        site,
+        confidentiality,
+        ...(url !== undefined ? { url } : {}),
+        ...(page.tls === true ? { secure: true as const } : {}),
+        credentialed,
+        observedAt,
+        written,
+      });
     }
   }
 
   /**
-   * Where the agent was shown `passage`: the site of the latest page whose
-   * text holds it, white space aside, and the label of that text, or
-   * `undefined` when no page showed it.
+   * Where the agent was shown `passage`: the latest read whose text holds
+   * it, white space aside, with the passage as that read shows it, its line
+   * breaks included, and as it is compared, each run of white space one
+   * space, or `undefined` when no read showed it. Where the read's white
+   * space takes the passage as shown past {@link MAX_PASSAGE_LENGTH}, it is
+   * kept as compared, which the agent's own text bounds.
    */
   passageSource(
     passage: string,
-  ): { site: string; confidentiality: readonly CfcConfClause[] } | undefined {
+  ): (BrowsingPageRead & { passage: string; spaced: string }) | undefined {
     const wanted = spaced(passage);
-    return this.#texts.findLast(({ text }) => text.includes(wanted));
+    if (wanted === "") return undefined;
+    const read = this.#texts.findLast(({ text }) =>
+      spaced(text).includes(wanted)
+    );
+    if (read === undefined) return undefined;
+    const { text, ...facts } = read;
+    const shown = asShown(text, wanted);
+    return {
+      ...facts,
+      passage: [...shown].length <= MAX_PASSAGE_LENGTH ? shown : wanted,
+      spaced: wanted,
+    };
   }
 
   /** Records that the agent was given the URL reference `token`. */
@@ -107,6 +141,24 @@ export class BrowsingAnswerSlot {
   holdsUrlToken(token: string): boolean {
     return this.#urlTokens.has(token);
   }
+}
+
+/**
+ * What the harness recorded of one read of a page's content: the page's
+ * site, the label of what the read showed, the page's address without its
+ * fragment where the host gave more than its origin, whether the host
+ * reported that it loaded over https with a certificate it accepted, whether
+ * the session is locked-down, when, and whether an agent of the run may have
+ * put text into its session.
+ */
+export interface BrowsingPageRead {
+  site: string;
+  confidentiality: readonly CfcConfClause[];
+  url?: string;
+  secure?: true;
+  credentialed: boolean;
+  observedAt: string;
+  written: boolean;
 }
 
 /** What a run may do in its browsing scope. */
@@ -263,3 +315,27 @@ export const mainBrowsingAccess = (
 
 /** `text` with each run of white space one space, and none at its ends. */
 const spaced = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/**
+ * The run of `text` that `wanted`, which has each run of white space one
+ * space, stands for, with the white space `text` has there.
+ */
+const asShown = (text: string, wanted: string): string =>
+  new RegExp(
+    wanted.split(" ").map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("\\s+"),
+  ).exec(text)?.[0] ?? wanted;
+
+/**
+ * `url` without its fragment, which never reached the network, and without
+ * a user name or password, which a display must not show; or none, where
+ * `url` does not parse, since what it holds cannot then be told apart.
+ */
+const addressOf = (url: string): string | undefined => {
+  const parsed = URL.parse(url);
+  if (parsed === null) return undefined;
+  parsed.hash = "";
+  parsed.username = "";
+  parsed.password = "";
+  return parsed.href;
+};

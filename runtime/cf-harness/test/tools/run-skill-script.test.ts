@@ -244,6 +244,7 @@ describe("run-skill-script", () => {
       root !== undefined && (path === root || path.startsWith(`${root}/`));
     return {
       runId: "run-1",
+      cfcLabelAssumed: () => false,
       cfcEnforcementMode: "observe",
       workspaceHostPath,
       skillRegistry: registry(),

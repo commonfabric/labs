@@ -189,6 +189,7 @@ const createContext = (
   let cfcInvocationSequence = 0;
   return {
     runId: "run-1",
+    cfcLabelAssumed: () => false,
     cfcEnforcementMode,
     workspaceHostPath,
     skillRegistry,

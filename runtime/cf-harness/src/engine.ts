@@ -3576,6 +3576,8 @@ export class CfHarnessEngine {
       researchGoal: this.#runState.researchGoal,
       wellKnownGrants: this.#runState.wellKnownGrants ?? [],
       cfcLabelKnown: () => this.#cfcLabelKnown(),
+      cfcLabelAssumed: () =>
+        harnessCfcModelContextLabelAssumed(this.#runState.cfcModelContext),
       ...(researchTaskCfcLabel !== undefined
         ? {
           researchTaskCfcLabel,

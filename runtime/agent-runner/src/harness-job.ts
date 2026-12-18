@@ -29,7 +29,10 @@ import type { MainBrowsingInputs } from "@commonfabric/cf-harness/browsing/acces
 import { describeCardNumbers } from "@commonfabric/cf-harness/browsing/card-numbers";
 import type { HarnessModelProviderId } from "@commonfabric/cf-harness/config";
 import type { HarnessBrowserHost } from "@commonfabric/cf-harness/contracts/browser-host";
-import { harnessCfcModelContextReads } from "@commonfabric/cf-harness/contracts/cfc-model-context";
+import {
+  harnessCfcModelContextLabelAssumed,
+  harnessCfcModelContextReads,
+} from "@commonfabric/cf-harness/contracts/cfc-model-context";
 import type { HarnessInlineImageAttachment } from "@commonfabric/cf-harness/contracts/image";
 import type { PromptSlotRole } from "@commonfabric/cf-harness/contracts/prompt-slot";
 import type { HarnessRunDepth } from "@commonfabric/cf-harness/contracts/run-depth";
@@ -394,14 +397,30 @@ export interface HarnessJobOptions {
 
 /**
  * A passage a job's result cites (CFC BD34): its reference as the result
- * writes it, `[[<ref>]]`, the site of the page it was selected from, its text,
- * and the label of what its subagent had read.
+ * writes it, `[[<ref>]]`, the site of the page it was selected from, its text
+ * with its line breaks, and its label: the confidentiality of what its
+ * subagent had read, and as integrity the `BrowserObserved` atom that says
+ * what a reader may believe of where the text came from, which is absent
+ * where an agent of the run may have put the text into the page.
+ * `labelAssumed` is present where the subagent's own label was assumed
+ * (`harnessCfcModelContextLabelAssumed`), so that `label`, and the address's
+ * label, are only what is known of the label. `address` is the page's
+ * address, without its fragment or any user name or password, under its own
+ * label, which only the person's display admits (CFC BD24, BD34), so that it
+ * can link to the page; it is absent where the host reported the page by its
+ * origin alone or the harness could not parse it. The runner keeps these
+ * with the job. CFC BD35 lets a later job of the same person read the text
+ * where its ceiling admits its label, and the atom, which names neither the
+ * address nor a digest of it; nothing in this runtime reads a stored passage
+ * in a later job yet.
  */
 export interface HarnessJobPassage {
   ref: string;
   site: string;
   text: string;
   label: IFCLabel;
+  labelAssumed?: true;
+  address?: { url: string; label: IFCLabel };
 }
 
 /** How a job ended. */
@@ -423,8 +442,17 @@ export type HarnessJobResult =
       label?: IFCLabel;
 
       /**
+       * Present where something reached the run's model under an assumed
+       * label (`harnessCfcModelContextLabelAssumed`): `label` is then only
+       * what is known of the label.
+       */
+      labelAssumed?: true;
+
+      /**
        * The passages the result cites, in the order first cited, for the
-       * person's display alone (CFC BD34).
+       * person's display, and kept so that a later job of theirs whose
+       * ceiling admits each one's label may read it (CFC BD34, BD35), which
+       * nothing here does yet.
        */
       passages?: HarnessJobPassage[];
 
@@ -878,7 +906,25 @@ export const runHarnessJob = async (
             ref: passage.ref,
             site: passage.site,
             text: passage.text,
-            label: { confidentiality: [...passage.confidentiality] },
+            label: {
+              confidentiality: [...passage.confidentiality],
+              ...(passage.observed !== undefined
+                ? { integrity: [passage.observed] }
+                : {}),
+            },
+            ...(passage.labelAssumed === true
+              ? { labelAssumed: true as const }
+              : {}),
+            ...(passage.address !== undefined
+              ? {
+                address: {
+                  url: passage.address.url,
+                  label: {
+                    confidentiality: [...passage.address.confidentiality],
+                  },
+                },
+              }
+              : {}),
           }))
           : [];
       };
@@ -1068,6 +1114,9 @@ export const runHarnessJob = async (
     structuredResult,
     ...(loopResult.runState.cfcModelContext !== undefined
       ? { label: loopResult.runState.cfcModelContext.label }
+      : {}),
+    ...(harnessCfcModelContextLabelAssumed(loopResult.runState.cfcModelContext)
+      ? { labelAssumed: true as const }
       : {}),
     ...(passages.length > 0 ? { passages } : {}),
     handleTable: loopResult.runState.handleTable ??

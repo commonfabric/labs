@@ -52,6 +52,7 @@ import type {
 } from "../../src/tools/state-need.ts";
 import { type CommandHost, startCommandHost } from "../support/command-host.ts";
 import { FakeBrowserHost } from "../browsing/fake-browser-host.ts";
+import { passageFixture } from "../browsing/passage-fixture.ts";
 
 const PERSON = "did:key:zPerson";
 const CLINIC = "https://clinic.example";
@@ -1367,12 +1368,9 @@ describe("state_need", () => {
 
   it("refuses a need that names a passage, before anything is searched, and searches for one that names none", async () => {
     await using commandHost = answering([card()]);
-    const passage = sessions.mintRef({
-      kind: "passage",
-      text: "Dr. Lee, 1 Main St",
-      site: "https://dentists.example",
-      confidentiality: [],
-    });
+    const passage = sessions.mintRef(
+      passageFixture("Dr. Lee, 1 Main St", "https://dentists.example"),
+    );
 
     const { output, asked } = await state(commandHost.url, {
       ...OFFICE,

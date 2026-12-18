@@ -26,7 +26,9 @@ import {
   clausesEqual,
   type IFCLabel,
 } from "@commonfabric/runner/cfc";
+import { sha256 } from "@commonfabric/content-hash";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+import { encodeHex } from "@std/encoding/hex";
 
 import type { BrowsingAgentRole } from "./contracts/browsing-receipt.ts";
 
@@ -118,6 +120,61 @@ export const urlAddressAtom = (
   person: string,
   site: string,
 ): CfcConfClause => cfcAtom.resource(URL_ADDRESS_CLASS, person, { site });
+
+/** The type of the browser rung's provenance atom (CFC BD1). */
+export const BROWSER_OBSERVED_ATOM_TYPE =
+  "https://commonfabric.org/cfc/atom/browser/BrowserObserved";
+
+/** The harness code that mints a passage's `BrowserObserved` (CFC BD34). */
+export const BROWSER_PASSAGE_HARNESS = {
+  type: "https://commonfabric.org/cfc/atom/Builtin",
+  name: "browser-passage-v1",
+} as const;
+
+/**
+ * What a passage's text lets a reader believe (CFC BD34): that the harness
+ * found this text, with each run of white space read as one space, in the
+ * view a read showed the agent, which the harness may have shortened, of a
+ * document every frame of which was on `site`, in a session that, before that
+ * read, no agent of the run had run a script in, given input or handed to the
+ * person, and that the run had not taken over from an earlier job; when the
+ * harness
+ * recorded that read; and, where `secure` is set, that the document loaded
+ * over https with a certificate the engine accepted with no exception. Every
+ * field is that of the read the text was found in, from the harness's
+ * record, never from a model. It names neither the page's address nor a
+ * digest of it, which a guess could match. It claims neither the bytes the
+ * site sent, nor the text of the whole page, nor who wrote the text, nor
+ * that the run did not send it to the site, nor that it is true, nor that
+ * the site is an authority on it. It is bound to the whole text by
+ * `viewDigest`, so a value that repeats part of the passage does not carry
+ * it.
+ */
+export type BrowserObservedPassageAtom = {
+  type: typeof BROWSER_OBSERVED_ATOM_TYPE;
+  view: "passage";
+
+  /** The digest of the passage's text, white space read as one space. */
+  viewDigest: string;
+  site: string;
+
+  /** Whether the page was read in a locked-down session. */
+  credentialed: boolean;
+
+  /** Reported by the host for a locked-down session's page only. */
+  secure?: true;
+
+  /** When the harness recorded the read, as an RFC 3339 time. */
+  observedAt: string;
+  harness: typeof BROWSER_PASSAGE_HARNESS;
+};
+
+/**
+ * The digest a passage's atom names `text` by: `sha256:` and the hex of the
+ * SHA-256 of its UTF-8 bytes.
+ */
+export const browsingTextDigest = (text: string): string =>
+  `sha256:${encodeHex(sha256(new TextEncoder().encode(text)))}`;
 
 /** The alternative that releases a hit of the person's data to `site`. */
 export const releasedToSiteAtom = (
