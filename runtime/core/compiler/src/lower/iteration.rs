@@ -319,7 +319,8 @@ impl<'a> Lower<'a, '_> {
             (TypeDef::Map { .. }, []) => {
                 Ok(f.push(ty, Operation::MapNew { entries: vec![] }, Trace::new()))
             }
-            (TypeDef::Set { .. }, args) => {
+            (TypeDef::Set { element }, args) => {
+                let element = *element;
                 let set = f.push(ty, Operation::SetNew { values: vec![] }, Trace::new());
                 let Some(arg) = args.first() else {
                     return Ok(set);
@@ -331,7 +332,8 @@ impl<'a> Lower<'a, '_> {
                 )?;
                 let rows = self.collection_snapshot(f, rows);
                 Ok(self
-                    .iterate(f, rows, Some(set.clone()), |_, inner, v| {
+                    .iterate(f, rows, Some(set.clone()), |this, inner, v| {
+                        let v = this.convert_value(inner, v, element)?;
                         inner.push(
                             ty,
                             Operation::SetAdd {
@@ -449,7 +451,7 @@ impl<'a> Lower<'a, '_> {
             if !caller.array_from_sources.is_empty() {
                 for (key, binding) in &caller.env {
                     match binding {
-                        Binding::Local(v) | Binding::Mutable(_, v)
+                        Binding::Local(v) | Binding::Mutable(_, v, _)
                             if !v.allocations.ids.is_disjoint(&caller.array_from_sources) => {}
                         Binding::ProtectedComparatorCapture => {}
                         _ => continue,
@@ -1468,9 +1470,9 @@ impl<'a> Lower<'a, '_> {
                 index.trace,
             );
             array.trace.extend(index.trace);
-            return Ok(f
+            let item = f
                 .push(
-                    self.optional(element),
+                    self.ty(TypeDef::Optional { value: element }),
                     Operation::ArrayGet {
                         array: array.id,
                         index: index.id,
@@ -1478,7 +1480,16 @@ impl<'a> Lower<'a, '_> {
                     },
                     array.trace,
                 )
-                .with_allocations(f.project(&array.allocations, Element)));
+                .with_allocations(f.project(&array.allocations, Element));
+            // ArrayGet adds an absence layer even for optional elements.
+            // TypeScript gives a missing index and an undefined item the same type.
+            if matches!(
+                self.plan.types[element.0 as usize],
+                TypeDef::Optional { .. }
+            ) {
+                return self.map_optional(f, item, |_, _, value| Ok(value));
+            }
+            return Ok(item);
         }
         if matches!(name, "slice" | "values" | "toSorted" | "toReversed") {
             let mut bounds = vec![];

@@ -1930,6 +1930,90 @@ export const check = test("return only the first item", t => {
 }
 
 #[test]
+fn collection_replay_keeps_the_slice_bound_before_a_local_assignment() {
+    check_first_item_page(
+        "let limit = 1;
+  const page = s.items.slice(0, limit);
+  [2].forEach(n => { limit = n; });
+  return { page };",
+    );
+}
+
+#[test]
+fn collection_replay_destructures_named_filter_parameters() {
+    check_first_item_page(
+        r#"const match = ({ title }: { title: string }) => title === "x";
+  const page = s.items.filter(match);
+  return { page };"#,
+    );
+}
+
+#[test]
+fn collection_replay_keeps_the_index_after_a_destructured_parameter() {
+    check_first_item_page(
+        r#"const match = ({ title }: { title: string }, i: number) => title === "x" && i === 0;
+  return { page: s.items.filter(match) };"#,
+    );
+}
+
+#[cfg(test)]
+fn check_conditional_page(expression: &str) {
+    let pattern = r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+interface State { enabled: boolean; items: { title: string }[] }
+export default pattern((s: PatternState<State>) => {
+  const end = (enabled: boolean): number => {
+    if (!enabled) throw new Error("off");
+    return 1;
+  };
+  return { page: EXPRESSION };
+});"#;
+    let scenario = r#"import { test } from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("slice only when enabled", t => {
+  const ada = t.owner("Ada");
+  const off = App({ enabled: false, items: [{ title: "x" }] });
+  const on = App({ enabled: true, items: [{ title: "x" }, { title: "y" }] });
+  return [ada.sees(off.page, []), ada.sees(on.page, [{ title: "x" }])];
+});"#;
+    let plan = compile_scenario(&pattern.replace("EXPRESSION", expression), scenario);
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+}
+
+#[test]
+fn collection_replay_skips_the_slice_bound_when_disabled() {
+    check_conditional_page("s.enabled ? s.items.slice(0, end(s.enabled)) : []");
+}
+
+#[test]
+fn collection_replay_types_an_empty_consequent_from_the_slice() {
+    check_conditional_page("!s.enabled ? [] : s.items.slice(0, 1)");
+}
+
+#[test]
+fn collection_snapshot_widens_set_elements() {
+    check_first_item_page(
+        "const a = new Set<number>();
+  a.add(1);
+  const b = new Set<number | undefined>(a);
+  return { page: s.items.slice(0, b.size) };",
+    );
+}
+
+#[test]
+fn collection_snapshot_widens_spread_elements() {
+    check_first_item_page(
+        "const a = new Set<number>();
+  a.add(1);
+  const b: (number | undefined)[] = [...a];
+  return { page: s.items.slice(0, b.at(0) ?? 0) };",
+    );
+}
+
+#[test]
 fn collection_replay_preserves_slice_bound_writes_before_filtering() {
     check_first_item_page(
         r#"const seen = new Set<string>();

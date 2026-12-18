@@ -5064,6 +5064,7 @@ fn collection_replay_rejects_stateful_keyed_callbacks() {
         "s.items.map(r => <li>{mark(r.title)}</li>)",
         r#"s.items.map(r => r.title !== "" ? <li>{seen.add(r.title).size}</li> : <li/>)"#,
         r#"s.items.slice(0, seen.add("x").size).map(r => <li>{r.title}</li>)"#,
+        r#"seen.add("x").size === 1 && s.items.slice(0, seen.size).map(r => <li>{r.title}</li>)"#,
     ] {
         let error = refused(&request(&source.replace("LIST", list)), "PLAN-61");
         assert!(error.message.contains("collection mutation"), "{error:?}");

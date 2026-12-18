@@ -813,7 +813,16 @@ impl<'a> Lower<'a, '_> {
         };
         // Use the same named record layout for a bare row and a mapped record.
         edge = self.materialize_record(pipe, &f.file, edge, source.span())?;
-        let count = self.slice_argument(pipe, end)?;
+        // A query evaluates its window even when the guarded source is empty.
+        // Keep computed bounds inside the ordinary conditional expression.
+        let count = if guard.is_some() {
+            let Ok(argument) = self.list_argument(pipe, end) else {
+                return Ok(None);
+            };
+            Some(argument)
+        } else {
+            self.slice_argument(pipe, end)?
+        };
         let mut spec = self.window(None, count);
         if let Some(compare) = compare {
             let (compare, trace) = self.comparator(&f.file, compare, edge.row_type, None)?;
@@ -2288,6 +2297,12 @@ impl<'a> Lower<'a, '_> {
                 children.push(self.template_root(f, p, body.returned())?);
             }
             return Ok(TemplateNode::Fragment { children });
+        }
+        // A separate query starts at the projection snapshot, before the
+        // enclosing JSX expressions and guards have run.
+        let (base, _) = self.projection.as_ref().unwrap();
+        if f.wrote_capture(base.callback_start()) {
+            return Err(self.plan_error(&f.file, c.span, COLLECTION_MUTATION));
         }
         let mut pipe = Pipeline {
             ready: f.ready.clone(),

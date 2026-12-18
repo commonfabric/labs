@@ -622,7 +622,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// Applies the projection only on the edge where the payload exists.
-    fn map_optional(
+    pub(super) fn map_optional(
         &mut self,
         f: &mut Frame,
         v: Value,
@@ -857,7 +857,14 @@ impl<'a> Lower<'a, '_> {
                     );
                     let v = if snapshot {
                         let source = self.expr(f, &spread.argument)?;
-                        self.collection_snapshot(f, source)
+                        let rows = self.collection_snapshot(f, source);
+                        if rows.ty == ty {
+                            rows
+                        } else {
+                            self.map_values(f, rows, element, |this, inner, item| {
+                                this.convert_value(inner, item, element)
+                            })?
+                        }
                     } else {
                         self.expected(f, &spread.argument, ty)?
                     };

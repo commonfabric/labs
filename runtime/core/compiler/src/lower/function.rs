@@ -74,7 +74,8 @@ pub(super) enum Binding {
     Event,
     EventField(String),
     Local(Value),
-    Mutable(LocalId, Value),
+    // The slot has a write history independent of the value it holds.
+    Mutable(LocalId, Value, usize),
     EventPath(String, Vec<String>),
     Verb(HandlerId),
     Dialog(Map<String, Binding>),
@@ -191,18 +192,22 @@ impl Frame {
         caller.write_count = self.write_count;
         caller.last_unknown_write = caller.last_unknown_write.max(self.last_unknown_write);
         for binding in caller.env.values_mut() {
-            if let Binding::Local(value) | Binding::Mutable(_, value) = binding {
+            if let Binding::Local(value) | Binding::Mutable(_, value, _) = binding {
                 self.refresh(value);
             }
         }
         caller.heap = std::mem::take(&mut self.heap);
     }
 
-    pub(super) fn fresh_allocation(&self) -> Allocations {
+    fn fresh_site(&self) -> usize {
         let site = self.next_allocation.get();
         self.next_allocation.set(site + 1);
+        site
+    }
+
+    pub(super) fn fresh_allocation(&self) -> Allocations {
         Allocations {
-            ids: Set::from([site]),
+            ids: Set::from([self.fresh_site()]),
             all_local: true,
         }
     }
@@ -282,7 +287,7 @@ impl Frame {
 
     /// Includes authored writes to fresh locals. Internal pushes that build
     /// the result of a map or filter leave the allocation unmarked.
-    pub(super) fn mutates_collection(&self) -> bool {
+    pub(super) fn has_writes(&self) -> bool {
         self.write_count != 0
     }
 
@@ -297,13 +302,15 @@ impl Frame {
         if self.write_count == before {
             return Ok(true);
         }
+        let written = |id: &usize| {
+            self.heap
+                .get(id)
+                .is_some_and(|site| site.last_write > before)
+        };
         let changed = |key: &Key| match self.env.get(key) {
-            Some(Binding::Local(value) | Binding::Mutable(_, value)) => {
-                value.allocations.ids.iter().any(|id| {
-                    self.heap
-                        .get(id)
-                        .is_some_and(|site| site.last_write > before)
-                })
+            Some(Binding::Mutable(_, _, site)) if written(site) => true,
+            Some(Binding::Local(value) | Binding::Mutable(_, value, _)) => {
+                value.allocations.ids.iter().any(written)
             }
             _ => false,
         };
@@ -360,8 +367,8 @@ impl Frame {
             // Parameters can have a local slot without a known allocation.
             let value = match binding {
                 Binding::Local(value) if value.id == collection.id => value,
-                Binding::Mutable(id, value) if Some(*id) == local => value,
-                Binding::Local(value) | Binding::Mutable(_, value)
+                Binding::Mutable(id, value, _) if Some(*id) == local => value,
+                Binding::Local(value) | Binding::Mutable(_, value, _)
                     if !value.allocations.ids.is_disjoint(&affected) =>
                 {
                     value
@@ -394,7 +401,7 @@ impl Frame {
         }
         for (key, binding) in &mut self.env {
             let (target, value) = match (binding, inner.env.get(key)) {
-                (Binding::Mutable(id, target), Some(Binding::Mutable(other, value)))
+                (Binding::Mutable(id, target, _), Some(Binding::Mutable(other, value, _)))
                     if id == other =>
                 {
                     (target, value)
@@ -1150,7 +1157,7 @@ impl<'a> Lower<'a, '_> {
             return match b {
                 Binding::Field(name) => self.read(f, &name, s),
                 Binding::Local(v) => Ok(v),
-                Binding::Mutable(local, v) => Ok(f
+                Binding::Mutable(local, v, _) => Ok(f
                     .push(v.ty, Operation::LocalGet { local }, v.trace)
                     .with_allocations(v.allocations)),
                 Binding::EventPath(name, path) => {
@@ -1857,8 +1864,15 @@ impl<'a> Lower<'a, '_> {
             };
             Ok((inner, value))
         };
-        let (mut yes, mut a) = branch_value(0, branches[0], None)?;
-        let (mut no, mut b) = branch_value(1, branches[1], Some(a.ty))?;
+        let empty_first = matches!(branches[0].get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
+        let ((mut yes, mut a), (mut no, mut b)) = if empty_first {
+            let no = branch_value(1, branches[1], None)?;
+            (branch_value(0, branches[0], Some(no.1.ty))?, no)
+        } else {
+            let yes = branch_value(0, branches[0], None)?;
+            let no = branch_value(1, branches[1], Some(yes.1.ty))?;
+            (yes, no)
+        };
         if a.ty != b.ty {
             let checked = self.graph.checked(&f.file, span)?;
             if !checked.printable() {
@@ -2334,7 +2348,7 @@ impl<'a> Lower<'a, '_> {
         mut inner: Frame,
         key: Key,
         body: Body<'a>,
-        values: Vec<Binding>,
+        mut values: Vec<Binding>,
         signature: &Ty,
     ) -> Result<Option<Value>> {
         inner.take_call_heap(f);
@@ -2353,7 +2367,7 @@ impl<'a> Lower<'a, '_> {
                 if matches!(b, Binding::Row(..) | Binding::Column(..)) {
                     return Err(f.fail("pass the projected field as a scalar helper argument"));
                 }
-                let b = if let Binding::Mutable(local, v) = b.clone() {
+                let b = if let Binding::Mutable(local, v, _) = b.clone() {
                     let value = f
                         .push(v.ty, Operation::LocalGet { local }, v.trace)
                         .with_allocations(v.allocations);
@@ -2399,16 +2413,21 @@ impl<'a> Lower<'a, '_> {
         if body.params.items.len() != values.len() {
             return Err(f.fail("helper argument count"));
         }
+        // Destructuring emits field reads. Reserve every parameter slot first.
+        for binding in &mut values {
+            if let Binding::Local(value) = binding {
+                *value = capture(&mut inner, value);
+            }
+        }
         for (p, b) in body.params.items.iter().zip(values) {
             if p.initializer.is_some() {
                 return Err(f.fail("use fixed helper parameters"));
             }
-            let b = if let Binding::Local(v) = b {
-                Binding::Local(capture(&mut inner, &v))
+            if let Binding::Local(v) = b {
+                self.bind_value(&mut inner, &p.pattern, v)?;
             } else {
-                b
-            };
-            inner.bind(&p.pattern, b)?;
+                inner.bind(&p.pattern, b)?;
+            }
         }
         self.graph.budget.charge(
             &f.file,
@@ -2558,7 +2577,7 @@ impl<'a> Lower<'a, '_> {
                         }
                         continue;
                     }
-                    if f.pure && f.path.is_empty() && f.mutates_collection() {
+                    if f.pure && f.path.is_empty() && f.has_writes() {
                         f.initializer_writes.insert(e.span().start, f.write_count);
                     }
                     let binding = if v.kind == VariableDeclarationKind::Let {
@@ -2577,7 +2596,7 @@ impl<'a> Lower<'a, '_> {
                             local,
                             value: value.id,
                         });
-                        Binding::Mutable(local, value)
+                        Binding::Mutable(local, value, f.fresh_site())
                     } else if let Some(id) = self.verb(f, e)? {
                         Binding::Verb(id)
                     } else if matches!(self.binding(f, e), Some(Binding::State)) {
@@ -2768,7 +2787,7 @@ impl<'a> Lower<'a, '_> {
             .graph
             .symbol(&f.file, id)
             .ok_or_else(|| f.fail("unresolved assignment"))?;
-        let Some(Binding::Mutable(local, old)) = f.env.get(&key).cloned() else {
+        let Some(Binding::Mutable(local, old, site)) = f.env.get(&key).cloned() else {
             return Err(f.fail("assign a mutable binding"));
         };
         let mut v = if let ("=", Some(e)) = (op, rhs) {
@@ -2794,7 +2813,9 @@ impl<'a> Lower<'a, '_> {
         };
         v.trace.extend(f.branch.iter().cloned());
         f.effect(Operation::LocalSet { local, value: v.id });
-        f.env.insert(key, Binding::Mutable(local, v));
+        f.write_count += 1;
+        f.heap.entry(site).or_default().last_write = f.write_count;
+        f.env.insert(key, Binding::Mutable(local, v, site));
         Ok(())
     }
 

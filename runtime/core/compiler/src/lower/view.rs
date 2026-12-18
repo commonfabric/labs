@@ -9,7 +9,7 @@ mod selection;
 mod style;
 
 const COLLECTION_MUTATION: &str =
-    "A keyed JSX list cannot replay a source across a collection mutation.";
+    "A keyed JSX list cannot replay a source across a collection mutation or local assignment.";
 
 pub(super) enum ComputedBound {
     Query(QueryArgument, Option<Parameter>, Trace),
@@ -2298,7 +2298,7 @@ impl<'a> Lower<'a, '_> {
                 });
                 sources.insert(i, QueryEdge { node, row_type: ty });
             }
-            if prefix == 0 && !indexed && template.is_none() && !f.mutates_collection() {
+            if prefix == 0 && !indexed && template.is_none() && !f.has_writes() {
                 self.select_sources(
                     &base,
                     output,
