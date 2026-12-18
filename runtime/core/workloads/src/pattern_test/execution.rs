@@ -665,11 +665,10 @@ impl Runner<'_> {
     ) -> Result<(QueryOutput, Snapshot)> {
         let (mut projection, snapshot) = self.projection(actor, index, view, params)?;
         let query = self.instances[index].plan.verified().views[&view].query;
-        let output = projection
+        projection
             .remove(&(query, 0))
             .map(|output| (output, snapshot))
-            .ok_or_else(|| "missing delivered view".into());
-        output
+            .ok_or_else(|| "missing delivered view".into())
     }
 
     pub(super) fn projection(
