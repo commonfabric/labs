@@ -94,6 +94,7 @@ a review needs.
 | [27 Tool providers](27-tool-providers.md) | The interface every tool is behind, who vouches for a result's label, the providers built into the harness, and the protocol by which a program outside the harness supplies tools | The harness's tools, the sandbox, and the products that add tools |
 | [28 Harness runs and records](28-harness-runs-and-records.md) | The harness's commands, sessions, the one protocol a caller drives it by, profiles, the worker that serves requests from patterns, and the records a run leaves | CFS, the Weavers, the console, and operations |
 | [29 Harness targets and conformance](29-harness-targets-and-conformance.md) | The time and memory the harness itself may take, how a figure is taken, and the kit of tests that decides whether a harness conforms | Performance work and testing |
+| [30 Client replica](30-client-replica.md) | The SQLite file an engine client keeps between sessions: rows, positions, labels, plans, and unsettled events, starting from it, catching up, holding more than is shown, working with no connection, what may be kept, and eviction | SQLite, browser storage, the platforms' key stores, and CFC's rules on copies |
 
 Dependencies run in one direction. 02 and 03 depend on 05. 04 depends on 03. 06,
 07, and 08 depend on 04 and 05. 09 to 12 depend on 06 to 08. 15 depends on 06 to
@@ -111,6 +112,9 @@ states no requirement and maps each surface's needs onto 09 to 23 and 25.
 27 depends on 26, and on 19, 20, and 22 for the provider that reaches the
 engine. 28 depends on 26 and 27, and on 10 for requests from patterns. 29
 states what 26 to 28 are held to and depends on 01 and 14.
+
+30 specifies what an engine client keeps. It depends on 06 to 09, 13, 17,
+and 20.
 
 These documents sit beside the specification:
 
@@ -200,6 +204,7 @@ open to review.
 | D50 | One incremental execution engine serves every open space and every pattern feature: wishes, stored cross-space references, collections of instances, inside and outside links, titles, uploaded files, membership reads, space controls, reviewed actions, and row-only clients all run over one memory image and one sequencer. There is no stateless fallback evaluator. | Ruled |
 | D51 | Derived reads across spaces on one server read immutable published heads without locking the source's writer, propagate through hot graphs in topological rank order so a diamond evaluates each consumer once per wave, bound derivation depth at 16 hops, and leave parked spaces that have no rule trigger asleep behind persisted upstream watermarks, with operator telemetry and an optional idle-budgeted background catch-up sweep for shared intermediate hubs. | Ruled |
 | D52 | Every client interaction is signed with no pre-flight nonce exchange, indexing the session's ML-DSA-65 public key once per session and once per space store: discrete events and zero-round-trip reviewed gestures carry an inline signature bound to the session anchor, and high-frequency burst edits stream as keyed-hash-chained micro-frames that reflect as pending changes to other clients' live views and either seal in one coalesced batch signature or revert automatically when the seal deadline passes. | Ruled |
+| D53 | An engine client keeps a replica in SQLite on every platform, in the server's table layout, one file per deployment and reader, shared by the reader's tabs, windows, and processes. It starts from the replica, catches up from the positions it holds, and evaluates a view itself where it holds the view's whole input. Holding more than is shown is asked for by the client, bounded per session, and shed before any mounted view. The browser build includes SQLite. | Ruled for SQLite in the browser build, with predictions never waiting on a write (REPLICA-51). Proposed for the rest |
 
 ## Conventions
 
