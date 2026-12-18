@@ -16,6 +16,24 @@ pub(super) enum ComputedBound {
     Snapshot(&'static str),
 }
 
+pub(super) struct ProjectionSnapshot {
+    base: Frame,
+    params: Vec<Parameter>,
+    start: (usize, usize),
+}
+
+impl ProjectionSnapshot {
+    fn new(f: &Frame, params: &[Parameter]) -> Self {
+        // Frame clones share the allocation counter, which advances as
+        // enclosing guards allocate their own collections.
+        Self {
+            base: f.clone(),
+            params: params.to_vec(),
+            start: f.callback_start(),
+        }
+    }
+}
+
 struct Projection {
     item: bool,
     view: ViewId,
@@ -1821,7 +1839,7 @@ impl<'a> Lower<'a, '_> {
                 .values()
                 .any(|(_, t, _)| matches!(t,Ty::Author(name) if name=="members"))
         {
-            self.projection = Some((f.clone(), parameters.clone()));
+            self.projection = Some(ProjectionSnapshot::new(&f, &parameters));
         }
         let base = f;
         let mut first = true;
@@ -1951,7 +1969,9 @@ impl<'a> Lower<'a, '_> {
             } else if let Some(returned) = caller
                 && self.caller_collection(&f, returned, &parameters)?
             {
-                let saved = self.projection.replace((f.clone(), parameters.clone()));
+                let saved = self
+                    .projection
+                    .replace(ProjectionSnapshot::new(&f, &parameters));
                 let result = self.pipeline_output(&mut f, returned, query, &path)?;
                 self.projection = saved;
                 result

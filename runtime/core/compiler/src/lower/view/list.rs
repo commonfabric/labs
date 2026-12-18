@@ -154,7 +154,7 @@ impl<'a> Lower<'a, '_> {
         pipe: &mut Pipeline,
         e: &'a Expression<'a>,
     ) -> Result<QueryArgument> {
-        let (base, params) = self.projection.as_ref().unwrap();
+        let ProjectionSnapshot { base, params, .. } = self.projection.as_ref().unwrap();
         let (e, negative) = Self::bound_operand(e);
         if !negative
             && let Some(Binding::Local(value)) = self.binding(base, e)
@@ -236,7 +236,7 @@ impl<'a> Lower<'a, '_> {
         if let Ok(argument) = self.list_argument(pipe, bound) {
             return Ok(Some(argument));
         }
-        let (base, _) = self.projection.as_ref().unwrap();
+        let base = &self.projection.as_ref().unwrap().base;
         match self.computed_bound(base.clone(), bound, None)? {
             ComputedBound::Snapshot(reason) => {
                 pipe.unsafe_replay = Some((bound.span(), reason));
@@ -321,7 +321,7 @@ impl<'a> Lower<'a, '_> {
         pipe: &mut Pipeline,
         e: &'a Expression<'a>,
     ) -> Result<Option<QueryEdge>> {
-        let Some((base, _)) = self.projection.as_ref() else {
+        let Some(ProjectionSnapshot { base, .. }) = self.projection.as_ref() else {
             return Ok(None);
         };
         let Expression::CallExpression(slice) = e.get_inner_expression() else {
@@ -698,12 +698,13 @@ impl<'a> Lower<'a, '_> {
         guard: &'a Expression<'a>,
         path: &str,
     ) -> Result<QueryEdge> {
-        let (base, _) = self.projection.as_ref().unwrap();
+        let ProjectionSnapshot { base, params, .. } = self.projection.as_ref().unwrap();
         self.graph.budget.charge(
             &base.file,
             64 * (base.types.len() + base.env.len() + base.block.instructions.len()),
         )?;
-        let (mut f, params) = self.projection.clone().unwrap();
+        let mut f = base.clone();
+        let params = params.clone();
         self.fork_projection(&mut f);
         let start = f.callback_start();
         let test = self.expr(&mut f, guard)?;
@@ -1743,7 +1744,7 @@ impl<'a> Lower<'a, '_> {
         pipe: &mut Pipeline,
         mut e: &'a Expression<'a>,
     ) -> Result<&'a Expression<'a>> {
-        let (base, _) = self.projection.as_ref().unwrap();
+        let base = &self.projection.as_ref().unwrap().base;
         for _ in 0..64 {
             let Some((key, init)) = self.list_alias(&base.file, e) else {
                 break;
@@ -1775,12 +1776,12 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<QueryEdge> {
         self.graph
             .budget
-            .charge(&self.projection.as_ref().unwrap().0.file, 64)?;
+            .charge(&self.projection.as_ref().unwrap().base.file, 64)?;
         let e = self.replay_initializer(pipe, e)?;
         if let Some(edge) = self.vector_window(pipe, e)? {
             return Ok(edge);
         }
-        let (base, _) = self.projection.as_ref().unwrap();
+        let base = &self.projection.as_ref().unwrap().base;
         let file = base.file.clone();
         if depth > 64 {
             return Err(self.plan_error(&file, site, "list pipeline too deep"));
@@ -2073,7 +2074,7 @@ impl<'a> Lower<'a, '_> {
         c: &'a CallExpression<'a>,
         item: Option<(ViewId, TemplateId)>,
     ) -> Result<QueryEdge> {
-        let (base, params) = self.projection.as_ref().unwrap();
+        let ProjectionSnapshot { base, params, .. } = self.projection.as_ref().unwrap();
         self.graph
             .budget
             .charge(&base.file, 64 * (base.types.len() + base.env.len()))?;
@@ -2300,8 +2301,7 @@ impl<'a> Lower<'a, '_> {
         }
         // A separate query starts at the projection snapshot, before the
         // enclosing JSX expressions and guards have run.
-        let (base, _) = self.projection.as_ref().unwrap();
-        if f.wrote_capture(base.callback_start()) {
+        if f.wrote_capture(self.projection.as_ref().unwrap().start) {
             return Err(self.plan_error(&f.file, c.span, COLLECTION_MUTATION));
         }
         let mut pipe = Pipeline {

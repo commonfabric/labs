@@ -5051,6 +5051,26 @@ fn collection_replay_preserves_row_exports_across_unrelated_writes() {
 }
 
 #[test]
+fn keyed_lists_allow_a_guard_to_mutate_a_helper_local_set() {
+    let source = r#"import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+
+    function distinct(a: string, b: string): boolean {
+        const seen = new Set<string>();
+        return seen.add(a).add(b).size === 2;
+    }
+
+    export default pattern((s: PatternState<{
+        a: string;
+        b: string;
+        items: { title: string }[];
+    }>) => ({
+        [UI]: <ul>{distinct(s.a, s.b) &&
+            s.items.map(r => <li>{r.title}</li>)}</ul>
+    }));"#;
+    accepted(&request(source));
+}
+
+#[test]
 fn collection_replay_rejects_stateful_keyed_callbacks() {
     let source = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
     export default pattern((s: PatternState<{ items: { title: string }[] }>) => {
