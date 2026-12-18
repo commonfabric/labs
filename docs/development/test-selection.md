@@ -399,6 +399,16 @@ workflow. A run's lanes come from two jobs.
   says why it did not open, runs every other batch, and fails, with each batch
   it did not run named in its closing summary and raised as an error annotation
   saying it did not run and why.
+- A lane looks at the checkout's tracked files before it opens its
+  capabilities, and again once every batch has run and its capabilities
+  have closed (`base/ci/src/clean-tree.ts`). A test run reads the checkout
+  and writes nothing into it, so a tracked file the batches changed, such
+  as a lockfile a program was not told to hold, fails the lane, which names
+  each file. It compares with what it found rather than with the commit,
+  so a checkout changed before the lane began is no failure of its own.
+  Untracked files are build output and caches, and are not asked about.
+  Nothing can ask a lane to run this, so it records nothing
+  (`docs/specs/test-records.md`): its verdict is the lane's.
 - After each batch, the lane raises GitHub Actions error annotations for the
   failures it fails for, with a local rerun command where one exists. These
   appear while the remaining batches, diagnostic reruns, and coverage work
