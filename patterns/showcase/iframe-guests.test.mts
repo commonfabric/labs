@@ -20,10 +20,9 @@ async function exercise(
   rows: Record<string, object[]>,
   verb: string,
   interact: (frame: FrameLocator) => Promise<void>,
-  documentName = "guest.html",
 ) {
   const dir = new URL("./iframe-" + name + "/", import.meta.url);
-  const html = await Deno.readTextFile(new URL(documentName, dir));
+  const html = await Deno.readTextFile(new URL("guest.html", dir));
   const script = await Deno.readTextFile(new URL("guest.js", dir));
   const srcdoc = html + "<script>" +
     script.replace(/<\/script/gi, "<\\/script") + "</script>";
@@ -223,25 +222,26 @@ describe("compiled showcase guests", () => {
     );
     expect(args).toEqual({ value: "pulse" });
   });
-  it("shows private entries and bookmarks the selected observation", async () => {
+  it("selects a signal for the native fieldbook", async () => {
     const args = await exercise(
       "signal-atlas",
-      { selected: "north" },
+      { cursor: 72, band: "all" },
       {
-        observations: [{ id: "north", label: "North" }],
-        bookmarks: [{ observation_id: "north", note: "First reading" }],
-        hypotheses: [{ title: "Echo", narrative: "Second pulse" }],
+        observations: [{
+          id: "north",
+          label: "North",
+          x: 24,
+          y: 31,
+          observedAt: 12,
+          strength: 0.8,
+          band: "pulse",
+        }],
+        routes: [],
       },
-      "bookmark",
-      async (f) => {
-        await f.locator("#bookmarks").getByText("First reading").waitFor();
-        await f.locator("#hypotheses").getByText("Second pulse").waitFor();
-        await f.locator("#bookmark-note").fill("Later reading");
-        await f.locator("#add-bookmark").click();
-      },
-      "fieldbook.html",
+      "select",
+      (f) =>
+        f.getByRole("button", { name: /North, pulse band/ }).press("Enter"),
     );
-    expect(args.observationId).toBe("north");
-    expect(args.note).toBe("Later reading");
+    expect(args).toEqual({ id: "north" });
   });
 });

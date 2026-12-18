@@ -96,6 +96,11 @@ const start = handler<void, State>((_, s) => {
   s.started = true;
 });
 
+/** Module rotations advance in whole quarter turns. */
+function checkTurns(turns: number): void {
+  if (Math.floor(turns) !== turns) throw new Error("Use whole quarter turns.");
+}
+
 const add = handler<
   {
     newId: string;
@@ -115,6 +120,8 @@ const add = handler<
   },
   State
 >((e, s) => {
+  checkTurns(e.turns);
+  if (e.newId.trim() === "") throw new Error("Enter a module ID.");
   if (
     e.kind !== "hub" && e.kind !== "cargo" && e.kind !== "solar" &&
     e.kind !== "relay" && e.kind !== "habitat"
@@ -156,6 +163,7 @@ const transform = handler<
   },
   State
 >((e, s) => {
+  checkTurns(e.turns);
   const m = s.modules.find((m) => m === e.part);
   if (m !== undefined) {
     if (!e.rotate || m.claim !== "") {
@@ -191,6 +199,7 @@ const snap = handler<
   },
   State
 >((e, s) => {
+  checkTurns(e.turns);
   const m = s.modules.find((m) => m === e.part);
   const target = s.modules.find((t) => t.id === e.target);
   if (
@@ -207,6 +216,7 @@ const snap = handler<
 
 const bookmark = handler<{ moduleId: string; enabled: boolean }, State>(
   (e, s) => {
+    if (e.moduleId.trim() === "") throw new Error("Enter a module ID.");
     const old = s.bookmarks.find((b) => b.moduleId === e.moduleId);
     if (old === undefined && e.enabled) {
       s.bookmarks.push({ moduleId: e.moduleId });

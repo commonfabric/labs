@@ -101,3 +101,68 @@ export const scene =
       b.sees(p.accent, "#f4b860"),
     ];
   });
+
+/** Every path that places a module uses whole quarter turns. */
+export const placement =
+  test("rejects blank module IDs and fractional rotations", (t) => {
+    const a = t.owner("Ada");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      a.sends(p.add, {
+        newId: "",
+        label: "Relay",
+        kind: "relay",
+        x: 1,
+        y: 1,
+        z: 2,
+        turns: 0,
+        red: 0.2,
+        green: 0.5,
+        blue: 0.6,
+        claim: "",
+        target: "",
+        connector: "",
+        lock: "",
+      }).refused("handler"),
+      a.sends(p.add, {
+        newId: "relay",
+        label: "Relay",
+        kind: "relay",
+        x: 1,
+        y: 1,
+        z: 2,
+        turns: 0.5,
+        red: 0.2,
+        green: 0.5,
+        blue: 0.6,
+        claim: "",
+        target: "",
+        connector: "",
+        lock: "",
+      }).refused("handler"),
+      a.sends(p.bookmark, { moduleId: " ", enabled: true }).refused("handler"),
+      a.sends(p.transform, ({ read }) => ({
+        part: read(p.modules)[1],
+        x: 5,
+        y: 1.2,
+        z: 0,
+        turns: -0.5,
+        rotate: true,
+      })).refused("handler"),
+      a.sends(p.snap, ({ read }) => ({
+        part: read(p.modules)[1],
+        claim: "join",
+        connector: "port-lock",
+        target: "module-junction-nine",
+        lock: "east-lock",
+        turns: 1.5,
+      })).refused("handler"),
+      a.sees(
+        p.modules,
+        (rows) =>
+          rows.length === 4 && rows[1].turns === 0 && rows[1].claim === "",
+      ),
+      a.sees(p.bookmarks, []),
+    ];
+  });

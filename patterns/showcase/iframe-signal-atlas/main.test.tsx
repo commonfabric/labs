@@ -1,6 +1,11 @@
 /** Exercises the projections and gestures of Signal Propagation Atlas. */
 
-import { test } from "@commonfabric/pattern-language/test";
+import {
+  button,
+  control,
+  field,
+  test,
+} from "@commonfabric/pattern-language/test";
 
 import App from "./main.tsx";
 
@@ -146,5 +151,99 @@ export const bounds =
       a.sees(p.bookmarks, []),
       a.sees(p.scale, 1),
       a.sees(p.observations, []),
+    ];
+  });
+
+/** Private entries remain readable while the map accepts shared edits. */
+export const panel =
+  test("renders only the viewer's fieldbook beside the shared map", (t) => {
+    const a = t.owner("Ada");
+    const b = t.writer("Ben");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      a.sends(p.select, { id: "obs-aurora-12" }),
+      a.fills(field("Bookmark note"), "First light"),
+      a.presses(button("Add bookmark")),
+      a.fills(field("Hypothesis title"), "Reflection"),
+      a.fills(field("Hypothesis narrative"), "Ice reflects pulses"),
+      a.presses(button("Add hypothesis")),
+      a.sees(control("listitem", "Bookmark").all.textContent, [
+        "Aurora Shelf — First light",
+      ]),
+      a.sees(control("listitem", "Hypothesis").all.textContent, [
+        "Reflection — Ice reflects pulses",
+      ]),
+      b.lacks(control("listitem", "Bookmark")),
+      b.lacks(control("listitem", "Hypothesis")),
+      b.sends(p.select, { id: "obs-cinder-27" }),
+      b.fills(field("Bookmark note"), "Late drift"),
+      b.presses(button("Add bookmark")),
+      b.fills(field("Hypothesis title"), "Tides"),
+      b.fills(field("Hypothesis narrative"), "Currents carry signals"),
+      b.presses(button("Add hypothesis")),
+      b.sees(control("listitem", "Bookmark").all.textContent, [
+        "Cinder Cay — Late drift",
+      ]),
+      b.sees(control("listitem", "Hypothesis").all.textContent, [
+        "Tides — Currents carry signals",
+      ]),
+      a.sends(p.observe, {
+        newId: "east",
+        label: "East",
+        x: 76,
+        y: 20,
+        observedAt: 40,
+        strength: 0.4,
+        band: "pulse",
+      }),
+      b.sees(p.observations, (rows) => rows[6].label === "East"),
+      b.sends(p.observe, {
+        newId: "west",
+        label: "West",
+        x: 14,
+        y: 36,
+        observedAt: 45,
+        strength: 0.6,
+        band: "echo",
+      }),
+      a.sees(p.observations, (rows) => rows[7].label === "West"),
+      a.sees(control("listitem", "Bookmark").all.textContent, [
+        "Aurora Shelf — First light",
+      ]),
+      a.sees(control("listitem", "Hypothesis").all.textContent, [
+        "Reflection — Ice reflects pulses",
+      ]),
+    ];
+  });
+
+/** Route departures share the map's timeline and layers have fixed names. */
+export const mapControls =
+  test("rejects departures outside the timeline and unknown layers", (t) => {
+    const a = t.owner("Ada");
+    const p = App({});
+    return [
+      a.sends(p.start, undefined),
+      a.sends(p.link, {
+        newId: "early",
+        fromObservationId: "obs-aurora-12",
+        toObservationId: "obs-cinder-27",
+        departedAt: -1,
+        duration: 5,
+        band: "echo",
+      }).refused("handler"),
+      a.sends(p.link, {
+        newId: "late",
+        fromObservationId: "obs-aurora-12",
+        toObservationId: "obs-cinder-27",
+        departedAt: 101,
+        duration: 5,
+        band: "echo",
+      }).refused("handler"),
+      a.sees(p.routes, (rows) => rows.length === 5),
+      a.sends(p.layer, { layer: "unknown", enabled: false }).refused("handler"),
+      a.sees(p.propagation, true),
+      a.sends(p.layer, { layer: "propagation", enabled: false }),
+      a.sees(p.propagation, false),
     ];
   });

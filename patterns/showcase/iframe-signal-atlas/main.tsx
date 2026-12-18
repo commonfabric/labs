@@ -14,10 +14,10 @@ import {
   TITLE,
   UI,
 } from "@commonfabric/pattern-language";
+
 import type {
   Bookmark,
   Contract,
-  FieldbookContract,
   Hypothesis,
   Observation,
   Route,
@@ -32,12 +32,15 @@ type Private<T> = Confidential<
   }]
 >;
 
-/** Shared rows and scoped preferences projected into the frame. */
+/** Shared map, private fieldbook and session controls. */
 interface State {
   observations: PerSpace<Default<Observation[], []>>;
   routes: PerSpace<Default<Route[], []>>;
   bookmarks: PerUser<Private<Default<Bookmark[], []>>>;
   hypotheses: PerUser<Private<Default<Hypothesis[], []>>>;
+  bookmarkNote: PerSession<Private<Default<string, "">>>;
+  hypothesisTitle: PerSession<Private<Default<string, "">>>;
+  hypothesisNarrative: PerSession<Private<Default<string, "">>>;
   cursor: PerSession<Default<number, 72>>;
   band: PerSession<Default<string, "all">>;
   selected: PerSession<Default<string, "">>;
@@ -52,11 +55,6 @@ interface State {
 
 const Frame = guest<Contract>({
   document: "./guest.html",
-  script: "./guest.js",
-});
-
-const Fieldbook = guest<FieldbookContract>({
-  document: "./fieldbook.html",
   script: "./guest.js",
 });
 
@@ -204,7 +202,10 @@ const link = handler<
   State
 >((e, s) => {
   checkBand(e.band);
-  if (e.duration <= 0 || s.routes.some((r) => r.id === e.newId)) {
+  if (
+    e.departedAt < 0 || e.departedAt > 100 || e.duration <= 0 ||
+    s.routes.some((r) => r.id === e.newId)
+  ) {
     throw new Error("Invalid route.");
   }
   if (
@@ -238,7 +239,8 @@ const setBand = handler<{ value: string }, State>((e, s) => {
 const layer = handler<{ layer: string; enabled: boolean }, State>((e, s) => {
   if (e.layer === "terrain") s.terrain = e.enabled;
   else if (e.layer === "routes") s.showRoutes = e.enabled;
-  else s.propagation = e.enabled;
+  else if (e.layer === "propagation") s.propagation = e.enabled;
+  else throw new Error("Unknown layer.");
 });
 
 const pan = handler<{ x: number; y: number; scale: number }, State>((e, s) => {
@@ -276,65 +278,192 @@ const hypothesize = handler<
   });
 });
 
+/** Native textareas deliver their drafts in the value field. */
+type DraftChange = { value: string };
+
+const editNote = handler<DraftChange, State>((e, s) => {
+  s.bookmarkNote = e.value;
+});
+
+const editTitle = handler<DraftChange, State>((e, s) => {
+  s.hypothesisTitle = e.value;
+});
+
+const editNarrative = handler<DraftChange, State>((e, s) => {
+  s.hypothesisNarrative = e.value;
+});
+
+// Capture private drafts in the button event. The server can clear a
+// submitted draft, but cannot read its confidential session value.
+const saveBookmark = handler<{ observationId: string; note: string }, State>(
+  (e, s, { time }) => {
+    if (!s.observations.some((o) => o.id === e.observationId)) {
+      throw new Error("Choose an existing observation.");
+    }
+    const note = e.note.trim();
+    s.bookmarks.push({
+      id: `bookmark-${s.bookmarks.length}`,
+      observation_id: e.observationId,
+      note: note === "" ? "Revisit this signal" : note,
+      created_at: time * 1000,
+    });
+    s.bookmarkNote = "";
+  },
+);
+
+const saveHypothesis = handler<{ title: string; narrative: string }, State>(
+  (e, s, { time }) => {
+    const title = e.title.trim();
+    const narrative = e.narrative.trim();
+    if (title === "" || narrative === "") {
+      throw new Error("Enter a title and an interpretation.");
+    }
+    s.hypotheses.push({
+      id: `hypothesis-${s.hypotheses.length}`,
+      title,
+      narrative,
+      status: "open",
+      created_at: time * 1000,
+    });
+    s.hypothesisTitle = "";
+    s.hypothesisNarrative = "";
+  },
+);
+
 /** Binds the same actions for browser and native clients. */
-export default pattern((s: PatternState<State>) => ({
-  observations: s.observations,
-  routes: s.routes,
-  bookmarks: s.bookmarks,
-  hypotheses: s.hypotheses,
-  cursor: s.cursor,
-  band: s.band,
-  selected: s.selected,
-  terrain: s.terrain,
-  propagation: s.propagation,
-  showRoutes: s.showRoutes,
-  x: s.x,
-  y: s.y,
-  scale: s.scale,
-  started: s.started,
-  start: start(s),
-  observe: observe(s),
-  link: link(s),
-  select: select(s),
-  setTime: setTime(s),
-  setBand: setBand(s),
-  layer: layer(s),
-  pan: pan(s),
-  bookmark: bookmark(s),
-  hypothesize: hypothesize(s),
-  [TITLE]: "Signal Propagation Atlas",
-  [UI]: (
-    <cf-vstack>
-      <Frame
-        observations={s.observations}
-        routes={s.routes}
-        cursor={s.cursor}
-        band={s.band}
-        selected={s.selected}
-        terrain={s.terrain}
-        propagation={s.propagation}
-        showRoutes={s.showRoutes}
-        x={s.x}
-        y={s.y}
-        scale={s.scale}
-        started={s.started}
-        onStart={start(s)}
-        onObserve={observe(s)}
-        onLink={link(s)}
-        onSelect={select(s)}
-        onSetTime={setTime(s)}
-        onSetBand={setBand(s)}
-        onLayer={layer(s)}
-        onPan={pan(s)}
-      />
-      <Fieldbook
-        observations={s.observations}
-        selected={s.selected}
-        bookmarks={s.bookmarks}
-        hypotheses={s.hypotheses}
-        onBookmark={bookmark(s)}
-        onHypothesize={hypothesize(s)}
-      />
-    </cf-vstack>
-  ),
-}));
+export default pattern((s: PatternState<State>) => {
+  const addBookmark = saveBookmark(s);
+  const addHypothesis = saveHypothesis(s);
+  return {
+    observations: s.observations,
+    routes: s.routes,
+    bookmarks: s.bookmarks,
+    hypotheses: s.hypotheses,
+    cursor: s.cursor,
+    band: s.band,
+    selected: s.selected,
+    terrain: s.terrain,
+    propagation: s.propagation,
+    showRoutes: s.showRoutes,
+    x: s.x,
+    y: s.y,
+    scale: s.scale,
+    started: s.started,
+    start: start(s),
+    observe: observe(s),
+    link: link(s),
+    select: select(s),
+    setTime: setTime(s),
+    setBand: setBand(s),
+    layer: layer(s),
+    pan: pan(s),
+    bookmark: bookmark(s),
+    hypothesize: hypothesize(s),
+    [TITLE]: "Signal Propagation Atlas",
+    [UI]: (
+      <cf-vstack>
+        <Frame
+          observations={s.observations}
+          routes={s.routes}
+          cursor={s.cursor}
+          band={s.band}
+          selected={s.selected}
+          terrain={s.terrain}
+          propagation={s.propagation}
+          showRoutes={s.showRoutes}
+          x={s.x}
+          y={s.y}
+          scale={s.scale}
+          started={s.started}
+          onStart={start(s)}
+          onObserve={observe(s)}
+          onLink={link(s)}
+          onSelect={select(s)}
+          onSetTime={setTime(s)}
+          onSetBand={setBand(s)}
+          onLayer={layer(s)}
+          onPan={pan(s)}
+        />
+        <section style="padding:1rem">
+          <h2>Personal fieldbook</h2>
+          <div style="display:flex;flex-wrap:wrap;align-items:flex-start;gap:2rem">
+            <section style="flex:1 1 18rem;display:grid;gap:0.75rem">
+              <h3>Bookmarks</h3>
+              <p>
+                {s.observations.find((o) => o.id === s.selected)?.label ??
+                  "Select a signal on the map."}
+              </p>
+              <textarea
+                rows={1}
+                aria-label="Bookmark note"
+                placeholder="Why this matters"
+                value={s.bookmarkNote}
+                onInput={editNote(s)}
+              />
+              <button
+                type="button"
+                disabled={s.selected === ""}
+                onClick={() =>
+                  addBookmark({
+                    observationId: s.selected,
+                    note: s.bookmarkNote,
+                  })}
+              >
+                Add bookmark
+              </button>
+              <ul>
+                {s.bookmarks.map((mark) => (
+                  <li role="listitem" aria-label="Bookmark">
+                    <strong>
+                      {s.observations.find((o) =>
+                        o.id === mark.observation_id
+                      )
+                        ?.label ?? mark.observation_id}
+                    </strong>
+                    {" — "}
+                    <span>{mark.note}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+            <section style="flex:1 1 18rem;display:grid;gap:0.75rem">
+              <h3>Hypotheses</h3>
+              <textarea
+                rows={1}
+                aria-label="Hypothesis title"
+                placeholder="Hypothesis title"
+                value={s.hypothesisTitle}
+                onInput={editTitle(s)}
+              />
+              <textarea
+                aria-label="Hypothesis narrative"
+                placeholder="Describe the pattern you suspect"
+                value={s.hypothesisNarrative}
+                onInput={editNarrative(s)}
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  addHypothesis({
+                    title: s.hypothesisTitle,
+                    narrative: s.hypothesisNarrative,
+                  })}
+              >
+                Add hypothesis
+              </button>
+              <ul>
+                {s.hypotheses.map((h) => (
+                  <li role="listitem" aria-label="Hypothesis">
+                    <strong>{h.title}</strong>
+                    {" — "}
+                    <span>{h.narrative}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          </div>
+        </section>
+      </cf-vstack>
+    ),
+  };
+});
