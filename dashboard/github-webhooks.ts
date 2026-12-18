@@ -113,8 +113,8 @@ export class GitHubWebhooks {
   /**
    * Opens a connection to the relay unless one is open or opening, and
    * resolves once the attempt has opened one or failed. A connection that
-   * cannot be opened is left for the next call, and logged unless the attempt
-   * before it failed too. An open connection that has carried nothing for
+   * cannot be opened, or that fails before it carries a delivery, is left for
+   * the next call, and logged unless the attempt before it failed too. An open connection that has carried nothing for
    * RELAY_QUIET_MS is ended and replaced, as is one that carried a delivery
    * and then ended.
    */
@@ -130,10 +130,7 @@ export class GitHubWebhooks {
     const connect = this.#connect;
     if (connect === undefined) return Promise.resolve();
     this.#opening ??= connect().then(
-      (connection) => {
-        this.#refused = false;
-        void this.#hear(connection);
-      },
+      (connection) => void this.#hear(connection),
       (error) => {
         if (this.#refused) return;
         this.#refused = true;
@@ -168,6 +165,7 @@ export class GitHubWebhooks {
         if (frame === undefined) break;
         this.#heardAt = Date.now();
         this.#heard = true;
+        this.#refused = false;
         open.replace = true;
         const { delivery } = frame;
         if (delivery === undefined) {
@@ -177,10 +175,15 @@ export class GitHubWebhooks {
         if (!isReadable(delivery) || !this.#dispatch(delivery)) break;
       }
     } catch (error) {
-      console.error(
-        "GitHub webhook relay: the connection failed:",
-        describeFailure(error),
-      );
+      // A connection that fails before it carries a delivery, as one whose
+      // TLS handshake fails does, counts as one that could not be opened.
+      if (this.#heard || !this.#refused) {
+        console.error(
+          "GitHub webhook relay: the connection failed:",
+          describeFailure(error),
+        );
+      }
+      this.#refused ||= !this.#heard;
     } finally {
       this.#open = undefined;
       open.frames.release();
@@ -216,15 +219,23 @@ export class GitHubWebhooks {
 }
 
 /**
- * The relay's connection for the running dashboard, at the `host:port` the
- * `GITHUB_WEBHOOK_RELAY` environment variable names, by default the stage
- * relay's subscriber address. An empty `GITHUB_WEBHOOK_RELAY` turns it off.
- * Nothing connects until the server calls `connect()`.
+ * The name on the stage relay's certificate, which is also the host its
+ * subscriber listener is reached at from outside the stage cluster.
+ */
+const RELAY_SERVER_NAME = "github-webhooks.stage.commonfabric.dev";
+
+/**
+ * The relay's connection for the running dashboard, over TLS, at the
+ * `host:port` the `GITHUB_WEBHOOK_RELAY_ADDRESS` environment variable names,
+ * by default the stage relay's subscriber listener at its public name. At any
+ * address, the relay has to present a certificate for that public name. An
+ * empty `GITHUB_WEBHOOK_RELAY_ADDRESS` turns it off. Nothing connects until
+ * the server calls `connect()`.
  */
 export const githubWebhooks = new GitHubWebhooks(
   relayAddress(
-    Deno.env.get("GITHUB_WEBHOOK_RELAY") ??
-      "github-webhooks.stage.commonfabric.dev:8081",
+    Deno.env.get("GITHUB_WEBHOOK_RELAY_ADDRESS") ?? `${RELAY_SERVER_NAME}:443`,
+    { serverName: RELAY_SERVER_NAME },
   ),
 );
 
