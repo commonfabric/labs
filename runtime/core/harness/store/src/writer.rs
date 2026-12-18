@@ -3,7 +3,7 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering, mpsc},
+    sync::{Arc, Mutex, atomic::Ordering, mpsc},
     thread::JoinHandle,
 };
 
@@ -81,7 +81,7 @@ pub(crate) enum Command {
         done: Done<Created>,
     },
     Append {
-        id: String,
+        durable: watch::Sender<u64>,
         no: i64,
         rows: Vec<Row>,
         marks: Vec<Mark>,
@@ -131,7 +131,7 @@ enum Owed {
     ),
     Done(Done<()>),
     /// The session's events below this position are durable.
-    Durable(String, u64),
+    Durable(watch::Sender<u64>, u64),
 }
 
 struct Writer {
@@ -178,7 +178,7 @@ impl Writer {
             #[cfg(test)]
             let first = match first {
                 Command::Hold(gate) => {
-                    let _ = gate.recv();
+                    while gate.recv().is_ok() {}
                     continue;
                 }
                 other => other,
@@ -194,7 +194,10 @@ impl Writer {
             std::thread::sleep(std::time::Duration::from_millis(
                 self.faults.commit_delay_ms,
             ));
-            let mut batch = batch.into_iter();
+            // Include commands queued while SQLite applies the batch. A sync
+            // can arrive just after its append. Bound the extra work so a
+            // steady stream of appends cannot postpone the commit.
+            let mut batch = batch.into_iter().chain(queue.try_iter().take(256));
             let mut owed = Vec::new();
             match self.commit(&mut batch, &mut owed) {
                 Ok(()) => {
@@ -237,7 +240,7 @@ impl Writer {
     /// reply is dropped.
     fn commit(
         &mut self,
-        batch: &mut std::vec::IntoIter<Command>,
+        batch: &mut impl Iterator<Item = Command>,
         owed: &mut Vec<Owed>,
     ) -> Result<(), StoreError> {
         let mut events_left = self.events_left;
@@ -260,7 +263,7 @@ impl Writer {
                     }
                 }
                 Command::Append {
-                    id,
+                    durable,
                     no,
                     rows,
                     marks,
@@ -271,12 +274,11 @@ impl Writer {
                         events_left = Some(0);
                         break;
                     }
+                    let mut insert = transaction.prepare_cached(
+                        "INSERT INTO event (key, kind, body) VALUES (?1, ?2, ?3)",
+                    )?;
                     for row in &rows {
-                        transaction
-                            .prepare_cached(
-                                "INSERT INTO event (key, kind, body) VALUES (?1, ?2, ?3)",
-                            )?
-                            .execute(params![key(no, row.position), row.kind, row.body])?;
+                        insert.execute(params![key(no, row.position), row.kind, row.body])?;
                     }
                     events_left = events_left.map(|left| left - rows.len() as u64);
                     let Some(last) = rows.last().map(|row| row.position) else {
@@ -301,7 +303,7 @@ impl Writer {
                             )?;
                         }
                     }
-                    owed.push(Owed::Durable(id, last + 1));
+                    owed.push(Owed::Durable(durable, last + 1));
                 }
                 Command::Handles { no, rows } => {
                     for row in rows {
@@ -356,9 +358,7 @@ impl Writer {
                 }
                 Command::Sync { done } => owed.push(Owed::Done(done)),
                 #[cfg(test)]
-                Command::Hold(gate) => {
-                    let _ = gate.recv();
-                }
+                Command::Hold(gate) => while gate.recv().is_ok() {},
             }
         }
         transaction.commit()?;
@@ -370,7 +370,6 @@ impl Writer {
     /// Tells the callers of a committed batch, and those that follow its
     /// sessions, that it is durable.
     fn settle(&self, owed: Vec<Owed>) {
-        let mut tails = lock(&self.shared.tails);
         for item in owed {
             match item {
                 Owed::Created(done, created) => {
@@ -381,14 +380,21 @@ impl Writer {
                         // already: that tail is kept, and this one is the tail
                         // of a session no one has appended to.
                         if let Some((id, no)) = tail {
-                            tails.entry(id).or_insert_with(|| Tail {
-                                no,
-                                next: 1,
-                                handles: 0,
-                                turn: None,
-                                durable: watch::channel(1).0,
-                                closed: false,
-                            });
+                            self.shared
+                                .tails
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .entry(id)
+                                .or_insert_with(|| {
+                                    Mutex::new(Tail {
+                                        no,
+                                        next: 1,
+                                        handles: 0,
+                                        turn: None,
+                                        durable: watch::channel(1).0,
+                                        closed: false,
+                                    })
+                                });
                         }
                         created
                     }));
@@ -396,10 +402,8 @@ impl Writer {
                 Owed::Done(done) => {
                     let _ = done.send(Ok(()));
                 }
-                Owed::Durable(id, next) => {
-                    if let Some(tail) = tails.get(&id) {
-                        tail.durable.send_replace(next);
-                    }
+                Owed::Durable(durable, next) => {
+                    durable.send_replace(next);
                 }
             }
         }

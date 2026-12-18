@@ -1146,24 +1146,90 @@ async fn t_htest_4_waiting_sessions_share_a_durable_commit() {
     for n in 0..100 {
         sessions.push(opened(&store, &format!("job-{n}")).await);
     }
-    let release = store.hold();
+    // Stop inside the transaction, after SQLite has inserted one row.
+    // The rendezvous confirms that the writer has taken the initial batch.
     let before = store.commits();
-    let mut waits = Vec::new();
-    for id in &sessions {
-        store.record(id, vec![message(4096)]).unwrap();
-        waits.push(store.sync());
-    }
-    drop(release);
+    let first = &sessions[0];
+    let durable = store.durable(first).unwrap();
+    let start = store.hold();
+    store.record(first, vec![message(4096)]).unwrap();
+    let applying = store.hold();
+    drop(start);
+    applying.send(()).unwrap();
+
+    let first_wait = store.sync();
+    let waits = std::thread::scope(|scope| {
+        let writers: Vec<_> = sessions[1..]
+            .chunks(25)
+            .map(|group| {
+                scope.spawn(|| {
+                    group
+                        .iter()
+                        .map(|id| {
+                            store.record(id, vec![message(4096)]).unwrap();
+                            store.sync()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .flat_map(|writer| writer.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(*durable.borrow(), 1);
+    assert!(store.events(first, 1, 1).unwrap().is_empty());
+    drop(applying);
+    first_wait.await.unwrap();
+    assert_eq!(*durable.borrow(), 2);
     for wait in waits {
         wait.await.unwrap();
     }
-    let commits = store.commits() - before;
-    assert!(commits < sessions.len() as u64);
-    assert_eq!(commits, 1);
+    assert_eq!(store.commits() - before, 1);
+
     drop(store);
     let reopened = Store::open(root.path(), StoreOptions::default()).unwrap();
     for id in &sessions {
-        assert_eq!(reopened.events(id, 1, 1).unwrap().len(), 1);
+        let events = reopened.events(id, 1, 1).unwrap();
+        assert_eq!(events[0].position, 1);
+        assert_eq!(events[0].body, message(4096).body);
     }
-    println!("{commits} commit for {} waiting sessions", sessions.len());
+}
+
+#[tokio::test]
+async fn agent_46_a_late_insert_failure_rolls_back_every_session_in_the_batch() {
+    let root = work_root();
+    let store = Store::open(root.path(), StoreOptions::default()).unwrap();
+    let one = opened(&store, "one").await;
+    let two = opened(&store, "two").await;
+    let durable = store.durable(&one).unwrap();
+    Connection::open(root.path().join(STORE_FILE))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_outcome BEFORE INSERT ON event
+             WHEN NEW.kind = 'tool-call-outcome' BEGIN
+                 SELECT RAISE(ABORT, 'refused outcome');
+             END;",
+        )
+        .unwrap();
+
+    let start = store.hold();
+    store.record(&one, vec![message(4096)]).unwrap();
+    let first = store.sync();
+    let applying = store.hold();
+    drop(start);
+    applying.send(()).unwrap();
+    store.record(&two, vec![outcome(10240)]).unwrap();
+    let second = store.sync();
+    drop(applying);
+
+    assert!(matches!(first.await, Err(StoreError::Failed(_))));
+    assert!(matches!(second.await, Err(StoreError::Failed(_))));
+    assert_eq!(*durable.borrow(), 1);
+    drop(store);
+    let reopened = Store::open(root.path(), StoreOptions::default()).unwrap();
+    for id in [&one, &two] {
+        assert!(reopened.events(id, 1, 1).unwrap().is_empty());
+    }
 }

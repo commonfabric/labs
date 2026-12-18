@@ -38,7 +38,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -314,7 +314,7 @@ pub struct ListedSession {
 /// What the writer and the callers share.
 struct Shared {
     /// The sessions with an event recorded since the store was opened.
-    tails: Mutex<HashMap<String, Tail>>,
+    tails: RwLock<HashMap<String, Mutex<Tail>>>,
     /// The transactions the writer has committed.
     commits: AtomicU64,
     /// Whether the writer stopped at the configured event count.
@@ -593,7 +593,7 @@ impl Store {
         reader.busy_timeout(std::time::Duration::from_secs(5))?;
 
         let shared = Arc::new(Shared {
-            tails: Mutex::new(HashMap::new()),
+            tails: RwLock::new(HashMap::new()),
             commits: AtomicU64::new(0),
             halted: AtomicBool::new(false),
             failure: Mutex::new(None),
@@ -859,7 +859,13 @@ impl Store {
         with: impl FnOnce(&mut Tail) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let id = checked(session)?;
-        let mut tails = lock(&self.inner.shared.tails);
+        // Keep the entry in the map through enqueue. Only writers of this
+        // session serialize their events under the same lock.
+        let tails = &self.inner.shared.tails;
+        if let Some(tail) = tails.read().unwrap_or_else(|e| e.into_inner()).get(id) {
+            return with(&mut lock(tail));
+        }
+        let mut tails = tails.write().unwrap_or_else(|e| e.into_inner());
         if !tails.contains_key(id) {
             let reader = lock(&self.inner.reader);
             let no = reader
@@ -889,17 +895,19 @@ impl Store {
             )?;
             tails.insert(
                 id.into(),
-                Tail {
+                Mutex::new(Tail {
                     no,
                     next,
                     handles,
                     turn,
                     durable: watch::channel(next).0,
                     closed,
-                },
+                }),
             );
         }
-        with(tails.get_mut(id).expect("the tail was inserted above"))
+        with(&mut lock(
+            tails.get(id).expect("the tail was inserted above"),
+        ))
     }
 
     /// Appends events to a session's log and returns them with their
@@ -1098,7 +1106,7 @@ impl Store {
             // The command is queued while the tail is locked, so the queue
             // holds a session's events in the order of their positions.
             self.send(Command::Append {
-                id: session.as_str().into(),
+                durable: tail.durable.clone(),
                 no: tail.no,
                 rows,
                 marks,
@@ -1551,8 +1559,8 @@ impl Store {
     /// Blocks the writer until the returned sender is dropped, so that a
     /// test can queue writes and count the commits that serve them.
     #[cfg(test)]
-    fn hold(&self) -> mpsc::Sender<()> {
-        let (release, gate) = mpsc::channel();
+    fn hold(&self) -> mpsc::SyncSender<()> {
+        let (release, gate) = mpsc::sync_channel(0);
         self.send(Command::Hold(gate)).unwrap();
         release
     }

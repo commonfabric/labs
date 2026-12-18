@@ -7,7 +7,7 @@ use harness_records::{SessionId, SessionRemoval, SessionStatus, Stamp};
 use rusqlite::Connection;
 use tokio::sync::oneshot;
 
-use crate::{Command, Store, StoreError, checked, encode, lock};
+use crate::{Command, Store, StoreError, checked, encode};
 
 fn discard(root: &Path, session: &SessionId) -> Result<(), StoreError> {
     let path = root.join(checked(session)?);
@@ -73,7 +73,12 @@ impl Store {
         self.send(Command::Remove { rows, done })?;
         self.reply(reply).await?;
         for session in &ids {
-            lock(&self.inner.shared.tails).remove(session.as_str());
+            self.inner
+                .shared
+                .tails
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session.as_str());
             discard(self.root(), session)?;
         }
         let (done, reply) = oneshot::channel();
