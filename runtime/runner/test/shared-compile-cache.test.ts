@@ -108,6 +108,42 @@ describe("openSharedCompileCache()", () => {
       expect(set?.get("b")?.js).toBe(moduleNamed("b").js);
     });
 
+    it("serves the program list of an entry module another program's compile put first, as a dependency", () => {
+      // A program that imports another program's entry module compiles it as
+      // a dependency, which lists no program; a compile of the program the
+      // module is the entry of lists it.
+      openSharedCompileCache(dir).moduleByteCache.putAll(VERSION, [
+        moduleNamed("importer"),
+        moduleNamed("entry"),
+      ]);
+      openSharedCompileCache(dir).moduleByteCache.putAll(VERSION, [
+        { ...moduleNamed("entry"), programModules: ["entry", "helper"] },
+        moduleNamed("helper"),
+      ]);
+      const reading = openSharedCompileCache(dir).moduleByteCache;
+
+      expect(
+        reading.getCompleteSet(VERSION, ["entry"])?.get("entry")
+          ?.programModules,
+      ).toEqual(["entry", "helper"]);
+    });
+
+    it("keeps the program list of an entry module a later compile puts as a dependency", () => {
+      openSharedCompileCache(dir).moduleByteCache.putAll(VERSION, [
+        { ...moduleNamed("entry"), programModules: ["entry"] },
+      ]);
+      openSharedCompileCache(dir).moduleByteCache.putAll(VERSION, [
+        moduleNamed("importer"),
+        moduleNamed("entry"),
+      ]);
+      const reading = openSharedCompileCache(dir).moduleByteCache;
+
+      expect(
+        reading.getCompleteSet(VERSION, ["entry"])?.get("entry")
+          ?.programModules,
+      ).toEqual(["entry"]);
+    });
+
     it("misses a module put under another runtime version", () => {
       openSharedCompileCache(dir).moduleByteCache.putAll(VERSION, [
         moduleNamed("a"),

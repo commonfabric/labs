@@ -86,7 +86,14 @@ export interface ResolvedFabricPin {
   chain: string[];
 }
 
-/** A cached/compiled per-module artifact: emitted JS plus optional metadata. */
+/**
+ * A cached/compiled per-module artifact: emitted JS plus optional metadata.
+ * The fields from `filename` on describe the module the bytes were compiled
+ * from: a compile that puts the artifact in the module byte cache records
+ * them where it knows them, and with the program's source they let a runtime
+ * rebuild the module set a compile of the program returns without compiling
+ * it (`PatternManager.compilePatternFromModuleByteCache()`).
+ */
 export interface CompiledModuleArtifact {
   js: string;
   sourceMap?: unknown;
@@ -105,6 +112,36 @@ export interface CompiledModuleArtifact {
    * them; absent, the record compiler scans `js`.
    */
   importSpecs?: readonly string[];
+
+  /** The name the module's source is stored under. */
+  filename?: string;
+
+  /** Whether the module is a data file, whose bytes `js` holds. */
+  isData?: boolean;
+
+  /** The edges of the module's content identity. */
+  imports?: readonly { specifier: string; targetIdentity: string }[];
+
+  /**
+   * The specifiers the module's source imports, as the scan its identity was
+   * computed from read them.
+   */
+  sourceImports?: readonly string[];
+
+  /**
+   * The names `js` exports itself, and the specifiers of its `export *`
+   * statements: with `importSpecs`, the record surface of `js`
+   * (`deriveModuleRecordFields()`).
+   */
+  exportNames?: readonly string[];
+  starTargetSpecs?: readonly string[];
+
+  /**
+   * For the entry module of a compiled program, the identity of every module
+   * the compile emitted, in the order it emitted them. Some of them, such as
+   * the helper module the compile injects, no edge reaches from the entry.
+   */
+  programModules?: readonly string[];
 }
 
 /**
@@ -136,10 +173,10 @@ export interface CacheableModule extends CompiledModuleArtifact {
 
   /**
    * The record surface of `js` (`deriveModuleRecordFields()`), together with
-   * `importSpecs`, when the module was read from a compiled document that
-   * already carries it. A write stores the surface rather than parsing `js`
-   * again only when all three of `exportNames`, `starTargetSpecs` and
-   * `importSpecs` are given.
+   * `importSpecs`, when the module was read from a compiled document or a
+   * cached artifact that carries it, or derived ahead of a write. A write
+   * stores the surface rather than parsing `js` again only when all three of
+   * `exportNames`, `starTargetSpecs` and `importSpecs` are given.
    */
   exportNames?: readonly string[];
 

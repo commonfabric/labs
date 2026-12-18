@@ -562,7 +562,10 @@ export interface ExperimentalOptions {
  * before the per-space storage read — a full hit skips both the storage read and
  * the whole transform-and-emit step (`compileToModules`) — and populates it after
  * a compile, so a module compiled in one runtime or space serves another
- * compiling the same module.
+ * compiling the same module. Creating a space's root, and opening a surface
+ * the runtime supplies, build the pattern from it without resolving or
+ * compiling the program, where it holds every module of the program and what
+ * rebuilding each needs (`PatternManager.compilePatternFromModuleByteCache()`).
  *
  * Entries are keyed by a module's content identity scoped by the compiled-set
  * `runtimeVersion`; the emitted bytes are a deterministic function of that pair
