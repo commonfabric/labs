@@ -597,6 +597,14 @@ it("T-CLIENT-27 reviews the proposed grant in Chrome and delivers one owner even
     }
   }));
 
+/** Home records the visit in the background. Count every write after it finishes. */
+async function waitForVisit(page: Page, address: string) {
+  const did = address.split("/")[3];
+  await page.locator("aside a").filter({ hasText: did }).waitFor({
+    state: "attached",
+  });
+}
+
 it("T-CLIENT-27 discloses and changes access for everyone in Chrome", () =>
   withPatterns(async ({ page, cli, install, open, recipient }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });
@@ -654,6 +662,7 @@ it("T-CLIENT-27 discloses and changes access for everyone in Chrome", () =>
       await open(room);
       const buttons = page.locator("cf-space-act button");
       await buttons.first().waitFor();
+      await waitForVisit(page, room);
       writes.length = 0;
       await buttons.nth(0).click();
       await page.getByText("Only an individual principal can be an owner.", {
@@ -987,7 +996,7 @@ it("T-SHARE-14 starts no run without a release or readable source", () =>
       });
       await open(list);
       await page.locator("cf-space-act button").waitFor({ timeout: 6500 });
-      // Linking the device registers its delegation on Home before the gesture.
+      await waitForVisit(page, list);
       writes.length = 0;
       await page.locator("cf-space-act button").click({ timeout: 6500 });
       await page.getByText(/requires a published release/).waitFor({
