@@ -157,6 +157,26 @@ impl World {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl World {
+    /// SPACE-16 lets an authenticated sender read their own role even
+    /// when the source refuses the roster and every export.
+    pub fn project_sender(
+        &mut self,
+        instance: Id,
+        reader: &str,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), KernelFault> {
+        use commonfabric_core_kernel::{Atom, Label};
+
+        let viewer = labels.intern(Label {
+            confidentiality: vec![vec![Atom::User(reader.into())]],
+            integrity: vec![],
+        })?;
+        self.instance_members.remove(&instance);
+        self.instance_roles
+            .insert(instance, (reader.into(), Role::Sender, viewer));
+        Ok(())
+    }
+
     /// Refreshes a foreign handle at the source's durable head. An absent
     /// instance or a lost role must also discard an earlier projection.
     pub fn project_instance_members(
@@ -181,7 +201,13 @@ impl World {
         {
             return Err(Refused);
         }
-        let (role, snapshot) = MemberSnapshot::project_with_role(store, reader, labels)?;
+        let role = MemberSnapshot::source_role(store, reader)?;
+        if role == Role::Sender {
+            self.project_sender(instance, reader, labels)
+                .map_err(|_| Refused)?;
+            return Err(Refused);
+        }
+        let snapshot = MemberSnapshot::for_role(store, role, labels)?;
         self.instance_roles
             .insert(instance, (reader.into(), role, snapshot.label.clone()));
         self.instance_members
@@ -199,28 +225,39 @@ impl MemberSnapshot {
         reader: &str,
         labels: &mut commonfabric_core_kernel::LabelDictionary,
     ) -> Result<Self, crate::Refusal> {
-        Self::project_with_role(store, reader, labels).map(|(_, snapshot)| snapshot)
+        Self::for_role(store, Self::source_role(store, reader)?, labels)
     }
 
-    fn project_with_role(
+    fn source_role(
         store: &commonfabric_core_store::binding::Store,
         reader: &str,
-        labels: &mut LabelDictionary,
-    ) -> Result<(Role, Self), crate::Refusal> {
+    ) -> Result<Role, crate::Refusal> {
         use crate::Refusal::Refused;
-        use commonfabric_core_kernel::{Atom, Label};
-        use commonfabric_core_store::{events::PrincipalId, members::Subject, space::AdminChange};
+        use commonfabric_core_store::{events::PrincipalId, space::AdminChange};
         let actor = PrincipalId(
             commonfabric_core_identity::parse_mldsa65_did(reader).map_err(|_| Refused)?,
         );
         let role = crate::space_instance::role(store.members(), actor, true).ok_or(Refused)?;
-        if !role.can_read()
-            || store
-                .admin_changes(0)
-                .map_err(|_| Refused)?
-                .iter()
-                .any(|(_, _, c)| matches!(c, AdminChange::Delete))
+        if store
+            .admin_changes(0)
+            .map_err(|_| Refused)?
+            .iter()
+            .any(|(_, _, c)| matches!(c, AdminChange::Delete))
         {
+            return Err(Refused);
+        }
+        Ok(role)
+    }
+
+    fn for_role(
+        store: &commonfabric_core_store::binding::Store,
+        role: Role,
+        labels: &mut LabelDictionary,
+    ) -> Result<Self, crate::Refusal> {
+        use crate::Refusal::Refused;
+        use commonfabric_core_kernel::{Atom, Label};
+        use commonfabric_core_store::members::Subject;
+        if !role.can_read() {
             return Err(Refused);
         }
         let mut current = std::collections::BTreeSet::new();
@@ -262,7 +299,7 @@ impl MemberSnapshot {
             .into_iter()
             .map(SpaceMember::from)
             .collect::<Vec<_>>();
-        Ok((role, Self::new(&entries, label)))
+        Ok(Self::new(&entries, label))
     }
 }
 

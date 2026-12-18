@@ -1689,14 +1689,6 @@ fn t_space_13_ten_rooms_and_copy_to_an_outside_field() {
                 .unwrap();
         let projection = world.project_instance_members(&space, id, &principal, &mut labels);
         assert_eq!(projection.is_ok(), n < 9, "room {n}: {projection:?}");
-        // The authenticated role is available independently of a denied roster.
-        if let Some(role @ Role::Sender) =
-            commonfabric_core_exec::space_instance::role(space.store().members(), actor, true)
-        {
-            world
-                .instance_roles
-                .insert(id, (principal.as_str().into(), role, viewer.clone()));
-        }
         let room = Datum::new(Value::Reference(Reference::Handle(id)), public.clone());
         let bindings = Default::default();
         let authority = Default::default();

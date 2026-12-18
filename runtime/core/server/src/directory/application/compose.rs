@@ -377,6 +377,9 @@ impl Live {
                     .role(peer.session.principal)?
                     .min(peer.verified.cap());
                 if !role.can_read() {
+                    host.world
+                        .project_sender(handle, &did(&peer.session.principal.0), labels)
+                        .ok()?;
                     return None;
                 }
                 let audience = labels.intern(source.audience.clone()).ok()?;
@@ -474,7 +477,15 @@ impl Live {
             Some((live, address)) => (live, address.instance, Some(address)),
             None => (self, handle, None),
         };
-        let role = peer.access(live).filter(|role| role.can_read())?;
+        let role = peer.access(live)?;
+        if !role.can_read() {
+            if external.is_some() && peer.verified.live(now()).is_ok() {
+                host.world
+                    .project_sender(handle, &did(&peer.session.principal.0), labels)
+                    .ok()?;
+            }
+            return None;
+        }
         // SPACE-10 is implicit only inside the source. Guard availability
         // before checking the instance, including absent optional exports.
         let audience = if external.is_some() {
@@ -1510,6 +1521,15 @@ mod fixture;
 mod socket;
 
 #[tokio::test]
+async fn foreign_sender_reads_only_their_own_role() -> HostResult<()> {
+    foreign_windows(
+        include_str!("../../../../../../patterns/system/loom/note.tsx"),
+        Check::Sender,
+    )
+    .await
+}
+
+#[tokio::test]
 async fn foreign_windows_pin_warm_heads_and_release_the_last_watcher() -> HostResult<()> {
     foreign_windows(
         include_str!("../../../../../../patterns/system/loom/note.tsx"),
@@ -1671,6 +1691,7 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
 
 #[cfg(test)]
 enum Check {
+    Sender,
     Wave,
     Windows,
     Clock,
@@ -1738,6 +1759,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         root.path(),
         CreationPolicy {
             default: Some(5),
+            sender_role: matches!(check, Check::Sender),
             ..Default::default()
         },
     )?;
@@ -1757,19 +1779,97 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         },
         stop.clone().cancelled_owned(),
     ));
-    let mut client = Client::connect(
-        &endpoint,
-        Arc::new(Credentials {
-            signer: key(1),
-            chain: vec![],
-            scope: None,
-            deployment: Some(key(99).did().clone()),
-        }),
-        Journal(root.path().join("journal")),
-        None,
-    )
-    .await?;
+    let connect = |signer, journal: &str| {
+        Client::connect(
+            &endpoint,
+            Arc::new(Credentials {
+                signer: key(signer),
+                chain: vec![],
+                scope: None,
+                deployment: Some(key(99).did().clone()),
+            }),
+            Journal(root.path().join(journal)),
+            None,
+        )
+    };
+    let mut client = connect(1, "journal").await?;
     let mut note = install(&mut client, 10, provider).await?;
+    if matches!(check, Check::Sender) {
+        use commonfabric_core_client::Edit;
+        use commonfabric_core_exec::space_instance::{ReviewSurface, Role};
+        use commonfabric_core_kernel::Atom;
+        use commonfabric_core_store::schema::Value as Stored;
+
+        let rooms = r#"
+import {handler, isUnavailable, members, myRole, pattern, type Default,
+    type InstanceRef, type PatternState} from "@commonfabric/pattern-language";
+type Entry = {room:InstanceRef<{title:string}>};
+type State = {rooms:Default<Entry[],[]>};
+const add = handler<Entry,State>(({room},s)=>{s.rooms.push({room});});
+export const Rooms = pattern((s:PatternState<State>)=>{
+    const entry = s.rooms.at(0);
+    return {
+        add:add(s),
+        role:entry===undefined ? "empty" : myRole(entry.room)==="sender" ? "sender" : "other",
+        hidden:entry!==undefined && isUnavailable(entry.room.title) && isUnavailable(members(entry.room))
+    };
+});
+"#;
+        let book = install(&mut client, 20, rooms).await?;
+        let add = parse_lenient(&format!("{book}/add"), None)?;
+        let reply = client
+            .call(
+                &add,
+                json!({"room":note.to_string()}),
+                [30; 32],
+                &mut |_| Ok(false),
+            )
+            .await?;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        for (base, role) in [(&book, Role::Writer), (&note, Role::Sender)] {
+            let grant = at(base, Entity::SpaceInstance, vec!["grant".into()])?;
+            let reply = client
+                .call_reviewed(
+                    &grant,
+                    json!({"subject":hex::encode(key(2).did().digest()), "role":role as u8}),
+                    [31 + role as u8; 32],
+                    ReviewSurface::Native,
+                    &mut |_| Ok(true),
+                )
+                .await?;
+            assert_eq!(reply.json["status"], "committed", "{}", reply.json);
+        }
+        let mut viewer = connect(2, "viewer").await?;
+        for (name, expected) in [
+            ("role", Stored::Text(b"sender".to_vec())),
+            ("hidden", Stored::Bool(true)),
+        ] {
+            let address = parse_lenient(&format!("{book}/{name}"), None)?;
+            let read = viewer.read_labeled(&address, Default::default()).await?;
+            let field = read
+                .changes
+                .values()
+                .flatten()
+                .find_map(|edit| match edit {
+                    Edit::Update { fields, .. } => fields.values().flatten().next(),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(field.value, Some(expected), "{field:?}");
+            if name == "role" {
+                assert_eq!(
+                    field.labels,
+                    [Label {
+                        confidentiality: vec![vec![Atom::User(key(2).did().to_string())]],
+                        integrity: vec![],
+                    }]
+                );
+            }
+        }
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     if matches!(check, Check::Freshness) {
         let hash = client.describe_labeled(&note).await?.plan_hash;
         let Some(Entity::Row(id)) = note.entity() else {
