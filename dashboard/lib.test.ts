@@ -52,7 +52,7 @@ test("landingHref: parses only the first line", () => {
 
 test("concDot: only genuine failures are red", () => {
   assertEquals(concDot("success", 1), "green");
-  assertEquals(concDot("success", 2), "gray"); // passed only on retry
+  assertEquals(concDot("success", 2), "amber"); // passed only on retry
   assertEquals(concDot("failure", 1), "red");
   assertEquals(concDot("timed_out", 1), "red");
   assertEquals(concDot("cancelled", 1), "gray"); // non-verdict, not a failure

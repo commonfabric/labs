@@ -49,6 +49,7 @@ import {
   type TileView,
 } from "../types.ts";
 import {
+  compactSpan,
   concDot,
   dashboardGitHubCredential,
   escapeHtml,
@@ -57,7 +58,9 @@ import {
   GitHubGraphqlError,
   githubGraphql,
   GitHubStatusError,
+  groupDigits,
   humanDuration,
+  humanSpan,
   inParallel,
   landingHref,
   pullRequestLinks,
@@ -109,6 +112,16 @@ export interface Commit {
 
   /** When the commit landed. */
   readonly at: string;
+
+  /**
+   * When the pull request that landed the commit was opened, and how many
+   * lines it added and removed, if one did.
+   */
+  readonly pull?: {
+    readonly openedAt: string;
+    readonly additions: number;
+    readonly deletions: number;
+  };
 }
 
 const utcFallback = (iso: string): string => {
@@ -144,7 +157,10 @@ const HISTORY_QUERY = `query($owner: String!, $name: String!, $count: Int!) {
                   number
                   title
                   baseRefName
+                  createdAt
                   mergedAt
+                  additions
+                  deletions
                   mergeCommit { oid }
                   author { __typename }
                 }
@@ -211,6 +227,8 @@ function landedCommitOf(repo: OrganizationRepo, node: unknown): Commit[] {
     if (
       !isObjectNotArray(pull) || !Number.isSafeInteger(pull.number) ||
       typeof pull.title !== "string" || typeof pull.baseRefName !== "string" ||
+      typeof pull.createdAt !== "string" ||
+      typeof pull.additions !== "number" || typeof pull.deletions !== "number" ||
       (pull.mergedAt !== null && typeof pull.mergedAt !== "string") ||
       (pull.mergeCommit !== null && !isObjectNotArray(pull.mergeCommit)) ||
       (pull.author !== null && !isObjectNotArray(pull.author))
@@ -226,6 +244,11 @@ function landedCommitOf(repo: OrganizationRepo, node: unknown): Commit[] {
         sha: node.oid,
         title: `${pull.title} (#${pull.number})`,
         at: pull.mergedAt,
+        pull: {
+          openedAt: pull.createdAt,
+          additions: pull.additions,
+          deletions: pull.deletions,
+        },
       }];
     }
   }
@@ -541,9 +564,10 @@ export function commitRows(
 }
 
 /**
- * Returns the dot a run is marked with and the words its result is given: running
- * until it completes, green when it passed, saying which attempt passed when
- * it took more than one, and otherwise its conclusion.
+ * Returns the dot a run is marked with and the words its result is given:
+ * running until it completes, green when it passed at the first attempt, amber
+ * and saying which attempt passed when it took more than one, and otherwise its
+ * conclusion, in words.
  */
 export function runOutcome(run: Run): { dot: string; text: string } {
   if (run.status !== "completed") {
@@ -556,7 +580,7 @@ export function runOutcome(run: Run): { dot: string; text: string } {
     dot: concDot(run.conclusion, run.run_attempt),
     text: run.conclusion === "success"
       ? (run.run_attempt > 1 ? `green on retry #${run.run_attempt}` : "green")
-      : (run.conclusion ?? "done"),
+      : (run.conclusion?.replaceAll("_", " ") ?? "done"),
   };
 }
 
@@ -566,20 +590,11 @@ export function runOutcome(run: Run): { dot: string; text: string } {
  */
 export const RUN_OUTCOME_KEYS: readonly (readonly [dot: string, words: string])[] = [
   ["green", "passed"],
+  ["amber", "passed on a later attempt"],
   ["red", "failed"],
-  ["gray", "retried, or neither passed nor failed"],
+  ["gray", "canceled, or ended without passing or failing"],
   ["run", "running"],
 ];
-
-// The legend at the foot of the tile's page: what each mark a row opens with
-// says.
-const LEGEND = [
-  ...RUN_OUTCOME_KEYS.map(([dot, words]) =>
-    `<span class="key"><span class="dot ${dot}"></span>${words}</span>`
-  ),
-  `<span class="key"><span class="green-star">★</span>the green branch is at the commit</span>`,
-  `<span class="key"><span class="green-star">☆</span>the green branch was at it</span>`,
-].join("");
 
 function runDuration(run: Run): string | null {
   const ran = runDurationMs(run);
@@ -631,35 +646,142 @@ export function commitGanttHref(
   return `/ci-gantt?${parameters}`;
 }
 
+// The span the bars of the size column cover, in lines: a bar of no more than
+// the first is as narrow as a bar can be, and one of the second or more
+// reaches the end.
+const LINES_SCALE = { low: 10, high: 1_000_000 };
+
+// The span the marks of the age column cover, as powers of two of seconds.
+const AGE_SCALE = { low: 11, high: 21 };
+
+// The narrowest share of its half of the size column a bar can be and still
+// carry its sign.
+const SIGNED_SHARE = 0.2;
+
+/**
+ * Returns where `value` falls between `low` and `high` on a logarithmic
+ * scale, as a fraction clamped to between 0 and 1.
+ */
+function logShare(value: number, low: number, high: number): number {
+  const share = Math.log(value / low) / Math.log(high / low);
+  return Math.min(1, Math.max(0, share));
+}
+
+/**
+ * Returns the size column's bars for a change that added `additions` lines
+ * and removed `deletions`: the lines removed reaching left from a line in the
+ * middle, and the lines added reaching right, each on a logarithmic scale from
+ * LINES_SCALE.low to LINES_SCALE.high. A side with no lines has no bar, and a
+ * bar wide enough carries its sign at its tip.
+ */
+export function sizeBars(additions: number, deletions: number): string {
+  const bar = (lines: number, kind: string, sign: string) => {
+    if (lines === 0) return `<span class="evhalf"></span>`;
+    const share = logShare(lines, LINES_SCALE.low, LINES_SCALE.high);
+    return `<span class="evhalf"><span class="evbar ${kind}" style="width:${
+      (share * 100).toFixed(1)
+    }%">${share >= SIGNED_SHARE ? sign : ""}</span></span>`;
+  };
+  const lines = (count: number) =>
+    `${groupDigits(count)} ${count === 1 ? "line" : "lines"}`;
+  return `<span class="evbars" role="img" aria-label="${
+    lines(deletions)
+  } removed and ${lines(additions)} added" title="−${groupDigits(deletions)} +${
+    groupDigits(additions)
+  }">${
+    bar(deletions, "del", "−")
+  }${bar(additions, "add", "+")}</span>`;
+}
+
+/**
+ * Returns the mark of the age column for a pull request open for `ms`
+ * milliseconds: a bar reaching right from a line, on a logarithmic scale from
+ * 2 to the power AGE_SCALE.low seconds to 2 to the power AGE_SCALE.high.
+ */
+export function ageMark(ms: number): string {
+  const share = logShare(ms / 1_000, 2 ** AGE_SCALE.low, 2 ** AGE_SCALE.high);
+  return `<span class="evtrack"><span class="evage" style="width:${
+    (share * 100).toFixed(1)
+  }%"></span></span>`;
+}
+
+/**
+ * Returns the markup of the columns a wide list adds to the row of `commit`:
+ * how many lines the pull request that landed it added and removed, and how
+ * long it was open. Both are empty when no pull request landed the commit.
+ */
+function pullColumns({ at, pull }: Commit): string {
+  if (pull === undefined) {
+    return `<span class="evwide evsize"></span><span class="evwide evopen"></span>`;
+  }
+  const open = Date.parse(at) - Date.parse(pull.openedAt);
+  return `<span class="evwide evsize">${
+    sizeBars(pull.additions, pull.deletions)
+  }</span><span class="evwide evopen" title="Time the pull request was open before merging"><span class="evagetext">${
+    escapeHtml(compactSpan(open))
+  }</span>${ageMark(open)}</span>`;
+}
+
+// The legend at the foot of the tile's page: what each mark a row opens with
+// says, and what the columns a wide list adds to each row say, each drawn at
+// the end of its scale, which the words beside it describe in place of the
+// tooltip and spoken label it carries in a row.
+const LEGEND = [
+  ...RUN_OUTCOME_KEYS.map(([dot, words]) =>
+    `<span class="key"><span class="dot ${dot}"></span>${words}</span>`
+  ),
+  `<span class="key"><span class="green-star">★</span>the green branch is at the commit</span>`,
+  `<span class="key"><span class="green-star">☆</span>the green branch was at it</span>`,
+  `<span class="key"><span aria-hidden="true">${
+    sizeBars(LINES_SCALE.high, LINES_SCALE.high)
+  }</span>the lines the pull request removed and added, on a logarithmic scale from ${
+    groupDigits(LINES_SCALE.low)
+  } to ${groupDigits(LINES_SCALE.high)}</span>`,
+  `<span class="key"><span aria-hidden="true">${
+    ageMark(2 ** AGE_SCALE.high * 1_000)
+  }</span>how long it was open before it landed, on a logarithmic scale from ${
+    humanSpan(2 ** AGE_SCALE.low * 1_000)
+  } to ${humanSpan(2 ** AGE_SCALE.high * 1_000)}</span>`,
+].join("");
+
+// The tooltip of the duration of a run that stopped before it finished, by its
+// conclusion.
+const DURATION_TITLES: Readonly<Record<string, string>> = {
+  cancelled: "CI run time before it was canceled",
+  timed_out: "CI run time before it timed out",
+  startup_failure: "CI run time before it failed to start",
+};
+
 /** Returns the markup of a row of the tile, whose commit ran `runs`. */
 function rowHtml({ commit, run }: CommitRow, runs: readonly Run[]): string {
   const short = shortRepo(commit.repo);
   const key = `${short}-${commit.sha}`;
   const { title } = commit;
   const outcome = run && runOutcome(run);
+  const words = escapeHtml(outcome?.text ?? "");
   const ganttHref = run && commitGanttHref(run, runs);
   const duration = run && runDuration(run);
   const durationHtml = ganttHref && duration
     ? `<a class="evdur" data-focus-key="gantt-${escapeHtml(key)}" href="${
       escapeHtml(ganttHref)
-    }" title="View CI Gantt for ${escapeHtml(commit.sha.slice(0, 7))}">${
+    }" title="CI run time · click for job timeline">${
       escapeHtml(duration)
     }</a>`
-    : `<span class="evdur">${
-      escapeHtml(
-        !run
-          ? ""
-          : duration ?? (run.status !== "completed" ? "running" : "—"),
-      )
-    }</span>`;
+    : !run
+    ? `<span class="evdur"></span>`
+    : duration
+    ? `<span class="evdur" title="${
+      DURATION_TITLES[run.conclusion ?? ""] ?? "CI run time"
+    }">${escapeHtml(duration)}</span>`
+    : run.status !== "completed"
+    ? `<span class="evdur" title="CI is still running">running</span>`
+    : `<span class="evdur" title="CI run time unavailable">—</span>`;
   const at = escapeHtml(commit.at);
   return `<div class="ev"><time class="t" datetime="${at}" data-viewer-time>${
     escapeHtml(utcFallback(commit.at))
   }</time><span class="dot${
     outcome
-      ? ` ${outcome.dot}" role="img" aria-label="${
-        escapeHtml(outcome.text)
-      }" title="${escapeHtml(outcome.text)}`
+      ? ` ${outcome.dot}" role="img" aria-label="${words}" title="${words}`
       : ""
   }"></span><span class="evtxt">${greenStar(run?.green)}${
     pullRequestLinks(
@@ -668,7 +790,7 @@ function rowHtml({ commit, run }: CommitRow, runs: readonly Run[]): string {
       run?.html_url ?? `https://github.com/${commit.repo}/commit/${commit.sha}`,
       `title-${key}`,
     )
-  }</span>${durationHtml}<a class="evarrow" data-focus-key="pr-arrow-${
+  }</span>${pullColumns(commit)}${durationHtml}<a class="evarrow" data-focus-key="pr-arrow-${
     escapeHtml(key)
   }" href="${
     escapeHtml(landingHref(title, commit.sha, commit.repo))
@@ -803,12 +925,16 @@ export function createRecentCommits(
         `<div class="ev"><span class="dot gray"></span><span>${
           read ? "no commits found" : "waiting for first poll…"
         }</span></div>`;
-      const count = `${rows.length} in window`;
+      const oldest = rows.at(-1);
       return {
         status,
         ...(sub === undefined ? {} : { sub }),
-        aside: `<span class="hfacet" title="${count}">${count}</span>`,
-        extra: html,
+        ...(oldest === undefined ? {} : {
+          aside: `<span class="hfacet">${rows.length} in ${
+            escapeHtml(humanSpan(Date.now() - Date.parse(oldest.commit.at)))
+          }</span>`,
+        }),
+        extra: `<div class="evlist">${html}</div>`,
       };
     },
   };

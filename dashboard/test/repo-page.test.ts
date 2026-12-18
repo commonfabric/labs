@@ -519,6 +519,24 @@ describe("repo-page", () => {
       expect(html).toMatch(/<a class="bar green"[^>]* title="[^"]* ago"><\/a>/);
     });
 
+    it("draws a run that passed only on a retry apart from one that passed or was cancelled, and keys it", async () => {
+      const runs = [
+        run({ id: 1, head_sha: "1".repeat(40), run_attempt: 2 }),
+        run({ id: 2, head_sha: "2".repeat(40), conclusion: "cancelled" }),
+        run({ id: 3, head_sha: "3".repeat(40) }),
+      ];
+      const { html } = await page(
+        board([TRUST], {}, new Map([[runSourceKey(LABS_MAIN), { runs }]])),
+        collection(),
+        "?name=labs",
+      );
+      expect(occurrences(html, `<a class="bar amber"`)).toBe(1);
+      expect(occurrences(html, `<a class="bar gray"`)).toBe(1);
+      expect(occurrences(html, `<a class="bar green"`)).toBe(1);
+      expect(html).toContain(`<i class="key amber"></i>passed on a later attempt`);
+      expect(html).toContain(`<i class="key gray"></i>canceled, or ended without passing or failing`);
+    });
+
     it("links a workflow's run in progress, named for a screen reader", async () => {
       const { html } = await page(
         board([]),
