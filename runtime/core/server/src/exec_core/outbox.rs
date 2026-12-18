@@ -940,6 +940,14 @@ struct BoundCore {
 }
 
 impl SpaceCore for BoundCore {
+    fn resync_withdrawn(
+        &mut self,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+    ) -> Option<FirstMessage> {
+        self.core.resync_withdrawn(actor, request)
+    }
+
     fn effects(&mut self) -> Option<(&mut ExecSpaceCore, &Registry, &tokio::runtime::Handle)> {
         Some((&mut self.core, &self.registry, &self.runtime))
     }

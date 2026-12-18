@@ -11,15 +11,15 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 
-/// A required value disappeared while its provider is unavailable.
+/// A required input is unavailable or the viewer lost clearance for the projection.
 #[derive(Debug)]
-pub(super) struct MissingExport;
-impl std::fmt::Display for MissingExport {
+pub(super) struct UnavailableProjection;
+impl std::fmt::Display for UnavailableProjection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Instance export unavailable")
+        f.write_str("Projection unavailable")
     }
 }
-impl std::error::Error for MissingExport {}
+impl std::error::Error for UnavailableProjection {}
 
 /// Replaces refused text with an absent value or a blank required string.
 /// Packing checks the original rows first. The replacement goes through the
@@ -221,7 +221,7 @@ impl Read<'_> {
         if !plan.interface.text_contracts.is_empty() {
             demand.cache.park();
         }
-        let result = (|| {
+        let result = (|| -> HostResult<world::Output> {
             for (field, (_, packed)) in &demand.controls {
                 let key = client::session_key(
                     self.policy.instance,
@@ -256,11 +256,7 @@ impl Read<'_> {
                 .iter()
                 .map(|p| commonfabric_core_exec::eval::constant_datum(p, &dictionary.public()))
                 .collect::<Vec<_>>();
-            let mut result = demand
-                .slots
-                .iter()
-                .map(|id| (*id, views::Output::default()))
-                .collect::<views::Image>();
+            let mut result = demand.empty_views();
             let mut applied = BTreeMap::new();
             let mut view_id = request.view;
             let mut step = "provider";
@@ -468,6 +464,12 @@ impl Read<'_> {
                 }
                 Ok(walk)
             })?;
+            if matches!(walk, Err(Refusal::Refused))
+                && demand.projected_only
+                && counters.clearance_denied
+            {
+                return Err(Box::new(UnavailableProjection));
+            }
             if matches!(walk, Err(Refusal::InvalidInput | Refusal::Missing))
                 && self.host.has_instances(self.policy.instance)
                 && world
@@ -475,7 +477,7 @@ impl Read<'_> {
                     .values()
                     .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
             {
-                return Err(Box::new(MissingExport) as Box<dyn std::error::Error + Send + Sync>);
+                return Err(Box::new(UnavailableProjection));
             }
             if matches!(walk, Err(Refusal::Refused))
                 && demand.projected_only

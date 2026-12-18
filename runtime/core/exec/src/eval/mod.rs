@@ -62,6 +62,8 @@ pub struct EvalCounters {
     pub(crate) observations: Option<crate::runtime::Observations>,
     /// An unguarded wish that prevented the query from producing a result.
     pub refused_wish: Option<InputId>,
+    /// The query stopped because the viewer could not observe a label or value.
+    pub clearance_denied: bool,
     pub(crate) unavailable: Option<crate::availability::Unavailable>,
     pub(crate) query_fault_label: Option<TimedLabel>,
 }

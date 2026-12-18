@@ -161,6 +161,15 @@ pub trait SpaceCore {
         Ok(())
     }
 
+    /// The checked empty window for a live subscription awaiting restoration.
+    fn resync_withdrawn(
+        &mut self,
+        _actor: ActingSession,
+        _request: &SubscribeMessage,
+    ) -> Option<FirstMessage> {
+        None
+    }
+
     /// Prepares demanded storage before borrowing the writer for a read.
     fn prepare_view(
         &mut self,
@@ -659,14 +668,7 @@ impl Running {
                 .sessions
                 .get(id)
                 .cloned();
-            session.and_then(|session| {
-                let message = ClientMessage::Subscribe(session.resync_request()?);
-                Some(Request {
-                    session,
-                    message,
-                    size: 0,
-                })
-            })
+            session.and_then(|session| resync_request(core, session))
         } else {
             None
         };
@@ -818,6 +820,24 @@ impl Running {
         };
         Ok(store.park()?)
     }
+}
+
+// A withdrawn projection already has a checked empty image. Reopening it
+// as a new subscription would discard its demand on refusal.
+fn resync_request(
+    core: &mut impl SpaceCore,
+    session: Arc<Session>,
+) -> Option<Request<ClientMessage>> {
+    let request = session.resync_request()?;
+    if let Some(first) = core.resync_withdrawn(session.acting, &request) {
+        session.send(ServerMessage::First(first));
+        return None;
+    }
+    Some(Request {
+        session,
+        message: ClientMessage::Subscribe(request),
+        size: 0,
+    })
 }
 
 struct Worker<'a, 'store, C> {
@@ -1311,16 +1331,9 @@ impl SpaceConfig {
                 );
                 return Ok(messages);
             }
-            let request = session.resync_request().ok_or("Missing replacement")?;
-            worker.view(
-                &queue,
-                Request {
-                    session: session.clone(),
-                    message: ClientMessage::Subscribe(request),
-                    size: 0,
-                },
-                true,
-            )?;
+            if let Some(request) = resync_request(worker.core, session.clone()) {
+                worker.view(&queue, request, true)?;
+            }
         }
     }
 }

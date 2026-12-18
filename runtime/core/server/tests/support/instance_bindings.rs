@@ -433,6 +433,10 @@ export const Page = pattern((s:PatternState<{card:InstanceRef<Card>}>)=>({[UI]: 
 "#;
 
 async fn direct_delta(reader: &mut Socket) -> Vec<u8> {
+    only_delta(reader, 1).await
+}
+
+async fn only_delta(reader: &mut Socket, sub: u32) -> Vec<u8> {
     let ServerMessage::Frame(frame) =
         tokio::time::timeout(std::time::Duration::from_secs(8), socket::receive(reader))
             .await
@@ -441,6 +445,7 @@ async fn direct_delta(reader: &mut Socket) -> Vec<u8> {
         panic!("Expected provider update")
     };
     assert_eq!(frame.deltas.len(), 1);
+    assert_eq!(frame.deltas[0].sub_id, sub);
     frame.deltas.into_iter().next().unwrap().delta
 }
 
@@ -734,17 +739,71 @@ async fn direct_provider_rebinds_and_withdraws_on_the_same_socket() {
     check_provider_withdrawal(CARD, &[("title", text("original"))]).await;
 }
 
-#[tokio::test]
-async fn role_bound_provider_rebinds_and_withdraws_on_the_same_socket() {
-    let source = r#"
+const TEAM_CARD: &str = r#"
 import {pattern,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
 type State = {team:Principal[]; title:Confidential<string,readonly [UserRole<"team">]>};
 export const Page = pattern((s:PatternState<State>)=>({
     title:s.title, [UI]: <p>{s.title}</p>
 }));
 "#;
-    let team = Value::Array(vec![Some(text(&did(&id(2))))]);
-    check_provider_withdrawal(source, &[("team", team), ("title", text("original"))]).await;
+
+fn team(member: u8) -> Value {
+    Value::Array(vec![Some(text(&did(&id(member))))])
+}
+
+#[tokio::test]
+async fn revoking_team_membership_keeps_the_sibling_live_on_the_same_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        10,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let card = pattern(&mut owner, target, TEAM_CARD, 11).await;
+    let app = instance(
+        &mut owner,
+        target,
+        &card,
+        12,
+        &[("team", team(2)), ("title", text("protected"))],
+    )
+    .await;
+    let sibling = instance(
+        &mut owner,
+        target,
+        &card,
+        13,
+        &[("team", team(2)), ("title", text("sibling"))],
+    )
+    .await;
+    let mut reader = watch(&server, 2, app, &card, "protected").await;
+    let view = card.views.active["entry#Page.[UI]"];
+    assert_ne!(view, 1);
+    let bytes = exchange(&mut reader, subscription(sibling.0, sibling.1, view)).await;
+    shows(ServerMessage::decode(&bytes).unwrap(), "sibling");
+
+    let roster = card.exports.active["input:entry#Page.team"];
+    bind_input(&mut owner, target, app.1, roster, 14, team(1)).await;
+    assert_removed(&only_delta(&mut reader, 1).await);
+    assert!(matches!(
+        open(&server, 2, app, &card).await,
+        ServerMessage::Refusal(_)
+    ));
+    bind_title(&mut owner, target, app.1, &card, 15, text("new title")).await;
+    bind_title(&mut owner, target, sibling.1, &card, 16, text("updated")).await;
+    assert_value(&only_delta(&mut reader, view).await, text("updated"));
+    bind_input(&mut owner, target, app.1, roster, 17, team(2)).await;
+    assert_value(&only_delta(&mut reader, 1).await, text("new title"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn role_bound_provider_rebinds_and_withdraws_on_the_same_socket() {
+    check_provider_withdrawal(TEAM_CARD, &[("team", team(2)), ("title", text("original"))]).await;
 }
 
 async fn check_provider_withdrawal(source: &str, bindings: &[(&str, Value)]) {
@@ -797,13 +856,29 @@ async fn bind_title(
     n: u8,
     value: Value,
 ) {
+    bind_input(
+        owner,
+        target,
+        id,
+        card.exports.active["input:entry#Page.title"],
+        n,
+        value,
+    )
+    .await;
+}
+
+async fn bind_input(
+    owner: &mut Socket,
+    target: Space,
+    id: [u8; 32],
+    input: u32,
+    n: u8,
+    value: Value,
+) {
     let args = arguments(
         &[
             (1, Value::Bytes(id.to_vec())),
-            (
-                2,
-                Value::Int(card.exports.active["input:entry#Page.title"].into()),
-            ),
+            (2, Value::Int(input.into())),
             (3, value),
         ]
         .into(),

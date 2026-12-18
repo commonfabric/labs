@@ -1709,7 +1709,13 @@ impl BrowserBindings {
         worlds: &mut Worlds,
         refusals: &mut Vec<(SessionId, FirstMessage)>,
     ) -> HostResult<FrameDelivery> {
-        let mut ended = Vec::new();
+        enum Reset {
+            Withdraw,
+            Retire,
+        }
+
+        let mut resets = Vec::new();
+        let mut withdrawn = BTreeMap::new();
         let mut replacements = Vec::new();
         let mut projections = views::Frames::new();
         let mut presence_dirty = request.is_some();
@@ -1858,10 +1864,10 @@ impl BrowserBindings {
                     demand.subscription.window = window(&w.window)?;
                     demand.cache.park();
                 }
-                let mut refused = removed;
+                let mut reset = removed.then_some(Reset::Retire);
                 if !demand.remote.is_empty() {
                     let projected = if unavailable {
-                        Err(projection::MissingExport.into())
+                        Err(projection::UnavailableProjection.into())
                     } else {
                         projection::Read {
                             roots: &self.roots,
@@ -1884,23 +1890,19 @@ impl BrowserBindings {
                         // restored export can populate the same window again.
                         Err(error)
                             if request.is_none()
-                                && (error.is::<projection::MissingExport>()
+                                && (error.is::<projection::UnavailableProjection>()
                                     || (demand.projected_only
                                         && error.is::<roots::WishRefused>())) =>
                         {
+                            if demand.projected_only && !removed {
+                                reset = Some(Reset::Withdraw);
+                            }
                             demand.cache.park();
                             demand.links = Default::default();
-                            (
-                                demand
-                                    .slots
-                                    .iter()
-                                    .map(|&slot| (slot, views::Output::default()))
-                                    .collect(),
-                                Default::default(),
-                            )
+                            (demand.empty_views(), Default::default())
                         }
                         Err(error) if request.is_none() && error.is::<roots::WishRefused>() => {
-                            refused = true;
+                            reset = Some(Reset::Retire);
                             edits.clear();
                             (Default::default(), Default::default())
                         }
@@ -1956,7 +1958,8 @@ impl BrowserBindings {
                     });
                 if request.is_none()
                     && !root_advanced
-                    && !refused
+                    && !matches!(reset, Some(Reset::Retire))
+                    && reset.is_some() == demand.withdrawn.is_some()
                     && !policy_changed
                     && edits.is_empty()
                     && !projections.contains_key(&sub)
@@ -1979,8 +1982,8 @@ impl BrowserBindings {
                     .check_local(peer.actor, labels, classes.keys().copied())?;
                 let pos = seq.durable();
                 reader = take_reader(&mut policy).or(reader);
-                if refused {
-                    ended.push(frame.deltas.len());
+                if let Some(reset) = reset {
+                    resets.push((frame.deltas.len(), reset));
                 }
                 frame.deltas.push(client::ConfirmedDelta {
                     window: request.map(|w| window(&w.window)).transpose()?,
@@ -2023,7 +2026,7 @@ impl BrowserBindings {
                     Self::delivery_labels(&self.roots, &self.assets, &peer, reader.clone())?;
                 // A slow browser can still hold rows absent from the last checked
                 // image. Prepare its empty windows while the release is available.
-                for index in ended {
+                for (index, action) in resets {
                     let delta = &frame.deltas[index];
                     let demand = &peer.demand[&delta.subscription];
                     let release = &releases[&delta.subscription];
@@ -2041,15 +2044,17 @@ impl BrowserBindings {
                     let bindings = table(labels, release.policy, &[])?
                         .into_iter()
                         .collect::<Vec<_>>();
-                    let empty = demand
-                        .slots
-                        .iter()
-                        .map(|&slot| (slot, views::Output::default()))
-                        .collect();
+                    let empty = demand.empty_views();
                     let checked_first = checked(with_release_reader(reader.clone(), || {
                         release.first_views(&first, &[], &bindings, false, empty)
                     }))?;
-                    replacements.push(encode_first(&checked_first, &expose)?);
+                    let reset = encode_first(&checked_first, &expose)?;
+                    match action {
+                        Reset::Retire => replacements.push(reset),
+                        Reset::Withdraw => {
+                            withdrawn.insert(delta.subscription, Box::new(reset));
+                        }
+                    }
                 }
                 commonfabric_core_abi::encode_frame_for(&delivery, &expose)
                     .ok_or("Invalid frame encoding")?
@@ -2060,6 +2065,7 @@ impl BrowserBindings {
             peer.recipient = delivery.into_recipient();
             for (sub, _, policy) in &states {
                 let demand = peer.demand.get_mut(sub).expect("active demand");
+                demand.withdrawn = withdrawn.remove(sub);
                 demand.viewer_role = policy.viewer_role;
                 demand.role_revision = self.publication.role_revision;
             }
@@ -2126,6 +2132,23 @@ impl BrowserBindings {
 }
 
 impl Bindings for BrowserBindings {
+    fn resync_withdrawn(
+        &mut self,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+    ) -> Option<FirstMessage> {
+        let demand = self
+            .peers
+            .get_mut(&actor.id)
+            .filter(|peer| peer.actor == actor && self.roots.can_read(actor))?
+            .demand
+            .get_mut(&request.sub_id)?;
+        let mut first = demand.withdrawn.as_deref()?.clone();
+        first.request_id = request.request_id;
+        demand.request_id = request.request_id;
+        Some(first)
+    }
+
     fn replace_assets(&mut self, assets: Arc<PlanAssets>) {
         let mut handles = self.publication.dependencies.lock().expect("handle table");
         for id in std::mem::take(&mut self.publication.instances).into_keys() {
@@ -2907,6 +2930,14 @@ impl BrowserBindings {
 /// A binding supplies the host environment for a verified plan. The space
 /// owns admission, executable selection, ordered overlays and durable commit.
 pub trait Bindings {
+    fn resync_withdrawn(
+        &mut self,
+        _actor: ActingSession,
+        _request: &SubscribeMessage,
+    ) -> Option<FirstMessage> {
+        None
+    }
+
     fn replace_assets(&mut self, _assets: Arc<PlanAssets>) {}
     fn install_indexes(&mut self, _store: &mut Store) -> HostResult<()> {
         Ok(())
@@ -3344,6 +3375,14 @@ impl<B: Bindings> ExecSpaceCore<B> {
 }
 
 impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
+    fn resync_withdrawn(
+        &mut self,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+    ) -> Option<FirstMessage> {
+        self.bindings.resync_withdrawn(actor, request)
+    }
+
     fn designate(
         &mut self,
         store: &mut Store,

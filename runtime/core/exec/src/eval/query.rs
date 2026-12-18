@@ -116,6 +116,7 @@ pub(super) fn evaluate(
     counts.query_evaluations += 1;
     counts.unavailable = None;
     counts.refused_wish = None;
+    counts.clearance_denied = false;
     let mut read = Read {
         evaluator,
         observation: branch,
@@ -272,6 +273,7 @@ impl Read<'_, '_> {
             .can_access_id(clearance, label)
             .map_err(|_| Refusal::Refused)?
         {
+            self.counts.clearance_denied = true;
             return Err(cfc::Cause::Clearance.refused());
         }
         Ok(())
@@ -281,6 +283,7 @@ impl Read<'_, '_> {
         if !cfc::readable(value, self.evaluator.session.clearance(), self.labels)
             .map_err(|_| Refusal::Refused)?
         {
+            self.counts.clearance_denied = true;
             return Err(cfc::Cause::Clearance.refused());
         }
         self.observe(&value.label)

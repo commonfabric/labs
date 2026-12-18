@@ -930,6 +930,16 @@ fn projected_wish_recovers_after_a_versioned_refusal() -> HostResult<()> {
 }
 
 #[test]
+fn projected_wish_recovers_after_withdrawal_overflows_the_queue() -> HostResult<()> {
+    check_export_refusal(RefusalCase::ProjectedFull)
+}
+
+#[test]
+fn projected_wish_recovers_after_withdrawal_on_an_invalidated_queue() -> HostResult<()> {
+    check_export_refusal(RefusalCase::ProjectedInvalidated)
+}
+
+#[test]
 fn backpressure_clears_a_refused_wish_and_resyncs_its_sibling() -> HostResult<()> {
     check_export_refusal(RefusalCase::Full)?;
     check_export_refusal(RefusalCase::AlreadyInvalidated)?;
@@ -996,6 +1006,8 @@ fn refusal_clears_both_items_after_overflow_drops_a_removal() -> HostResult<()> 
 
 enum RefusalCase {
     Projected,
+    ProjectedFull,
+    ProjectedInvalidated,
     Direct,
     DroppedRemoval { refused_window: bool },
     Full,
@@ -1064,7 +1076,11 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         producer_plan().interface.outputs.remove(&VIEW).unwrap(),
     );
     // A title makes the entire plan projection-only, as in the directory.
-    if matches!(case, RefusalCase::Projected) {
+    let projected = matches!(
+        case,
+        RefusalCase::Projected | RefusalCase::ProjectedFull | RefusalCase::ProjectedInvalidated
+    );
+    if projected {
         let string = TypeId(plan.types.len() as u32);
         plan.types.push(TypeDef::String);
         let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
@@ -1093,7 +1109,13 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
             );
     }
     let dropped = matches!(case, RefusalCase::DroppedRemoval { .. });
-    let resync = dropped || matches!(case, RefusalCase::AlreadyInvalidated);
+    let resync = dropped
+        || matches!(
+            case,
+            RefusalCase::AlreadyInvalidated
+                | RefusalCase::ProjectedFull
+                | RefusalCase::ProjectedInvalidated
+        );
     let view = if dropped { wish_list(&mut plan) } else { VIEW };
     let mut db = Store::open(dir.path().join("space"))?;
     db.set_member(Subject::Principal(principal), Some(Role::Owner))?;
@@ -1217,27 +1239,37 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         ..Default::default()
     };
     assert!(report.changed.is_empty());
-    let mut publish = |export_rev, output| {
+    let publish = |engine: &mut SpaceEngine,
+                   sequencer: &mut Sequencer,
+                   labels: &mut LabelStore,
+                   worlds: &mut Worlds,
+                   export_rev,
+                   output| {
         engine.row_committed(
             SpaceResources {
-                sequencer: &mut seq,
-                labels: &mut labels,
-                worlds: &mut worlds,
+                sequencer,
+                labels,
+                worlds,
                 admission_work: Default::default(),
             },
             &report,
             [(Text::from("count"), PublishedExport { export_rev, output })].into(),
         )
     };
-    let mut delivery = publish(report.durable.batch + 1, Err(UnavailableReason::Refused))?;
+    let mut delivery = publish(
+        &mut engine,
+        &mut seq,
+        &mut labels,
+        &mut worlds,
+        report.durable.batch + 1,
+        Err(UnavailableReason::Refused),
+    )?;
     assert!(delivery.disconnect.is_empty());
-    let restored = if matches!(case, RefusalCase::Projected) {
+    if projected {
         assert!(delivery.refusals.is_empty());
-        Some(publish(report.durable.batch + 2, Ok(Default::default()))?)
     } else {
         assert_subscription_end(&delivery, report.durable.generation, actor.id, 7)?;
-        None
-    };
+    }
     let clear = &delivery.frames[&actor.id];
     assert_eq!(clear.deltas.len(), 1);
     assert_eq!(clear.deltas[0].sub_id, 1);
@@ -1274,8 +1306,10 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         };
         let queued = match case {
             RefusalCase::DroppedRemoval { .. } => vec![prior.unwrap(), fill(), delivery],
-            RefusalCase::Full => vec![fill(), delivery],
-            RefusalCase::AlreadyInvalidated => vec![fill(), fill(), delivery],
+            RefusalCase::Full | RefusalCase::ProjectedFull => vec![fill(), delivery],
+            RefusalCase::AlreadyInvalidated | RefusalCase::ProjectedInvalidated => {
+                vec![fill(), fill(), delivery]
+            }
             RefusalCase::AfterRemoval => vec![delivery, fill(), fill()],
             RefusalCase::Direct | RefusalCase::Projected => unreachable!(),
         };
@@ -1338,10 +1372,10 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
             assert!(browser.tick(&tick).starts_with(b"CRAB\x01\x00"));
             offset = 1;
         }
-        let mut removal = messages.next().expect("missing terminal removal");
+        let mut removal = messages.next().expect("missing removal");
         if resync {
             let ServerMessage::First(first) = &mut removal else {
-                panic!("missing empty replacement");
+                panic!("missing empty replacement: {removal:?}");
             };
             first.seq += offset;
             assert_eq!((first.sub_id, first.request_id), (1, 8));
@@ -1399,21 +1433,30 @@ fn check_export_refusal(case: RefusalCase) -> HostResult<()> {
         let root = read.u32().unwrap();
         assert_eq!(root, 1);
         assert_eq!(read.byte().unwrap(), 0); // Mount
-        assert_ne!(read.u32().unwrap(), root);
+        let replacement = read.u32().unwrap();
+        assert_ne!(replacement, root);
         assert_eq!(
             read.fixed::<32>().unwrap(),
             executable_hash(&plan).unwrap().0
         );
         assert_eq!(read.u32().unwrap(), if dropped { 2 } else { 0 });
         assert_eq!(read.byte().unwrap(), 0); // Root
-        root
+        replacement
     } else {
         let (cleared, value) = hole_update(&render);
         assert_eq!(value, Scalar::Unit);
         cleared
     };
 
-    if let Some(mut restored) = restored {
+    if projected {
+        let mut restored = publish(
+            &mut engine,
+            &mut seq,
+            &mut labels,
+            &mut worlds,
+            report.durable.batch + 2,
+            Ok(Default::default()),
+        )?;
         assert!(restored.disconnect.is_empty() && restored.refusals.is_empty());
         let frame = restored.frames.remove(&actor.id).unwrap();
         assert_eq!(frame.deltas.len(), 1);

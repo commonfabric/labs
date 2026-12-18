@@ -18,6 +18,8 @@ pub(super) struct Demand {
     pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub projected_only: bool,
+    // A slow writer can lose the removal while this projection is unavailable.
+    pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub position: commonfabric_core_kernel::MemoPosition,
@@ -33,6 +35,13 @@ pub(super) struct Demand {
 }
 
 impl Demand {
+    pub fn empty_views(&self) -> views::Image {
+        self.slots
+            .iter()
+            .map(|&slot| (slot, views::Output::default()))
+            .collect()
+    }
+
     pub fn new(
         assets: &PlanAssets,
         plan: &ExecutablePlan,
@@ -262,6 +271,7 @@ impl Demand {
             text_properties,
             remote,
             projected_only,
+            withdrawn: None,
             controls: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
