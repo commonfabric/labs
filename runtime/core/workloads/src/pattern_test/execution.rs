@@ -663,21 +663,13 @@ impl Runner<'_> {
         view: ViewId,
         params: Option<Json>,
     ) -> Result<(QueryOutput, Snapshot)> {
-<<<<<<< HEAD
-        let (mut projection, snap) = self.deliver(actor, index, view, params)?;
-=======
         let (mut projection, snapshot) = self.projection(actor, index, view, params)?;
->>>>>>> w107d-pattern-eval-ergonomics
         let query = self.instances[index].plan.verified().views[&view].query;
         let output = projection
             .remove(&(query, 0))
-<<<<<<< HEAD
-            .ok_or("missing delivered view")?;
-        Ok((output, snap))
-=======
             .map(|output| (output, snapshot))
-            .ok_or_else(|| "missing delivered view".into())
->>>>>>> w107d-pattern-eval-ergonomics
+            .ok_or_else(|| "missing delivered view".into());
+        output
     }
 
     pub(super) fn projection(
@@ -686,20 +678,6 @@ impl Runner<'_> {
         index: usize,
         view: ViewId,
         params: Option<Json>,
-<<<<<<< HEAD
-    ) -> Result<views::Delivered> {
-        self.deliver(actor, index, view, params)
-            .map(|(image, _)| image)
-    }
-
-    fn deliver(
-        &mut self,
-        actor: usize,
-        index: usize,
-        view: ViewId,
-        params: Option<Json>,
-=======
->>>>>>> w107d-pattern-eval-ergonomics
     ) -> Result<(views::Delivered, Snapshot)> {
         if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
             return Err("read refused: not-found".into());
@@ -793,15 +771,8 @@ impl Runner<'_> {
         } else {
             read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
         }
-<<<<<<< HEAD
-        Ok((
-            views::restore(&plan, &image, &mut self.labels).map_err(debug)?,
-            snap,
-        ))
-=======
         let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
         Ok((delivered, snap))
->>>>>>> w107d-pattern-eval-ergonomics
     }
 
     pub(super) fn read(
@@ -818,19 +789,8 @@ impl Runner<'_> {
             .iter()
             .find(|(_, o)| text(&o.name.current) == target.name)
             .ok_or("missing export")?;
-<<<<<<< HEAD
-        let field = out
-            .fields
-            .values()
-            .next()
-            .ok_or("missing output field")?
-            .field;
-        let (output, snap) = self.query(actor, index, view, params)?;
-        let shape = &self.instances[index].source.outputs[&target.name];
-=======
         let (output, snap) = self.query(actor, index, view, params)?;
         let source = self.instances[index].source;
->>>>>>> w107d-pattern-eval-ergonomics
         let plan = self.instances[index].plan.verified();
         let out = &plan.interface.outputs[&view];
         let shape = match &source.outputs[&target.name] {
