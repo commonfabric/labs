@@ -87,7 +87,7 @@ jobs:
     # Watershed selects successful runs by workflow conclusion on staging.
     # A macOS failure blocks main releases and leaves staging Linux available.
     continue-on-error: ${{ github.ref == 'refs/heads/compiled-row/v2' }}
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "14.0"
     steps:
