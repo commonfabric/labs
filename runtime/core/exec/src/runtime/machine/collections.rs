@@ -497,7 +497,8 @@ impl Machine<'_, '_, '_> {
             (MapEntries { .. }, Value::Map(entries)) => {
                 let label = self.operation_label()?;
                 let pairs = crate::map_vec(entries, |(k, v)| {
-                    Datum::new(Value::Array(vec![k.clone(), v.clone()]), label.clone())
+                    let pair = Value::Record([(0, k.clone()), (1, v.clone())].into());
+                    Datum::new(pair, label.clone())
                 });
                 return self.array_result(pairs);
             }

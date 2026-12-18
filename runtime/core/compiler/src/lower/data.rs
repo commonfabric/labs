@@ -851,19 +851,19 @@ impl<'a> Lower<'a, '_> {
                             .id,
                         );
                     }
-                    let is_set = matches!(
+                    let snapshot = matches!(
                         self.graph.checked(&f.file, spread.argument.span())?,
-                        Ty::Set(_)
+                        Ty::Set(_) | Ty::Map(..)
                     );
-                    let v = if is_set {
-                        let set = self.expr(f, &spread.argument)?;
-                        f.push(ty, Operation::SetValues { set: set.id }, set.trace)
+                    let v = if snapshot {
+                        let source = self.expr(f, &spread.argument)?;
+                        self.collection_snapshot(f, source)
                     } else {
                         self.expected(f, &spread.argument, ty)?
                     };
                     children.merge(&f.project(&v.allocations, Projection::Element));
                     // Later elements can mutate the source before concatenation.
-                    let v = if !is_set && i + 1 < a.elements.len() {
+                    let v = if !snapshot && i + 1 < a.elements.len() {
                         let start = self.literal(f, TypeDef::Int, Literal::Int { value: 0 }).id;
                         let slice = Operation::ArraySlice {
                             array: v.id,

@@ -1792,6 +1792,51 @@ export const add = test("shallow array spread", t => {
 }
 
 #[test]
+fn set_and_map_snapshots_share_nested_arrays() {
+    let plan = compile_scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { found: {
+  spread: string[][]; copy: string[][]; values: string[][]; pairs: string[][]
+}[] };
+const add = handler<{ mode: string }, State>((draft, s) => {
+  let titles: string[] = [];
+  const groups = new Set<string[]>();
+  groups.add(titles);
+  const spread = [...groups, ["last"]];
+  const copy = Array.from(new Set([titles]));
+  const lookup = new Map<string, string[]>();
+  lookup.set("first", titles);
+  const values = Array.from(lookup.values());
+  const entries = [...lookup.entries()];
+  groups.add(["later"]);
+  lookup.set("later", ["other"]);
+  titles.push(draft.mode);
+  const pairs = entries.map(([k, v]) => [k, ...v]);
+  s.found.push({ spread, copy, values, pairs });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), found: s.found }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("shallow collection snapshots", t => {
+  const ada = t.owner("Ada");
+  const app = List({ found: [] });
+  return [
+    ada.sends(app.add, { mode: "open" }),
+    ada.sees(app.found, [{
+      spread: [["open"], ["last"]], copy: [["open"]],
+      values: [["open"]], pairs: [["first", "open"]],
+    }]),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+}
+
+#[test]
 fn local_and_inline_rows_commit_the_same_values_and_field_labels() {
     let pattern = r#"import {Confidential, Default, handler, MaxConfidentiality, pattern, PatternState, Principal, UserRole} from "@commonfabric/pattern-language";
 type State = {

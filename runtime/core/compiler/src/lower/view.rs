@@ -2754,6 +2754,7 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | RowGet { row: value, .. }
         | RecordGet { record: value, .. }
         | SetValues { set: value }
+        | MapEntries { map: value }
         | SetSize { set: value }
         | Embedding { text: value, .. }
         | LocalSet { value, .. }

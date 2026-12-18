@@ -32,6 +32,7 @@ pub(super) enum Projection {
     Field(u32),
     Variant(u32),
     Element,
+    MapKey,
 }
 
 #[derive(Clone, Default)]
@@ -151,10 +152,13 @@ impl Frame {
         }
     }
 
-    fn fresh_allocation(&self) -> usize {
+    pub(super) fn fresh_allocation(&self) -> Allocations {
         let site = self.next_allocation.get();
         self.next_allocation.set(site + 1);
-        site
+        Allocations {
+            ids: Set::from([site]),
+            all_local: true,
+        }
     }
 
     pub fn push(&mut self, ty: TypeId, operation: Operation, trace: Trace) -> Value {
@@ -169,10 +173,7 @@ impl Frame {
             | Operation::SetValues { .. }
             | Operation::MapEntries { .. }
             | Operation::SetNew { .. }
-            | Operation::MapNew { .. } => Allocations {
-                ids: Set::from([self.fresh_allocation()]),
-                all_local: true,
-            },
+            | Operation::MapNew { .. } => self.fresh_allocation(),
             Operation::OptionalNone => Allocations::empty(),
             _ => Allocations::default(),
         };

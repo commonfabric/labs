@@ -384,7 +384,8 @@ impl Machine<'_, '_, '_> {
                 let pairs = entries
                     .iter()
                     .map(|(k, v)| {
-                        Datum::new(Value::Array(vec![k.clone(), v.clone()]), label.clone())
+                        let pair = Value::Record([(0, k.clone()), (1, v.clone())].into());
+                        Datum::new(pair, label.clone())
                     })
                     .collect();
                 return self.result(Value::Array(pairs), true).map(Some);

@@ -2,7 +2,7 @@
 //! the accumulated result, including the empty input case.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
-use function::Projection::Element;
+use function::Projection::{Element, Field, MapKey};
 
 impl<'a> Lower<'a, '_> {
     pub(super) fn iterate(
@@ -248,6 +248,31 @@ impl<'a> Lower<'a, '_> {
         Ok(())
     }
 
+    /// Snapshots membership while keeping the identities of the stored elements.
+    pub(super) fn collection_snapshot(&mut self, f: &mut Frame, source: Value) -> Value {
+        let (element, op, children) = match self.plan.types[source.ty.0 as usize] {
+            TypeDef::Set { element } => (
+                element,
+                Operation::SetValues { set: source.id },
+                f.project(&source.allocations, Element),
+            ),
+            TypeDef::Map { key, value } => {
+                let entry = f.fresh_allocation();
+                f.store(&entry, Field(0), &f.project(&source.allocations, MapKey));
+                f.store(&entry, Field(1), &f.project(&source.allocations, Element));
+                (
+                    self.layout(&[key, value]),
+                    Operation::MapEntries { map: source.id },
+                    entry,
+                )
+            }
+            _ => return source,
+        };
+        let result = f.push(self.ty(TypeDef::Array { element }), op, source.trace);
+        f.store(&result.allocations, Element, &children);
+        result
+    }
+
     pub(super) fn construct(&mut self, f: &mut Frame, n: &'a NewExpression<'a>) -> Result<Value> {
         let ty = self.scalar(&self.graph.checked(&f.file, n.span)?.clone())?;
         match (&self.plan.types[ty.0 as usize], n.arguments.as_slice()) {
@@ -264,8 +289,10 @@ impl<'a> Lower<'a, '_> {
                     arg.as_expression()
                         .ok_or_else(|| f.fail("expected set elements"))?,
                 )?;
+                let rows = self.collection_snapshot(f, rows);
                 Ok(self
                     .iterate(f, rows, Some(set.clone()), |_, inner, v| {
+                        inner.store(&set.allocations, Element, &v.allocations);
                         inner.push(
                             ty,
                             Operation::SetAdd {
@@ -1035,17 +1062,41 @@ impl<'a> Lower<'a, '_> {
         let mut name = name.as_str();
         if from {
             args = &args[1..];
-            if let TypeDef::Set { element } = self.plan.types[array.ty.0 as usize] {
-                array = f.push(
-                    self.ty(TypeDef::Array { element }),
-                    Operation::SetValues { set: array.id },
-                    array.trace,
-                );
+            if matches!(
+                self.plan.types[array.ty.0 as usize],
+                TypeDef::Set { .. } | TypeDef::Map { .. }
+            ) {
+                array = self.collection_snapshot(f, array);
                 if args.is_empty() {
                     return Ok(array);
                 }
             }
             name = if args.is_empty() { "values" } else { "map" };
+        } else if matches!(name, "keys" | "values" | "entries") {
+            match self.plan.types[array.ty.0 as usize] {
+                TypeDef::Map { key, value } => {
+                    let entries = self.collection_snapshot(f, array);
+                    let (field, element) = match name {
+                        "keys" => (0, key),
+                        "values" => (1, value),
+                        _ => return Ok(entries),
+                    };
+                    return self.map_values(f, entries, element, |_, inner, entry| {
+                        Ok(inner.column(&entry, field, element))
+                    });
+                }
+                TypeDef::Set { element } => {
+                    let items = self.collection_snapshot(f, array);
+                    if name != "entries" {
+                        return Ok(items);
+                    }
+                    let pair = self.layout(&[element, element]);
+                    return self.map_values(f, items, pair, |this, inner, item| {
+                        Ok(this.value_record(inner, pair, &[item.clone(), item]))
+                    });
+                }
+                _ => {}
+            }
         }
         if name == "push"
             && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Mutable))
@@ -1087,15 +1138,19 @@ impl<'a> Lower<'a, '_> {
                 TypeDef::Map { value, .. } if name == "get" => {
                     (self.optional(value), Operation::MapGet { map, key: key.id })
                 }
-                TypeDef::Set { .. } if name == "add" => (
-                    array.ty,
-                    Operation::SetAdd {
-                        set: map,
-                        value: key.id,
-                    },
-                ),
+                TypeDef::Set { .. } if name == "add" => {
+                    f.store(&array.allocations, Element, &key.allocations);
+                    (
+                        array.ty,
+                        Operation::SetAdd {
+                            set: map,
+                            value: key.id,
+                        },
+                    )
+                }
                 TypeDef::Map { value, .. } if name == "set" => {
                     let v = self.expected(f, args[1], value)?;
+                    f.store(&array.allocations, MapKey, &key.allocations);
                     f.store(&array.allocations, Element, &v.allocations);
                     array.trace.extend(v.trace);
                     (

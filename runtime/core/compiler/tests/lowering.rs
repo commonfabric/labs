@@ -6631,6 +6631,59 @@ fn collection_flow_spread_keeps_only_writes_to_shared_elements() {
 }
 
 #[test]
+fn collection_flow_set_spread_shares_added_arrays() {
+    check_found_write(
+        &["mode"],
+        "{ groups: string[][] }",
+        r#"let titles: string[] = [];
+  const groups = new Set<string[]>();
+  groups.add(titles);
+  const copy = [...groups, ["last"]];
+  titles.push(draft.mode);
+  s.found.push({ groups: copy });"#,
+    );
+}
+
+#[test]
+fn collection_flow_array_from_set_shares_initial_arrays() {
+    check_found_write(
+        &["mode"],
+        "{ groups: string[][] }",
+        r#"let titles: string[] = [];
+  const groups = new Set([titles]);
+  const copy = Array.from(groups);
+  groups.add([String(pick)]);
+  titles.push(draft.mode);
+  s.found.push({ groups: copy });"#,
+    );
+}
+
+#[test]
+fn collection_flow_map_snapshots_keep_keys_and_values_separate() {
+    for (source, input) in [
+        ("groups.values()", "mode"),
+        ("groups.keys()", "pick"),
+        ("groups.entries().map(([k, v]) => v)", "mode"),
+        ("[...groups].map(([k, v]) => v)", "mode"),
+        ("Array.from(groups, ([k, v]) => k)", "pick"),
+    ] {
+        check_found_write(
+            &[input],
+            "{ groups: string[][] }",
+            &r#"let titles: string[] = [];
+  let key: string[] = [];
+  const groups = new Map<string[], string[]>();
+  groups.set(key, titles);
+  const copy = SOURCE;
+  titles.push(draft.mode);
+  key.push(String(pick));
+  s.found.push({ groups: copy });"#
+                .replace("SOURCE", source),
+        );
+    }
+}
+
+#[test]
 fn collection_flow_nested_concat_observes_later_argument_writes() {
     check_insert_flow(
         "{ groups: string[][] }",
