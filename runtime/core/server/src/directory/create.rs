@@ -15,7 +15,7 @@ use commonfabric_core_abi::space::{CreateResult, Genesis, PROOF_BYTES};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::binding::{SenderLimits, Store};
+use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
@@ -317,10 +317,13 @@ type Slot = Arc<SpaceMutex<SpaceSlot>>;
 #[derive(Default)]
 struct Maintenance {
     queue: VecDeque<SpaceId>,
+    checkpoints: VecDeque<(Instant, SpaceId)>,
     pending: BTreeSet<SpaceId>,
 }
 
 impl Maintenance {
+    const CHECKPOINT_RETRY: Duration = Duration::from_millis(100);
+
     fn insert(&mut self, id: SpaceId) -> bool {
         if !self.pending.insert(id) {
             return false;
@@ -329,7 +332,24 @@ impl Maintenance {
         true
     }
 
-    fn pop_first(&mut self) -> Option<SpaceId> {
+    // Keep the pending reservation through the delay so dropping this turn
+    // or a later writer cannot wake the same merge early. A writer ahead of
+    // the sweeper may already have requeued the space.
+    fn defer_checkpoint(&mut self, id: SpaceId, now: Instant) {
+        if !self.pending.insert(id) {
+            self.queue.retain(|queued| *queued != id);
+        }
+        self.checkpoints
+            .push_back((now + Self::CHECKPOINT_RETRY, id));
+    }
+
+    fn pop_first(&mut self, now: Instant) -> Option<SpaceId> {
+        while let Some(&(at, id)) = self.checkpoints.front()
+            && at <= now
+        {
+            self.checkpoints.pop_front();
+            self.queue.push_back(id);
+        }
         let id = self.queue.pop_front()?;
         self.pending.remove(&id);
         Some(id)
@@ -340,6 +360,8 @@ impl Maintenance {
 struct Registry {
     projection_changed: Arc<tokio::sync::Notify>,
     maintenance: Maintenance,
+    #[cfg(test)]
+    text_pending_and_deferred: Option<mpsc::Sender<(bool, bool)>>,
     slots: BTreeMap<SpaceId, Resident>,
     signal: Option<mpsc::SyncSender<()>>,
 }
@@ -436,6 +458,17 @@ impl Drop for Turn {
         if newly_fenced {
             registry.projection_changed.notify_waiters();
         }
+        #[cfg(test)]
+        if self.sweeping
+            && let Some(sender) = &registry.text_pending_and_deferred
+        {
+            let deferred = registry
+                .maintenance
+                .checkpoints
+                .iter()
+                .any(|&(_, id)| id == self.id);
+            let _ = sender.send((self.lease.maintenance, deferred));
+        }
         if changed && let Some(signal) = &registry.signal {
             let _ = signal.try_send(());
         }
@@ -497,7 +530,12 @@ impl Sweeper {
                     eprintln!("File collection failed: {error}");
                 }
                 while !shared.stop.is_cancelled() {
-                    let next = shared.registry.lock().unwrap().maintenance.pop_first();
+                    let next = shared
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .maintenance
+                        .pop_first(Instant::now());
                     if let Some(id) = next
                         && let Some(mut turn) = runtime.block_on(shared.maintenance_turn(id))
                         && let Some(live) = turn.slot.live.as_mut()
@@ -515,8 +553,16 @@ impl Sweeper {
                                 passive
                             }
                             Err(error) => {
-                                eprintln!("Space maintenance failed: {error}");
-                                turn.slot.fence();
+                                if matches!(
+                                    error.downcast_ref::<StoreError>(),
+                                    Some(StoreError::CheckpointBusy)
+                                ) {
+                                    let mut registry = shared.registry.lock().unwrap();
+                                    registry.maintenance.defer_checkpoint(id, Instant::now());
+                                } else {
+                                    eprintln!("Space maintenance failed: {error}");
+                                    turn.slot.fence();
+                                }
                                 None
                             }
                         };
@@ -582,8 +628,15 @@ impl Sweeper {
                             delay = Some(retry);
                         }
                     }
-                    if !shared.registry.lock().unwrap().maintenance.queue.is_empty() {
-                        continue;
+                    {
+                        let registry = shared.registry.lock().unwrap();
+                        if !registry.maintenance.queue.is_empty() {
+                            continue;
+                        }
+                        if let Some(&(at, _)) = registry.maintenance.checkpoints.front() {
+                            let wait = at.saturating_duration_since(Instant::now());
+                            delay = Some(delay.map_or(wait, |d| d.min(wait)));
+                        }
                     }
                     // A socket's last strong reference wakes the sweeper.
                     // Until then a subscribed space cannot become idle.
@@ -1683,10 +1736,103 @@ fn requeued_maintenance_waits_for_every_other_pending_space() {
         assert!(pending.insert([id; 32]));
     }
     for expected in [1, 2, 3, 1] {
-        assert_eq!(pending.pop_first(), Some([expected; 32]));
+        assert_eq!(pending.pop_first(Instant::now()), Some([expected; 32]));
         assert!(pending.insert([expected; 32]));
         assert!(!pending.insert([expected; 32]));
     }
+}
+
+#[test]
+fn checkpoint_delay_survives_writers_before_and_after_the_busy_turn() {
+    let mut pending = Maintenance::default();
+    let now = Instant::now();
+    let busy = [1; 32];
+    assert!(pending.insert(busy));
+    pending.defer_checkpoint(busy, now);
+    assert!(!pending.insert(busy));
+    assert!(pending.insert([2; 32]));
+    assert_eq!(pending.pop_first(now), Some([2; 32]));
+    assert_eq!(pending.pop_first(now), None);
+    let retry = now + Maintenance::CHECKPOINT_RETRY;
+    assert_eq!(pending.pop_first(retry), Some(busy));
+    assert_eq!(pending.pop_first(retry), None);
+}
+
+#[tokio::test]
+async fn busy_text_checkpoint_resumes_on_the_same_writable_space() -> HostResult<()> {
+    use commonfabric_core_store::{
+        binding::WAL_PAGE_BOUND,
+        events::reserved_bound,
+        search::{Document, Index, RowKey},
+    };
+
+    let root = tempfile::tempdir()?;
+    let (directory, id) = super::application::test_directory(root.path())?;
+    let shared = &directory.shared;
+    let mut turn = shared.turn(id).await;
+    turn.slot.wake(shared, id)?;
+    let store = turn.slot.live.as_ref().unwrap().core.store();
+    let same_writer = store.same_writer();
+    let mut reader = store.reader()?;
+    reader.set_checkpoint_timeout_for_test(Duration::ZERO);
+    let (sender, sweeps) = mpsc::channel();
+    shared.registry.lock().unwrap().text_pending_and_deferred = Some(sender);
+
+    reader.read(|_| {
+        // Pin the WAL while separate commits build a mergeable FTS5 level.
+        turn.slot
+            .update(|mut live| {
+                let (mut store, resume) = live.core.pause_rows()?;
+                let index = Index { id: 1, fields: 1 };
+                store.write(|w| w.create_text_index(index))?;
+                for position in 0_u64.. {
+                    assert!(position < WAL_PAGE_BOUND, "WAL did not reach high water");
+                    let key = RowKey {
+                        relation: 1,
+                        id: position.to_be_bytes().to_vec(),
+                    };
+                    let row = Document {
+                        key: &key,
+                        position,
+                        existence: 0,
+                        contribution: 0,
+                        equality: &[],
+                        fields: &["message".into()],
+                    };
+                    match store.write(|w| w.change_text_index(index, None, Some(&row))) {
+                        Err(StoreError::CheckpointBusy) => break,
+                        result => result?,
+                    }
+                }
+                assert!(store.text_maintenance_pending());
+                live.core = resume(store)?;
+                Ok(live)
+            })
+            .unwrap();
+        drop(turn);
+        let (pending, deferred) = sweeps.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!shared.fenced(id));
+        assert!(pending && deferred);
+        Ok(())
+    })?;
+
+    // A merge can take several turns. Leave the writer alone until it drains.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sweeps
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))?
+        .0
+    {
+        assert!(Instant::now() < deadline, "Text maintenance did not drain");
+    }
+    assert!(!shared.fenced(id));
+    let mut turn = shared.turn(id).await;
+    let live = turn.slot.live.as_mut().unwrap();
+    assert!(same_writer(live.core.store()));
+    assert!(!live.core.store().text_maintenance_pending());
+    let before = reserved_bound(live.core.store())?;
+    live.core.reserve_application(Default::default())?;
+    assert!(reserved_bound(live.core.store())? > before);
+    Ok(())
 }
 
 #[tokio::test]
