@@ -559,7 +559,8 @@ it("T-CLIENT-27 reviews the proposed grant in Chrome and delivers one owner even
         JSON.stringify({ subject: recipient }),
       );
       await open(room);
-      await page.getByText("owner", { exact: true }).waitFor();
+      await page.getByRole("main").getByText("owner", { exact: true })
+        .waitFor();
       await page.locator("cf-space-act button").first().click({
         timeout: 6500,
       });
