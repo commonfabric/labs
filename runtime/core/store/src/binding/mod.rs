@@ -10,6 +10,11 @@ pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
 mod parked;
 mod probe;
+#[cfg(all(
+    feature = "test-support",
+    any(target_os = "macos", target_os = "linux")
+))]
+pub use probe::{FullSyncFailure, with_failed_fullfsync};
 #[cfg(feature = "test-support")]
 pub use probe::{ProcessIo, observe_process_io, process_io, watch_entry_pages};
 pub use probe::{ThreadIo, configure_sqlite, thread_io};

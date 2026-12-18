@@ -8,6 +8,110 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 
+/// Checked static leaves from one pass over a viewer's projection. The
+/// packed inputs carry resolved labels, including nested deadlines, across
+/// changes of the projection's label dictionary.
+#[derive(Default)]
+pub(crate) struct Leaves {
+    context: Option<(Clearance, Clearance, u64)>,
+    entries: BTreeMap<(TemplateId, Id, usize), Leaf>,
+    recheck: bool,
+    retained_bytes: usize,
+}
+
+struct Leaf {
+    plan: PlanHash,
+    view: ViewId,
+    input: views::Field,
+    image: views::Image,
+}
+
+impl Leaves {
+    fn remember(
+        &mut self,
+        key: (TemplateId, Id, usize),
+        plan: PlanHash,
+        view: ViewId,
+        input: views::Field,
+        image: &views::Image,
+    ) {
+        // Bound retained copies independently of the subscription window.
+        // Reference support belongs to the current read only.
+        if self.entries.len() >= 128 || image.len() != 1 {
+            return;
+        }
+        let Some(output) = image.values().next() else {
+            return;
+        };
+        let [row] = output.rows.as_slice() else {
+            return;
+        };
+        if !output.support.is_empty() {
+            return;
+        }
+        let mut bytes = 512;
+        for field in row.fields.values().chain([&input]) {
+            bytes += 128
+                + field.labels.len() * size_of::<Label>()
+                + field
+                    .value
+                    .as_ref()
+                    .map_or(0, |value| value.decoded_bytes());
+        }
+        if self.retained_bytes + bytes <= 1024 * 1024 {
+            self.retained_bytes += bytes;
+            self.entries.insert(
+                key,
+                Leaf {
+                    plan,
+                    view,
+                    input,
+                    image: image.clone(),
+                },
+            );
+        }
+    }
+
+    fn lookup(
+        &self,
+        key: &(TemplateId, Id, usize),
+        plan: PlanHash,
+        view: ViewId,
+        input: &views::Field,
+    ) -> Option<&views::Image> {
+        let leaf = self.entries.get(key)?;
+        (leaf.plan == plan && leaf.view == view && leaf.input == *input).then_some(&leaf.image)
+    }
+
+    pub(super) fn begin(&mut self, read: &Clearance, display: &Clearance, revision: u64) -> Self {
+        let context = Some((read.clone(), display.clone(), revision));
+        let mut previous = std::mem::take(self);
+        self.context = context;
+        if previous.context != self.context {
+            let Some((prior, ceiling, role)) = &previous.context else {
+                return Self::default();
+            };
+            if *role != revision
+                || !read.same_requirements(prior)
+                || !display.same_requirements(ceiling)
+            {
+                return Self::default();
+            }
+            // Leaf programs have no clock, source reads or declared label.
+            // Across clock or dictionary changes retain only the pure
+            // computation on public inputs. Check release again below.
+            previous.recheck = true;
+            previous.entries.retain(|_, leaf| {
+                leaf.input
+                    .labels
+                    .iter()
+                    .all(|label| *label == Label::default())
+            });
+        }
+        previous
+    }
+}
+
 pub(crate) struct Member {
     pub hash: PlanHash,
     pub world: World,
@@ -20,6 +124,12 @@ pub(crate) struct Member {
 
 /// Supplies authenticated provider state and destination checks at one cut.
 pub(crate) trait Source {
+    fn checked_owners(&mut self) -> Option<Vec<(TemplateId, OutputRow)>> {
+        None
+    }
+    fn leaves(&mut self) -> Option<(&Leaves, &mut Leaves)> {
+        None
+    }
     fn assets(&mut self, hash: PlanHash) -> Option<Arc<PlanAssets>>;
     fn member(&mut self, id: Id, labels: &mut LabelDictionary, depth: usize) -> Option<Member>;
     fn program(&mut self, id: [u8; 32], site: SubPlanUseId) -> Option<([u8; 32], Program)>;
@@ -65,7 +175,10 @@ pub(crate) fn collect<'a>(
     if depth >= 12 {
         return None;
     }
-    let owners = projected::owners(eval, request, display.clone(), image, labels).ok()?;
+    let owners = match source.checked_owners() {
+        Some(owners) => owners,
+        None => projected::owners(eval, request, display.clone(), image, labels).ok()?,
+    };
     let mut audiences = BTreeMap::new();
     for (template, row) in owners {
         let selected = *audiences.entry(template).or_insert_with(|| {
@@ -259,12 +372,56 @@ pub(crate) fn collect<'a>(
                     crate::exec_core::Provider::arrays(&child, &assets, instance, labels).ok()?;
                 child.query_bindings = Some(&arrays);
             }
-            let mut image = match window(&child, &sub, display, labels) {
+            let single_capture = matches!(node, TemplateNode::Application {sub_plan,bindings}
+                if matches!(host.sub_plans[sub_plan].target,SubPlanTarget::Plan{..})
+                    && host.sub_plans[sub_plan].bindings.len()+bindings.len()==1);
+            let cache = if depth == 0
+                && single_capture
+                && !dynamic
+                && !verified.reads_membership()
+                && !verified.reads_space_members()
+            {
+                projected::leaf_input(&child, view, labels)
+                    .and_then(|input| Some((source.leaves()?, input)))
+            } else {
+                None
+            };
+            let key = (template, row.id, slot);
+            let cached = cache
+                .as_ref()
+                .and_then(|((prior, _), input)| prior.lookup(&key, hash, view, input));
+            let cached = cached.filter(|image| {
+                if !cache.as_ref().is_some_and(|((prior, _), _)| prior.recheck) {
+                    return true;
+                }
+                let public = labels.public();
+                if labels.can_access_id(session.clearance(), &public) != Ok(true)
+                    || labels.can_access_id(display, &public) != Ok(true)
+                {
+                    return false;
+                }
+                let check = Evaluator::new(
+                    &verified,
+                    &world,
+                    session,
+                    eval.identity,
+                    &bindings,
+                    &authority,
+                );
+                views::check_window(check, &sub, display.clone(), image, labels).is_ok()
+            });
+            let mut image = match cached.map_or_else(
+                || window(&child, &sub, display, labels),
+                |image| Ok(image.clone()),
+            ) {
                 Ok(image) => image,
                 Err(commonfabric_core_exec::Refusal::Refused) if member => continue,
                 Err(_) if dynamic => continue,
                 Err(_) => return None,
             };
+            if let Some(((_, next), input)) = cache {
+                next.remember(key, hash, view, input, &image);
+            }
             source.release(&verified, selected, &mut image);
             if member || dynamic {
                 source.deliver(&assets, instance, hash, member)?;
@@ -487,6 +644,8 @@ pub(crate) fn captured_world(
 /// Projects children at their parent's image position. Only the released
 /// mounts and their handle dependencies survive this read.
 pub(super) struct Windows<'a, 'b> {
+    pub owners: Option<Vec<(TemplateId, OutputRow)>>,
+    pub previous: Leaves,
     pub read: &'a projection::Read<'b>,
     pub demand: &'a mut Demand,
     pub worlds: &'a mut Worlds,
@@ -495,6 +654,14 @@ pub(super) struct Windows<'a, 'b> {
 }
 
 impl Source for Windows<'_, '_> {
+    fn checked_owners(&mut self) -> Option<Vec<(TemplateId, OutputRow)>> {
+        self.owners.take()
+    }
+
+    fn leaves(&mut self) -> Option<(&Leaves, &mut Leaves)> {
+        Some((&self.previous, &mut self.demand.leaves))
+    }
+
     fn assets(&mut self, _hash: PlanHash) -> Option<Arc<PlanAssets>> {
         Some(self.read.host.assets.clone())
     }
@@ -621,5 +788,87 @@ impl Source for Windows<'_, '_> {
     }
     fn mounts(&mut self) -> &mut Vec<views::Mount> {
         &mut self.mounts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_kernel::{MemoPosition, make_principal};
+    use commonfabric_core_store::schema::Value as Stored;
+
+    #[test]
+    fn leaf_reuse_requires_the_same_authority_and_every_input_label() {
+        let fact = Atom::User("viewer".into());
+        let clearance = |time, facts: &[Atom]| {
+            Clearance::new(&make_principal(time, facts), &[], MemoPosition::default())
+        };
+        let viewer = clearance(9, std::slice::from_ref(&fact));
+        let key = (TemplateId(1), Id::from_bytes([1; 32]), 0);
+        let plan = PlanHash([2; 32]);
+        let view = ViewId(3);
+        let input = views::Field {
+            wrapped: false,
+            value: Some(Stored::Record([(0, Stored::Bool(true))].into())),
+            references: Default::default(),
+            labels: vec![
+                Label::default(),
+                Label {
+                    confidentiality: vec![vec![fact.clone()], vec![Atom::Expires(10)]],
+                    integrity: vec![],
+                },
+            ],
+        };
+        let mut leaves = Leaves::default();
+        leaves.begin(&viewer, &viewer, 1);
+        leaves.entries.insert(
+            key,
+            Leaf {
+                plan,
+                view,
+                input: input.clone(),
+                image: Default::default(),
+            },
+        );
+        let previous = leaves.begin(&viewer, &viewer, 1);
+        assert!(previous.lookup(&key, plan, view, &input).is_some());
+        assert!(
+            previous
+                .lookup(&key, PlanHash([3; 32]), view, &input)
+                .is_none()
+        );
+        assert!(previous.lookup(&key, plan, ViewId(5), &input).is_none());
+        let mut changed = input.clone();
+        changed.value = Some(Stored::Record([(0, Stored::Bool(false))].into()));
+        assert!(previous.lookup(&key, plan, view, &changed).is_none());
+        changed = input.clone();
+        changed.labels[1] = Label::default();
+        assert!(previous.lookup(&key, plan, view, &changed).is_none());
+        let expired = clearance(11, &[fact]);
+        let revoked = clearance(9, &[]);
+        for (reader, display, revision) in [
+            (&viewer, &viewer, 2),
+            (&revoked, &viewer, 1),
+            (&viewer, &revoked, 1),
+            (&expired, &expired, 1),
+        ] {
+            let mut cache = Leaves::default();
+            cache.begin(&viewer, &viewer, 1);
+            cache.entries.insert(
+                key,
+                Leaf {
+                    plan,
+                    view,
+                    input: input.clone(),
+                    image: Default::default(),
+                },
+            );
+            assert!(
+                cache
+                    .begin(reader, display, revision)
+                    .lookup(&key, plan, view, &input)
+                    .is_none()
+            );
+        }
     }
 }

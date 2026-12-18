@@ -8,7 +8,7 @@ use crate::{
 };
 
 /// Clearance for one event or delivery, using the time in its principal.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Clearance {
     pub(crate) now: u64,
     pub(crate) position: MemoPosition,
@@ -66,6 +66,13 @@ impl Clearance {
                 required_integrity,
             }),
         }
+    }
+
+    /// Compares authenticated facts, floors and derivations only. Any
+    /// decision still needs the current clock and dictionary position.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn same_requirements(&self, other: &Self) -> bool {
+        self.requirements == other.requirements && self.derivations == other.derivations
     }
 
     /// Attaches the verified derivations for this read and its acting principal.

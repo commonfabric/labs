@@ -108,6 +108,16 @@ impl SessionIds {
         self.live.insert((space, head.sub_id), head.view);
     }
 
+    /// Records identifier provenance on reconnect. Equal counters do not
+    /// establish which child windows the browser retained on another socket.
+    pub(crate) fn resume(&mut self, space: Identifier, mut head: MountIdentity) {
+        head.view.policy = None;
+        head.view.windows.clear();
+        head.view.labels = Published::default();
+        head.view.plans = Published::default();
+        self.mount(space, head);
+    }
+
     /// Records a released identifier only on the session that received it.
     pub fn sent(&mut self, space: Identifier, id: Identifier) {
         // Only one-shot results and receipts share the history budget.
@@ -797,6 +807,34 @@ mod visibility_tests {
             published.update(&table(&[(1, 7), (2, 9), (3, 8)])),
             Some(table(&[(2, 9), (3, 8)]))
         );
+    }
+
+    #[test]
+    fn equal_position_reconnect_requires_a_full_policy_before_window_reuse() {
+        let space = [7; 32];
+        let mut ids = SessionIds::default();
+        let mut table = vec![0; 46];
+        let ranges = [10..26, 26..42];
+        let mut view = Visible::default();
+        view.compact(&table, &ranges);
+        ids.live.insert((space, 1), view);
+        // The new checked head changes one child without advancing either cursor.
+        table[26] = 1;
+        let mut view = Visible::default();
+        view.compact(&table, &ranges);
+        ids.resume(
+            space,
+            MountIdentity {
+                sub_id: 1,
+                target: None,
+                view,
+                delivered: vec![],
+            },
+        );
+        let live = ids.live.get_mut(&(space, 1)).unwrap();
+        table[10] = 2;
+        assert_eq!(live.compact(&table, &ranges), None);
+        assert_eq!(live.compact(&table, &ranges), Some(vec![]));
     }
 
     #[test]

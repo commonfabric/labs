@@ -92,6 +92,7 @@ mod tracked {
 
     #[derive(Default)]
     struct PositionChanges {
+        consumer: Option<Rc<()>>,
         table: Rc<()>,
         rows: std::collections::BTreeSet<RowKey>,
     }
@@ -108,6 +109,8 @@ mod tracked {
         data: Rc<RowTable<V>>,
         usage: Option<Usage<V>>,
         pub(crate) keyed: RefCell<crate::runtime::keyed::Indexes>,
+        pub(crate) slices: RefCell<crate::eval::Slices>,
+        slice_positions: RefCell<PlanTable<RelationId, PositionChanges>>,
         pub(crate) cache: RefCell<LookupCache>,
         positions: RefCell<PlanTable<RelationId, PositionChanges>>,
         orders: RefCell<PlanTable<RelationId, Rc<()>>>,
@@ -119,6 +122,8 @@ mod tracked {
                 data: Rc::new(data),
                 usage: None,
                 keyed: Default::default(),
+                slices: Default::default(),
+                slice_positions: Default::default(),
                 cache: Default::default(),
                 positions: Default::default(),
                 orders: Default::default(),
@@ -164,6 +169,8 @@ mod tracked {
         fn deref_mut(&mut self) -> &mut Self::Target {
             self.usage = None;
             self.cache.take();
+            self.slices.take();
+            self.slice_positions.take();
             self.positions.take();
             self.orders.take();
             self.keyed.take();
@@ -225,7 +232,33 @@ mod tracked {
             (change.table.clone(), std::mem::take(&mut change.rows))
         }
 
+        pub(crate) fn slice_moves(
+            &self,
+            relation: RelationId,
+            owner: &Rc<()>,
+        ) -> (Rc<()>, std::collections::BTreeSet<RowKey>) {
+            let mut changes = self.slice_positions.borrow_mut();
+            let change = changes.entry(relation).or_default();
+            // A consumer that missed a move must rebuild even when the
+            // same order table is paired again with its original rows.
+            if !change
+                .consumer
+                .as_ref()
+                .is_some_and(|c| Rc::ptr_eq(c, owner))
+            {
+                *change = PositionChanges {
+                    consumer: Some(owner.clone()),
+                    ..Default::default()
+                };
+            }
+            (change.table.clone(), std::mem::take(&mut change.rows))
+        }
+
         fn changed(&mut self, key: &RowKey) {
+            self.slices.get_mut().changed(key);
+            if let Some(change) = self.slice_positions.get_mut().get_mut(&key.relation) {
+                change.rows.insert(key.clone());
+            }
             if let Some(usage) = &mut self.usage
                 && usage.dirty.insert(key.clone())
                 && let Some(old) = self.data.get(key)
@@ -302,6 +335,7 @@ impl World {
             + self.text.values().map(TextState::heap_bytes).sum::<usize>()
             + self.positions.len() * size_of::<(Address, Address)>()
             + self.rows.cache.borrow().estimated_bytes()
+            + self.rows.slices.borrow().bytes()
             + self.rows.keyed.borrow().estimated_bytes()
     }
 }

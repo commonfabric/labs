@@ -562,10 +562,19 @@ pub(crate) fn check_projection(
     labels: &mut LabelDictionary,
     budget: u64,
 ) -> Result<(), Refusal> {
+    checked_scene(evaluator, request, labels, budget).map(drop)
+}
+
+pub(crate) fn checked_scene(
+    evaluator: &Evaluator,
+    request: &Subscription,
+    labels: &mut LabelDictionary,
+    budget: u64,
+) -> Result<render::Scene, Refusal> {
     let mut counters = EvalCounters::default();
     let mut frame = Frame::new(labels, &mut counters, budget);
     frame.releasing = true;
-    evaluate(evaluator, request, &mut frame).map(|_| ())
+    evaluate(evaluator, request, &mut frame).map(|(_, scene)| scene)
 }
 
 pub(crate) fn compose(

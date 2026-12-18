@@ -993,7 +993,7 @@ pub fn check(
     image: &Image,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    check_output(evaluator, request, display, image, labels, false)
+    check_output(evaluator, request, display, image, labels, false).map(drop)
 }
 
 /// Checks a directory window whose member handles are consumed by the
@@ -1005,7 +1005,46 @@ pub fn check_window(
     image: &Image,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
-    check_output(evaluator, request, display, image, labels, true)
+    check_output(evaluator, request, display, image, labels, true).map(drop)
+}
+
+/// Reuse the checked scene for capture selection when it contains the
+/// complete owner records. Member handles can be omitted by the sink check
+/// and must then be recovered from the original projection.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn checked_owners(
+    evaluator: &Evaluator,
+    request: &BrowserSubscription,
+    display: Clearance,
+    image: &Image,
+    labels: &mut LabelDictionary,
+) -> Result<Vec<(TemplateId, OutputRow)>, Refusal> {
+    let plan = evaluator.plan();
+    let scene = check_output(
+        Evaluator { ..*evaluator },
+        request,
+        display.clone(),
+        image,
+        labels,
+        true,
+    )?;
+    if plan
+        .templates
+        .values()
+        .all(|t| projected::sites(&t.root).is_empty())
+    {
+        return Ok(Vec::new());
+    }
+    if !image.contains_key(&(request.view, 0))
+        || plan.templates.values().any(|t| {
+            projected::sites(&t.root)
+                .iter()
+                .any(|site| matches!(site, TemplateNode::MemberView { .. }))
+        })
+    {
+        return projected::owners(evaluator, request, display, image, labels);
+    }
+    projected::scene_owners(plan, scene)
 }
 
 fn check_output(
@@ -1015,7 +1054,7 @@ fn check_output(
     image: &Image,
     labels: &mut LabelDictionary,
     directory: bool,
-) -> Result<(), Refusal> {
+) -> Result<render::Scene, Refusal> {
     let plan = evaluator.plan();
     let mut delivered = restore(plan, image, labels)?;
     // A member reference selects an installed provider. It has already
@@ -1075,7 +1114,7 @@ fn check_output(
         delivered: Some((&delivered, &sub.parameters)),
         ..evaluator
     };
-    crate::subs::check_projection(&evaluator, &sub, labels, BUDGET)
+    crate::subs::checked_scene(&evaluator, &sub, labels, BUDGET)
 }
 
 /// Visits only lists in the selected region arms, using the renderer's own

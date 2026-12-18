@@ -1528,3 +1528,144 @@ fn resumed_writer_interns_after_directory_labels() -> HostResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn exhausted_directory_reservation_resumes_after_the_durable_bound() -> HostResult<()> {
+    use commonfabric_core_store::events::{Admission, EventTarget, PrincipalId};
+    let dir = tempfile::tempdir()?;
+    let config = SpaceConfig {
+        id: vec![1; 32],
+        database: dir.path().join("space.sqlite"),
+        limits: Default::default(),
+    };
+    let queue = config.queue(true)?;
+    let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
+    let (mut store, mut paused) = Running::open(&config, &mut core, &queue, None)?.pause()?;
+    let bound = reserved_bound(&store)?;
+    assert!(paused.take_ingress(&queue, bound, bound + 1).is_none());
+    let suffix = paused.take_ingress(&queue, bound, bound).unwrap();
+    assert!(paused.take_ingress(&queue, bound, 1).is_none());
+    let mut directory = ReadAdmission::open(&store, AdmissionConfig::default(), suffix)?;
+    let admit = |events: &mut ReadAdmission| {
+        events.admit(
+            PrincipalId([2; 32]),
+            EventTarget {
+                instance: [3; 32],
+                handler: 1,
+                owning_row: None,
+            },
+            None,
+            1,
+            1,
+        )
+    };
+    for expected in 1..=bound {
+        let Some(Admission::New(event)) = admit(&mut directory)? else {
+            panic!()
+        };
+        assert_eq!(event.ingress(), expected);
+        directory.release(&event);
+    }
+    assert!(admit(&mut directory)?.is_none());
+    let mut reservations = open_ingress(&mut store, AdmissionConfig::default())?;
+    directory.supply_ingress(reservations.take_block(&mut store)?);
+    let Some(Admission::New(event)) = admit(&mut directory)? else {
+        panic!()
+    };
+    assert_eq!(event.ingress(), bound + 1);
+    let next = reserved_bound(&store)?;
+    paused.refresh_admission(&mut store, &queue, |head| {
+        assert_eq!(head, next);
+        Some(directory.take_ingress())
+    })?;
+    let mut state = queue.state.lock().unwrap();
+    let Some(Admission::New(event)) = admit(&mut state.admission.as_mut().unwrap().events)? else {
+        panic!()
+    };
+    assert_eq!(event.ingress(), bound + 2);
+    assert_eq!(reserved_bound(&store)?, next);
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn failed_directory_write_rolls_back_and_restart_skips_the_transferred_suffix() -> HostResult<()> {
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_store::labels::Error;
+    let dir = tempfile::tempdir()?;
+    let config = SpaceConfig {
+        id: vec![1; 32],
+        database: dir.path().join("space.sqlite"),
+        limits: Default::default(),
+    };
+    let open = || -> HostResult<_> {
+        let queue = config.queue(true)?;
+        let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
+        let (store, paused) = Running::open(&config, &mut core, &queue, None)?.pause()?;
+        Ok((queue, store, paused))
+    };
+    let private = Label {
+        confidentiality: vec![vec![Atom::User("reader".into())]],
+        ..Default::default()
+    };
+    use commonfabric_core_store::binding::{FullSyncFailure, with_failed_fullfsync};
+    use commonfabric_core_store::events::{Admission, EventTarget, PrincipalId};
+    let admit = |events: &mut ReadAdmission| {
+        events.admit(
+            PrincipalId([2; 32]),
+            EventTarget {
+                instance: [3; 32],
+                handler: 1,
+                owning_row: None,
+            },
+            None,
+            1,
+            1,
+        )
+    };
+    let bound = {
+        let (queue, mut store, mut paused) = open()?;
+        let bound = reserved_bound(&store)?;
+        let suffix = paused.take_ingress(&queue, bound, 1).unwrap();
+        let mut events = ReadAdmission::open(&store, AdmissionConfig::default(), suffix)?;
+        let Some(Admission::New(first)) = admit(&mut events)? else {
+            panic!()
+        };
+        let mut directory = LabelStore::open(&store)?;
+        let mut attempted = false;
+        let failed = with_failed_fullfsync(FullSyncFailure::Commit, || {
+            directory.write(&mut store, |tx| {
+                tx.intern_class(private.clone())?;
+                attempted = true;
+                Ok(())
+            })
+        });
+        assert!(attempted);
+        assert!(matches!(failed, Err(Error::Binding(_))));
+        assert!(directory.find_class(&private.clone().try_into()?).is_none());
+        assert!(paused.sequencing.holds(&store)?);
+        events.release(&first);
+        paused.refresh_admission(&mut store, &queue, |head| {
+            assert_eq!(head, bound);
+            Some(events.take_ingress())
+        })?;
+        let mut state = queue.state.lock().unwrap();
+        let Some(Admission::New(next)) = admit(&mut state.admission.as_mut().unwrap().events)?
+        else {
+            panic!()
+        };
+        assert_eq!(next.ingress(), first.ingress() + 1);
+        bound
+    };
+    let (queue, store, paused) = open()?;
+    assert!(
+        LabelStore::open(&store)?
+            .find_class(&private.try_into()?)
+            .is_none()
+    );
+    let next = reserved_bound(&store)?;
+    assert!(next > bound);
+    assert!(paused.take_ingress(&queue, bound, 1).is_none());
+    assert!(paused.take_ingress(&queue, next, next - bound).is_some());
+    Ok(())
+}

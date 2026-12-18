@@ -151,7 +151,7 @@ impl Core {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
         let tag = match fragment {
-            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 => fragment & 15,
+            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 => fragment & 15,
             0..=3 | 8..=12 => return Err(Error::Encoding),
             // An opaque kind consumes neither a delivery ordinal nor an acknowledgment.
             _ => return Ok(Writer::success()),
@@ -269,11 +269,14 @@ impl Core {
                 } else {
                     PlanTable::new()
                 };
-                let mut policies = frame_policies(identifiers.rest(), Some(&self.browser))?;
+                let table = identifiers.rest();
+                let label_bytes = blob(&mut read)?;
+                let prior = reusable_subscription(fragment, table, read.remaining())
+                    .and_then(|id| self.browser.confirmed_mounts(id));
+                let mut policies = frame_policies(table, prior)?;
                 if bindings.keys().any(|id| policies.contains_key(id)) {
                     return Err(Error::Encoding);
                 }
-                let label_bytes = blob(&mut read)?;
                 let mut projected = Vec::new();
                 let mut deltas = list(&mut read, |read| {
                     let subscription = read.u32()?;
@@ -482,26 +485,51 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
 
 use evidence::decode as decode_binary;
 
+// Only the trusted host marks a negotiated live frame. Match both tables
+// before allowing a reference to allocate a copy of a confirmed window.
+fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u32> {
+    if fragment != 0x55
+        || !table.starts_with(&1u32.to_le_bytes())
+        || deltas.get(..8)? != table.get(..8)?
+        || deltas.get(8..12)? != [0; 4]
+    {
+        return None;
+    }
+    Some(u32::from_le_bytes(table[4..8].try_into().ok()?))
+}
+
+#[test]
+fn compact_windows_require_one_matching_negotiated_live_delta() {
+    let table = [1u32, 7, 0].map(u32::to_le_bytes).concat();
+    assert_eq!(reusable_subscription(0x55, &table, &table), Some(7));
+    for tag in [5, 0x25] {
+        assert_eq!(reusable_subscription(tag, &table, &table), None);
+    }
+    for header in [[2u32, 7, 0], [1, 8, 0], [1, 7, 2]] {
+        assert_eq!(
+            reusable_subscription(0x55, &table, &header.map(u32::to_le_bytes).concat()),
+            None
+        );
+    }
+}
+
 fn frame_policies(
     table: &[u8],
-    browser: Option<&commonfabric_core_exec::client::BrowserCore>,
+    prior: Option<&[commonfabric_core_exec::client::views::Mount]>,
 ) -> Result<PlanTable<u32, Option<BrowserPolicy>>> {
     if table.is_empty() {
         return Ok(PlanTable::new());
     }
-    unique(policy_entries(table, browser)?)
+    unique(policy_entries(table, prior)?)
 }
 
 fn policy_entries(
     table: &[u8],
-    browser: Option<&commonfabric_core_exec::client::BrowserCore>,
+    prior: Option<&[commonfabric_core_exec::client::views::Mount]>,
 ) -> Result<Vec<(u32, Option<BrowserPolicy>)>> {
     let mut read = Reader::payload(table);
     let mut entries = list(&mut read, |r| {
         let id = r.u32()?;
-        let prior = browser
-            .filter(|_| table.starts_with(&1u32.to_le_bytes()))
-            .and_then(|core| core.confirmed_mounts(id));
         Ok((id, Some(read_policy(r, prior, &mut |_| {})?)))
     })?;
     // Extension tables follow the subscription order on the wire. Attach

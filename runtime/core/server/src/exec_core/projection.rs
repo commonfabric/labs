@@ -539,7 +539,22 @@ impl Read<'_> {
                         })
                         .as_ref()
                 };
+                let owners = views::checked_owners(
+                    &evaluator,
+                    request,
+                    display.clone(),
+                    &result,
+                    dictionary,
+                )
+                .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
+                let previous = demand.leaves.begin(
+                    session.clearance(),
+                    &display,
+                    self.host.publication.role_revision,
+                );
                 let mut children = mounts::Windows {
+                    owners: Some(owners),
+                    previous,
                     read: self,
                     demand,
                     worlds,
@@ -561,15 +576,10 @@ impl Read<'_> {
                 .ok_or("Child projection unavailable")?;
                 Some(children.mounts)
             } else {
+                views::check(evaluator, request, display, &result, dictionary)
+                    .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
                 None
             };
-            let check = if demand.project_children {
-                views::check_window
-            } else {
-                views::check
-            };
-            check(evaluator, request, display, &result, dictionary)
-                .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
             self.release_links(
                 plan,
                 audience,

@@ -1510,7 +1510,7 @@ impl Engine {
                             let mut ids = peer.ids.lock().unwrap();
                             let sub = if let Some(head) = packet.baseline {
                                 let sub = head.sub_id;
-                                ids.mount(self.id, *head);
+                                ids.resume(self.id, *head);
                                 Some(sub)
                             } else {
                                 if let Some(compact) = ids.batch(self.id, message, &[])

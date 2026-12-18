@@ -33,7 +33,11 @@ struct QueryMask;
 #[cfg(not(target_arch = "wasm32"))]
 mod lookup;
 #[cfg(not(target_arch = "wasm32"))]
+mod slice;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use lookup::LookupCache;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use slice::Slices;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod postings;
 mod search;
@@ -112,7 +116,8 @@ pub(super) fn evaluate(
     #[cfg(not(target_arch = "wasm32"))] grouped_counts: Option<BTreeMap<Id, i64>>,
 ) -> Result<QueryOutput, Refusal> {
     #[cfg(not(target_arch = "wasm32"))]
-    let original = evaluator.mounted.map(|_| (counts.clone(), branch.clone()));
+    let original = (evaluator.mounted.is_some() || evaluator.slice_view == Some(query))
+        .then(|| (counts.clone(), branch.clone()));
     counts.query_evaluations += 1;
     counts.unavailable = None;
     counts.refused_wish = None;
@@ -142,17 +147,18 @@ pub(super) fn evaluate(
         && let Some((before, branch)) = original
     {
         *read.counts = before;
-        return recompute(
+        return evaluate(
             &Evaluator {
                 mounted: None,
+                slice_view: None,
                 ..*evaluator
             },
-            query,
-            arguments,
+            (query, arguments, display),
             branch,
             read.labels,
             budget,
             read.counts,
+            None,
         );
     }
     // Comparisons and operation-library calls charge the shared meter directly.
@@ -666,6 +672,30 @@ impl Read<'_, '_> {
             }
             self.charge(rows.len())?;
             results.push(rows);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if results.is_empty()
+            && end >= 2
+            && demand[0].uses == 1
+            && demand[1].uses == 1
+            && demand[2].uses != 0
+            && self.evaluator.slice_view == Some(id)
+        {
+            let saved = (
+                self.observation.clone(),
+                self.counts.clone(),
+                self.fuel.remaining(),
+                self.row_bytes,
+            );
+            if let Some(rows) = self.indexed_slice(query, &params) {
+                results.extend([vec![], vec![], rows]);
+            } else {
+                self.omitted_fuel = 0;
+                self.observation = saved.0;
+                *self.counts = saved.1;
+                self.fuel = Fuel::new(saved.2);
+                self.row_bytes = saved.3;
+            }
         }
         let mut filtered: Option<Rows> = None;
         for (i, node) in query

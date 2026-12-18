@@ -35,6 +35,7 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
+    pub leaves: mounts::Leaves,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
     >,
@@ -509,6 +510,7 @@ impl Demand {
             links: Default::default(),
             bindings: Default::default(),
             targets_read: Default::default(),
+            leaves: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             caller_digest: None,
             subscription,

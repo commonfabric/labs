@@ -5,6 +5,104 @@
 use super::*;
 use crate::render::{ChildKey, Command, Parent, SlotRef};
 
+#[cfg(not(target_arch = "wasm32"))]
+fn scalar(value: &Datum) -> bool {
+    match &*value.value {
+        Value::Text(text) => text.index_key().len() <= 4096,
+        Value::Bool(_) => true,
+        _ => false,
+    }
+}
+
+/// Accepts one closed scalar projection. Every parameter comes from the
+/// checked parent row. In particular, a pure function may still read time,
+/// a relation or a provider, so purity alone cannot establish reuse.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn leaf_input(
+    eval: &Evaluator,
+    view: ViewId,
+    labels: &LabelDictionary,
+) -> Option<views::Field> {
+    use commonfabric_core_oplib::profile::BootstrapLibraryOp;
+    let plan = eval.plan();
+    let id = plan.views[&view].query;
+    let query = &plan.queries[&id];
+    let [node] = query.nodes.as_slice() else {
+        return None;
+    };
+    let Operator::ApplyWithArguments {
+        function,
+        sources,
+        arguments,
+        ..
+    } = &node.operator
+    else {
+        return None;
+    };
+    let f = &plan.functions[function.0 as usize];
+    let closed = plan.views.len() == 1
+        && plan.queries.len() == 1
+        && plan.sub_plans.is_empty()
+        && matches!(plan.views[&view].label, LabelExpr::Dynamic)
+        && !plan.templates.values().any(|t| {
+            !sites(&t.root).is_empty()
+                || t.holes
+                    .values()
+                    .any(|hole| matches!(hole.sink, SinkClass::Trusted { .. }))
+        })
+        && sources.is_empty()
+        && query.guards.is_empty()
+        && query.parameters.len() == 1
+        && eval.world.query_parameters.len() == 1
+        && eval.world.reasons.is_empty()
+        && matches!(query.parameters[0].source, ParameterSource::Input { input }
+            if plan.inputs[&input].requires_integrity.is_none() && plan.inputs[&input].wish.is_none())
+        && arguments
+            .iter()
+            .all(|a| matches!(a, QueryArgument::Parameter { .. }))
+        && eval
+            .world
+            .query_parameters
+            .values()
+            .all(|v| match &*v.value {
+                Value::Record(fields) => fields.len() <= 16 && fields.values().all(scalar),
+                _ => scalar(v),
+            })
+        && f.kind == FunctionKind::Pure
+        && f.effects == EffectSummary::default()
+        && !f.body.contains_op(|op| {
+            !matches!(
+                op,
+                Operation::Constant { .. }
+                    | Operation::RecordGet { .. }
+                    | Operation::RecordNew { .. }
+                    | Operation::ArrayNew { .. }
+                    | Operation::BoolEq { .. }
+                    | Operation::Not { .. }
+                    | Operation::If { .. }
+            ) && !matches!(op, Operation::Library {op,..} if [
+            BootstrapLibraryOp::StringConcat, BootstrapLibraryOp::StringSlice,
+            BootstrapLibraryOp::StringLess, BootstrapLibraryOp::StringGreater,
+        ].iter().any(|kind| *kind as u32==op.0))
+        });
+    if !closed {
+        return None;
+    }
+    let parameter = &query.parameters[0];
+    let value = eval.world.query_parameters.get(&(id, parameter.id))?;
+    views::Field::pack(
+        plan,
+        &FieldType {
+            ty: parameter.ty,
+            optional: false,
+            requires_integrity: None,
+        },
+        value,
+        labels,
+    )
+    .ok()
+}
+
 pub(super) fn address(change: &Change) -> Option<InstanceRef> {
     match change {
         Change::Mount { instance, .. } => Some(InstanceRef::Explicit(*instance)),
@@ -105,14 +203,22 @@ pub fn owners(
         ..*eval
     };
     let scene = crate::subs::compose(&evaluator, &sub, labels, &mut Default::default(), BUDGET)?;
+    scene_owners(eval.plan(), scene)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn scene_owners(
+    plan: &ExecutablePlan,
+    scene: render::Scene,
+) -> Result<Vec<(TemplateId, crate::eval::OutputRow)>, Refusal> {
     let mut tree = BrowserMounts::default();
     let batch = tree.browser_scene(1, Some(scene))?;
     let mut result = vec![];
     let nodes = tree.nodes(1);
     for id in batch.changes.iter().filter_map(address) {
         if let Some(owner) = nodes.get(&id)
-            && (!sites(&eval.plan().templates[&owner.template].root).is_empty()
-                || !eval.plan().interface.reviewed_writers.is_empty())
+            && (!sites(&plan.templates[&owner.template].root).is_empty()
+                || !plan.interface.reviewed_writers.is_empty())
             && let Some(row) = &owner.row
         {
             result.push((owner.template, row.clone()));

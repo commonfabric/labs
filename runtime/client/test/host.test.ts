@@ -85,6 +85,7 @@ class TestScheduler implements Clock, FrameScheduler {
 }
 
 class MemoryTransport implements RowTransport {
+  welcome?: RowTransport["welcome"];
   listener?: RowTransportListener;
   connected = true;
   closed = false;
@@ -260,6 +261,7 @@ function fixture(
   const scheduler = new TestScheduler();
   const entries: CoreEntry[] = [];
   const deliveries: KnownServerMessage[] = [];
+  const modes: string[] = [];
   const times: { entry: string; now: number }[] = [];
   const targets: UnsubscribeTarget[] = [];
   const notices: unknown[] = [];
@@ -316,7 +318,10 @@ function fixture(
     },
     decodeSubmit: decodeBatch,
     decodeChanges: decodeBatch,
-    encodeDelivery: (bytes) => bytes,
+    encodeDelivery(bytes, _ordinal, mode) {
+      modes.push(mode);
+      return bytes;
+    },
     decodeDelivery: () => heldPlanHashes,
   };
 
@@ -427,6 +432,7 @@ function fixture(
     host,
     entries,
     deliveries,
+    modes,
     targets,
     notices,
     loading,
@@ -1120,6 +1126,44 @@ describe("host", () => {
       });
       f.transport.receive(first(recovery, 6n));
       expect(f.transport.events()).toEqual([pending, pending]);
+    });
+
+    it("preserves the original negotiation and delta count through recovery", () => {
+      for (
+        const [negotiated, multiple, expected] of [
+          [true, false, "mountReuse"],
+          [true, true, "replay"],
+          [false, false, "replay"],
+        ] as const
+      ) {
+        const f = fixture();
+        if (negotiated) {
+          f.transport.welcome = {
+            kind: "welcome",
+            offers: ["mount-reuse"],
+            principal: "viewer",
+            expires: 1000n,
+            renewalNonce: empty,
+            retryWindowMs: 100n,
+            limits: { message: 100000, window: 100, eventsPerSecond: 10 },
+            token: empty,
+            serverSignature: empty,
+          };
+        }
+        f.show();
+        f.open(2);
+        f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+        f.transport.receive(frame(4n));
+        const [, , a, b] = f.transport.subscriptions();
+        f.transport.receive(first(a!, 5n));
+        const delta = { subId: 1, positions: { space: 13n }, delta: empty };
+        f.transport.receive(
+          frame(6n, [], multiple ? [delta, { ...delta, subId: 2 }] : [delta]),
+        );
+        f.transport.receive(first(b!, 7n));
+        expect(f.deliveries.at(-1)).toEqual(frame(6n, [], [delta]));
+        expect(f.modes.at(-1)).toBe(expected);
+      }
     });
 
     it("keeps fresh deltas for a recovered view while its sibling awaits a baseline", () => {

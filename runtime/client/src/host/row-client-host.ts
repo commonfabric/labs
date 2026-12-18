@@ -213,6 +213,7 @@ interface RecoveryFrame {
 
 /** The part of a server frame still waiting for replacement baselines. */
 interface DeferredFrame extends RecoveryFrame {
+  readonly mountReuse: boolean;
   readonly deliveryBytes: number;
   readonly outcomeSpaces: ReadonlyMap<string, string>;
 }
@@ -1189,6 +1190,11 @@ export class RowClientHost {
       return;
     }
     const epoch = this.#recoveryEpoch;
+    // Partitioning can make a multi-subscription frame look eligible.
+    // Only the complete frame on the negotiated connection can opt in.
+    const mountReuse = message.kind === "frame" &&
+      message.deltas.length === 1 &&
+      this.#options.transport.welcome?.offers?.includes("mount-reuse") === true;
     const isolated = message.kind === "frame" &&
       this.#options.core.deliverAndTick !== undefined &&
       !this.#running && !this.#queue.length && !this.#recoveringSubs.size &&
@@ -1206,7 +1212,9 @@ export class RowClientHost {
         if (message.kind === "frame") {
           const { ready, deferred } = this.#partitionFrame(message);
           delivery = ready;
-          if (deferred) this.#deferFrame(deferred, deliveryBytes, journaled);
+          if (deferred) {
+            this.#deferFrame(deferred, deliveryBytes, journaled, mountReuse);
+          }
         }
         return this.#deliver(
           delivery,
@@ -1222,6 +1230,7 @@ export class RowClientHost {
           },
           delivery === message ? bytes : undefined,
           isolated && !this.#queue.length && !this.#dirty ? "paint" : "live",
+          mountReuse,
         );
       },
       true,
@@ -1303,6 +1312,7 @@ export class RowClientHost {
     message: FrameMessage,
     deliveryBytes: number,
     journaled = false,
+    mountReuse = false,
   ): void {
     const outcomeSpaces = new Map<string, string>();
     const outcomes = message.outcomes.filter(({ clientEventId }) => {
@@ -1313,6 +1323,7 @@ export class RowClientHost {
     });
     if (!message.deltas.length && !outcomes.length) return;
     this.#deferredFrames.add({
+      mountReuse,
       message: { ...message, outcomes },
       journaled,
       deliveryBytes,
@@ -1328,16 +1339,22 @@ export class RowClientHost {
     done?: () => void | Promise<void>,
     input = encodeMessage(delivery),
     action: "live" | "paint" | "replay" = "live",
+    mountReuse = false,
   ): void | Promise<void> {
     const { core, codec } = this.#options;
     if (delivery.kind === "frame") this.#deliveringOutcomes = delivery.outcomes;
     const ordinal = this.#applied + 1n;
-    const mode = action === "replay" ? "replay" : delivery.kind === "refusal" &&
-        this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
-      ? "windowRefusal"
-      : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
-      ? "replacement"
-      : "live";
+    const mode =
+      mountReuse && delivery.kind === "frame" && delivery.deltas.length === 1
+        ? "mountReuse"
+        : action === "replay"
+        ? "replay"
+        : delivery.kind === "refusal" &&
+            this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
+        ? "windowRefusal"
+        : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
+        ? "replacement"
+        : "live";
     // Receipts can survive a replacement baseline. Their discarded deltas
     // may refer to child windows that no longer exist in this core.
     if (
@@ -1397,6 +1414,7 @@ export class RowClientHost {
         undefined,
         undefined,
         "replay",
+        frame.mountReuse,
       );
       if (delivery instanceof Promise) {
         return delivery.then(() => {
