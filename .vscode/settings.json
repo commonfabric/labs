@@ -1,6 +1,10 @@
 {
   "editor.formatOnSave": true,
   "editor.defaultFormatter": "denoland.vscode-deno",
+  "rust-analyzer.linkedProjects": [
+    "runtime/core/Cargo.toml",
+    "runtime/client/integration/native/Cargo.toml"
+  ],
   "deno.enable": true,
   "[typescript]": {
     "editor.defaultFormatter": "denoland.vscode-deno"
