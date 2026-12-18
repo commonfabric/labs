@@ -19,7 +19,8 @@ deployment under `--work`, installs [the pattern](main.ts), and writes generated
 messages through the pattern's `append` verb. At each size in `--sizes` it stops
 and takes every read and write figure, so one run shows how each figure grows
 with the store. It prints one JSON line for each figure. Delete the work
-directory when a run is done: a store with bodies is about four times its text.
+directory when a run is done. Allow space for both the server and the SQLite
+floor when running with `--floor`.
 
 | Option                          | Meaning                                                                           |
 | ------------------------------- | --------------------------------------------------------------------------------- |
@@ -112,20 +113,72 @@ target/release/examples/mail-floors write --work /tmp/mail-floors --messages 215
 
 - The page path. The pattern has no view template, so every figure is taken
   through the row client.
-- The server's own times, as
-  [the targets module](../../../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md)
-  defines them. The figures here are taken by the client.
 - Several clients at once.
 
 ## Targets and figures
 
-The targets are the ones the mail store has to meet at 1,000,000 messages. Times
-are medians in milliseconds unless a row says otherwise. The machine the figures
-were taken on was loaded during every run so far (a load average between 35 and
-60 on 18 cores), so compare a figure with the floor taken in the same run rather
-than with the target directly.
+The
+[targets](../../../../docs/specs/compiled-row-runtime/01-targets-and-measurement.md)
+apply at 1,000,000 messages. Times are server medians in milliseconds unless
+marked otherwise.
 
-### At `fe0f8b0933`, before any change
+### Watershed with message bodies
+
+Both `mail-store --floor` runs on Watershed (`c4-highcpu-32`, 32 vCPUs)
+completed the fill without a refusal. At `4360c85359`, the mean body was 7,300
+bytes and the sizes were 1,000, 10,000 and 215,000 messages. At `8cd540389f`,
+the mean was 10,000 bytes and the run added a fourth size of 1,000,000. The
+middle column below gives the starting point for the latter run.
+
+| Operation                       | 215,000 at `4360c85359` | 1,000 at `8cd540389f` | 1,000,000 at `8cd540389f` |
+| ------------------------------- | ----------------------: | --------------------: | ------------------------: |
+| Repeated count                  |                   0.690 |                 0.436 |                     0.456 |
+| Newest 50 after a write         |                   2.975 |                 3.604 |                     3.036 |
+| Newest per key after a write    |                   3.553 |                 3.669 |                     3.544 |
+| Rows with one key after a write |                   0.763 |                 0.693 |                     0.819 |
+| Insert by key                   |                   4.596 |                 4.420 |                     4.625 |
+| Update by key                   |                  27.326 |                14.279 |                     4.597 |
+| Write an unrelated value        |                   2.775 |                 2.681 |                     2.916 |
+| Rare search                     |                   0.932 |                 0.840 |                     1.228 |
+| Common search                   |                  62.711 |                22.770 |                   198.133 |
+
+At 1,000,000 rows each of the first eight medians was at most twice its
+1,000-row value. This endpoint comparison leaves out the update spike to 33.491
+ms at 215,000 in the same run. Neither run sampled 100,000 rows, so the
+five-size check remains open. The newest row per key met 5 ms. The window and
+rows with one key missed 0.1 ms, and the three writes missed 1.5 ms.
+
+The rare search decoded one hit and read a median of 112 and 178 pages at the
+two final sizes. Both times missed twice the SQLite floor (0.108 and 0.198 ms
+for SQLite). Common search beat SQLite at both sizes, 62.711 against 216.559 ms
+and 198.133 against 1,213.944 ms. These comparisons cover medians. The engine
+samples were too few for a 95th percentile.
+
+| Final size                          | 215,000 | 1,000,000 |           Target |
+| ----------------------------------- | ------: | --------: | ---------------: |
+| Text (GB)                           |   1.644 |    10.340 |                  |
+| Store (GB)                          |   3.935 |    22.102 |                  |
+| Store / text                        |   2.39× |     2.14× | ≤3× (5× ceiling) |
+| Server RSS with one subscriber (MB) |  118.03 |    112.93 |             ≤200 |
+| Bulk write (rows/s)                 |     149 |       120 |             ≥400 |
+| Last tenth (rows/s)                 |     115 |       106 |                  |
+| Bulk text (MB/s)                    |    1.14 |      1.24 |               ≥3 |
+| Write to subscriber (client ms)     |  15.981 |    29.540 |              ≤10 |
+| First count after restart (ms)      |  11.546 |    42.701 |              ≤15 |
+| First window after restart (ms)     |  14.284 |    45.087 |              ≤15 |
+
+The final fill intervals started at 10,000 and 215,000 rows respectively. Both
+missed the bulk and subscriber targets. Both restart medians met 15 ms at
+215,000 and missed it at 1,000,000. At a million rows, the server also read back
+a value of 1,048,576 UTF-16 units and remained usable after refusing an
+oversized event.
+
+### Measurements on the 18-core host
+
+The machine was under load throughout these runs. Compare each result with the
+floor taken in the same run.
+
+#### At `fe0f8b0933`, before any change
 
 [Header-only rows](figures/fe0f8b0933-headers.jsonl) to 40,000 messages, and
 [rows with bodies](figures/fe0f8b0933-bodies.jsonl), which stop at 760 messages
@@ -159,7 +212,7 @@ update by key 4.1.
 Every refused read above is refused as `not-found`, and every refused event as
 `budget` with no detail.
 
-### At `fb78eb643d`
+#### At `fb78eb643d`
 
 [Header-only rows](figures/fb78eb643d-headers-1000.jsonl) at 1,000 messages,
 taken for the one target below. The other figures of that run are those of a
@@ -172,7 +225,7 @@ store of 1,000 rows and are not figures for a target.
 The bounds themselves are unchanged, so one call still carries less than the
 target asks, and one text value is still refused above 32,768 UTF-16 units.
 
-### At `3866c7b259`, a request loads the relations it reads
+#### At `3866c7b259`, a request loads the relations it reads
 
 [Header-only rows](figures/3866c7b259-headers.jsonl) at 1,000, 10,000, and
 40,000 messages, and [the same run](figures/24d08ff066-headers.jsonl) on the
@@ -192,7 +245,7 @@ and in admission, and not in the handler's run. Every other figure has the
 status it had: a window, a search, and a write by key are still refused from
 10,000 messages.
 
-### At `f5ebd8b857`, an event syncs once
+#### At `f5ebd8b857`, an event syncs once
 
 [Header-only rows](figures/f5ebd8b857-headers.jsonl) at 1,000, 10,000, and
 40,000 messages, and [the same run](figures/7f221eb9ed-headers.jsonl) on the
@@ -245,7 +298,7 @@ one key 0.004, one row by key 0.003, the newest of each key 0.026, search 0.03
 for a rare term and 0.25 for common words, an insert 4.1, an update by key 3.9,
 and a bulk write of 8,904 rows per second.
 
-### At `7abb267807`, a window of the newest rows reads an index
+#### At `7abb267807`, a window of the newest rows reads an index
 
 [Header-only rows](figures/7abb267807-headers.jsonl) at 1,000, 10,000, and
 40,000 messages. The one-minute load average was 42 at the start and 13 at the
@@ -276,7 +329,7 @@ compares it under the same load with and without the index, so the index's cost
 to a write is not known. The server held 323 MB at 40,000 messages with one
 subscriber, over the 200 MB target.
 
-### At `f4e7dc26d6`, an append does not load the collection
+#### At `f4e7dc26d6`, an append does not load the collection
 
 [Header-only rows](figures/f4e7dc26d6-headers.jsonl) to 40,000 messages in calls
 of 40 rows, and [to 100,000](figures/f4e7dc26d6-headers-1000-row-calls.jsonl) in
