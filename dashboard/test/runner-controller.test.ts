@@ -11,6 +11,7 @@ import {
   readReport,
   RunnerController,
 } from "../runner-controller.ts";
+import type { ControllerRecord } from "../runner-controller.ts";
 import { controllerReport, encodeReport, FakeController } from "./runner-controller.ts";
 
 /** When each case starts the clock. */
@@ -55,6 +56,18 @@ const CONTROLLER_BYTES = [
   0, 1, 0, 4, 118, 109, 45, 55,
 ];
 
+/**
+ * What the controller's own encoder writes for `FULL` as a VM deleted since
+ * the pass: of kind 4, naming only that VM as deleted, and none as trimmed.
+ */
+const CONTROLLER_AMENDMENT_BYTES = [
+  4, 0, 2, 0, 76, 0, 0, 1, 162, 125, 1, 202, 24, 0, 0, 1, 14, 0, 0, 0, 3, 0, 0, 0, 27, 0, 0, 0, 54, 0, 0, 0, 50,
+  0, 0, 0, 4, 0, 0, 1, 34, 0, 0, 1, 44, 0, 0, 0, 10, 0, 0, 2, 88, 0, 0, 51, 230, 0, 0, 3, 72, 0, 0, 0, 2, 0, 0,
+  1, 74, 0, 0, 1, 44, 0, 0, 0, 1, 0, 0, 0, 5, 7, 0, 1, 0, 14, 119, 101, 98, 104, 111, 111, 107, 58, 113, 117, 101,
+  117, 101, 100, 0, 1, 0, 4, 118, 109, 45, 56, 0, 0, 0, 1, 0, 6, 97, 32, 110, 111, 116, 101, 0, 2, 0, 4, 118, 109,
+  45, 52, 0, 4, 118, 109, 45, 53, 0, 1, 0, 4, 118, 109, 45, 54, 0, 1, 0, 4, 118, 109, 45, 55,
+];
+
 /** The report the dashboard reads from `FULL`. */
 const FULL_REPORT: ControllerReport = {
   at: NOW - 1_000,
@@ -75,14 +88,19 @@ const FULL_REPORT: ControllerReport = {
 const UNKNOWN = controllerReport({ idleVms: [], bootingVms: [], otherVms: [] });
 
 /** Returns what reading `bytes` one report at a time yields, until it ends. */
-async function reports(bytes: Uint8Array): Promise<(ControllerReport | null)[]> {
+async function records(bytes: Uint8Array): Promise<(ControllerRecord | null)[]> {
   const frames = new FrameReader(ReadableStream.from([bytes]));
-  const read: (ControllerReport | null)[] = [];
+  const read: (ControllerRecord | null)[] = [];
   for (;;) {
-    const report = await readReport(frames);
-    if (report === undefined) return read;
-    read.push(report);
+    const record = await readReport(frames);
+    if (record === undefined) return read;
+    read.push(record);
   }
+}
+
+/** Returns the reports that reading `bytes` yields, without their kinds. */
+async function reports(bytes: Uint8Array): Promise<(ControllerReport | null)[]> {
+  return (await records(bytes)).map((record) => record?.report ?? null);
 }
 
 /** Returns `parts` one after another. */
@@ -116,7 +134,7 @@ describe("runner-controller", () => {
 
   describe("readReport()", () => {
     it("returns what a pass that succeeded reported, by the dashboard's names", async () => {
-      expect(await reports(encodeReport(FULL))).toEqual([FULL_REPORT]);
+      expect(await records(encodeReport(FULL))).toEqual([{ kind: "pass", report: FULL_REPORT }]);
     });
 
     it("reads what the controller's own encoder writes", async () => {
@@ -129,7 +147,7 @@ describe("runner-controller", () => {
     });
 
     it("returns the snapshot a new connection opens with as a pass that succeeded", async () => {
-      expect(await reports(encodeReport({ ...FULL, kind: 1 }))).toEqual([FULL_REPORT]);
+      expect(await records(encodeReport({ ...FULL, kind: 1 }))).toEqual([{ kind: "restated", report: FULL_REPORT }]);
     });
 
     it("returns why a pass failed, with no notes", async () => {
@@ -148,8 +166,16 @@ describe("runner-controller", () => {
       expect(report?.failure).toBe("failed, with no reason given");
     });
 
+    it("reads what the controller's own encoder writes for a VM deleted since the pass, as amending that pass", async () => {
+      // `encodeStatus()` in the infra repository wrote these bytes.
+      const written = new Uint8Array(CONTROLLER_AMENDMENT_BYTES);
+
+      expect(encodeReport({ ...FULL, kind: 4, deleted: ["vm-8"], trimmed: [] })).toEqual(written);
+      expect(await records(written)).toEqual([{ kind: "restated", report: FULL_REPORT }]);
+    });
+
     it("returns `null` for a report of a kind it does not know, and reads the report after it", async () => {
-      expect(await reports(joined(encodeReport({ ...FULL, kind: 4 }), encodeReport(FULL))))
+      expect(await reports(joined(encodeReport({ ...FULL, kind: 255 }), encodeReport(FULL))))
         .toEqual([null, FULL_REPORT]);
     });
 
@@ -280,6 +306,76 @@ describe("runner-controller", () => {
           });
         });
 
+        it("holds a VM deleted since the pass as gone from that pass, which stays as recent as it was", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.report({ ...FULL, otherVms: ["vm-7", "vm-8"] });
+
+          await fake.report({ ...FULL, kind: 4 });
+
+          expect(fake.controller.state).toEqual({ connected: true, latest: FULL_REPORT, pass: FULL_REPORT });
+          time.tick(CONTROLLER_QUIET_MS - 1_001);
+          expect(fake.controller.state?.pass).toEqual(FULL_REPORT);
+          time.tick(1);
+          expect(fake.controller.state).toEqual({ connected: false, latest: FULL_REPORT, pass: null });
+        });
+
+        it("ignores an amendment of a pass older than the one held", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.report(FULL);
+
+          await fake.write(joined(encodeReport({ ...FULL, kind: 4, atMs: NOW - 5_000, otherVms: [] }), encodeReport({ kind: 3, errors: ["y"] })));
+
+          expect([fake.controller.state?.pass, fake.controller.state?.latest?.failure]).toEqual([FULL_REPORT, "y"]);
+        });
+
+        it("keeps a failure as the latest report when a VM is deleted after it, until a pass succeeds", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.report({ ...FULL, otherVms: ["vm-7", "vm-8"] });
+          const failure = { ...UNKNOWN, at: NOW, failure: "list runners: timed out" };
+          await fake.report({ kind: 3, errors: ["list runners: timed out"] });
+
+          await fake.report({ ...FULL, kind: 4 });
+
+          expect(fake.controller.state).toEqual({ connected: true, latest: failure, pass: FULL_REPORT });
+          await fake.report({ ...FULL, atMs: NOW + 1, otherVms: [] });
+          const next = { ...FULL_REPORT, at: NOW + 1, otherVms: [] };
+          expect(fake.controller.state).toEqual({ connected: true, latest: next, pass: next });
+        });
+
+        it("ends a failure held when a new connection opens with a pass that succeeded since", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.report(FULL);
+          await fake.report({ kind: 3, errors: ["list runners: timed out"] });
+          await fake.end();
+          await fake.controller.connect();
+
+          await fake.report({ ...FULL, kind: 1, atMs: NOW + 1 });
+
+          const since = { ...FULL_REPORT, at: NOW + 1 };
+          expect(fake.controller.state).toEqual({ connected: true, latest: since, pass: since });
+        });
+
+        it("takes the VMs deleted while it was away from the pass a new connection opens with, keeping a failure since", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.report({ ...FULL, otherVms: ["vm-7", "vm-8"] });
+          await fake.report({ kind: 3, errors: ["list runners: timed out"] });
+          await fake.end();
+          await fake.controller.connect();
+
+          await fake.report({ ...FULL, kind: 1 });
+
+          expect(fake.controller.state).toEqual({
+            connected: true,
+            latest: { ...UNKNOWN, at: NOW, failure: "list runners: timed out" },
+            pass: FULL_REPORT,
+          });
+        });
+
         it("gives the latest pass that succeeded only while it ended less than `CONTROLLER_QUIET_MS` ago", async () => {
           const fake = new FakeController();
           await fake.controller.connect();
@@ -292,7 +388,7 @@ describe("runner-controller", () => {
           expect(fake.controller.state).toEqual(expect.objectContaining({ connected: true, pass: null }));
         });
 
-        it("keeps the report held over the one a new connection opens with when either does not say when its pass ended", async () => {
+        it("keeps a failure held over the pass a new connection opens with when either does not say when it ended", async () => {
           for (const [held, opening] of [[undefined, NOW], [NOW, undefined]]) {
             const fake = new FakeController();
             await fake.controller.connect();
@@ -302,10 +398,39 @@ describe("runner-controller", () => {
             let calls = 0;
             fake.controller.listen(() => calls++);
 
-            await fake.write(joined(encodeReport({ ...FULL, kind: 1, atMs: opening }), encodeReport({ kind: 3, errors: ["y"] })));
+            await fake.write(encodeReport({ ...FULL, kind: 1, atMs: opening }));
 
-            expect([calls, fake.controller.state?.latest?.failure]).toEqual([1, "y"]);
+            expect([calls, fake.controller.state?.latest?.failure]).toEqual([1, "x"]);
           }
+        });
+
+        it("keeps a pass held over the one a new connection opens with that does not say when it ended", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.report(FULL);
+          await fake.end();
+          await fake.controller.connect();
+          let calls = 0;
+          fake.controller.listen(() => calls++);
+
+          await fake.write(joined(encodeReport({ ...FULL, kind: 1, atMs: undefined, otherVms: [] }), encodeReport({ kind: 3, errors: ["y"] })));
+
+          expect([calls, fake.controller.state?.pass, fake.controller.state?.latest?.failure]).toEqual([1, FULL_REPORT, "y"]);
+        });
+
+        it("keeps a pass held that does not say when it ended over the one a new connection opens with", async () => {
+          const untimed = new FakeController();
+          await untimed.controller.connect();
+          await untimed.write(encodeReport({ ...FULL, atMs: undefined }));
+          await untimed.end();
+          await untimed.controller.connect();
+
+          await untimed.write(joined(encodeReport({ ...FULL, kind: 1, otherVms: [] }), encodeReport({ kind: 3, errors: ["z"] })));
+
+          expect(untimed.controller.state?.latest).toEqual({ ...UNKNOWN, failure: "z" });
+          // A pass that gives no time is never recent enough to give; the
+          // snapshot, which ended a second ago, would be.
+          expect(untimed.controller.state?.pass).toBeNull();
         });
 
         it("keeps a failure over the earlier pass a new connection opens with", async () => {
@@ -317,9 +442,13 @@ describe("runner-controller", () => {
           let calls = 0;
           fake.controller.listen(() => calls++);
 
-          await fake.write(joined(encodeReport({ ...FULL, kind: 1 }), encodeReport({ ...FULL, atMs: NOW + 1 })));
-
+          await fake.write(encodeReport({ ...FULL, kind: 1 }));
           expect(calls).toBe(1);
+          expect(fake.controller.state?.latest?.failure).toBe("list runners: timed out");
+          expect(fake.controller.state?.pass).toEqual(FULL_REPORT);
+          await fake.write(encodeReport({ ...FULL, atMs: NOW + 1 }));
+
+          expect(calls).toBe(2);
           expect(fake.controller.state?.latest).toEqual({ ...FULL_REPORT, at: NOW + 1 });
         });
 
