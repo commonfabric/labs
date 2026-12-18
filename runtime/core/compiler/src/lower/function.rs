@@ -2994,6 +2994,11 @@ impl<'a> Lower<'a, '_> {
         relation: RelationId,
         arg: &'a Expression<'a>,
     ) -> Result<(Vec<RecordEntry>, Trace)> {
+        let span = arg.span();
+        let checked = self.graph.checked(&f.file, span)?.clone();
+        let permitted = checked
+            .fields()
+            .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?;
         let mut fields = vec![];
         let mut trace = Trace::new();
         if let Expression::ObjectExpression(obj) = arg.get_inner_expression() {
@@ -3007,6 +3012,13 @@ impl<'a> Lower<'a, '_> {
                     .static_name()
                     .filter(|_| !p.computed)
                     .ok_or_else(|| self.plan_error(&f.file, p.span, "use named fields"))?;
+                if !permitted.contains_key(key.as_ref()) {
+                    // An assertion can hide a field whose initializer still runs.
+                    if !self.undefined(f, &p.value) {
+                        self.expr(f, &p.value)?;
+                    }
+                    continue;
+                }
                 let (field, ty, default) = self.row_field(f, relation, &key, p.span)?;
                 let value = if default.is_some()
                     && matches!(
@@ -3031,7 +3043,6 @@ impl<'a> Lower<'a, '_> {
             return Ok((fields, trace));
         }
 
-        let span = arg.span();
         let (record, names) = if matches!(self.binding(f, arg), Some(Binding::Event)) {
             (None, f.events.keys().cloned().collect())
         } else {
@@ -3056,13 +3067,6 @@ impl<'a> Lower<'a, '_> {
             ),
             _ => None,
         };
-        let checked = self
-            .graph
-            .checked(&f.file, arg.get_inner_expression().span())?
-            .clone();
-        let permitted = checked
-            .fields()
-            .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?;
         for (index, key) in names.iter().enumerate() {
             // A narrowed alias keeps the original slot indices, but only
             // fields visible at the push site were checked for creation.

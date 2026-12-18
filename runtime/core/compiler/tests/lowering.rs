@@ -5989,16 +5989,68 @@ fn undefined_in_an_inferred_record_omits_the_optional_column() {
 
 #[test]
 fn narrowed_record_uses_the_readonly_row_default() {
+    assert_readonly_priority(
+        "const raw = { title, priority: 42 };
+  const next: { title: string } = raw;
+  s.items.push(next);",
+    );
+}
+
+#[test]
+fn creation_uses_the_asserted_record_fields() {
+    assert_readonly_priority(
+        "const raw = { title, priority: 42 };
+  s.items.push(raw as { title: string });",
+    );
+}
+
+#[test]
+fn creation_rejects_an_excess_field_in_a_direct_literal_assertion() {
+    let source = LIST
+        .replace("priority:Default", "readonly priority:Default")
+        .replace(
+            "push({title})",
+            "push(({ title, priority: 42 }) as { title: string })",
+        );
+    let d = refused(&request(&source), "Type error");
+    assert_eq!(d.message, "unexpected field priority");
+}
+
+#[test]
+fn creation_uses_the_outer_assertion_on_a_checked_literal() {
+    assert_readonly_priority(
+        "s.items.push(({ title, priority: 42 } satisfies { title: string; priority: number }) as { title: string });",
+    );
+}
+
+#[test]
+fn creation_rejects_readonly_fields_on_interfaces_and_intersections() {
+    let list = LIST
+        .replace("priority:Default", "readonly priority:Default")
+        .replace(
+            "s.items.push({title});",
+            "const next: Draft = { title, priority: 42 }; s.items.push(next);",
+        );
+    for declaration in [
+        "interface Draft { title: string; priority: number }",
+        "interface Raw { title: string; priority: number } type Draft = Raw;",
+        "interface Base { title: string } type Draft = Base & { priority: number };",
+    ] {
+        let source = list.replace("type Item", &format!("{declaration}\ntype Item"));
+        let d = refused(&request(&source), "Type error");
+        assert_eq!(
+            d.message, "unexpected row field `priority`",
+            "{declaration}"
+        );
+    }
+}
+
+fn assert_readonly_priority(body: &str) {
     use commonfabric_core_ir::plan::{Constant, Literal, Number, ValueId};
 
     let source = LIST
         .replace("priority:Default", "readonly priority:Default")
-        .replace(
-            "s.items.push({title});",
-            "const raw = { title, priority: 42 };
-  const next: { title: string } = raw;
-  s.items.push(next);",
-        );
+        .replace("s.items.push({title});", body);
     let (compiled, plan) = accepted(&request(&source));
     let write = compiled
         .flows

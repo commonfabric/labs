@@ -378,11 +378,19 @@ impl<'a> Checker<'a, '_> {
     /// argument when a binding separates it from the field initializers.
     fn check_creation(&mut self, arg: &'a Expression<'a>, expected: &Ty) -> Result<()> {
         let actual = self.expr(arg, Some(expected))?;
-        let (T::Record(fields), T::Record(given)) = (expected, &actual) else {
-            return self.require(&actual, expected, arg.span());
+        // Lowering needs the checked argument even when an assertion wraps
+        // the expression whose span normally indexes the type.
+        let span = arg.span();
+        if span != arg.get_inner_expression().span() {
+            self.facts
+                .expressions
+                .insert((self.file.clone(), span.start, span.end), actual.clone());
+        }
+        let (Some(fields), Some(given)) = (expected.fields(), actual.fields()) else {
+            return self.require(&actual, expected, span);
         };
         if let Some(name) = given.keys().find(|k| !fields.contains_key(*k)) {
-            return Err(self.error(arg.span(), &format!("unexpected row field `{name}`")));
+            return Err(self.error(span, &format!("unexpected row field `{name}`")));
         }
         for (name, field) in fields.iter() {
             let problem = match given.get(name) {
@@ -390,7 +398,7 @@ impl<'a> Checker<'a, '_> {
                 None if !matches!(field.ty, T::Optional(_)) => "missing required",
                 _ => continue,
             };
-            return Err(self.error(arg.span(), &format!("{problem} row field `{name}`")));
+            return Err(self.error(span, &format!("{problem} row field `{name}`")));
         }
         Ok(())
     }
