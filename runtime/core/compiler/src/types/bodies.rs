@@ -324,7 +324,13 @@ impl<'a> Checker<'a, '_> {
             }
             t
         };
-        if matches!(result, T::Set(_) | T::Map(..)) {
+        // An inline reducer returns its accumulator to the next iteration
+        // within the same function.
+        if matches!(result, T::Set(_) | T::Map(..))
+            && !self
+                .inline_reducer
+                .is_some_and(|reducer| std::ptr::eq(reducer, body))
+        {
             return Err(self.error(body.span, "Map and Set must stay in the function"));
         }
         Ok((

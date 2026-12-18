@@ -1212,8 +1212,16 @@ impl<'a> Checker<'a, '_> {
                         {
                             self.for_each = Some(a.body.span);
                         }
-                        let (t, write) = self.callback(x, &ps, target)?;
+                        let prior_reducer = self.inline_reducer;
+                        if matches!(n, "reduce" | "reduceRight")
+                            && let Expression::ArrowFunctionExpression(a) = x.without_parentheses()
+                        {
+                            self.inline_reducer = Some(&a.body);
+                        }
+                        let callback = self.callback(x, &ps, target);
+                        self.inline_reducer = prior_reducer;
                         self.for_each = prior;
+                        let (t, write) = callback?;
                         if n == "forEach" {
                             self.flow.facts.retain(|(key, _), _| {
                                 self.sources[key.0.as_str()].stable.contains(&key.1)

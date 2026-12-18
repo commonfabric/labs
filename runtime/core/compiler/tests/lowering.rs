@@ -4970,6 +4970,143 @@ fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
 }
 
 #[test]
+fn projection_keeps_an_unused_call_that_writes_to_a_set() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const seen = new Set<string>();
+        const mark = (xs: Set<string>) => { xs.add("x"); return "x"; };
+        const visit = (xs: Set<string>) => [1].map(n => mark(xs)).length;
+        const unused = CALL(seen);
+        return { present: seen.has("x") };
+    });"#;
+    for call in ["mark", "visit"] {
+        let (_, plan) = accepted(&request(&source.replace("CALL", call)));
+        let projection = plan
+            .functions
+            .iter()
+            .find(|f| {
+                f.body
+                    .contains_op(|op| matches!(op, Operation::SetHas { .. }))
+            })
+            .expect("projection reads the set");
+        assert!(
+            projection
+                .body
+                .contains_op(|op| matches!(op, Operation::Call { .. })),
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn an_inline_reducer_cannot_return_a_map_from_a_nested_helper() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const m = new Map<string, number>();
+        const result = [m, m].reduce((acc, x) => {
+            const escape = () => acc;
+            return escape();
+        });
+        return { present: result.has("k") };
+    });"#;
+    let error = refused(&request(source), "Type error");
+    assert!(error.message.contains("Map and Set must stay"), "{error:?}");
+}
+
+#[test]
+fn projection_keeps_an_unused_reduce_that_writes_through_its_accumulator() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const m = new Map<string, number>();
+        const unused = [m, m].METHOD((acc, x) => { acc.set("k", 1); return acc; });
+        return { present: m.has("k") };
+    });"#;
+    for method in ["reduce", "reduceRight"] {
+        let (_, plan) = accepted(&request(&source.replace("METHOD", method)));
+        assert!(
+            plan.functions.iter().any(|f| {
+                f.body
+                    .contains_op(|op| matches!(op, Operation::MapHas { .. }))
+                    && f.body
+                        .contains_op(|op| matches!(op, Operation::MapSet { .. }))
+            }),
+            "{method}"
+        );
+    }
+}
+
+#[test]
+fn projection_keeps_a_reducer_write_visible_through_an_earlier_alias() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const m = new Map<string, number>();
+        const alias = { m };
+        const unused = [1].reduce((acc, x) => { acc.set("k", x); return acc; }, m);
+        return { present: alias.m.has("k") };
+    });"#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.functions.iter().any(|f| {
+        f.body
+            .contains_op(|op| matches!(op, Operation::MapHas { .. }))
+            && f.body
+                .contains_op(|op| matches!(op, Operation::MapSet { .. }))
+    }));
+}
+
+#[test]
+fn projection_keeps_an_unused_sort_that_writes_through_an_element() {
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export default pattern((s: PatternState<{}>) => {
+        const seen = new Set(["x"]);
+        const unused = [seen, seen].toSorted((a, b) => { a.delete("x"); return 0; });
+        return { present: seen.has("x") };
+    });"#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.functions.iter().any(|f| {
+        f.body
+            .contains_op(|op| matches!(op, Operation::SetHas { .. }))
+            && f.body
+                .contains_op(|op| matches!(op, Operation::ArraySort { .. }))
+    }));
+}
+
+#[test]
+fn comparator_parameters_carry_element_influences_into_set_writes() {
+    for param in ["a", "b"] {
+        check_collection_write(
+            &["mode"],
+            &r#"const seen = new Set<string>();
+  const item = { seen, key: mode === "open" ? "x" : "y" };
+  const unused = [item, item].toSorted((a, b) => {
+    PARAM.seen.add(PARAM.key);
+    return 0;
+  });
+  s.found.push({ active: seen.has("x") });"#
+                .replace("PARAM", param),
+        );
+    }
+}
+
+#[test]
+fn projection_drops_a_pure_helper_from_an_unrelated_output() {
+    check_projection_with_helpers(
+        "const identity = (value: string) => value;",
+        r#"s.flag ? identity(s.key) : """#,
+        &["flag", "key"],
+    );
+}
+
+#[test]
+fn projection_drops_a_purely_local_builder_from_an_unrelated_output() {
+    check_projection_with_helpers(
+        "const add = (xs: Set<string>, key: string) => xs.add(key).size;
+         const size = (key: string) => add(new Set<string>(), key);",
+        "s.flag ? size(s.key) : 0",
+        &["flag", "key"],
+    );
+}
+
+#[test]
 fn projection_keeps_a_conditional_helper_write_to_a_captured_set() {
     let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
     export default pattern((s: PatternState<{flag: boolean}>) => {
@@ -5034,13 +5171,20 @@ fn for_of_traces_appended_scalars_into_later_writes() {
 }
 
 fn check_projection_inputs(expr: &str, expected: &[&str]) {
+    check_projection_with_helpers("", expr, expected);
+}
+
+fn check_projection_with_helpers(helpers: &str, expr: &str, expected: &[&str]) {
     use commonfabric_core_ir::plan::{InputId, ViewInput};
     let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
     export const App = pattern((s: PatternState<{flag: boolean; other: boolean; key: string; count: number}>) => {
+        HELPERS
         const n = EXPR;
         return { n, count: s.count };
     });"#;
-    let (compiled, plan) = accepted(&request(&source.replace("EXPR", expr)));
+    let (compiled, plan) = accepted(&request(
+        &source.replace("HELPERS", helpers).replace("EXPR", expr),
+    ));
     let binding = |name: &str| ViewInput::Binding {
         input: InputId(compiled.updated_lock.exports.active[&format!("input:entry#App.{name}")]),
     };

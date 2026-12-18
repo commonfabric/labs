@@ -465,7 +465,14 @@ impl<'a> Lower<'a, '_> {
             .params
             .items
             .iter()
-            .map(|_| f.param(ty).with_allocations(elements.clone()))
+            .map(|_| {
+                let mut param = f.param(ty).with_allocations(elements.clone());
+                if let Some(source) = &source {
+                    param.trace = source.array.trace.clone();
+                    f.refresh(&mut param);
+                }
+                param
+            })
             .collect::<Vec<_>>();
         for (p, v) in body.params.items.iter().zip(params) {
             let v = if let Some(element) = source.as_ref().and_then(|s| s.wrapped) {

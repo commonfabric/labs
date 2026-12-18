@@ -701,7 +701,7 @@ impl<'a> Lower<'a, '_> {
         f.block.exit = Exit::Return {
             value: Some(result.id),
         };
-        let live = compact_block(&mut f.block, None)?;
+        let live = compact_block(&self.plan.functions, &mut f.block, None)?;
         let (sources, arguments) =
             self.pipeline_arguments(pipe, &f, &params, &live, &Set::new())?;
         let site = self
@@ -2081,7 +2081,7 @@ impl<'a> Lower<'a, '_> {
         f.block.exit = Exit::Return {
             value: Some(value.id),
         };
-        let live = compact_block(&mut f.block, Some(row.id))?;
+        let live = compact_block(&self.plan.functions, &mut f.block, Some(row.id))?;
         let (sources, arguments) = self.pipeline_arguments(pipe, &f, &params, &live, &guards)?;
         let function = self.finish(f, value.ty, false)?;
         let ty = if filter { from.row_type } else { value.ty };

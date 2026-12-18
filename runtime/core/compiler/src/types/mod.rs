@@ -492,6 +492,7 @@ struct Checker<'a, 'b> {
     depth: usize,
     bodies: Vec<Span>,
     for_each: Option<Span>,
+    inline_reducer: Option<&'a FunctionBody<'a>>,
     functions: Vec<(Key, bool)>,
     instantiations: Map<Key, Vec<(Vec<Ty>, Ty)>>,
 }
@@ -522,6 +523,7 @@ pub(crate) fn check<'a>(
         depth: 0,
         bodies: vec![],
         for_each: None,
+        inline_reducer: None,
         functions: vec![],
         instantiations: Map::new(),
     };
