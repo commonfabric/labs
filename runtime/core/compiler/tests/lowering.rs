@@ -5796,10 +5796,7 @@ fn guest_collection_retains_row_identity_and_projects_only_requested_fields() {
     assert_eq!(frame.bindings[0].shape.fields[0].name.index_key(), b"label");
 }
 
-#[test]
-fn guest_row_argument_requires_a_matching_collection_in_the_frame() {
-    use commonfabric_core_ir::plan::{EventArgument, FieldId, TemplateNode};
-
+fn guest_row_request() -> CompileRequest {
     let mut req = guest_request();
     req.modules.remove("assets/a.png");
     req.modules.insert(req.entry.clone(), r#"
@@ -5822,6 +5819,14 @@ export interface Contract { inputs: {items: Item[]}; verbs: {bump: {item: Item}}
 "#
         .into(),
     );
+    req
+}
+
+#[test]
+fn guest_row_argument_requires_a_matching_collection_in_the_frame() {
+    use commonfabric_core_ir::plan::{EventArgument, FieldId, TemplateNode};
+
+    let req = guest_row_request();
     let (_, mut plan) = accepted(&req);
     let template = plan.templates.values_mut().next().unwrap();
     let TemplateNode::Guest { frame, events } = &mut template.root else {
@@ -5845,6 +5850,108 @@ export interface Contract { inputs: {items: Item[]}; verbs: {bump: {item: Item}}
     );
     *collection = FieldId(u32::MAX);
     assert!(verify_plan(&plan).is_err());
+}
+
+#[test]
+fn guest_row_arguments_require_direct_required_fields() {
+    for field in ["item?: Item", "item: Item[]", "item: { nested: Item }"] {
+        let mut req = guest_row_request();
+        for source in req.modules.values_mut() {
+            *source = source.replace("item: Item", field).replace(
+                "if (s.items.includes(item)) item.count = item.count + 1;",
+                "",
+            );
+        }
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("accepted {field}")
+        };
+        let message = if field.contains('?') {
+            "a guest row argument must be a required field"
+        } else {
+            "unsupported guest binding type"
+        };
+        assert!(
+            errors.iter().any(|e| e.message.contains(message)),
+            "{field}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn guest_presence_cannot_publish_rows() {
+    let mut req = guest_row_request();
+    let source = req.modules[&req.entry]
+        .replace("type Default", "type Presence, type Default")
+        .replace(
+            "interface State {",
+            "interface State { choice: Presence<Item>;",
+        )
+        .replace("<Pad ", "<Pad choice={s.choice} ");
+    req.modules.insert(req.entry.clone(), source);
+    let contract =
+        req.modules["contract.ts"].replace("inputs:", "presence: { choice: Item }; inputs:");
+    req.modules.insert("contract.ts".into(), contract);
+    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+        panic!("accepted row presence")
+    };
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("unsupported guest binding type")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn guest_row_collections_must_be_unambiguous() {
+    use commonfabric_core_ir::plan::TemplateNode;
+    let mut req = guest_row_request();
+    let (_, mut plan) = accepted(&req);
+    let TemplateNode::Guest { frame, .. } = &mut plan.templates.values_mut().next().unwrap().root
+    else {
+        panic!()
+    };
+    let mut duplicate = frame.bindings[1].clone();
+    duplicate.name = "other".into();
+    frame.bindings.push(duplicate);
+    assert!(verify_plan(&plan).is_err());
+
+    let source = req.modules[&req.entry].replace("<Pad ", "<Pad other={s.items} ");
+    req.modules.insert(req.entry.clone(), source);
+    let contract =
+        req.modules["contract.ts"].replace("items: Item[]", "items: Item[]; other: Item[]");
+    req.modules.insert("contract.ts".into(), contract);
+    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+        panic!("accepted two matching collections")
+    };
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("exactly one matching collection")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn guest_private_input_cannot_drive_a_public_row_write() {
+    let mut req = guest_row_request();
+    let source = req.modules[&req.entry]
+        .replace("type Default", "type Confidential, type CurrentPrincipal, type Default")
+        .replace("interface State {", r#"interface State { note: Confidential<Default<number,0>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;"#)
+        .replace("<Pad ", "<Pad note={s.note} ");
+    req.modules.insert(req.entry.clone(), source);
+    let contract =
+        req.modules["contract.ts"].replace("items: Item[]", "items: Item[]; note: number");
+    req.modules.insert("contract.ts".into(), contract);
+    let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+        panic!("accepted a private input on the row editor")
+    };
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.message.contains("note") && e.message.contains("count")),
+        "{errors:?}"
+    );
 }
 
 #[test]

@@ -107,7 +107,9 @@ inputs are known at the next call.
 
 Every stored row has its own identity. Use row references for selection, handler
 arguments and foreign keys. You can skip the `id` field and `nextId` counter
-even when two rows have identical contents.
+even when two rows have identical contents. A bare row type resolves to a
+reference only when it identifies one collection unambiguously, so use distinct
+interfaces for separate collections.
 
 - Store a tab's selection as `selected: PerSession<Row | undefined>` and look it
   up with `rows.find((row) => row === selected)`.
@@ -119,8 +121,12 @@ even when two rows have identical contents.
 
 In a [guest frame](../../patterns/examples/guest-list/), declare
 `inputs: { items: Item[] }` and `verbs: { bump: { item: Item } }` in the
-`guest<Contract>` contract. Bind one stored collection of that row type. Inside
-the guest, `connect<Contract>()` types the verb's `item` argument as a
+`guest<Contract>` contract. A row handle must be a required, direct field of the
+verb's event record, such as `{ item: Item }`, matching exactly one projected
+collection input in that frame. Optional handles, arrays of handles, nested
+handles, row-valued presence and multiple matching collections are unsupported.
+
+Inside the guest, `connect<Contract>()` types the verb's `item` argument as a
 frame-local `GuestRowHandle`. For a row from `conn.inputs.items`, call
 `conn.verbs.bump({ item: conn.rowId(row) })`. The native handler receives the
 corresponding row reference.

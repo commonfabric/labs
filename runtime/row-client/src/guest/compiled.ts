@@ -184,20 +184,18 @@ function profile(data: unknown) {
   };
 }
 
-/** Owns one frame, its hole values, and the lifetime of its pending calls. */
-export function bindGuest(
-  session: GuestSession,
-  element: HTMLElement,
+/** Adapts the current template holes to one frame's private port. */
+export function compiledGuestHost(
+  session: Pick<GuestSession, "viewer" | "bounds">,
   node: GuestNode,
-  hash: string,
   instance: InstanceRef,
   index: number,
+  values: ReadonlyMap<number, unknown>,
   submit: SubmitGuest,
-  files: FileSession | undefined,
-  locate: (hole: number) => FileLocation,
-) {
-  let lifetime = new AbortController();
-  const values = new Map<number, unknown>();
+  signal: AbortSignal,
+  files?: FileSession,
+  locate?: (hole: number) => FileLocation,
+): GuestHost<Public> {
   const references = new Map<string, unknown>();
   const bindings: GuestBindings = {
     version: node.version,
@@ -250,7 +248,11 @@ export function bindGuest(
       if (arg.kind === "Handle") {
         const key = input[arg.name];
         if (typeof key !== "string" || !references.has(key)) {
-          throw new TypeError("Expected a visible guest row");
+          return Promise.resolve<GuestEventResult<Public>>({
+            kind: "refused",
+            class: "invalid",
+            reason: "Invalid guest call",
+          });
         }
         handles[arg.name] = references.get(key);
         continue;
@@ -271,9 +273,9 @@ export function bindGuest(
       eventType: name,
       handles,
       payload,
-    }, lifetime.signal);
+    }, signal);
   }
-  const host: GuestHost<Public> = {
+  return {
     viewer: session.viewer,
     bindings,
     get bounds() {
@@ -291,13 +293,13 @@ export function bindGuest(
       else void send(`clear:${name}`, undefined);
     },
     async blob(ref) {
-      if (!files) return;
+      if (!files || !locate) return;
       for (const [hole, value] of values) {
         const path = blobPath(value, ref);
         if (!path) continue;
         const file = await files.read(
           { ...locate(hole), path },
-          lifetime.signal,
+          signal,
         );
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (
@@ -385,6 +387,22 @@ export function bindGuest(
       return snapshot;
     },
   };
+}
+
+/** Owns one frame, its hole values, and the lifetime of its pending calls. */
+export function bindGuest(
+  session: GuestSession,
+  element: HTMLElement,
+  node: GuestNode,
+  hash: string,
+  instance: InstanceRef,
+  index: number,
+  submit: SubmitGuest,
+  files: FileSession | undefined,
+  locate: (hole: number) => FileLocation,
+) {
+  let lifetime = new AbortController();
+  const values = new Map<number, unknown>();
   let refresh: (() => void) | undefined;
   // A new delegation gets a new port and handles after its baseline.
   // Keep the surrounding template and the view's focus intact.
@@ -403,6 +421,17 @@ export function bindGuest(
         session.report(new Error("Guest component is not registered"));
         return;
       }
+      const host = compiledGuestHost(
+        session,
+        node,
+        instance,
+        index,
+        values,
+        submit,
+        signal,
+        files,
+        locate,
+      );
       const mount = session.plan(hash);
       void mount(element as Parameters<typeof mount>[0], node, host, signal)
         .then(

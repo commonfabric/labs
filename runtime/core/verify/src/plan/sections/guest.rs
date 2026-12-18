@@ -106,7 +106,10 @@ impl Schema<'_> {
                     InvalidTemplate,
                 )?;
                 let hole = b.hole.ok_or(InvalidTemplate)?;
-                collections.insert(template.holes[&hole].field, id.ty);
+                collections
+                    .entry(id.ty)
+                    .and_modify(|source| *source = None)
+                    .or_insert(Some(template.holes[&hole].field));
                 self.guest_shape(&b.shape, self.ty(data.ty)?, 0)?;
                 continue;
             }
@@ -271,7 +274,10 @@ impl Schema<'_> {
             }
         }
         for (column, ty) in row_arguments {
-            require(collections.get(&column) == Some(&ty), InvalidEventBinding)?;
+            require(
+                collections.get(&ty) == Some(&Some(column)),
+                InvalidEventBinding,
+            )?;
         }
         require(count == events.len(), InvalidEventBinding)
     }

@@ -37,7 +37,9 @@ stale bundles and `deno task check-iframe-bundles` to verify them.
 Start with the [guest counter](examples/guest-counter/) for a scalar input or
 the [guest list](examples/guest-list/) for a collection. The list sends a row
 handle back to select a counter in one tab or increment it for everyone. Run
-`cf test patterns/examples/guest-list/` to check both behaviors.
+`cf test patterns/examples/guest-list/` to check the exported native verbs and
+tab-local selection; guest frame handle dispatch is exercised by the
+`runtime/row-client` and server gesture delivery tests.
 
 ## Workload coverage
 

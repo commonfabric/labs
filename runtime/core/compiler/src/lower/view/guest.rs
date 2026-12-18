@@ -258,6 +258,9 @@ impl<'a> Lower<'a, '_> {
                             kind: RefKind::RowRef { .. }
                         }
                     ) {
+                        if def.optional {
+                            return Err(f.fail("a guest row argument must be a required field"));
+                        }
                         GuestShape {
                             name: name.clone(),
                             kind: "ref".into(),
