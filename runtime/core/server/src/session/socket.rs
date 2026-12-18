@@ -5,7 +5,7 @@ use crate::directory::{DeliveryQueue, Peer};
 use crate::lifecycle::chain::Verified;
 use crate::protocol::{Outcome, ReadOptions};
 use crate::{
-    lifecycle::{Lease, refuse},
+    lifecycle::{D52_COMPACT, Lease, refuse},
     protocol::{EventOutcome, FrameMessage, ReasonClass, Refusal, RefusalMessage, ServerMessage},
 };
 use commonfabric_core_abi::administration::{self, Options};
@@ -172,7 +172,7 @@ fn authenticate(
     if std::time::Instant::now() >= challenge.expires {
         return Err(invalid());
     }
-    let (mut lease, mut welcome) =
+    let (lease, mut welcome) =
         auth.deployment
             .open(&challenge.nonce, authority, open, route.reads_for)?;
     let (_, fields) =
@@ -183,10 +183,17 @@ fn authenticate(
         if binding.session_anchor != lease.interaction.session_anchor {
             return Err(invalid());
         }
-        lease.signed = true;
+        if !lease.signed {
+            return Err(Box::new(refuse(
+                Refused::UpdateRequired,
+                vec![D52_COMPACT.into()],
+            )));
+        }
     }
     if let Control::Welcome { offers, .. } = &mut welcome {
         for (enabled, name) in [
+            (lease.signed, "d52"),
+            (lease.signed, D52_COMPACT),
             (lease.live_edits, "live-edits"),
             (lease.restore_gap, "restore-gap"),
         ] {
@@ -194,12 +201,6 @@ fn authenticate(
                 offers.push(name.into());
             }
         }
-    }
-    if lease.signed
-        && let Control::Welcome { offers, .. } = &mut welcome
-        && !offers.iter().any(|s| s == "d52")
-    {
-        offers.push("d52".into());
     }
     if lease.presence.is_some()
         && let Control::Welcome { offers, .. } = &mut welcome

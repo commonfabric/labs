@@ -1287,7 +1287,7 @@ fn branch_declarations_follow_local_installs_and_external_replacements() -> Resu
 
 #[test]
 fn render_rewinds_the_first_retained_change_without_reopening_trimmed_batches() -> Result<()> {
-    use commonfabric_core_store::log::{rebuild_at_positions, trim_batch_log};
+    use commonfabric_core_store::log::{rebuild_at_positions, rebuild_render, trim_batch_log};
 
     let dir = tempfile::tempdir().unwrap();
     let mut store = installed(&dir.path().join("render"));
@@ -1301,6 +1301,13 @@ fn render_rewinds_the_first_retained_change_without_reopening_trimmed_batches() 
         assert!(read_batch(s, 0, 1)?.is_none());
         assert!(rebuild_at_batch(s, 0, 1, &[RELATION]).is_err());
         assert_eq!(rebuild_at_positions(s, 0, 1, None, &[RELATION])?, rendered);
+        // A member source can be discovered only after loading its interface version.
+        let mut render = rebuild_render(s, 0, 1, None, &[])?;
+        assert_eq!(render.batch, 1);
+        assert_eq!(
+            render.source(s, RELATION, &id(1))?,
+            Some(rendered[&RELATION][&id(1)].clone())
+        );
         assert!(rebuild_at_positions(s, 0, 0, None, &[RELATION]).is_err());
         Ok(())
     })

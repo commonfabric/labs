@@ -11,6 +11,7 @@ import {
 import {
   checkedWelcome,
   decodeFailure,
+  interactionFeatures,
   type Session,
   sessionAnchor,
   signInvocation,
@@ -591,13 +592,10 @@ export function authenticateSocket(
           clientNonce: nonce,
           signingKey: key.did,
           signature,
-          understands: [
-            ...new Set([
-              ...(options.understands ?? ["base", "presence"]),
-              "d52",
-            ]),
-          ],
-          requires: options.requires ?? ["base"],
+          ...interactionFeatures(
+            options.understands ?? ["base", "presence"],
+            options.requires,
+          ),
           scope: options.scope,
           chain: options.chain ? [...options.chain] : [],
           client: options.client,
@@ -620,7 +618,7 @@ export function authenticateSocket(
         }
         schedule(message.expires, message.renewalNonce);
         if (message.interaction && anchor) {
-          const binding = checkedWelcome(bytes, 0, anchor);
+          const binding = checkedWelcome(bytes, 0, anchor, message.offers);
           bindSigningSocket(socket, message, binding, key, options.spaceKeys);
         }
         active = true;

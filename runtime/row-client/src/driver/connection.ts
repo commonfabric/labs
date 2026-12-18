@@ -34,6 +34,7 @@ import {
   checkedWelcome,
   decodeFailure,
   type Failure,
+  interactionFeatures,
   type Session,
   sessionAnchor,
 } from "../trusted/interaction.ts";
@@ -133,8 +134,7 @@ class Opening {
       clientNonce: this.nonce,
       signingKey: this.key.did,
       signature,
-      understands: ["base", "presence", "d52"],
-      requires: ["base"],
+      ...interactionFeatures(["base", "presence"]),
       chain: chain.map(encodeDelegation),
       scope: scope && encodeScope(scope),
       readsFor: readsFor && encodeDelegation(readsFor),
@@ -355,7 +355,12 @@ export class Connection {
     ) throw new Error("Invalid authenticated welcome");
     if (message.interaction) {
       if (!opening.anchor) throw new Error("Missing session challenge");
-      opening.interaction = checkedWelcome(bytes, session, opening.anchor);
+      opening.interaction = checkedWelcome(
+        bytes,
+        session,
+        opening.anchor,
+        message.offers,
+      );
     }
     this.#maxSessions = message.maxSessions ?? this.#maxSessions;
     const lease = { proof: opening };

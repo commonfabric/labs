@@ -371,7 +371,13 @@ impl ProviderExpiry {
     }
 }
 
+struct HistoricalRender {
+    positions: Positions,
+    state: commonfabric_core_store::log::RenderState,
+}
+
 struct Projection {
+    historical: Option<Box<HistoricalRender>>,
     provider_rows: Option<Vec<ConfirmedRow>>,
     provider_expiry: ProviderExpiry,
     narrowed: bool,
@@ -675,13 +681,14 @@ impl Execution<'_> {
             .map(|positions| {
                 reader.read(|s| {
                     let relations = stored_relations(s);
-                    commonfabric_core_store::log::rebuild_at_positions(
+                    let state = commonfabric_core_store::log::rebuild_render(
                         s,
                         head.generation,
                         positions.space,
                         positions.user.map(|u| (partition, u)),
                         &relations,
-                    )
+                    )?;
+                    Ok(Box::new(HistoricalRender { positions, state }))
                 })
             })
             .transpose()
@@ -693,8 +700,10 @@ impl Execution<'_> {
          -> commonfabric_core_store::binding::Result<
             Vec<commonfabric_core_store::image::Row>,
         > {
-            if let Some(rows) = &historical {
-                return Ok(rows
+            if let Some(render) = &historical {
+                return Ok(render
+                    .state
+                    .rows
                     .get(&key)
                     .into_iter()
                     .flat_map(|r| r.values().cloned())
@@ -1770,6 +1779,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
+            historical,
             member_branch,
             provider_rows,
             provider_expiry,

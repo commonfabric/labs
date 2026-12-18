@@ -236,7 +236,21 @@ fn reviewed(
     let hole = discloses.iter().next().unwrap();
     let name = hole.0.to_string();
     let column = template.holes[hole].field.0;
-    let disclosure = json!([[name, "Room"]]).to_string();
+    let shown_title = edits
+        .iter()
+        .find_map(|edit| {
+            let Edit::Update { fields, .. } = edit else {
+                return None;
+            };
+            let commonfabric_core_store::schema::Value::Text(bytes) =
+                fields.get(&column)?.as_ref()?.value.as_ref()?
+            else {
+                return None;
+            };
+            Some(std::str::from_utf8(bytes).unwrap())
+        })
+        .unwrap();
+    let disclosure = json!([[name, shown_title]]).to_string();
     let created = now();
     let payload = json!({
         "plan_hash":hex::encode(hash),"template_hash":hex::encode(template_hash),"action_node":"0",
@@ -306,7 +320,7 @@ fn reviewed(
     }
     let shown = [Binding {
         name: name.as_bytes(),
-        value: b"Room",
+        value: shown_title.as_bytes(),
         label: &labels.finish(),
         provenance: &provenance,
         threshold: &hash,
@@ -641,7 +655,7 @@ async fn t_tgt_15_ordinary_and_reviewed_pairs() {
     }
     let tmp = tempfile::tempdir().unwrap();
     burst(tmp.path(), true).await;
-    assert_original_disclosure(tmp.path(), 10, 78, 1).unwrap();
+    assert_original_disclosure(tmp.path(), 10, 78, 1, b"Room").unwrap();
 }
 
 #[tokio::test]
@@ -2204,7 +2218,44 @@ async fn reviewed_slice_after_owner_deletion() -> HostResult<()> {
     reviewed_after_edit(&source, ReviewEdit::Delete).await
 }
 
+#[tokio::test]
+async fn reviewed_slice_after_configured_member_rename() -> HostResult<()> {
+    let source = BOARD
+        .replace("<cf-input discloses={[s.title]} oncf-submit={send(s)}/>", "")
+        .replace("card=><span>{card.title}</span>", "card=>{const title=card.title; return <span>{title}<cf-input discloses={[title]} oncf-submit={send(s)}/></span>;}");
+    reviewed_after_edit(&source, ReviewEdit::Rename).await
+}
+
+#[tokio::test]
+async fn compact_server_refuses_binary_d52_client_at_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = Server::start(tmp.path(), 99).await;
+    let (socket, reply) = open_features(
+        server.addr,
+        1,
+        vec![],
+        None,
+        vec![],
+        vec!["base".into(), "d52".into()],
+    )
+    .await;
+    drop(socket);
+    server.stop().await;
+    let Control::Refused {
+        reason, features, ..
+    } = reply
+    else {
+        panic!("Expected a feature refusal");
+    };
+    assert_eq!(
+        reason,
+        commonfabric_core_abi::session::Refused::UpdateRequired
+    );
+    assert_eq!(features, ["d52-compact"]);
+}
+
 enum ReviewEdit {
+    Rename,
     Change,
     Trim,
     Delete,
@@ -2233,23 +2284,24 @@ async fn reviewed_after_edit(source: &str, change: ReviewEdit) -> HostResult<()>
             "{frame:?}"
         );
     }
-    // Commit a separate edit before submitting another review of the original delivery.
+    let stale = reviewed(&first, &session, instance, &plan, hash.0, 79, None);
+    let (verb, value, original) = match change {
+        ReviewEdit::Rename => ("verb:entry#default.rename", "Main", b"Note"),
+        ReviewEdit::Delete => ("verb:entry#default.edit", "Room", b"Room"),
+        ReviewEdit::Change | ReviewEdit::Trim => ("verb:entry#default.edit", "Changed", b"Room"),
+    };
+    // Commit a separate edit before submitting the signed review.
     let mut setter = Setter::new(
         session.clone(),
         key(7).public_key(),
         wire::Target {
             instance,
-            handler: lock.exports.active["verb:entry#default.edit"],
+            handler: lock.exports.active[verb],
             owning_row: None,
         },
         hash.0,
     )
     .unwrap();
-    let value = if matches!(change, ReviewEdit::Delete) {
-        "Room"
-    } else {
-        "Changed"
-    };
     let edit = setter
         .edit(
             &key(1),
@@ -2277,7 +2329,6 @@ async fn reviewed_after_edit(source: &str, change: ReviewEdit) -> HostResult<()>
         )?;
         tx.commit()?;
     }
-    let stale = reviewed(&first, &session, instance, &plan, hash.0, 79, None);
     let reply = exchange(&mut browser, stale).await;
     let frame = FrameMessage::decode_batch(&reply)
         .unwrap_or_else(|e| {
@@ -2295,12 +2346,18 @@ async fn reviewed_after_edit(source: &str, change: ReviewEdit) -> HostResult<()>
     drop(browser);
     server.stop().await;
     if matches!(change, ReviewEdit::Change) {
-        assert_original_disclosure(dir, 7, 77, 0)?;
+        assert_original_disclosure(dir, 7, 77, 0, b"Room")?;
     }
-    assert_original_disclosure(dir, 7, 79, 0)
+    assert_original_disclosure(dir, 7, 79, 0, original)
 }
 
-fn assert_original_disclosure(dir: &Path, space: u8, nonce: u8, index: usize) -> HostResult<()> {
+fn assert_original_disclosure(
+    dir: &Path,
+    space: u8,
+    nonce: u8,
+    index: usize,
+    title: &[u8],
+) -> HostResult<()> {
     use commonfabric_core_store::log::{read_batch, trim_batch_log};
     let file = installed::path(dir, space);
     let batch: u64 = rusqlite::Connection::open(&file)?.query_row(
@@ -2325,7 +2382,7 @@ fn assert_original_disclosure(dir: &Path, space: u8, nonce: u8, index: usize) ->
         sha256(slice),
         payload[payload.len() - 96..payload.len() - 64]
     );
-    assert!(slice.windows(4).any(|w| w == b"Room"));
+    assert!(slice.windows(title.len()).any(|w| w == title));
     assert!(slice.ends_with(&record.events[index].plan_hash));
     store.park()?;
     Ok(())

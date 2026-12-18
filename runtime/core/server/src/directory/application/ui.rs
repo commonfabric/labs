@@ -362,6 +362,7 @@ pub(super) fn collection<'a>(
     eval: &Evaluator<'a>,
     assets: &'a crate::http::PlanAssets,
     branch: Option<(&commonfabric_core_store::history::Branch, &context::Rows)>,
+    mut historical: Option<&mut HistoricalRender>,
 ) -> Option<Option<Members<'a>>> {
     if installed.ui.as_ref().is_some_and(Ui::configured)
         && inputs::member_input(&installed.plan).is_some()
@@ -382,6 +383,7 @@ pub(super) fn collection<'a>(
             .snapshot_time()
             .unwrap_or_else(|| now() / 1000);
         let seed = install::local_bindings(live.core.store(), &installed.plan).ok()?;
+        let render_positions = historical.as_ref().map(|render| render.positions);
         let provider = crate::exec_core::Provider::configured(
             eval,
             assets,
@@ -391,7 +393,11 @@ pub(super) fn collection<'a>(
             &seed,
             |collection, order, dictionary| {
                 let read = |snapshot: &commonfabric_core_store::binding::Snapshot| {
-                    let batch = installed.branch.as_ref().map(|(view, _)| view.base_batch);
+                    let batch = installed
+                        .branch
+                        .as_ref()
+                        .map(|(view, _)| view.base_batch)
+                        .or_else(|| historical.as_ref().map(|render| render.state.batch));
                     let removed = installed
                         .branch
                         .as_ref()
@@ -404,7 +410,10 @@ pub(super) fn collection<'a>(
                         |source, row| {
                             let key = source.key();
                             let id = &source.row;
-                            let resolve = || {
+                            let mut resolve = || {
+                                if let Some(render) = historical.as_deref_mut() {
+                                    return render.state.source(snapshot, key, id);
+                                }
                                 if let Some((branch, contextual)) = branch {
                                     // Contextual edits live in the directory branch log. The
                                     // projection has already applied its current policy checks.
@@ -437,6 +446,11 @@ pub(super) fn collection<'a>(
                             )
                         },
                         |view, columns, row| {
+                            // The version already contains the main view at this batch.
+                            // Only a branch needs to apply its private edits.
+                            if render_positions.is_some() {
+                                return Ok(true);
+                            }
                             use commonfabric_core_store::binding::Error;
                             let unavailable = || Error::Format("Unavailable member export");
                             let asset = assets.installed_plan(PlanHash(row.plan));
@@ -519,6 +533,7 @@ pub(super) fn collection<'a>(
                 child.ui = Some(Ui::load(store, &child.plan, id)?);
                 let mut execution = live.execution();
                 execution.member_asset = Some(asset);
+                execution.render_positions = render_positions;
                 let mut data = execution.project_for(principal, Some(peer), id, &child, true)?;
                 let provider = asset.installed.verified();
                 let address = member
@@ -1061,6 +1076,7 @@ impl Browser {
                     .member_branch
                     .as_ref()
                     .map(|b| (b, &projection.contextual)),
+                projection.historical.as_deref_mut(),
             )?
         } else {
             None

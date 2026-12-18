@@ -708,6 +708,7 @@ impl Live {
                 .member_branch
                 .as_ref()
                 .map(|b| (b, &projection.contextual)),
+            projection.historical.as_deref_mut(),
         )?;
         let mut scoped;
         if let Some(ui::Members::Configured(provider)) = &members

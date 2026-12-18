@@ -27,7 +27,7 @@ async fn authenticate(
         } else {
             vec!["base".into(), "d52".into()]
         },
-        requires: vec![],
+        requires: vec!["d52-compact".into()],
         client_nonce,
         signing_key: key(signer).did().to_string(),
         signature: key(signer)
@@ -38,7 +38,10 @@ async fn authenticate(
         scope: None,
         client: None,
     });
-    let binding = wire::Session::decode(&exchange(s, open.encode().unwrap()).await).unwrap();
+    let reply = exchange(s, open.encode().unwrap()).await;
+    assert!(matches!(Control::decode(&reply), Some(Control::Welcome { offers, .. })
+        if offers.iter().any(|name| name == "d52-compact")));
+    let binding = wire::Session::decode(&reply).unwrap();
     assert_eq!(binding.session_slot, slot);
     assert_eq!(
         binding.session_anchor,

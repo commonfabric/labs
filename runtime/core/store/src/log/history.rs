@@ -253,6 +253,43 @@ pub fn rebuild_at_positions(
     user: Option<(u32, u64)>,
     relations: &[RelationKey],
 ) -> Result<RebuiltState> {
+    Ok(rebuild_render(snapshot, generation, space, user, relations)?.rows)
+}
+
+/// Keeps the batch used to select interface versions together with its source rows.
+pub struct RenderState {
+    pub batch: u64,
+    pub rows: RebuiltState,
+    generation: u64,
+}
+
+impl RenderState {
+    /// A configured member can refer to a relation outside the host plan.
+    /// Rewind each such relation once, including when the target precedes the floor.
+    pub fn source(
+        &mut self,
+        snapshot: &Snapshot<'_>,
+        key: RelationKey,
+        id: &[u8; 32],
+    ) -> Result<Option<Row>> {
+        if !self.rows.contains_key(&key) {
+            let db = snapshot.db();
+            check_generation(db, self.generation)?;
+            self.rows
+                .extend(rewind(snapshot, head_batch(db)?, self.batch, &[key], None)?);
+        }
+        Ok(self.rows[&key].get(id).cloned())
+    }
+}
+
+/// Reconstructs the rows and interface version boundary for one signed render.
+pub fn rebuild_render(
+    snapshot: &Snapshot<'_>,
+    generation: u64,
+    space: u64,
+    user: Option<(u32, u64)>,
+    relations: &[RelationKey],
+) -> Result<RenderState> {
     let db = snapshot.db();
     check_generation(db, generation)?;
     let head = head_batch(db)?;
@@ -280,7 +317,11 @@ pub fn rebuild_at_positions(
             ));
         }
     }
-    rewind(snapshot, head, batch, relations, None)
+    Ok(RenderState {
+        batch,
+        generation,
+        rows: rewind(snapshot, head, batch, relations, None)?,
+    })
 }
 
 /// Rewinds the named relations from the snapshot's head to a retained batch.

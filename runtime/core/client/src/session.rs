@@ -11,7 +11,7 @@ use commonfabric_core_protocol::session::{
     self, ClientKind, Control, Further, Limits, Open, Routing,
 };
 use commonfabric_core_protocol::{
-    lifecycle::{LOCK_EDITS, PROTOCOL, WRITE_BOUND},
+    lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND},
     lifecycle::{description_bytes, open_bytes, renew_bytes, welcome_bytes},
     protocol::{Refusal, ServerMessage},
 };
@@ -729,13 +729,14 @@ impl Opening {
             understands: vec![
                 "base".into(),
                 "d52".into(),
+                D52_COMPACT.into(),
                 WRITE_BOUND.into(),
                 LOCK_EDITS.into(),
             ],
             requires: if requires_write_bound {
-                vec!["base".into(), WRITE_BOUND.into()]
+                vec!["base".into(), D52_COMPACT.into(), WRITE_BOUND.into()]
             } else {
-                vec!["base".into()]
+                vec!["base".into(), D52_COMPACT.into()]
             },
             client_nonce,
             signing_key: key.did().to_string(),

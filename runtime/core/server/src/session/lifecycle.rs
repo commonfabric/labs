@@ -95,7 +95,12 @@ struct Requirements {
 impl Requirements {
     fn check(&self, features: &Features) -> Result<(), Box<Control>> {
         let mut unsupported = missing(&self.requires, &features.offers);
-        unsupported.retain(|name| !matches!(name.as_str(), "d52" | "live-edits" | "restore-gap"));
+        unsupported.retain(|name| {
+            !matches!(
+                name.as_str(),
+                "d52" | D52_COMPACT | "live-edits" | "restore-gap"
+            )
+        });
         if !unsupported.is_empty() {
             return Err(Box::new(refuse(Refused::Features, unsupported)));
         }
@@ -358,8 +363,14 @@ impl Deployment {
         let principal = verified.principal().digest();
         let acting = verified.principal().to_string();
 
-        let signed = m.understands.iter().chain(&m.requires).any(|f| f == "d52");
         let supports = |name: &str| m.understands.iter().chain(&m.requires).any(|f| f == name);
+        let signed = supports(D52_COMPACT);
+        if supports("d52") && !signed {
+            return Err(Box::new(refuse(
+                Refused::UpdateRequired,
+                vec![D52_COMPACT.into()],
+            )));
+        }
         let live_edits = supports("live-edits");
         let restore_gap = supports("restore-gap");
         let requirements = Requirements {
