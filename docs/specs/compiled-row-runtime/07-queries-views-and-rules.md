@@ -838,7 +838,7 @@ trigger query, a handler, the principal it runs as, a budget, and a mode.
 | A latest-state rule that counts gives different totals when the same writes arrive in one batch or in two | VIEW-64 | T-VIEW-23 | D-010 |
 | A view that reads a wish, a link, a file reference, membership, or a dynamic instance disables its demand cache or falls back to a full-relation scan, or evicts active viewer classes at a small fixed slot cap | VIEW-31, VIEW-91, VIEW-92 | T-VIEW-28 | |
 | Discovering foreign references scans every row of a loaded relation on each turn, or link projection withholds confirmed base rows from predicting clients | VIEW-92 | T-VIEW-28 | |
-| A view's work grows with its data until it reaches a bound, and the first report anyone receives is the error every viewer sees | VIEW-11, VIEW-94 | T-VIEW-29 | [Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md#3-warn-before-a-bound) |
+| A view's work grows with its data until it reaches a bound, and the first report anyone receives is the error every viewer sees | VIEW-11, VIEW-94 | T-VIEW-29 | [Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md#3-warn-before-a-bound) |
 | An unsealed speculative micro-frame triggers a durable rule or writes a durable derived relation before its batch signature arrives | VIEW-93, STORE-88 | T-VIEW-28 | |
 
 ## Tests
@@ -1124,7 +1124,7 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   evaluation read: the evaluation records the scope of each relation it
   read, its result is stored under the widest one, and a lookup tries the
   session's key, then the person's, then the viewer class's.
-  [Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md#1-share-what-does-not-depend-on-the-viewer)
+  [Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md#1-share-what-does-not-depend-on-the-viewer)
   gives the reasoning. Neither rule is decided.
 - **A short page from a one-shot read.** A one-shot read whose walk
   reaches a bound is refused (VIEW-17, CALL-29). A reader that pages with
@@ -1136,7 +1136,7 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   returns what the recomputing evaluator returns (VIEW-9). Whether a
   one-shot read may, and how READ-10 would state the mark, is not
   decided.
-  [Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md)
+  [Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md)
   describes one existing form.
 - **Offsets.** VIEW-16 walks an offset. A jump to a far position in a large
   list, such as from a scroll bar, would need a count per class and a way to

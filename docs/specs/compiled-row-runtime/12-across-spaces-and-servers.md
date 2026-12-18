@@ -824,7 +824,7 @@ milestone on two servers and the work on changes of access.
   it: refused whole, or returned for the spaces read with a mark that the
   result is partial, which XSPACE-2 allows only for an input declared as
   optional enrichment. None of these is decided.
-  [Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md#4-bound-the-number-of-spaces-one-query-reads)
+  [Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md#4-bound-the-number-of-spaces-one-query-reads)
   gives the comparison.
 - **A cascade of rules across spaces.** Rules that fire across three spaces
   take three syncs in sequence. Whether any workload needs that to be

@@ -1097,7 +1097,7 @@ after the database is closed and reopened.
   One production backend keeps every table and index of a deployment in
   two tables, one of row versions and one of index entries keyed by index
   identifier and key bytes
-  ([Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md#storage)).
+  ([Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md#storage)).
   That is a working instance of the shared layout, with the cost that no
   field is a column and every read goes through the one generic index.
 - **A declared index led by the owner.** Instances of one lineage in a

@@ -1,4 +1,4 @@
-# Lessons from a backend that reruns queries
+# Comparison with a backend that reruns queries
 
 A comparison that sits beside [the compiled row runtime](README.md). It
 describes how one production reactive backend commits writes, invalidates
@@ -9,7 +9,7 @@ again whenever a write touches what the query read. The comparison is with
 this specification, and it gives a verdict for each mechanism: adopt,
 adapt, or reject.
 
-This document states no requirement. Where a lesson changes the
+This document states no requirement. Where a finding changes the
 specification, the change is a clause or an open question in the module it
 concerns, and this document points to it.
 
@@ -209,9 +209,9 @@ need (VIEW-55). A maintained view registers the key ranges it reads
 viewer reads, and every index is led by a visibility class so that a viewer
 seeks once per class it may read (STORE-6, VIEW-14).
 
-## Lessons
+## Findings
 
-The lessons are in order of value against cost, highest first.
+The findings are in order of value against cost, highest first.
 
 ### 1. Share what does not depend on the viewer
 
@@ -229,7 +229,7 @@ of a served class the state that exists, and STORE-41 holds rows once.
 
 **Verdict: already required, with one part to specify.** Of everything the
 reference system does, this is what makes rerunning whole queries
-affordable, and Lesson 6 depends on it. The specification does not yet say
+affordable, and Finding 6 depends on it. The specification does not yet say
 what is shared on a screen that mixes scopes.
 
 **A screen that mixes scopes.** A typical screen reads space-scope rows,
@@ -517,7 +517,7 @@ depends on nothing the reader may not read.
 
 ## Order
 
-| Lesson                                                        | Value                                                                      | What changes                  |
+| Finding                                                       | Value                                                                      | What changes                  |
 | ------------------------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------- |
 | 1. Share what does not depend on the viewer                   | High. A commit's view work does not grow with the number of people viewing | T-VIEW-8. Open question in 07 |
 | 2. Invalidate by key range                                    | High. A commit evaluates only the views it touches                         | Open question in 06           |

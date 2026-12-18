@@ -121,7 +121,7 @@ These documents sit beside the specification:
 - [The implementation plan](../../plans/compiled-row-runtime/README.md) orders
   the work into milestones and work packages that an agent with subagents can
   execute.
-- [Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md)
+- [Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md)
   compares this design with the commits,
   invalidation, query cache, limits, and storage of one production
   reactive backend, and says which of its mechanisms to adopt.

@@ -782,7 +782,7 @@ which the owner has ruled.
   statistics may be taken at a coarser position, such as once per time
   bucket, changes what the search means, and LANG-2 would have to say so.
   A second candidate is a rule one production backend uses
-  ([Lessons from a backend that reruns queries](lessons-from-a-rerun-backend.md#5-wake-a-text-search-only-for-a-write-that-holds-one-of-its-terms)):
+  ([Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md#5-wake-a-text-search-only-for-a-write-that-holds-one-of-its-terms)):
   a held search is computed again only at a commit that writes a row
   whose indexed text, as it was before the commit or as it is after,
   holds one of the search's terms, or under `prefix` a token that begins
