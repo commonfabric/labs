@@ -94,6 +94,14 @@ pub(super) fn portable(labels: &LabelDictionary, label: &TimedLabel) -> Result<L
     })
 }
 
+pub(super) fn joined(v: &Datum, labels: &LabelDictionary) -> Result<Label, Refusal> {
+    let mut result = portable(labels, &v.label)?;
+    for child in v.children() {
+        result = commonfabric_core_kernel::join_labels(&result, &joined(child, labels)?);
+    }
+    Ok(result)
+}
+
 impl Field {
     fn collect(
         &mut self,
@@ -152,14 +160,6 @@ impl Field {
             _ => datum,
         };
         if let Value::Reference(Reference::Pattern { use_id, .. }) = &*inner.value {
-            fn joined(v: &Datum, labels: &LabelDictionary) -> Result<Label, Refusal> {
-                let mut result = portable(labels, &v.label)?;
-                for child in v.children() {
-                    result =
-                        commonfabric_core_kernel::join_labels(&result, &joined(child, labels)?);
-                }
-                Ok(result)
-            }
             return Ok(Self {
                 wrapped: matches!(*datum.value, Value::Some(_)),
                 value: Some(Stored::Opaque(use_id.0.to_le_bytes().to_vec())),

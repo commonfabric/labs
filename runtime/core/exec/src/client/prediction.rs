@@ -28,7 +28,19 @@ pub(super) fn arguments(
     observed: &mut Observations,
 ) -> Result<PlanTable<u32, Datum>, Refusal> {
     let mut fields = PlanTable::new();
-    let mut supplied = None;
+    // RULING-PENDING(LABEL-92) A guest supplies its choice of row just as
+    // it supplies a literal. Neither inherits witnesses from the projection.
+    let mut supplied: Option<TimedLabel> = None;
+    let mut supplier = |labels: &mut LabelDictionary| -> Result<TimedLabel, Refusal> {
+        if let Some(label) = &supplied {
+            return Ok(label.clone());
+        }
+        let label = labels
+            .intern(supplied_label(browser.principal.clone()))
+            .map_err(|_| Refusal::Refused)?;
+        supplied = Some(label.clone());
+        Ok(label)
+    };
     let owner = row.and_then(|row| evaluator.world.rows.keys().find(|key| key.id == row.id));
     for (&field, argument) in &binding.arguments {
         let value = match argument {
@@ -40,6 +52,35 @@ pub(super) fn arguments(
                 observed,
             )?,
             EventArgument::Constant { value } => evaluator.constant(*value, labels)?,
+            EventArgument::GuestRow { name, collection } => {
+                let Some(Reference::Row(key)) = gesture.handles.get(name) else {
+                    return Err(Refusal::Refused);
+                };
+                let mounted = row.ok_or(Refusal::Refused)?;
+                let column = mounted.field(*collection)?;
+                let Value::Array(items) = &*column.value else {
+                    return Err(Refusal::Refused);
+                };
+                // Every delivery to this frame passes the public property sink.
+                // Check the full collection, including fields after the chosen row.
+                let observed = commonfabric_core_kernel::join_labels(
+                    &views::portable(labels, &mounted.record.label)?,
+                    &views::joined(column, labels)?,
+                );
+                if !commonfabric_core_kernel::trusted::Guest::can_write(
+                    &observed, &Default::default(), false,
+                ) || !items.iter().any(|item| {
+                    matches!(&*item.value, Value::Record(record)
+                        if record.get(&0).is_some_and(|reference|
+                            matches!(&*reference.value, Value::Reference(Reference::Row(row)) if row == key)))
+                }) {
+                    return Err(Refusal::Refused);
+                }
+                Datum::new(
+                    Value::Reference(Reference::Row(key.clone())),
+                    supplier(labels)?,
+                )
+            }
             EventArgument::Handle { name } => {
                 let reference = gesture.handles.get(name).ok_or(Refusal::Refused)?;
                 let mounted = row.ok_or(Refusal::Refused)?;
@@ -57,16 +98,8 @@ pub(super) fn arguments(
             }
             EventArgument::Payload { name } => {
                 let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
-                // RULING-PENDING(LABEL-92) Only the host payload carries the
-                // supplier's integrity. Captures retain their own labels.
-                let label = match &supplied {
-                    Some(label) => label,
-                    None => supplied.insert(
-                        labels
-                            .intern(supplied_label(browser.principal.clone()))
-                            .map_err(|_| Refusal::Refused)?,
-                    ),
-                };
+                let supplied = supplier(labels)?;
+                let label = &supplied;
                 let wrap = |v| Datum::new(v, label.clone());
                 let datum = match value {
                     GesturePayload::Literal(v) => crate::eval::constant_datum(v, label),

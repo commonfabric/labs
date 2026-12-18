@@ -36,9 +36,13 @@ const SPACE: u8 = 7;
 
 /// Compiles an inline entry. Multi-file tests can pass their own CompiledPlan to install.
 pub fn compile(source: &str) -> CompiledPlan {
+    compile_modules([("main.tsx".into(), source.into())].into())
+}
+
+pub fn compile_modules(modules: BTreeMap<String, String>) -> CompiledPlan {
     match compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
+        modules,
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -572,6 +576,31 @@ impl Harness {
     pub fn submit(&mut self, actor: usize, gesture: Gesture<'_>) -> Submission {
         let viewer = &mut self.viewers[actor];
         let encoded = viewer.renderer.request(b'G', &gesture.select(&viewer.view));
+        self.predict(actor, encoded)
+    }
+
+    /// Runs an SDK call on the rendered guest port and returns its final receipt.
+    pub async fn guest_bump(&mut self, actor: usize) -> Delivery {
+        let encoded = self.viewers[actor].renderer.request(b'B', &[]);
+        let submission = self.predict(actor, encoded);
+        let result = self.settle(submission).await;
+        let committed = matches!(result.outcome, Some(Outcome::Committed { .. }));
+        let receipt = self.viewers[actor]
+            .renderer
+            .request(b'O', &[committed.into()]);
+        assert_eq!(
+            receipt,
+            b"committed",
+            "{:?}, predicted {:?}, sent {}",
+            result.outcome,
+            result.submission.predicted,
+            result.submission.event.is_some()
+        );
+        result
+    }
+
+    fn predict(&mut self, actor: usize, encoded: Vec<u8>) -> Submission {
+        let viewer = &mut self.viewers[actor];
         let reply = viewer.core.submit(&timed(encoded));
         let event = viewer.paint(b'S', reply);
         Submission {

@@ -252,9 +252,24 @@ impl<'a> Lower<'a, '_> {
                     let Some(EventArgument::Payload { name }) = binding.arguments.get(id) else {
                         return Err(f.fail("bind the guest event payload directly"));
                     };
-                    shape
-                        .fields
-                        .push(self.guest_shape(f, def.ty, name.clone())?);
+                    let shape_field = if matches!(
+                        self.plan.types[def.ty.0 as usize],
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { .. }
+                        }
+                    ) {
+                        if def.optional {
+                            return Err(f.fail("a guest row argument must be a required field"));
+                        }
+                        GuestShape {
+                            name: name.clone(),
+                            kind: "ref".into(),
+                            fields: vec![],
+                        }
+                    } else {
+                        self.guest_shape(f, def.ty, name.clone())?
+                    };
+                    shape.fields.push(shape_field);
                 }
                 let kind = if field.ty.fields().is_none()
                     || matches!(binding.target, EventBindingTarget::FieldRef { .. })
@@ -375,6 +390,46 @@ impl<'a> Lower<'a, '_> {
                     }
                 }
                 self.guest_value(f, p, &mut frame, kind, key, v)?;
+            }
+        }
+        // Resolve the source after all attributes, since a verb can precede its collection.
+        let mut collections = Map::new();
+        for b in &frame.bindings {
+            if b.kind.index_key() == b"collection"
+                && let Some(hole) = b.hole
+                && let TypeDef::Array { element } = self.plan.types[b.ty.0 as usize]
+                && let TypeDef::Record { fields } = &self.plan.types[element.0 as usize]
+            {
+                collections
+                    .entry(fields[&0].ty)
+                    .and_modify(|source| *source = None)
+                    .or_insert(Some(p.holes[&hole].field));
+            }
+        }
+        for event in events.values_mut() {
+            let TypeDef::Row { fields } = &self.plan.types[event.argument_row_type.0 as usize]
+            else {
+                return Err(f.fail("invalid guest event row"));
+            };
+            for (id, arg) in &mut event.arguments {
+                let EventArgument::Payload { name } = arg else {
+                    continue;
+                };
+                let ty = fields[id].ty;
+                if matches!(
+                    self.plan.types[ty.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                ) {
+                    let collection = collections.get(&ty).copied().flatten().ok_or_else(|| {
+                        f.fail("bind exactly one matching collection for the guest row argument")
+                    })?;
+                    *arg = EventArgument::GuestRow {
+                        name: name.clone(),
+                        collection,
+                    };
+                }
             }
         }
         let trace: Trace = frame

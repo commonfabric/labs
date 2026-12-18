@@ -461,7 +461,7 @@ fn arguments<'a>(
                 write.byte(1)?;
                 write.u32(function.0)?;
             }
-            EventArgument::Handle { name } => {
+            EventArgument::Handle { name } | EventArgument::GuestRow { name, .. } => {
                 write.byte(2)?;
                 write.text(&name.to_utf16())?;
             }

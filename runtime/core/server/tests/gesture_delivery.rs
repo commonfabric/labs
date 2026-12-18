@@ -654,6 +654,92 @@ export const List = pattern((s: PatternState<State>) => {
 "#;
 
 #[tokio::test]
+async fn guest_row_supplier_commits_without_optimistic_prediction() {
+    let plan = compile_modules([
+        ("main.tsx".into(), r#"
+import { guest, handler, pattern, principalOf, UI, type PatternState, type Default } from "@commonfabric/pattern-language";
+interface Item { name: string; count: number }
+interface State { items: Default<Item[], []>; saved: Default<number, 0> }
+interface Contract { inputs: { items: Item[] }; verbs: { bump: { item: Item } } }
+const Pad = guest<Contract>({document:"./index.html",script:"./guest.js"});
+const add = handler<void, State>((_, s) => { s.items.push({name:"A",count:0}); });
+const save = handler<{item:Item}, State>(({item}, s) => {
+    if (principalOf({choice:item}, "authored-by") === undefined) throw new Error("Missing supplier");
+    s.saved = s.saved + 1;
+});
+export const List = pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={add(s)}>Add</button>
+    <Pad items={s.items} onBump={save(s)} />
+    <span>{s.saved}</span>
+  </div>
+}));
+"#.into()),
+        ("guest.js".into(), "// Guest SDK".into()),
+        ("index.html".into(), "<main></main>".into()),
+    ].into());
+    let mut app = Harness::install(plan, &[1, 2]).await;
+    for _ in 0..2 {
+        assert!(matches!(
+            app.fire(0, click("Add")).await.outcome,
+            Some(Outcome::Committed { .. })
+        ));
+    }
+    assert_eq!(app.view(1).one("span").text, "0");
+    let result = app.guest_bump(1).await;
+    // Guest verbs are ConfirmedOnly, so the predicted view stays unchanged until commit.
+    assert_eq!(result.submission.predicted.one("span").text, "0");
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(app.view(0).one("span").text, "1");
+    assert_eq!(app.view(1).one("span").text, "1");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn guest_row_choice_commits_only_the_second_duplicate_as_its_supplier() {
+    let source = LIST
+        .replace("import { handler", "import { guest, principalOf, handler")
+        .replace("interface State", r#"
+interface Contract { inputs: { items: Item[] }; verbs: { bump: { item: Item } } }
+const Pad = guest<Contract>({document:"./index.html",script:"./guest.js"});
+interface State"#)
+        .replace("({ item }, s) => {", r#"({ item }, s, { issuer }) => {
+          if (principalOf({choice: item}, "authored-by") !== issuer) throw new Error("Wrong supplier");"#)
+        .replace("<div>", "<div><Pad items={s.items} onBump={bump} />");
+    let plan = compile_modules(
+        [
+            ("main.tsx".into(), source),
+            ("guest.js".into(), "// Guest SDK".into()),
+            ("index.html".into(), "<main></main>".into()),
+        ]
+        .into(),
+    );
+    let mut app = Harness::install(plan, &[1, 2]).await;
+    for _ in 0..2 {
+        let added = app.fire(0, click("Add A")).await;
+        assert!(matches!(added.outcome, Some(Outcome::Committed { .. })));
+    }
+    let rows = |view: &View| {
+        view.all("span")
+            .map(|el| el.text.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(app.view(1)), ["A:0", "A:0"]);
+    let result = app.guest_bump(1).await;
+    let event = result.submission.event.unwrap();
+    assert!(event.evidence.is_none());
+    let args = event_arguments(&event.arguments, &LabelDictionary::new().public()).unwrap();
+    assert!(matches!(&*args.value, Value::Record(fields)
+        if matches!(&*fields[&0].value, Value::Reference(Reference::Row(_)))));
+    assert_eq!(rows(&result.submission.predicted), ["A:0", "A:0"]);
+    assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+    assert_eq!(rows(app.view(0)), ["A:0", "A:1"]);
+    app.reload(1).await;
+    assert_eq!(rows(app.view(1)), ["A:0", "A:1"]);
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn mapped_click_passes_the_second_row_only() {
     let mut app = Harness::install(compile(LIST), &[1, 2]).await;
     for name in ["Add A", "Add B"] {

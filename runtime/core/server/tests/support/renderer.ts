@@ -7,9 +7,16 @@ import {
   Renderer,
   type RenderEvent,
 } from "../../../../row-client/src/render/mod.ts";
+import { compileTemplate } from "../../../../row-client/src/render/template.ts";
+import { bumpSecond } from "../../../../row-client/test/guest/compiled.ts";
 import { testDom } from "../../../../row-client/test/dom.ts";
 
 const { document, root } = testDom();
+let guest: ReturnType<typeof compileTemplate>["guests"][number] | undefined;
+let instance: number | undefined;
+const values = new Map<number, unknown>();
+const receipt = Promise.withResolvers<{ kind: "committed" | "fault" }>();
+let outcome: ReturnType<typeof bumpSecond> | undefined;
 const events: RenderEvent[] = [];
 const renderer = new Renderer(document, root, {
   components: componentBindings,
@@ -45,6 +52,22 @@ function elements(parent: typeof root): (typeof root)[] {
 function paint(batch: SubmitResult) {
   for (const { key, definition, constants } of batch.templates ?? []) {
     renderer.registerTemplate(key, definition, constants);
+    if (
+      definition.root.kind === "Element" &&
+      definition.root.children.some((child) => child.kind === "Guest")
+    ) {
+      guest = compileTemplate(document, definition, constants).guests[0];
+    }
+  }
+  if (guest) {
+    for (const change of batch.changes) {
+      if (change.kind === "Mount" && change.parent.kind === "root") {
+        instance = change.instance;
+      }
+      if (change.kind === "SetHole" && change.instance === instance) {
+        values.set(change.hole, change.value);
+      }
+    }
   }
   const issues = renderer.apply(batch.changes);
   if (issues.length) throw new Error(JSON.stringify(issues));
@@ -75,6 +98,33 @@ const op = new Uint8Array(1);
 while (Deno.stdin.readSync(op) !== null) {
   const payload = read(new DataView(read(4).buffer).getUint32(0));
   switch (String.fromCharCode(op[0])) {
+    case "B": {
+      if (!guest || instance === undefined) throw new Error("Missing guest");
+      const submitted = Promise.withResolvers<RenderEvent>();
+      outcome = bumpSecond(
+        guest.node,
+        instance,
+        guest.index,
+        values,
+        (event) => {
+          submitted.resolve(event);
+          return receipt.promise;
+        },
+      );
+      const event = await Promise.race([
+        submitted.promise,
+        outcome.then((reply) => {
+          throw new Error("Unexpected guest outcome " + reply.kind);
+        }),
+      ]);
+      write(browserCoreCodec.encodeGesture(event));
+      break;
+    }
+    case "O":
+      if (!outcome) throw new Error("Missing guest call");
+      receipt.resolve({ kind: payload[0] ? "committed" : "fault" });
+      write(new TextEncoder().encode((await outcome).kind));
+      break;
     case "G":
       dispatch(payload);
       break;
