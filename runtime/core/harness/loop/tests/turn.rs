@@ -4778,3 +4778,33 @@ async fn a_concurrent_read_can_withdraw_a_sink_before_the_next_call() {
     assert_eq!(world.kit.invoked_of("read").len(), 1);
     assert!(world.kit.invoked_of("change").is_empty());
 }
+
+#[tokio::test]
+async fn an_oversized_view_without_raw_content_is_stored_as_sorted_json() {
+    let read = tool_with(descriptor("read", ToolEffect::Read), |_| {
+        let mut result = outcome("x", Some(Label::default()));
+        result.view.as_mut().unwrap().fields = Some(json!({}));
+        Ok(result)
+    });
+    let world = World::with(profile(), vec![read], |config| {
+        config.options.inline_bytes = 34;
+    });
+    world
+        .script
+        .push([calls(&[("read", json!({}))]), says("done")]);
+    let session = world.open("one").await;
+    world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+    let raw = world.outcomes(&session)[0].raw.clone().unwrap();
+    let Some(Content::File(file)) = raw.outcome.unwrap().raw else {
+        panic!("the view must spill to a file");
+    };
+    let bytes = world.store.read_file(&session, &file.digest).unwrap();
+    assert_eq!(
+        std::str::from_utf8(&bytes).unwrap(),
+        r#"{"fields":{},"text":[{"text":"x"}]}"#
+    );
+    assert!(file.digest.as_str().starts_with("894bd68d"));
+    assert_eq!(file.digest, Digest::of(&bytes));
+}

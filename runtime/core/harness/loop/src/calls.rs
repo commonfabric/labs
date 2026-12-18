@@ -119,6 +119,14 @@ pub(crate) struct Prepared {
     pub(crate) action: Action,
 }
 
+impl Prepared {
+    fn has_assumed_input(&self) -> bool {
+        self.references
+            .iter()
+            .any(|r| r.held.as_ref().is_some_and(|h| h.label_assumed))
+    }
+}
+
 /// What a call returned, before its mediation.
 pub(crate) enum Performed {
     Shown(Shown),
@@ -688,11 +696,7 @@ impl Run {
             let mut input = labels::write_label(
                 &head.conversation,
                 snapshot.profile.prompt_confidentiality.as_ref(),
-                head.label_assumed
-                    || prepared
-                        .references
-                        .iter()
-                        .any(|r| r.held.as_ref().is_some_and(|h| h.label_assumed)),
+                head.label_assumed || prepared.has_assumed_input(),
                 self.bindings(),
             );
             for reference in &prepared.references {
@@ -1323,6 +1327,7 @@ impl Run {
                 let assumed = outcome.view.is_some()
                     && (outcome.label_assumed
                         || assigned.is_none()
+                        || (entry.trust != TrustKind::Mediator && prepared.has_assumed_input())
                         || (entry.trust == TrustKind::Unvouched && outcome.label.is_none()));
                 receipts = outcome.receipts.clone();
                 let described = outcome.described.clone();
@@ -1682,7 +1687,9 @@ impl Run {
         }
         let inline = self.h.setup().options.inline_bytes;
         if let Some(view) = &outcome.view {
-            let encoded = serde_json::to_vec(view)
+            // The file digest commits to sorted object keys, including nested records.
+            let encoded = serde_json::to_value(view)
+                .and_then(|value| serde_json::to_vec(&value))
                 .map_err(|error| Stop::Fail(failure::corrupt(error.to_string())))?;
             if encoded.len() as u64 > inline {
                 if outcome.raw.is_none() {

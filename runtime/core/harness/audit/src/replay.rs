@@ -141,7 +141,7 @@ impl Records {
             )?;
         }
         let mut seen = BTreeSet::new();
-        let mut captures = BTreeSet::new();
+        let mut captures = BTreeMap::new();
         let mut disclosed = BTreeSet::new();
         let mut pending = VecDeque::new();
         let mut decisions = Vec::new();
@@ -274,6 +274,11 @@ impl Records {
                         )?;
                         if let Some(binding) = &raw.evidence {
                             let influence = &binding.influence.0;
+                            let id = binding
+                                .capture()
+                                .filter(|id| !id.is_empty())
+                                .ok_or("AUD-22: prompt binding")?;
+                            let owner = (active, binding);
                             require(
                                 raw.stated_role == part.role
                                     && influence.role == part.role.into()
@@ -287,9 +292,7 @@ impl Records {
                                     .all(|s| !s.trim().is_empty() && !s.contains(char::is_control))
                                     && within(&binding.label, &profile.ceiling)
                                     && influence.value_digest == part.content.digest().to_bytes()
-                                    && binding
-                                        .capture()
-                                        .is_some_and(|id| !id.is_empty() && captures.insert(id)),
+                                    && *captures.entry(id).or_insert(owner) == owner,
                                 "AUD-22: prompt binding",
                             )?;
                         }

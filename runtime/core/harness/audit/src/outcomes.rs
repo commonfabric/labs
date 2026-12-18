@@ -161,10 +161,12 @@ impl Records {
                 !checked || entry.destination.is_none() || find(Check::Destination).is_some(),
                 "AGENT-56: missing destination check",
             )?;
+            let mut input_assumed = false;
             if entry.trust != TrustKind::Mediator
                 && let Some(label) = &raw.label
             {
                 for held in passed.iter().filter_map(|e| e.held.as_ref()) {
+                    input_assumed |= held.label_assumed;
                     require(
                         commonfabric_core_kernel::within_ceiling(&held.label.0, &label.0),
                         "AGENT-38: missing held label",
@@ -175,6 +177,7 @@ impl Records {
             // old events with new ones, so check each writer's revision.
             assumed = returned.view.is_some()
                 && (returned.label_assumed
+                    || input_assumed
                     || (event.schema.revision >= 4
                         && (raw.label.is_none()
                             || (entry.trust == TrustKind::Unvouched && returned.label.is_none()))));
