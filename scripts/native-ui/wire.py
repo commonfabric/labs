@@ -30,7 +30,8 @@ class Session:
         )
         self.child.stdin.flush()
         if not select.select([self.child.stdout], [], [], 30)[0]:
-            raise TimeoutError("Refresh before retrying")
+            self.close()
+            raise TimeoutError("Session timed out and was closed")
         data = json.loads(self.child.stdout.readline())
         if data.get("id") != self.counter or data["reply"]["status"] not in (
             "first",
@@ -45,7 +46,7 @@ class Session:
                 and detail.get("Limit", {}).get("limit") == "fuel"
             ):
                 raise FuelLimit("Batch exceeded the operation budget")
-            raise RuntimeError("Session request refused")
+            raise RuntimeError(f"Session {op} failed ({reply.get('status', 'missing status')})")
         return data["reply"]
 
 
@@ -54,7 +55,7 @@ _session = None
 
 def session():
     global _session
-    if _session is None:
+    if _session is None or _session.child.poll() is not None:
         _session = Session()
     return _session
 
@@ -68,6 +69,8 @@ def u(n):
 
 
 def encode(x):
+    if x is None or isinstance(x, bool):
+        raise ValueError("Expected numeric, string or structured demo arguments")
     if isinstance(x, list):
         return bytes([8]) + u(len(x)) + b"".join(map(encode, x))
     if isinstance(x, str):

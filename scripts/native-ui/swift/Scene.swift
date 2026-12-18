@@ -1,19 +1,20 @@
-#if os(macOS)
-import AppKit
-private typealias DrawOptions = NSString.DrawingOptions
-private typealias LabelFont = NSFont
-private typealias LabelColor = NSColor
-private typealias CanvasHost = NSViewRepresentable
-#else
-import UIKit
-private typealias DrawOptions = NSStringDrawingOptions
-private typealias LabelFont = UIFont
-private typealias LabelColor = UIColor
-private typealias CanvasHost = UIViewRepresentable
-#endif
 import CryptoKit
 import MetalKit
 import SwiftUI
+
+#if os(macOS)
+  import AppKit
+  private typealias DrawOptions = NSString.DrawingOptions
+  private typealias LabelFont = NSFont
+  private typealias LabelColor = NSColor
+  private typealias CanvasHost = NSViewRepresentable
+#else
+  import UIKit
+  private typealias DrawOptions = NSStringDrawingOptions
+  private typealias LabelFont = UIFont
+  private typealias LabelColor = UIColor
+  private typealias CanvasHost = UIViewRepresentable
+#endif
 
 private struct Package: Decodable {
   struct Layout: Decodable {
@@ -105,9 +106,9 @@ private struct Params {
 
   init(_ digest: String) throws {
     #if os(macOS)
-    let url = URL(fileURLWithPath: "scene.assets")
+      let url = URL(fileURLWithPath: "scene.assets")
     #else
-    let url = Bundle.main.bundleURL.appendingPathComponent("scene.assets")
+      let url = Bundle.main.bundleURL.appendingPathComponent("scene.assets")
     #endif
     let bytes = try Data(contentsOf: url)
     guard SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest,
@@ -165,65 +166,70 @@ private struct Params {
     let active = node.style == "active"
     func color(_ hex: String?) -> LabelColor {
       let c = UInt32((hex ?? "").dropFirst(), radix: 16) ?? 0xffffff
-      let red = CGFloat(c >> 16) / 255, green = CGFloat(c >> 8 & 255) / 255, blue = CGFloat(c & 255) / 255
+      let red = CGFloat(c >> 16) / 255
+      let green = CGFloat(c >> 8 & 255) / 255
+      let blue = CGFloat(c & 255) / 255
       #if os(macOS)
-      return NSColor(srgbRed:red,green:green,blue:blue,alpha:1)
+        return NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
       #else
-      return UIColor(red:red,green:green,blue:blue,alpha:1)
+        return UIColor(red: red, green: green, blue: blue, alpha: 1)
       #endif
     }
     #if os(macOS)
-    guard
-      let bitmap = NSBitmapImageRep(
-        bitmapDataPlanes: nil, pixelsWide: Int(w * 2), pixelsHigh: Int(h * 2),
-        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-        colorSpaceName: .deviceRGB,
-        bytesPerRow: 0, bitsPerPixel: 0), let context = NSGraphicsContext(bitmapImageRep: bitmap)
-    else { throw CocoaError(.fileReadUnknown) }
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = context
-    context.cgContext.scaleBy(x: 2, y: 2)
-    func top(_ y: CGFloat, _ height: CGFloat) -> CGFloat { h - y - height }
+      guard
+        let bitmap = NSBitmapImageRep(
+          bitmapDataPlanes: nil, pixelsWide: Int(w * 2), pixelsHigh: Int(h * 2),
+          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+          colorSpaceName: .deviceRGB,
+          bytesPerRow: 0, bitsPerPixel: 0), let context = NSGraphicsContext(bitmapImageRep: bitmap)
+      else { throw CocoaError(.fileReadUnknown) }
+      NSGraphicsContext.saveGraphicsState()
+      NSGraphicsContext.current = context
+      context.cgContext.scaleBy(x: 2, y: 2)
+      func top(_ y: CGFloat, _ height: CGFloat) -> CGFloat { h - y - height }
     #else
-    let format = UIGraphicsImageRendererFormat()
-    format.scale = 2
-    let renderer = UIGraphicsImageRenderer(size: CGSize(width:w,height:h),format:format)
-    func top(_ y: CGFloat, _ height: CGFloat) -> CGFloat { y }
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 2
+      let renderer = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format)
+      func top(_ y: CGFloat, _ height: CGFloat) -> CGFloat { y }
     #endif
     func drawText() {
-    let paragraph = NSMutableParagraphStyle()
-    paragraph.alignment = .center
-    let step = CGFloat((small ? pass.smallLine : pass.line) ?? 15)
-    let lines = (small ? pass.smallLines : pass.lines) ?? 2
-    paragraph.maximumLineHeight = step
-    paragraph.minimumLineHeight = step
-    let attributes: [NSAttributedString.Key: Any] = [
-      .font: LabelFont.systemFont(ofSize: small ? 11 : 14, weight: .medium),
-      .foregroundColor: color(active ? pass.highlight : pass.color), .paragraphStyle: paragraph,
-    ]
-    let title = node.text as NSString
-    let options: DrawOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
-    let box = CGSize(width: w - 6, height: CGFloat(lines) * step)
-    let used = min(
-      box.height,
-      ceil(title.boundingRect(with: box, options: options, attributes: attributes, context: nil).height))
-    title.draw(
-      with: CGRect(x: 3, y: top(0,box.height), width: box.width, height: box.height), options: options,
-      attributes: attributes, context: nil)
-    paragraph.lineBreakMode = .byTruncatingTail
-    (node.key as NSString).draw(
-      in: CGRect(x: 2, y: top(used+1,step+1), width: w - 4, height: step + 1),
-      withAttributes: [
-        .foregroundColor: color(pass.muted),
-        .font: LabelFont.monospacedSystemFont(ofSize: small ? 9 : 11, weight: .regular),
-        .paragraphStyle: paragraph,
-      ])
+      let paragraph = NSMutableParagraphStyle()
+      paragraph.alignment = .center
+      let step = CGFloat((small ? pass.smallLine : pass.line) ?? 15)
+      let lines = (small ? pass.smallLines : pass.lines) ?? 2
+      paragraph.maximumLineHeight = step
+      paragraph.minimumLineHeight = step
+      let attributes: [NSAttributedString.Key: Any] = [
+        .font: LabelFont.systemFont(ofSize: small ? 11 : 14, weight: .medium),
+        .foregroundColor: color(active ? pass.highlight : pass.color), .paragraphStyle: paragraph,
+      ]
+      let title = node.text as NSString
+      let options: DrawOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
+      let box = CGSize(width: w - 6, height: CGFloat(lines) * step)
+      let used = min(
+        box.height,
+        ceil(
+          title.boundingRect(with: box, options: options, attributes: attributes, context: nil)
+            .height))
+      title.draw(
+        with: CGRect(x: 3, y: top(0, box.height), width: box.width, height: box.height),
+        options: options,
+        attributes: attributes, context: nil)
+      paragraph.lineBreakMode = .byTruncatingTail
+      (node.key as NSString).draw(
+        in: CGRect(x: 2, y: top(used + 1, step + 1), width: w - 4, height: step + 1),
+        withAttributes: [
+          .foregroundColor: color(pass.muted),
+          .font: LabelFont.monospacedSystemFont(ofSize: small ? 9 : 11, weight: .regular),
+          .paragraphStyle: paragraph,
+        ])
     }
     #if os(macOS)
-    drawText()
-    NSGraphicsContext.restoreGraphicsState()
+      drawText()
+      NSGraphicsContext.restoreGraphicsState()
     #else
-    let bitmap = renderer.image { _ in drawText() }
+      let bitmap = renderer.image { _ in drawText() }
     #endif
     guard let image = bitmap.cgImage else { throw CocoaError(.fileReadUnknown) }
     let texture = try MTKTextureLoader(device: device).newTexture(
@@ -243,53 +249,56 @@ private struct Params {
     guard let command = queue.makeCommandBuffer(),
       let encoder = command.makeRenderCommandEncoder(descriptor: target)
     else { throw CocoaError(.fileWriteUnknown) }
-    let spots = positions(node, size, expanded, time)
-    let small = compact(size)
-    labels = labels.filter { key, _ in node.children.contains { $0.value == key } }
-    for (pass, pipeline) in passes {
-      encoder.setRenderPipelineState(pipeline)
-      func quad(
-        _ at: Point, _ extent: Point, angle: Float = 0, seed: Int = 0, weight: Int = 0,
-        selected: Bool = false
-      ) {
-        var u = Params(
-          bounds: .init(size.x, size.y, at.x, at.y),
-          shape: .init(extent.x, extent.y, angle, Float(weight)),
-          clock: .init(time, Float(seed), 0, 0), flags: .init(selected ? 1 : 0, 0, 100, 0))
-        encoder.setVertexBytes(&u, length: MemoryLayout<Params>.stride, index: 0)
-        encoder.setFragmentBytes(&u, length: MemoryLayout<Params>.stride, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-      }
-      switch pass.primitive {
-      case "screen": quad(size * 0.5, size)
-      case "edge":
-        for edge in design.layout.edges {
-          func index(_ id: Int) -> Int {
-            design.layout.byOrder ? id - 1 : node.children.firstIndex { $0.value == id } ?? -1
-          }
-          let a = index(edge[0])
-          let b = index(edge[1])
-          if !spots.indices.contains(a) || !spots.indices.contains(b) { continue }
-          let d = spots[b] - spots[a]
-          quad(
-            (spots[a] + spots[b]) * 0.5, Point(simd_length(d), pass.width ?? 1),
-            angle: atan2(d.y, d.x),
-            seed: edge[0] + edge[1],
-            selected: node.children[a].style == "active" || node.children[b].style == "active")
+    do {
+      defer { encoder.endEncoding() }
+      let spots = positions(node, size, expanded, time)
+      let small = compact(size)
+      labels = labels.filter { key, _ in node.children.contains { $0.value == key } }
+      for (pass, pipeline) in passes {
+        encoder.setRenderPipelineState(pipeline)
+        func quad(
+          _ at: Point, _ extent: Point, angle: Float = 0, seed: Int = 0, weight: Int = 0,
+          selected: Bool = false
+        ) {
+          var u = Params(
+            bounds: .init(size.x, size.y, at.x, at.y),
+            shape: .init(extent.x, extent.y, angle, Float(weight)),
+            clock: .init(time, Float(seed), 0, 0), flags: .init(selected ? 1 : 0, 0, 100, 0))
+          encoder.setVertexBytes(&u, length: MemoryLayout<Params>.stride, index: 0)
+          encoder.setFragmentBytes(&u, length: MemoryLayout<Params>.stride, index: 0)
+          encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         }
-      default:
-        let extent = Point((small ? pass.smallExtent : pass.extent) ?? [1, 1])
-        let offset = Point((small ? pass.smallOffset : pass.offset) ?? [0, 0])
-        for (i, n) in node.children.enumerated() {
-          if pass.primitive == "label" {
-            encoder.setFragmentTexture(try label(n, pass, extent, small), index: 0)
+        switch pass.primitive {
+        case "screen": quad(size * 0.5, size)
+        case "edge":
+          for edge in design.layout.edges {
+            func index(_ id: Int) -> Int {
+              design.layout.byOrder ? id - 1 : node.children.firstIndex { $0.value == id } ?? -1
+            }
+            let a = index(edge[0])
+            let b = index(edge[1])
+            if !spots.indices.contains(a) || !spots.indices.contains(b) { continue }
+            let d = spots[b] - spots[a]
+            quad(
+              (spots[a] + spots[b]) * 0.5, Point(simd_length(d), pass.width ?? 1),
+              angle: atan2(d.y, d.x),
+              seed: edge[0] + edge[1],
+              selected: node.children[a].style == "active" || node.children[b].style == "active")
           }
-          quad(
-            spots[i] + offset, extent, seed: n.value, weight: n.size, selected: n.style == "active")
+        default:
+          let extent = Point((small ? pass.smallExtent : pass.extent) ?? [1, 1])
+          let offset = Point((small ? pass.smallOffset : pass.offset) ?? [0, 0])
+          for (i, n) in node.children.enumerated() {
+            if pass.primitive == "label" {
+              encoder.setFragmentTexture(try label(n, pass, extent, small), index: 0)
+            }
+            quad(
+              spots[i] + offset, extent, seed: n.value, weight: n.size,
+              selected: n.style == "active")
+          }
         }
       }
     }
-    encoder.endEncoding()
     if let drawable { command.present(drawable) }
     command.commit()
     if drawable == nil {
@@ -324,6 +333,7 @@ private struct Params {
 }
 
 private final class CanvasView: MTKView {
+  private let epoch = CACurrentMediaTime()
   var painter: Painter?
   var node: Node?
   var expanded = false
@@ -333,7 +343,7 @@ private final class CanvasView: MTKView {
     do {
       try painter.draw(
         node, size: Point(Float(bounds.width), Float(bounds.height)), expanded: expanded,
-        time: isPaused ? 0 : Float(CACurrentMediaTime().truncatingRemainder(dividingBy: 3600)),
+        time: isPaused ? 0 : Float(CACurrentMediaTime() - epoch),
         into: drawable.texture, drawable: drawable)
     } catch {
       isPaused = true
@@ -348,11 +358,11 @@ private struct LiveCanvas: CanvasHost {
   let expanded: Bool
   @Environment(\.accessibilityReduceMotion) var reduced
   #if os(iOS)
-  func makeUIView(context: Context) -> CanvasView { make() }
-  func updateUIView(_ view: CanvasView, context: Context) { update(view) }
+    func makeUIView(context: Context) -> CanvasView { make() }
+    func updateUIView(_ view: CanvasView, context: Context) { update(view) }
   #else
-  func makeNSView(context: Context) -> CanvasView { make() }
-  func updateNSView(_ view: CanvasView, context: Context) { update(view) }
+    func makeNSView(context: Context) -> CanvasView { make() }
+    func updateNSView(_ view: CanvasView, context: Context) { update(view) }
   #endif
   func make() -> CanvasView {
     let view = CanvasView(frame: .zero, device: painter.device)
@@ -366,9 +376,9 @@ private struct LiveCanvas: CanvasHost {
     view.isPaused = reduced
     view.enableSetNeedsDisplay = reduced
     #if os(macOS)
-    view.needsDisplay = true
+      view.needsDisplay = true
     #else
-    view.setNeedsDisplay()
+      view.setNeedsDisplay()
     #endif
   }
 }

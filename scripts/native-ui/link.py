@@ -85,7 +85,10 @@ def register(grant, alias, catalog):
         if "presentations" in original
         else None
     )
-    for i, (target, slot) in enumerate(routes):
+    # The Light provider exports a positional record. Keep its contract
+    # independent of the routes implemented by any particular presenter.
+    slots = {"android": "0", "terminal": "1", "swiftUI": "2", "web": "3"}
+    for target, slot in routes:
         if not advertised:
             require(
                 call("describe", grant["address"])["lineage"]
@@ -94,7 +97,7 @@ def register(grant, alias, catalog):
             )
         if advertised:
             require(
-                advertised[str(i)] == call("describe", grant["address"])["lineage"],
+                advertised[slots[target]] == call("describe", grant["address"])["lineage"],
                 "Untrusted announcement",
             )
     folder = D / "native"

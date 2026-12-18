@@ -62,7 +62,12 @@ unsafe extern "C" fn ui_event(host: &UiHost, bytes: *const u8, len: usize) -> bo
     }
     // SAFETY: The caller keeps its contiguous buffer alive until this returns.
     let data = unsafe { std::slice::from_raw_parts(bytes, len) };
-    serde_json::from_slice(data).is_ok_and(|e| host.events.try_send(e).is_ok())
+    serde_json::from_slice::<J>(data).is_ok_and(|e| {
+        e["action"].as_str().is_some_and(|s| !s.is_empty())
+            && e["value"].is_u64()
+            && e["text"].is_string()
+            && host.events.try_send(e).is_ok()
+    })
 }
 
 #[unsafe(no_mangle)]

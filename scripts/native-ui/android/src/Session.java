@@ -16,8 +16,9 @@ final class Session implements AutoCloseable {
 
     Session(String directory, String app, String target, long focus, Consumer<String> receive) {
         new Thread(() -> {
-            long host = open(directory, app, target, focus);
+            long host = 0;
             try {
+                host = open(directory, app, target, focus);
                 synchronized (this) {
                     if (closed || host == 0) return;
                     handle = host;

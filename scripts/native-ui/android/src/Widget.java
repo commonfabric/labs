@@ -26,6 +26,7 @@ public final class Widget extends AppWidgetProvider {
                     manager.updateAppWidget(id, render(context, root, height >= 205 ? 3 : height >= 145 ? 2 : 1));
                 }
             } catch (Exception e) {
+                android.util.Log.w("Fabric", "Widget refresh failed: " + e.getClass().getSimpleName());
                 manager.updateAppWidget(ids, empty(context));
             } finally {
                 pending.finish();
@@ -35,6 +36,7 @@ public final class Widget extends AppWidgetProvider {
 
     private RemoteViews empty(Context context) {
         RemoteViews view = new RemoteViews(context.getPackageName(), R.layout.widget);
+        view.setTextViewText(R.id.heading, "Open Fabric to reconnect");
         view.removeAllViews(R.id.items);
         return view;
     }

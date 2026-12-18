@@ -1,6 +1,6 @@
 """Disposable loopback server. Keep this process running while exercising the clients."""
 
-import os, json, subprocess as sp, tempfile, time
+import os, json, select, subprocess as sp, tempfile, time
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
@@ -57,9 +57,20 @@ with tempfile.TemporaryDirectory(dir=BASE) as tmp:
         text=True,
     ) as proc:
         try:
-            line = proc.stderr.readline().strip()
-            if "listening on 127.0.0.1:" not in line:
-                raise RuntimeError(line)
+            end = time.monotonic() + 35
+            while not (BASE / "stop").exists():
+                if time.monotonic() >= end:
+                    raise TimeoutError("Server did not start")
+                if not select.select([proc.stderr], [], [], 0.25)[0]:
+                    continue
+                line = proc.stderr.readline().strip()
+                if "listening on 127.0.0.1:" in line:
+                    break
+                if proc.poll() is not None:
+                    raise RuntimeError(line or "Server exited during startup")
+                print(line, file=os.sys.stderr, flush=True)
+            else:
+                raise RuntimeError("Startup canceled")
             (BASE / "session.json").write_text(
                 json.dumps(
                     dict(
@@ -72,10 +83,8 @@ with tempfile.TemporaryDirectory(dir=BASE) as tmp:
             )
             print(line, flush=True)
             while proc.poll() is None and not (BASE / "stop").exists():
-                import select
-
                 if select.select([proc.stderr], [], [], 0.25)[0]:
-                    print(proc.stderr.readline().strip(), flush=True)
+                    print(proc.stderr.readline().strip(), file=os.sys.stderr, flush=True)
         finally:
             proc.terminate()
             (BASE / "session.json").unlink(missing_ok=True)

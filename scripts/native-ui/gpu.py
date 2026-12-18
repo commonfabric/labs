@@ -35,6 +35,7 @@ class Connection:
             stdout=sp.PIPE,
             text=True,
         )
+        self.writer = threading.Lock()
         self.inbox = queue.Queue(maxsize=16)
         self.closed = threading.Event()
         self.controls = {}
@@ -85,6 +86,7 @@ class Connection:
             pair = self.controls.get(msg["action"])
             if not pair or pair[1] != msg["value"]:
                 return False
+        with self.writer:
             print(
                 json.dumps(
                     dict(action=pair[0], value=pair[1], text=msg.get("text", ""))

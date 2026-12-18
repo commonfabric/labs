@@ -1129,7 +1129,7 @@ impl Browser {
         }
         let mut image = projection
             .mounted
-            .image(live, request, &eval, &display, labels, project, None)?
+            .image(live, request, &eval, &display, labels, (project, None))?
             .inspect_err(|&error| *failure = Some((error, error.visible(world, &display, labels))))
             .ok()?;
         windows.origins = projection.origins;
@@ -1538,19 +1538,19 @@ impl MountedSearch {
         eval: &Evaluator,
         display: &commonfabric_core_kernel::Clearance,
         labels: &mut LabelDictionary,
-        directory: bool,
-        selected: Option<&BTreeSet<ViewId>>,
+        (directory, native): (bool, Option<Arguments<'_>>),
     ) -> Option<Result<views::Image, ReadFailure>> {
-        let mut render = |evaluator: &Evaluator| {
-            view_image(
+        let mut render = |evaluator: &Evaluator| match native {
+            Some(args) => with_arguments(
                 eval.plan(),
                 request,
                 evaluator,
                 display,
                 labels,
                 directory,
-                selected,
-            )
+                args,
+            ),
+            None => view_image(eval.plan(), request, evaluator, display, labels, directory),
         };
         if self.sites.is_empty() {
             return Some(render(eval));
@@ -1604,6 +1604,7 @@ pub(super) fn view_image(
     )
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Arguments<'a> {
     pub params: &'a [commonfabric_core_exec::Datum],
     pub floor: Option<&'a commonfabric_core_kernel::TimedLabel>,
@@ -1642,18 +1643,6 @@ pub(super) fn with_arguments(
             &[]
         };
         let mut output = eval.read_display(id, display, args, labels, 16_777_216, &mut counters)?;
-        // Even an empty output or a constant heading can depend on the
-        // native composition resolving. Protect the whole occurrence.
-        if let Some(mark) = floor {
-            output.existence = labels
-                .observe(&output.existence, mark)
-                .map_err(|_| commonfabric_core_exec::Refusal::Refused)?;
-            for row in &mut output.rows {
-                row.record.label = labels
-                    .observe(&row.record.label, mark)
-                    .map_err(|_| commonfabric_core_exec::Refusal::Refused)?;
-            }
-        }
         let slot = if let Some(w) = nested {
             output =
                 eval.template_window(query, w, args, &output, labels, 16_777_216, &mut counters)?;
@@ -1672,6 +1661,18 @@ pub(super) fn with_arguments(
             }
             0
         };
+        // Even an empty output or a constant heading can depend on the
+        // native composition resolving. Protect the whole occurrence.
+        if let Some(mark) = floor {
+            output.existence = labels
+                .observe(&output.existence, mark)
+                .map_err(|_| commonfabric_core_exec::Refusal::Refused)?;
+            for row in &mut output.rows {
+                row.record.label = labels
+                    .observe(&row.record.label, mark)
+                    .map_err(|_| commonfabric_core_exec::Refusal::Refused)?;
+            }
+        }
         image.insert(
             (id, slot),
             if directory {

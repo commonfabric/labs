@@ -27,11 +27,19 @@ def chunks(text):
 
 def replay(board, rows):
     def send(verb, items):
-        for start in range(0, len(items), 40):
-            dispatch(
-                board + "/" + verb,
-                {"rows": [dict(enumerate(item)) for item in items[start : start + 40]]},
-            )
+        batch = []
+        size = 0
+        for item in items:
+            row = dict(enumerate(item))
+            cost = len(json.dumps(row, ensure_ascii=False).encode("utf-16le"))
+            if batch and (len(batch) == 40 or size + cost > 360000):
+                dispatch(board + "/" + verb, {"rows": batch})
+                batch = []
+                size = 0
+            batch.append(row)
+            size += cost
+        if batch:
+            dispatch(board + "/" + verb, {"rows": batch})
         print(f"Committed {len(items)} rows via {verb}", flush=True)
 
     send("file", [(t["author"]["name"], *chunks(t["body"]), t["title"]) for t in rows])

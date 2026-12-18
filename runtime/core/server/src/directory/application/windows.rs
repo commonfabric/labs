@@ -775,8 +775,7 @@ impl Live {
                 &eval,
                 &display,
                 labels,
-                ui::is_directory(&installed),
-                Some(&selected),
+                (ui::is_directory(&installed), None),
             )?
             .ok()?;
         let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;

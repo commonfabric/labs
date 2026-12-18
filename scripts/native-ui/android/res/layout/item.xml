@@ -8,5 +8,5 @@
     android:ellipsize="end" />
   <TextView android:id="@+id/detail" android:layout_width="match_parent"
     android:layout_height="wrap_content" android:textColor="#d5ded9"
-    android:textSize="12sp" />
+    android:textSize="12sp" android:maxLines="1" android:ellipsize="end" />
 </LinearLayout>

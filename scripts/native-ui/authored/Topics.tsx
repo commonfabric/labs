@@ -88,6 +88,7 @@ export default pattern(
     const stars = windowOf(items, "number", selected, 7);
     const detail = page.detail({ number: selected, start: 0 });
     const topic = detail.threads[0];
+    // The target dialect binds viewer to the name in the host registration.
     const rename = (text: string) =>
       page.update({
         author: viewer,

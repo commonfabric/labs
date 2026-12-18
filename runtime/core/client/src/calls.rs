@@ -213,7 +213,23 @@ impl Client {
             return Err(usage("Expected a reviewed space verb").into());
         }
         let (event, instances) = if reserved {
-            let arguments = values::reserved_at(&t.export, &args, Some(address))?;
+            let mut references = Vec::new();
+            let arguments = values::reserved_at(&t.export, &args, Some(address), &mut references)?;
+            let mut instances = Vec::new();
+            for reference in references {
+                let (_, instance, kind) = self.lookup(&reference).await?;
+                if !matches!(
+                    kind,
+                    commonfabric_core_protocol::resolve::Kind::Instance { .. }
+                ) || !matches!(reference.entity(), Some(Entity::Row(id)) if *id == instance)
+                {
+                    return Err(Failure(
+                        json!({"status":"not-found","address":reference.to_string()}),
+                    )
+                    .into());
+                }
+                instances.push(reference.to_string());
+            }
             let evidence = if let Some(verb) = reviewed {
                 let surface = required_surface.unwrap_or(Surface::Terminal);
                 Some(
@@ -249,7 +265,7 @@ impl Client {
                     owning_row: None,
                     dependencies: vec![],
                 },
-                vec![],
+                instances,
             )
         } else {
             values::event(

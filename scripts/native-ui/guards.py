@@ -57,7 +57,7 @@ def check_presentation(alias, targets):
             check(response(addr, outside))
             check(response(addr, env, {"forged": 3}))
         print(
-            "Unrelated signer and client-supplied view rejected on all Topics targets"
+            "Unrelated signer and forged cursor parameter rejected on all Topics targets"
         )
         check(
             response(

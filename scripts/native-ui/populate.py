@@ -39,7 +39,7 @@ def author(person):
 
 def split(body):
     chunks = []
-    while len(body) > 30000:
+    while len(body) > 30000 or len(body.encode("utf-16le")) > 65000:
         offset = 30000
         while len(body[:offset].encode("utf-16le")) > 65000:
             offset -= 1024

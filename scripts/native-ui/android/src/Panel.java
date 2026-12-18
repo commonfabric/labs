@@ -22,7 +22,8 @@ public final class Panel extends Activity {
     public void onCreate(Bundle state) {
         super.onCreate(state);
         setTitle("Common Fabric");
-        focus = getIntent().getLongExtra("focus", 0);
+        if (state != null) app = state.getString("app", "topics");
+        focus = (state == null) ? getIntent().getLongExtra("focus", 0) : state.getLong("focus");
         scroll = new ScrollView(this);
         scroll.setBackgroundColor(Color.WHITE);
         setContentView(scroll);
@@ -39,6 +40,12 @@ public final class Panel extends Activity {
         focus = 0;
         connect();
         return true;
+    }
+
+    public void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("app", app);
+        state.putLong("focus", focus);
     }
 
     public void onStart() {

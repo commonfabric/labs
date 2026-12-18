@@ -1,7 +1,7 @@
 """Launch a private pair of native clients on a fresh local fixture."""
 
 from pathlib import Path
-import argparse, os, shutil, subprocess as sp, sys, tempfile, time
+import argparse, os, select, shutil, subprocess as sp, sys, tempfile, time
 
 parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group()
@@ -17,6 +17,8 @@ parser.add_argument(
     "--count", type=int, help="Newest numbered topics (1–512, native default 300)"
 )
 options = parser.parse_args()
+if options.count is not None and not options.snapshot:
+    parser.error("--count requires --snapshot")
 gpu = options.gpu or options.verify_gpu
 seed = []
 if options.snapshot:
@@ -37,6 +39,16 @@ if not all(p.is_file() for p in [bin / "cf", bin / "commonfabric-row-server"]) o
     not gpu and not (swift.is_file() and term.is_file())
 ):
     sys.exit("Run bash scripts/native-ui/prepare.sh first.")
+
+
+def stop(child):
+    if child and child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=10)
+        except sp.TimeoutExpired:
+            child.kill()
+            child.wait()
 
 
 def constellation():
@@ -72,31 +84,27 @@ def constellation():
         except KeyboardInterrupt:
             pass
         finally:
-            if ui and ui.poll() is None:
-                ui.terminate()
-                ui.wait(timeout=10)
+            stop(ui)
             (Path.cwd().parent / "close").touch()
             browser.wait(timeout=15)
 
 
 def launch(name):
     print("Opening both clients. Press q in Ratatui to close this pair.", flush=True)
-    browser = None
-    if name == "studio":
-        browser = sp.Popen([sys.executable, "web.py", name], stdout=sp.PIPE, text=True)
-        url = browser.stdout.readline().strip()
-        if url.startswith("http://127.0.0.1:"):
-            sp.run(["open", url], check=True)
-    ui = sp.Popen([swift, name], start_new_session=True)
+    browser = ui = None
     try:
+        if name == "studio":
+            browser = sp.Popen([sys.executable, "web.py", name], stdout=sp.PIPE, text=True)
+            if not select.select([browser.stdout], [], [], 15)[0]:
+                raise TimeoutError("Browser bridge did not start")
+            url = browser.stdout.readline().strip()
+            if url.startswith("http://127.0.0.1:"):
+                sp.run(["open", url], check=True)
+        ui = sp.Popen([swift, name], start_new_session=True)
         sp.run([term, name], check=True)
     finally:
-        if browser:
-            browser.terminate()
-            browser.wait(timeout=10)
-        if ui.poll() is None:
-            ui.terminate()
-            ui.wait(timeout=10)
+        stop(browser)
+        stop(ui)
 
 
 def choose():
@@ -135,14 +143,11 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
     else:
         print("Installing a disposable board and light on loopback…", flush=True)
     with sp.Popen(
-        [sys.executable, "server.py"], start_new_session=True, stdout=sp.DEVNULL
+        [sys.executable, "server.py"], start_new_session=True, stdout=sp.PIPE, text=True
     ) as proc:
         try:
-            end = time.monotonic() + 45
-            while not (fresh / "session.json").exists():
-                if proc.poll() is not None or time.monotonic() > end:
-                    raise RuntimeError("Server did not start")
-                time.sleep(0.1)
+            if not select.select([proc.stdout], [], [], 45)[0] or not proc.stdout.readline():
+                raise RuntimeError("Server did not start")
             sp.run(
                 [
                     sys.executable,

@@ -305,7 +305,10 @@ function expr(e: ts.Expression): unknown {
           return [p.name.text, expr(p.name)];
         }
         if (ts.isPropertyAssignment(p)) {
-          return [p.name.getText(), expr(p.initializer)];
+          if (!ts.isIdentifier(p.name) && !ts.isStringLiteral(p.name)) {
+            throw Error("Expected a literal record key");
+          }
+          return [p.name.text, expr(p.initializer)];
         }
         throw Error("Unsupported record");
       })),

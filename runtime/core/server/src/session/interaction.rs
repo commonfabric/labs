@@ -499,7 +499,8 @@ impl Renders {
         now: u64,
         validity: u64,
     ) -> Option<Render> {
-        if std::env::var_os("CF_NATIVE").is_none()
+        if !cfg!(feature = "native-lab")
+            || std::env::var_os("CF_NATIVE").is_none()
             || r.instance_handle == event.instance
             || r.row_handle != event.instance
             || event.owning_row.is_some()
@@ -510,8 +511,11 @@ impl Renders {
         let sub = u32::from_le_bytes(r.path.get(..4)?.try_into().ok()?);
         if self
             .history
-            .keys()
-            .any(|(seq, id)| *id == sub && *seq > r.render_seq)
+            .range((
+                std::ops::Bound::Excluded((r.render_seq, u32::MAX)),
+                std::ops::Bound::Unbounded,
+            ))
+            .any(|((_, id), _)| *id == sub)
         {
             return None;
         }

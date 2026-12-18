@@ -7,11 +7,13 @@ deno check --frozen lower.ts
 deno check --frozen --config ../../deno.jsonc ../../patterns/apps/topics/ui.tsx lamp/main.tsx presentation/main.tsx control/main.tsx card/main.tsx
 (
   cd ../../runtime/core
-  cargo build --locked "$@" -p commonfabric-core-server -p commonfabric-core-cf
+  cargo build --locked --features commonfabric-core-cf/native-lab "$@" -p commonfabric-core-server -p commonfabric-core-cf
 )
 cargo +1.93.0 build --locked --workspace --lib --bins --examples "$@"
 profile=debug
 for opt in "$@"; do
   if [[ "$opt" == --release ]]; then profile=release; fi
 done
-swiftc -parse-as-library -import-objc-header host/ui.h swift/*.swift "target/$profile/libfabric_ui_host.a" -o target/fabric-swift
+swift_flags=(-Onone)
+if [[ "$profile" == release ]]; then swift_flags=(-O); fi
+swiftc "${swift_flags[@]}" -parse-as-library -import-objc-header host/ui.h swift/*.swift "target/$profile/libfabric_ui_host.a" -o target/fabric-swift

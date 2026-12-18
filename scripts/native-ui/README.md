@@ -77,11 +77,11 @@ labels. Widget links open the selected discussion. The widget has no verb
 bindings or trusted controls.
 
 The iOS app follows the widget while active and writes a public snapshot to the
-app group. WidgetKit schedules a placeholder after one hour. Android requests a
-snapshot on update and resize, with a periodic refresh request every 30 minutes.
-The OS controls actual refresh timing and can retain stale content. The
-public-only restriction is essential even when the app can display confidential
-data.
+app group. The WidgetKit timeline replaces the snapshot with a prompt to open
+the app after one hour. Android requests a snapshot on update and resize, with a
+periodic refresh request every 30 minutes. The OS controls actual refresh timing
+and can retain stale content. The public-only restriction is essential even when
+the app can display confidential data.
 
 ## Try a local Topics snapshot
 
@@ -209,9 +209,13 @@ pins in `trusted/endorsements.json`. It registers the approved fixture provider
 and the presenter plans. The shell checks its own pin, reserves the control and
 binds activation to a single displayed frame. The native host keeps gesture
 receipts and template pins in Rust. The web bridge and protocol tests use the
-experimental session operation `gesture`, available only to a host with
-`CF_NATIVE_SHELL` set to its local registration. Never expose this signing
-channel to patterns.
+experimental session operation `gesture`. Only the `native-lab` build in
+`prepare.sh` enables the server extension and the signing operation. The trusted
+bridge starts a dedicated session with `CF_NATIVE_SHELL` set to its local
+registration. Never expose this signing channel to patterns. The bridge loads
+its pins once when the session starts. The server refuses mounted reviews if the
+deployment configures its own reviewed actions for the provider or a plan
+allowlist.
 
 The outer signed review identifies the presenter subscription, view, delivery,
 platform template and provider. The inner gesture binds the provider contract,

@@ -2097,14 +2097,28 @@ impl Execution<'_> {
                 )
             });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
-                let mounted =
-                    if template.is_none() && target.is_some() && message.evidence.is_some() {
-                        crate::directory::gesture::mounted(peer, message, |review| {
-                            super::native::disclosure(self.live?, peer, review)
-                        })
-                    } else {
-                        None
-                    };
+                // System decisions are always present. Leave a provider with
+                // deployment review rules entirely on its configured path.
+                let lab = cfg!(feature = "native-lab")
+                    && settings.is_some_and(|policy| {
+                        let plan = crate::auth::hex(&installed.hash.0);
+                        policy.endorsed_plans.is_empty()
+                            && !policy
+                                .reviewed_actions
+                                .iter()
+                                .any(|action| action.plan == plan)
+                    });
+                let mounted = if lab
+                    && template.is_none()
+                    && target.is_some()
+                    && message.evidence.is_some()
+                {
+                    crate::directory::gesture::mounted(peer, message, |review| {
+                        super::native::disclosure(self.live?, peer, review)
+                    })
+                } else {
+                    None
+                };
                 let id = crate::directory::gesture::verify_gesture(
                     &mut self.reader.borrow_mut(),
                     peer,

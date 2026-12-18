@@ -1059,22 +1059,21 @@ impl Read {
         eval.prepared_search = prepared.as_ref();
         let template = installed.plan.views[&view].template.is_some();
 
-        let mut image = match if let Some(args) = native {
-            super::ui::with_arguments(
-                verified.executable(),
-                &subscription,
-                &eval,
-                &display,
-                &mut labels,
-                template,
-                super::ui::Arguments {
-                    params: &args,
-                    floor: Some(&args.first()?.label),
-                },
-            )
-        } else {
-            mounted.image(live, &subscription, &eval, &display, &mut labels, template)?
-        } {
+        let arguments = match &native {
+            Some(args) => Some(super::ui::Arguments {
+                params: args,
+                floor: Some(&args.first()?.label),
+            }),
+            None => None,
+        };
+        let mut image = match mounted.image(
+            live,
+            &subscription,
+            &eval,
+            &display,
+            &mut labels,
+            (template, arguments),
+        )? {
             Ok(image) => image,
             Err(reached) => {
                 let visible = reached.visible(&world, &display, &mut labels);

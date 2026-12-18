@@ -165,7 +165,9 @@ async fn drive(
                 event = events.recv() => event,
             };
             let Some(event) = event else { return Ok(()) };
-            let token = event["action"].as_str().ok_or("Missing control")?;
+            let Some(token) = event["action"].as_str() else {
+                continue;
+            };
             let Some((value, action)) = frame.controls.get(token) else {
                 continue;
             };

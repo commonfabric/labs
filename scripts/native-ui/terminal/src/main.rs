@@ -82,7 +82,15 @@ impl Navigation {
     }
 }
 type Draft = Option<(String, String)>;
-fn draw(f: &mut Frame, area: Rect, n: &Value, draft: &Draft, scroll: u16, nav: &Navigation) {
+fn draw(
+    f: &mut Frame,
+    area: Rect,
+    n: &Value,
+    draft: &Draft,
+    scroll: u16,
+    nav: &Navigation,
+    visible: &mut Option<String>,
+) {
     let items = children(n);
     match string(n, "kind") {
         "tui-stack" | "tui-split" => {
@@ -103,18 +111,24 @@ fn draw(f: &mut Frame, area: Rect, n: &Value, draft: &Draft, scroll: u16, nav: &
                 }))
                 .split(area);
             for (child, r) in items.iter().zip(rects.iter()) {
-                draw(f, *r, child, draft, scroll, nav)
+                draw(f, *r, child, draft, scroll, nav, visible)
             }
         }
         "trusted-tui-button" => {
             let body = format!("{}     {}", string(n, "style"), string(n, "text"));
             let panel = Block::bordered().title(" Fabric · verified ").cyan();
             f.render_widget(
-                Paragraph::new(if area.width >= 78 && area.height >= 3 {
-                    body
-                } else {
-                    "Enlarge to review".into()
-                })
+                Paragraph::new(
+                    if area.width >= 78
+                        && area.height >= 3
+                        && Line::from(body.as_str()).width() + 2 <= usize::from(area.width)
+                    {
+                        *visible = Some(string(n, "action").to_owned());
+                        body
+                    } else {
+                        "Enlarge to review".into()
+                    },
+                )
                 .block(panel),
                 area,
             );
@@ -208,6 +222,7 @@ fn main() -> io::Result<()> {
         }
         loop {
             let mut term = Terminal::new(TestBackend::new(86, 22)).unwrap();
+            let mut visible = None;
             term.draw(|f| {
                 draw(
                     f,
@@ -216,6 +231,7 @@ fn main() -> io::Result<()> {
                     &None,
                     0,
                     &Navigation::default(),
+                    &mut visible,
                 )
             })
             .unwrap();
@@ -247,7 +263,11 @@ fn main() -> io::Result<()> {
                     let (key, text) = line.split_once(' ').unwrap_or((&line, ""));
                     let node =
                         binding(&screen["root"], key).ok_or(io::Error::other("Missing key"))?;
-                    stream.send(node, text)?;
+                    if node["kind"] != "trusted-tui-button"
+                        || visible.as_deref() == node["action"].as_str()
+                    {
+                        stream.send(node, text)?;
+                    }
                 }
                 match stream.frames.recv_timeout(Duration::from_millis(20)) {
                     Ok(next) => {
@@ -285,7 +305,10 @@ fn main() -> io::Result<()> {
                 _ => (),
             }
             let root = &screen["root"];
-            t.draw(|f| draw(f, f.area(), root, &draft, scroll, &nav))?;
+            let mut visible = None;
+            let drawn = t
+                .draw(|f| draw(f, f.area(), root, &draft, scroll, &nav, &mut visible))?
+                .area;
             if !event::poll(Duration::from_millis(50))? {
                 continue;
             }
@@ -372,8 +395,8 @@ fn main() -> io::Result<()> {
                 K::Char(ch) => {
                     if let Some(n) = binding(root, &ch.to_string()) {
                         if n["kind"] == "trusted-tui-button"
-                            && (t.size()?.width < 78
-                                || t.size()?.height < 12
+                            && (visible.as_deref() != n["action"].as_str()
+                                || t.size()? != drawn.as_size()
                                 || k.kind != KeyEventKind::Press)
                         {
                             continue;
@@ -390,4 +413,32 @@ fn main() -> io::Result<()> {
             }
         }
     })
+}
+
+#[test]
+fn review_requires_space_in_the_rendered_pane() -> Result<(), Box<dyn std::error::Error>> {
+    let mut terminal = Terminal::new(TestBackend::new(120, 24))?;
+    for (width, expected) in [(35, None), (82, Some("review"))] {
+        let root = json!({
+            "kind":"tui-split",
+            "children":[
+                {"kind":"trusted-tui-button", "size":width, "text":"Lock", "style":"Keep 20%", "action":"review"},
+                {"kind":"tui-text", "text":"Details"}
+            ]
+        });
+        let mut visible = None;
+        terminal.draw(|f| {
+            draw(
+                f,
+                f.area(),
+                &root,
+                &None,
+                0,
+                &Navigation::default(),
+                &mut visible,
+            );
+        })?;
+        assert_eq!(visible.as_deref(), expected);
+    }
+    Ok(())
 }

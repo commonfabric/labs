@@ -17,7 +17,7 @@ fn send(id: u64, reply: Value) -> Result<()> {
     Ok(())
 }
 
-async fn request(mut client: Client, id: u64, message: Value) -> Result<()> {
+async fn request(mut client: Client, id: u64, message: Value, pin: Option<&Value>) -> Result<()> {
     let field = |name: &str| {
         message[name]
             .as_str()
@@ -25,15 +25,14 @@ async fn request(mut client: Client, id: u64, message: Value) -> Result<()> {
     };
     let reply = match field("op")? {
         "outcome" => client.outcome(fixed(field("event")?)?).await?,
-        "gesture" if std::env::var_os("CF_NATIVE_SHELL").is_some() => {
-            let file = std::env::var_os("CF_NATIVE_SHELL").ok_or("Missing host pins")?;
-            let pin: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+        "gesture" if cfg!(feature = "native-lab") => {
+            let pin = pin.ok_or("Missing host pins")?;
             client
                 .mounted_gesture(
                     &address(field("address")?)?,
                     fixed(field("event")?)?,
                     &message["review"],
-                    &pin,
+                    pin,
                 )
                 .await?
         }
@@ -78,6 +77,13 @@ async fn request(mut client: Client, id: u64, message: Value) -> Result<()> {
 pub(super) async fn run(mut client: Client) -> Result<Value> {
     // A reconnect would leave sibling subscriptions on the previous lease.
     client.manual_recovery();
+    let pins: Option<Value> = if cfg!(feature = "native-lab") {
+        std::env::var_os("CF_NATIVE_SHELL")
+            .map(|file| -> Result<Value> { Ok(serde_json::from_slice(&std::fs::read(file)?)?) })
+            .transpose()?
+    } else {
+        None
+    };
     let (tx, mut rx) = mpsc::channel(16);
     std::thread::spawn(move || {
         for line in io::stdin().lock().lines() {
@@ -107,8 +113,12 @@ pub(super) async fn run(mut client: Client) -> Result<Value> {
             last = id;
             let live = message["op"] == "follow";
             let session = client.clone();
+            let pin = pins
+                .as_ref()
+                .filter(|_| message["op"] == "gesture")
+                .cloned();
             let task = tokio::task::spawn_local(async move {
-                if let Err(error) = request(session, id, message).await {
+                if let Err(error) = request(session, id, message, pin.as_ref()).await {
                     let reply = match error.downcast::<Failure>() {
                         Ok(failure) => failure.0,
                         Err(error) => json!({"status":"error","message":error.to_string()}),

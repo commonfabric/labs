@@ -43,7 +43,10 @@ def ios(root, build):
     payload = configuration(root, "swiftUI")
     try:
         for name, data in payload.items():
-            (container / name).write_bytes(data)
+            path = container / name
+            with open(path, "wb", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+                os.fchmod(f.fileno(), 0o600)
+                f.write(data)
         sim("launch", "--terminate-running-process", identifier)
         yield
     finally:

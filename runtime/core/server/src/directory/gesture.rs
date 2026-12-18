@@ -418,14 +418,14 @@ pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateR
     })
 }
 
-pub(super) struct Mounted(Surface, SignedGesture, NonceRecord);
+pub(super) struct Mounted(Surface, SignedGesture, NonceRecord, String);
 
 // The outer review names the exact platform template and delivery. The inner
 // gesture authorizes only the write contract of the provider at that edge.
 pub(super) fn mounted(
     peer: &Peer,
     m: &EventMessage,
-    project: impl FnOnce(&trusted::interaction::Review) -> Option<serde_json::Value>,
+    project: impl FnOnce(&trusted::interaction::Review) -> Option<(serde_json::Value, String)>,
 ) -> Option<Mounted> {
     use commonfabric_core_identity::sha256;
     use trusted::interaction::{Binding, discloses_digest, snapshot_digest};
@@ -438,7 +438,8 @@ pub(super) fn mounted(
     {
         return None;
     }
-    let values: Values = serde_json::from_value(project(&r)?).ok()?;
+    let (disclosure, endorsement) = project(&r)?;
+    let values: Values = serde_json::from_value(disclosure).ok()?;
     let plan = m.plan?;
     if *values.get("template")? != hex(&r.template_hash)
         || *values.get("provider")? != hex(&m.instance)
@@ -486,7 +487,7 @@ pub(super) fn mounted(
         positions: [("space".into(), render.positions.space)].into(),
         disclosed_bindings: values,
     };
-    Some(Mounted(surface, proof, record))
+    Some(Mounted(surface, proof, record, endorsement))
 }
 
 pub(super) struct ReviewSurfaces<'a> {
@@ -514,10 +515,12 @@ pub(super) fn verify_gesture(
     if m.evidence.is_none() && surface.is_none() && target.is_none() {
         return Ok(None);
     }
-    let endorsed = mounted.as_ref().map(|Mounted(s, _, _)| EndorsedSurface {
-        surface: s.clone(),
-        endorsement: s.plan.as_str(),
-    });
+    let endorsed = mounted
+        .as_ref()
+        .map(|Mounted(s, _, _, approval)| EndorsedSurface {
+            surface: s.clone(),
+            endorsement: approval,
+        });
     let EndorsedSurface {
         surface,
         endorsement,
@@ -525,7 +528,7 @@ pub(super) fn verify_gesture(
     if peer.session.acts_for || (template.is_none() && m.owning_row.is_some()) {
         return Err(Refusal::Session);
     }
-    let (signed, direct) = if let Some(Mounted(_, proof, record)) = &mounted {
+    let (signed, direct) = if let Some(Mounted(_, proof, record, _)) = &mounted {
         (
             SignedGesture {
                 payload: proof.payload.clone(),

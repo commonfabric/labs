@@ -204,7 +204,7 @@ pub(super) fn disclosure(
     live: &Live,
     peer: &Peer,
     review: &commonfabric_core_kernel::trusted::interaction::Review,
-) -> Option<J> {
+) -> Option<(J, String)> {
     let instance = review.instance_handle.as_slice().try_into().ok()?;
     let installed = live.instance_plan(peer, instance, None)?;
     let mut p = live.projection(peer, instance, &installed, true)?;
@@ -240,8 +240,11 @@ fn compose(
     installed: &InstancePlan,
     p: &mut Projection,
     deps: &mut BTreeSet<[u8; 32]>,
-    capture: &mut Option<J>,
+    capture: &mut Option<(J, String)>,
 ) -> Option<Option<Vec<Datum>>> {
+    if !cfg!(feature = "native-lab") {
+        return Some(None);
+    }
     let Some(dir) = std::env::var_os("CF_NATIVE") else {
         return Some(None);
     };
@@ -568,7 +571,7 @@ fn compose(
           "owner":hex(client::session_key(addr,relation,0).id.as_bytes()),
           "contract":ReviewTarget::template_hash(export.handler,&contract),"action":contract.action});
         if adjustable {
-            *capture = Some(shown.clone());
+            *capture = Some((shown.clone(), approval["providerPlan"].as_str()?.to_owned()));
         }
         let descriptor = json!({"manifest":raw,"shown":shown,"locked":locked}).to_string();
         view.insert(

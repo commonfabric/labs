@@ -6,7 +6,8 @@ from pathlib import Path
 E = Path(__file__).resolve().parent
 D = E.parent
 env = json.loads((D / "session.json").read_text())
-assert env["CF_SERVER"].startswith("ws://127.0.0.1:")
+if not env["CF_SERVER"].removeprefix("ws://127.0.0.1:").isdecimal() or not env["CF_SERVER"].startswith("ws://127.0.0.1:"):
+    raise ValueError("Expected a loopback fixture")
 cf = D / "build/debug/cf"
 
 

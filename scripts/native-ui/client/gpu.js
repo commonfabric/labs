@@ -118,7 +118,9 @@ globalThis.Surface = class Surface {
         hit.onclick = () => {
           if (!this.moved) this.activate(item.node);
         };
-        hit.onkeydown = () => this.moved = false;
+        hit.onkeydown = () => {
+          this.moved = false;
+        };
       } else if (
         item.node.size !== n.size || item.node.style !== n.style ||
         item.node.text !== n.text

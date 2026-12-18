@@ -286,6 +286,9 @@ struct Reader: View {
         let args = CommandLine.arguments
         guard args.count >= 2 else { throw CocoaError(.fileReadInvalidFileName) }
         if args.count == 2 { desktop(); return }
+        guard args.count >= (args[2] == "--press" ? 5 : 4) else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
         NSApplication.shared.setActivationPolicy(.prohibited)
         let watch = args[2] == "--watch"
         let source = try Feed(app:args[1],commands: watch)

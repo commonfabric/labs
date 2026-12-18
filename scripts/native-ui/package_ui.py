@@ -29,8 +29,8 @@ def html(data):
 const DATA="""
         + source
         + ";\n"
-        + (E / "client/gpu.js").read_text()
+        + (E / "client/gpu.js").read_text(encoding="utf-8")
         + "\n"
-        + (E / "client/app.js").read_text()
+        + (E / "client/app.js").read_text(encoding="utf-8")
         + "\n</script></body></html>"
     ).encode()

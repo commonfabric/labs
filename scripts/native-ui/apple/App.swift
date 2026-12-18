@@ -40,10 +40,14 @@ import WidgetKit
                             Snapshot.Row(id: $0.value, title: $0.text, detail: $0.key)
                         }
                         let snapshot = Snapshot(date: Date(), heading: screen.root.text, rows: rows)
-                        try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
-                        WidgetCenter.shared.reloadTimelines(ofKind: "Fabric")
+                        do {
+                            try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+                            WidgetCenter.shared.reloadTimelines(ofKind: "Fabric")
+                        } catch {
+                            NSLog("Fabric widget snapshot unavailable")
+                        }
                     }
-                } catch {}
+                } catch { NSLog("Fabric widget subscription unavailable") }
                 if !Task.isCancelled {
                     try? FileManager.default.removeItem(at: url)
                     WidgetCenter.shared.reloadTimelines(ofKind: "Fabric")

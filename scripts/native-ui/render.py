@@ -183,7 +183,9 @@ def stream(app, target, focus="0"):
                     elif msg["action"] == "select":
                         send(id=sub, op="cancel")
                         sub = seq
-                        tree = None
+                        tree = review = None
+                        pending.clear()
+                        deferred = False
                         send(
                             id=sub,
                             op="follow",
