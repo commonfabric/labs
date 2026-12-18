@@ -2405,23 +2405,24 @@ impl Execution<'_> {
                 .is_ok_and(|(_, display)| display.allows(label))
             })?;
         }
-        let file_labels = std::cell::RefCell::new(Vec::new());
+        let staged_labels = std::cell::RefCell::new(Vec::new());
         let class = |label: &commonfabric_core_kernel::TimedLabel| {
             let shape = labels.resolve(label).map_err(|_| ReasonClass::Policy)?;
             if let Some(id) = classes.find_class(shape) {
                 return Ok(id);
             }
             if installed.branch.is_some()
-                || !shape.integrity().iter().any(|atom| {
-                    matches!(
-                        atom,
-                        commonfabric_core_kernel::IntegrityAtom::ExternalIngest(_)
-                    )
-                })
+                || !matches!(input, Input::Demand(..))
+                    && !shape.integrity().iter().any(|atom| {
+                        matches!(
+                            atom,
+                            commonfabric_core_kernel::IntegrityAtom::ExternalIngest(_)
+                        )
+                    })
             {
                 return Err(ReasonClass::Policy);
             }
-            let mut staged = file_labels.borrow_mut();
+            let mut staged = staged_labels.borrow_mut();
             let index = staged.iter().position(|v| v == shape).unwrap_or_else(|| {
                 staged.push(shape.clone());
                 staged.len() - 1
@@ -2532,7 +2533,8 @@ impl Execution<'_> {
                                         return Err(ReasonClass::Policy);
                                     };
                                     if id.0 != activation.id.0
-                                        || entry.label != labels.public()
+                                        || entry.label != payload.label
+                                            && entry.label != labels.public()
                                         || event.target != activation.site.target().encode()
                                     {
                                         return Err(ReasonClass::Policy);
@@ -2897,7 +2899,7 @@ impl Execution<'_> {
                         .map_err(|_| ReasonClass::Invalid)?,
                 ),
             };
-            let mut staged = file_labels.borrow_mut();
+            let mut staged = staged_labels.borrow_mut();
             let first = classes.next_class(0).map_err(|_| ReasonClass::Policy)?;
             for &index in keys.iter() {
                 let shape = stored
@@ -3012,7 +3014,7 @@ impl Execution<'_> {
         if let Some(plan) = forwarded {
             effects.destination = Some((instance, plan));
         }
-        effects.file_labels = file_labels.into_inner();
+        effects.staged_labels = staged_labels.into_inner();
         Ok((overlay, requests, effects))
     }
 }
@@ -3549,6 +3551,30 @@ struct Caller<'a> {
     replay: Option<&'a BranchEvent>,
 }
 
+pub(super) fn record_classes(
+    store: &mut Store,
+    shapes: &[commonfabric_core_kernel::FactoredLabel],
+) -> binding::Result<()> {
+    if !shapes.is_empty() {
+        let invalid = |_| binding::Error::Format("Cannot record label class");
+        let mut classes = LabelStore::open(store).map_err(invalid)?;
+        let first = classes.next_class(0).map_err(invalid)?;
+        classes
+            .write(store, |tx| {
+                for (i, shape) in shapes.iter().enumerate() {
+                    if tx.intern_class_shape(shape)? != first + i as u32 {
+                        return Err(commonfabric_core_store::labels::Error::Write(
+                            "Label class number changed",
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .map_err(invalid)?;
+    }
+    Ok(())
+}
+
 /// Admission and evaluation run under the directory lock. The authority
 /// registry can also change independently between evaluation and commit.
 fn commit(
@@ -3562,23 +3588,7 @@ fn commit(
 ) -> binding::Result<BatchReport> {
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
-    if !effects.file_labels.is_empty() {
-        let invalid = |_| binding::Error::Format("Cannot record file label");
-        let mut classes = LabelStore::open(store).map_err(invalid)?;
-        let first = classes.next_class(0).map_err(invalid)?;
-        classes
-            .write(store, |tx| {
-                for (i, shape) in effects.file_labels.iter().enumerate() {
-                    if tx.intern_class_shape(shape)? != first + i as u32 {
-                        return Err(commonfabric_core_store::labels::Error::Write(
-                            "File label number changed",
-                        ));
-                    }
-                }
-                Ok(())
-            })
-            .map_err(invalid)?;
-    }
+    record_classes(store, &effects.staged_labels)?;
     let claims = match overlay.plane_records.as_slice() {
         [] => None,
         [PlaneRecord::ConsumedClaim { claim }] => Some((

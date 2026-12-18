@@ -576,12 +576,12 @@ impl DerivedRequests {
                         errors.insert(key, DerivedFailure::MissingPayer);
                         continue;
                     };
-                    if !sink.is_some_and(|s| {
-                        source_label(&dictionary, input.class).is_some_and(|label| s.fits(&label))
-                    }) {
+                    let Some(source) = source_label(&dictionary, input.class)
+                        .filter(|label| sink.is_some_and(|s| s.fits(label)))
+                    else {
                         errors.insert(key, DerivedFailure::Sink(Failure::Denied));
                         continue;
-                    }
+                    };
                     if now.saturating_sub(input.changed) < binding.debounce_ms {
                         continue;
                     }
@@ -614,13 +614,24 @@ impl DerivedRequests {
                         PayerConfig::Viewer => input.viewer.0,
                         PayerConfig::SpaceBudget(account) => account,
                     };
+                    let viewer =
+                        commonfabric_core_kernel::Atom::User((check.subject)(&input.viewer.0));
+                    let private = source
+                        .confidentiality
+                        .iter()
+                        .any(|clause| clause.as_slice() == std::slice::from_ref(&viewer));
+                    let partition = if private {
+                        u32::from_le_bytes(input.viewer.0[..4].try_into().unwrap()).max(1)
+                    } else {
+                        0
+                    };
                     overlay.upserts.push((
                         relation,
                         Row {
                             id,
                             owner: key.instance,
-                            partition: 0,
-                            issuer: None,
+                            partition,
+                            issuer: private.then_some(input.viewer.0),
                             labels: labels(input.class),
                             expiry: None,
                             version: 0,

@@ -1196,35 +1196,42 @@ fn private_column(plan: &ExecutablePlan, slot: &InputDef) -> bool {
     }
 }
 
+fn compatible_value(
+    plan: &ExecutablePlan,
+    ty: commonfabric_core_ir::plan::TypeId,
+    value: &Value,
+) -> bool {
+    let mut ty = &plan.types[ty.0 as usize];
+    if let TypeDef::Optional { value } = ty {
+        ty = &plan.types[value.0 as usize];
+    }
+    match (ty, value) {
+        (TypeDef::Unit, Value::Unit)
+        | (TypeDef::Bool, Value::Bool(_))
+        | (TypeDef::Number, Value::Number(_))
+        | (TypeDef::Int | TypeDef::Time | TypeDef::Date, Value::Int(_))
+        | (TypeDef::String | TypeDef::Principal, Value::Text(_))
+        | (TypeDef::Opaque | TypeDef::Principal, Value::Opaque(_))
+        | (TypeDef::Blob, Value::Blob(_))
+        | (TypeDef::Bytes, Value::Bytes(_))
+        | (TypeDef::Record { .. }, Value::Record(_))
+        | (TypeDef::Union { .. }, Value::Union(..))
+        | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
+        (TypeDef::Array { element }, Value::Array(items)) => items.iter().all(|item| match item {
+            Some(item) => compatible_value(plan, *element, item),
+            None => matches!(plan.types[element.0 as usize], TypeDef::Optional { .. }),
+        }),
+        (TypeDef::Enum { cases }, Value::Enum(case)) => cases.contains_key(case),
+        (TypeDef::Decimal { scale }, Value::Decimal { scale: actual, .. }) => scale == actual,
+        _ => false,
+    }
+}
+
 /// Bindings supplied by the executor have passed the source's type, label
 /// and capability checks. This entry point verifies the destination slot.
 fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
     match (&slot.kind, &binding.source) {
-        (InputKind::Value, Source::Value(value)) => {
-            let mut ty = &plan.types[slot.ty.0 as usize];
-            if let TypeDef::Optional { value } = ty {
-                ty = &plan.types[value.0 as usize];
-            }
-            match (ty, &value.value) {
-                (TypeDef::Unit, Value::Unit)
-                | (TypeDef::Bool, Value::Bool(_))
-                | (TypeDef::Number, Value::Number(_))
-                | (TypeDef::Int | TypeDef::Time | TypeDef::Date, Value::Int(_))
-                | (TypeDef::String | TypeDef::Principal, Value::Text(_))
-                | (TypeDef::Opaque | TypeDef::Principal, Value::Opaque(_))
-                | (TypeDef::Blob, Value::Blob(_))
-                | (TypeDef::Bytes, Value::Bytes(_))
-                | (TypeDef::Record { .. }, Value::Record(_))
-                | (TypeDef::Array { .. }, Value::Array(_))
-                | (TypeDef::Union { .. }, Value::Union(..))
-                | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
-                (TypeDef::Enum { cases }, Value::Enum(case)) => cases.contains_key(case),
-                (TypeDef::Decimal { scale }, Value::Decimal { scale: actual, .. }) => {
-                    scale == actual
-                }
-                _ => false,
-            }
-        }
+        (InputKind::Value, Source::Value(value)) => compatible_value(plan, slot.ty, &value.value),
         (InputKind::Reference { reads, writes }, Source::Reference(link)) => {
             (writes.is_empty() || link.writable)
                 && reads

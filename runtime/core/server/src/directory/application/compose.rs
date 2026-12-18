@@ -1025,7 +1025,7 @@ pub(super) struct Effects {
     pub basis: Vec<commonfabric_core_store::log::RemoteBasisEntry>,
     pub membership: Vec<super::super::federation::Fence>,
     pub removed_owners: Vec<Id>,
-    pub file_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
+    pub staged_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
     pub child: Option<Child>,
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
@@ -1057,7 +1057,7 @@ impl Effects {
                 .map(|(id, plan)| (*id, plan.hash))
         };
         self.removed_owners == other.removed_owners
-            && self.file_labels == other.file_labels
+            && self.staged_labels == other.staged_labels
             && self.session_columns == other.session_columns
             && self.child == other.child
             && self.edits == other.edits
@@ -1567,8 +1567,41 @@ export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
 }
 
 #[cfg(test)]
-fn configure_demand(live: &mut Live, hash: PlanHash, instance: Space) -> HostResult<()> {
-    use crate::connectors::{Registry, SinkBinding, http::HttpConfig, model::ModelConnector};
+async fn private_generation(scope: &str, viewer: u8, admitted: bool) -> HostResult<()> {
+    let source = r#"
+import {pattern,generateText,type PatternState,type Default,type PerSpace,type PerUser,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+type State={name:SCOPE<Private<Default<string,"Note">>>};
+export const Note=pattern((s:PatternState<State>)=>{
+    const answer=generateText({prompt:s.name});
+    return {title:answer.result??answer.error??"accepted"};
+});
+"#.replace("SCOPE",scope);
+    foreign_windows(&source, Check::Private { viewer, admitted }).await
+}
+
+#[tokio::test]
+async fn private_generation_uses_the_request_class() -> HostResult<()> {
+    for scope in ["PerSpace", "PerUser"] {
+        private_generation(scope, 1, true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_generation_requires_both_sink_and_installer_clearance() -> HostResult<()> {
+    private_generation("PerSpace", 1, false).await?;
+    private_generation("PerUser", 2, true).await
+}
+
+#[cfg(test)]
+fn configure_demand(
+    live: &mut Live,
+    hash: PlanHash,
+    instance: Space,
+    ceiling: commonfabric_core_kernel::Confidentiality,
+) -> HostResult<()> {
+    use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
     use commonfabric_core_exec::outbox::{SinkSpec, derived::Site};
     use commonfabric_core_store::events::PrincipalId;
     use std::time::Duration;
@@ -1579,23 +1612,25 @@ fn configure_demand(live: &mut Live, hash: PlanHash, instance: Space) -> HostRes
     let site = Site::from_plan(&plan, instance, rule, "model")?;
     let mut registry = Registry::default();
     let sink_id = [7; 32];
-    let connector = ModelConnector::new(
-        HttpConfig {
-            sink_id,
-            url: "http://127.0.0.1/".parse()?,
-            headers: Default::default(),
-            idempotency_header: "idempotency-key".parse()?,
-            timeout: Duration::from_secs(1),
-            max_response_bytes: 4096,
-        },
-        "test".into(),
-        ["test".into()].into(),
-    )
-    .unwrap();
+    struct Model;
+    impl Connector for Model {
+        fn sink_id(&self) -> [u8; 32] {
+            [7; 32]
+        }
+        fn accepts(&self, bytes: &[u8]) -> bool {
+            bytes == br#"{"prompt":"Note"}"#
+        }
+        fn send(&mut self, _: Delivery<'_>) -> Reply {
+            Reply::Immediate(Ok(br#"{"text":"done"}"#.to_vec()))
+        }
+        fn decodes(&self, bytes: &[u8]) -> bool {
+            bytes == br#"{"text":"done"}"#
+        }
+    }
     registry.register(
         SinkSpec {
             sink_id,
-            ceiling: vec![],
+            ceiling,
             integrity: vec![],
             response_confidentiality: vec![],
             repeatable: true,
@@ -1603,7 +1638,7 @@ fn configure_demand(live: &mut Live, hash: PlanHash, instance: Space) -> HostRes
             max_retries: 0,
             max_response_bytes: 4096,
         },
-        connector,
+        Model,
         vec![SinkBinding {
             plan: hash,
             effect: EffectId(rule.0),
@@ -1669,6 +1704,7 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
 
 #[cfg(test)]
 enum Check {
+    Private { viewer: u8, admitted: bool },
     Wave,
     Windows,
     Clock,
@@ -1768,13 +1804,124 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     )
     .await?;
     let mut note = install(&mut client, 10, provider).await?;
+    if let Check::Private { viewer, admitted } = check {
+        use commonfabric_core_kernel::Atom;
+        use commonfabric_core_store::{
+            events::PrincipalId, labels::Grant, members::Subject, schema::Role,
+        };
+        let desc = client.describe_labeled(&note).await?;
+        let Some(Entity::Row(id)) = note.entity() else {
+            panic!()
+        };
+        let space = space(&note)?;
+        let who = Atom::User(key(viewer).did().to_string());
+        let ceiling = if admitted {
+            vec![vec![who.clone()]]
+        } else {
+            vec![]
+        };
+        let mut turn = shared.turn(space).await;
+        turn.slot.update(|mut live| {
+            configure_demand(&mut live, desc.plan_hash, *id, ceiling)?;
+            let mut store = live.core.into_store()?;
+            if viewer != 1 {
+                store.set_member(
+                    Subject::Principal(PrincipalId(key(viewer).did().digest())),
+                    Some(Role::Reader),
+                )?;
+            }
+            let mut labels = LabelStore::open(&store)?;
+            labels.write(&mut store, |tx| {
+                tx.intern_class(Label {
+                    confidentiality: vec![vec![who]],
+                    ..Default::default()
+                })?;
+                tx.record_grant(Grant {
+                    id: [8; 32],
+                    kind: "send".into(),
+                    resource: [7; 32],
+                    grantee: Atom::User(key(1).did().to_string()),
+                    deadline: None,
+                })
+            })?;
+            live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(store, false)?;
+            Ok(live)
+        })?;
+        drop(turn);
+        let mut socket = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
+            .await
+            .0;
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 41,
+            space: space.to_vec(),
+            instance: id.to_vec(),
+            view: desc.exports.iter().find(|e| e.name == "title").unwrap().id,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        }
+        .encode_read(&ReadOptions::default())
+        .unwrap();
+        let issued = viewer == 1 && admitted;
+        assert_eq!(
+            titles(exchange(&mut socket, request.clone()).await),
+            [if issued { "accepted" } else { "Denied" }]
+        );
+        let mut turn = shared.turn(space).await;
+        if issued {
+            turn.slot.update(|live| {
+                live.drive_connectors(
+                    &shared.policy,
+                    &mut None,
+                    std::task::Waker::noop(),
+                    &mut None,
+                    &mut None,
+                )
+            })?;
+        }
+        let live = turn.slot.live.as_mut().unwrap();
+        let assets = live.application.assets(live.core.store(), desc.plan_hash)?;
+        let plan = assets.entries[&desc.plan_hash].installed.verified();
+        let rule = plan.rules.keys().next().unwrap();
+        let relation = RelationKey {
+            lineage: plan.header.lineage,
+            relation: RelationId(rule.0),
+        };
+        let rows = live.core.store().read(|s| s.scan_relation(relation))?;
+        assert_eq!(rows.len(), usize::from(issued));
+        if let [row] = rows.as_slice() {
+            assert_ne!(row.labels.existence, 0);
+            assert_eq!(
+                row.fields[&3],
+                commonfabric_core_store::schema::Value::Int(row.labels.existence.into())
+            );
+            assert_ne!(row.partition, 0);
+            assert_eq!(row.issuer, Some(key(viewer).did().digest()));
+        }
+        drop(turn);
+        if issued {
+            let mut reader = socket::open_kind(format!("{endpoint}/ws"), viewer, ClientKind::Row)
+                .await
+                .0;
+            assert_eq!(titles(exchange(&mut reader, request).await), ["done"]);
+        }
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     if matches!(check, Check::Freshness) {
         let hash = client.describe_labeled(&note).await?.plan_hash;
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
         };
         let mut turn = shared.turn(space(&note)?).await;
-        configure_demand(turn.slot.live.as_mut().unwrap(), hash, *id)?;
+        configure_demand(turn.slot.live.as_mut().unwrap(), hash, *id, vec![])?;
     }
     let diamond = matches!(check, Check::Diamond | Check::Wave);
     let triangle = matches!(check, Check::Triangle);

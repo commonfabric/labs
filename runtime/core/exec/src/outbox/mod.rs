@@ -47,7 +47,7 @@ pub struct SinkSpec {
 }
 
 impl SinkSpec {
-    fn fits(&self, source: &Label) -> bool {
+    pub fn fits(&self, source: &Label) -> bool {
         let ceiling = Label {
             confidentiality: self.ceiling.clone(),
             ..Default::default()

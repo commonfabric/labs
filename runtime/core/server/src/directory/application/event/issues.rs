@@ -1097,7 +1097,7 @@ impl Response {
                     id
                 } else {
                     let id = labels.next_class(0).map_err(|_| ReasonClass::Policy)?;
-                    effects.file_labels.push(shape);
+                    effects.staged_labels.push(shape);
                     id
                 };
             }

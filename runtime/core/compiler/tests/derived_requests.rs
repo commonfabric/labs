@@ -402,3 +402,27 @@ export const Work=pattern((s:PatternState<State>)=>{
     let query = p.rules.values().next().unwrap().query;
     assert!(p.views.values().all(|v| v.query != query));
 }
+
+#[test]
+fn generation_cannot_depend_on_session_state() {
+    for request in [
+        "generateText({prompt:s.draft})",
+        "generateText({prompt:alias})",
+        r#"s.draft === "" ? generateText({prompt:"write"}) : generateText({prompt:"skip"})"#,
+        r#"generateObject<{name:string}>({prompt:"write",context:{draft:s.draft}})"#,
+    ] {
+        let source = format!(
+            r#"import {{pattern,generateText,generateObject,type PatternState,type PerSession,type Default}} from "@commonfabric/pattern-language";
+export const Draft=pattern((s:PatternState<{{draft:PerSession<Default<string,"hello">>}}>)=>{{
+    const {{alias}}={{alias:s.draft}};
+    const reply={request};
+    return {{pending:reply.pending}};
+}});"#
+        );
+        let result = compile(&source);
+        assert!(
+            matches!(&result,CompileResponse::Rejected(errors) if errors.iter().any(|e|e.message.contains("PerSession") && e.message.contains("PerUser") && e.message.contains("PerSpace"))),
+            "{request}"
+        );
+    }
+}

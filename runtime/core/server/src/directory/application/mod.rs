@@ -622,6 +622,26 @@ impl Execution<'_> {
                 .rules
                 .get(&RuleId(key.relation.0))
                 .is_some_and(|r| matches!(r.principal, RulePrincipal::Writer { .. }));
+            // A private demand row has the instance owner and the full
+            // issuer identity in addition to its short partition number.
+            if row.partition != 0
+                && commonfabric_core_verify::upgrade::fixed_response(plan, key.relation)
+                && plan
+                    .rules
+                    .get(&RuleId(key.relation.0))
+                    .is_some_and(|r| matches!(r.trigger, RuleTrigger::Demand { .. }))
+            {
+                if row.owner == instance
+                    && row.partition == partition
+                    && row.issuer == Some(principal)
+                {
+                    rows.push(ConfirmedRow {
+                        relation: key.relation,
+                        row,
+                    });
+                }
+                return;
+            }
             let belongs = if marker {
                 use commonfabric_core_store::schema::Value;
                 row.fields.get(&0) == Some(&Value::Bytes(instance.to_vec()))
@@ -1522,6 +1542,7 @@ impl Execution<'_> {
             provider_expiry.include(self.join_responses(
                 installed,
                 &policy,
+                &store,
                 &caller,
                 &mut world,
                 &mut labels,
