@@ -26,28 +26,47 @@ pub struct VerbSource {
     pub session: Vec<u8>,
 }
 
-fn validate(db: &Database, child: Instance, input: InputId, target: &InstanceSource) -> Result<()> {
+fn validate(
+    db: &Database,
+    child: Instance,
+    input: InputId,
+    target: &InstanceSource,
+    base: Option<u64>,
+) -> Result<()> {
+    let invalid = Error::Format("Invalid instance binding");
     if target.consumer != child.plan.0
         || target.input != input.0
         || target.instance == *child.id.as_bytes()
-        || db
-            .query(
-                "SELECT 1 FROM instances WHERE id=? AND plan=?",
-                params![target.instance, target.provider],
-                |_| Ok(()),
-            )?
-            .is_empty()
     {
-        return Err(Error::Format("Invalid instance binding"));
+        return Err(invalid);
+    }
+    // Only historical checks may follow a provider past its deletion.
+    if let Some(base) = base
+        && let Some((provider, _)) =
+            upgrade::retired_endpoint(db, Id::from_bytes(target.instance), base)?
+    {
+        return (provider.plan.0 == target.provider)
+            .then_some(())
+            .ok_or(invalid);
+    }
+    if db
+        .query(
+            "SELECT 1 FROM instances WHERE id=? AND plan=?",
+            params![target.instance, target.provider],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Err(invalid);
     }
     Ok(())
 }
 
 pub(super) fn admit(db: &Database, child: Instance, input: InputId, source: &Source) -> Result<()> {
     match source {
-        Source::Instance(target) => validate(db, child, input, target),
+        Source::Instance(target) => validate(db, child, input, target, None),
         Source::Verb(v) => {
-            validate(db, child, input, &v.target)?;
+            validate(db, child, input, &v.target, None)?;
             if child.owner.map(|id| *id.as_bytes()) != Some(v.statement)
                 || v.session.is_empty()
                 || v.principal.is_empty()
@@ -69,11 +88,12 @@ pub(super) fn authenticate(
     child: Instance,
     input: InputId,
     b: &Binding,
+    base: Option<u64>,
 ) -> Result<()> {
     match &b.source {
-        Source::Instance(t) => validate(db, child, input, t)?,
+        Source::Instance(t) => validate(db, child, input, t, base)?,
         Source::Verb(v) => {
-            validate(db, child, input, &v.target)?;
+            validate(db, child, input, &v.target, base)?;
             if child.owner.map(|id| *id.as_bytes()) != Some(v.statement)
                 || v.session.is_empty()
                 || v.principal.is_empty()
@@ -101,7 +121,7 @@ impl Snapshot<'_> {
         }
         let bindings = self.bindings(child.id)?;
         for (&input, b) in &bindings {
-            authenticate(self.db(), child, input, b)?;
+            authenticate(self.db(), child, input, b, None)?;
         }
         Ok(bindings)
     }

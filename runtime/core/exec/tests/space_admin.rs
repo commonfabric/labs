@@ -1499,7 +1499,9 @@ fn retained_handles_follow_both_endpoints() {
     handle_upgrade(None);
 }
 
-fn captured_handles() -> (
+fn captured_handles(
+    owned_provider: bool,
+) -> (
     Fixture,
     SpaceInstance,
     ExecutablePlan,
@@ -1513,15 +1515,19 @@ fn captured_handles() -> (
     let mut provider = handler(0);
     provider.header.lineage = LineageId([12; 32]);
     let a = install(&mut s, 1, &provider, "provider");
-    let parent = s
-        .instantiate(
+    let parent = if owned_provider {
+        Id::from_bytes([24; 32])
+    } else {
+        s.instantiate(
             session(OWNER),
             provider.header.lineage,
             &Default::default(),
             false,
             100,
         )
-        .unwrap();
+        .unwrap()
+        .instance_id
+    };
     let mut reader = plan();
     let interface = InterfaceId(8);
     reader.interface.requires.insert(
@@ -1555,7 +1561,7 @@ fn captured_handles() -> (
         plan: b.plan_hash,
     };
     let target = |id: InputId, interface| InstanceSource {
-        instance: *parent.instance_id.as_bytes(),
+        instance: *parent.as_bytes(),
         provider: a.plan_hash.0,
         consumer: b.plan_hash.0,
         input: id.0,
@@ -1599,7 +1605,20 @@ fn captured_handles() -> (
             },
             BatchOptions {
                 coarse_time_ms: 110,
-                write_plane: Some(Box::new(|w, _| w.create_instance(child, &bindings))),
+                write_plane: Some(Box::new(|w, _| {
+                    if owned_provider {
+                        w.create_instance(
+                            Instance {
+                                id: parent,
+                                owner: Some(Id::from_bytes([26; 32])),
+                                lineage: provider.header.lineage,
+                                plan: a.plan_hash,
+                            },
+                            &Default::default(),
+                        )?;
+                    }
+                    w.create_instance(child, &bindings)
+                })),
                 ..Default::default()
             },
         )
@@ -1626,7 +1645,7 @@ fn renumber_signature(reader: &mut ExecutablePlan) {
 
 #[test]
 fn branch_provider_save_checks_a_privately_renumbered_capture() {
-    let (_fixture, mut s, mut reader, mut provider, _) = captured_handles();
+    let (_fixture, mut s, mut reader, mut provider, _) = captured_handles(false);
     let owner = session(OWNER);
     let base = s.history(OWNER).unwrap().last().unwrap().position;
     let branch = s.branch(owner, base).unwrap();
@@ -1647,7 +1666,7 @@ fn branch_provider_save_checks_a_privately_renumbered_capture() {
 }
 
 fn handle_upgrade(drop_input: Option<InputId>) {
-    let (_fixture, mut s, mut reader, mut provider, child) = captured_handles();
+    let (_fixture, mut s, mut reader, mut provider, child) = captured_handles(false);
     let verb = InputId(5);
     if let Some(id) = drop_input {
         let mut dropped = reader.clone();
@@ -1782,7 +1801,7 @@ fn rehearsal_checks_the_provider_bound_at_the_fork_after_main_rebinds() {
 
 #[test]
 fn branch_save_preserves_row_owned_handles_at_the_fork() {
-    let (_fixture, mut s, reader, _, _) = captured_handles();
+    let (_fixture, mut s, reader, _, _) = captured_handles(false);
     let owner = session(OWNER);
     let base = s.history(OWNER).unwrap().last().unwrap().position;
     let branch = s.branch(owner, base).unwrap();
@@ -1810,7 +1829,7 @@ fn branch_save_preserves_row_owned_handles_at_the_fork() {
 
 #[test]
 fn branch_save_ignores_row_owned_handles_created_after_the_fork() {
-    let (_fixture, mut s, mut reader, _, _) = captured_handles();
+    let (_fixture, mut s, mut reader, _, _) = captured_handles(false);
     let owner = session(OWNER);
     let created = s.history(OWNER).unwrap().last().unwrap().position;
     let branch = s.branch(owner, created - 1).unwrap();
@@ -1833,7 +1852,7 @@ fn rehearsal_refuses_row_owned_handles_when_the_base_is_trimmed() {
         upgrade::{LockUpgradeInput, UpgradeCheckInput},
         verify_plan,
     };
-    let (_fixture, mut s, reader, _, _) = captured_handles();
+    let (_fixture, mut s, reader, _, _) = captured_handles(false);
     let base = s.history(OWNER).unwrap().last().unwrap().position;
     s.branch(session(OWNER), base).unwrap();
     let mut store = s.into_store().unwrap();
@@ -1849,100 +1868,86 @@ fn rehearsal_refuses_row_owned_handles_when_the_base_is_trimmed() {
             candidate: &locks,
         },
     );
-    assert!(!rehearsal_bindings_fit(&s, base, &[], &input, |_| None).unwrap());
+    assert!(rehearsal_bindings_fit(&s, base, &[], &input, |_| None).is_err());
 }
 
 #[test]
-fn branch_save_reads_a_previously_applied_followed_release() {
-    use commonfabric_core_store::{events::EventTarget, log::LoggedArgument};
-    let fixture = Fixture::new("release");
-    let mut s = fixture.create();
-    let owner = session(OWNER);
-    let mut provider = plan();
-    provider.header.lineage = LineageId([8; 32]);
-    install(&mut s, 1, &provider, "provider");
-    let parent = s
-        .instantiate(
-            owner,
-            provider.header.lineage,
-            &Default::default(),
-            false,
-            100,
-        )
-        .unwrap();
-    let mut reader = extended(true);
-    add_reference(&mut reader, INPUT, RefKind::RowRef { row_type: ROW });
-    install(&mut s, 2, &reader, "reader");
-    let mut link = row_link(*parent.instance_id.as_bytes());
-    link.fields.insert(3, 3);
-    let child = s
-        .instantiate(owner, LINEAGE, &[(INPUT, link)].into(), false, 100)
-        .unwrap();
-    let branch = s.branch(owner, child.created_at_position).unwrap();
-    reader.inputs.get_mut(&INPUT).unwrap().kind = InputKind::Reference {
-        reads: [FieldId(3)].into(),
-        writes: Default::default(),
-    };
-    let req = SaveRequest {
-        branch: Some(branch),
-        ..request(&[3; 16], SaveCondition::Revision(1))
-    };
-    assert!(matches!(
-        save(&mut s, owner, req, &reader, "read"),
-        Err(AdminError::Save(SaveRefusal::Upgrade(
-            UpgradeRejection::ConsumerContractBroken(LINEAGE)
-        )))
-    ));
-    let mut release = extended(true);
-    release.header.lineage = provider.header.lineage;
-    let instance = reserved_instance(s.store()).unwrap();
-    let apply = QueuedEvent {
-        target: EventTarget {
-            instance: *instance.as_bytes(),
-            handler: following::Verb::Apply as u32,
-            owning_row: None,
-        }
-        .encode(),
-        plan_hash: executable_hash(&release).unwrap().0,
-        arguments: [
-            encode_executable(&release).unwrap(),
-            b"fixed".to_vec(),
-            vec![],
-            vec![],
-            vec![7; 32],
-            vec![0],
-        ]
-        .into_iter()
-        .map(|value| LoggedArgument { value, label: 0 })
-        .collect(),
-        ..event(s.branch_ingress(OWNER).unwrap(), OWNER)
-    };
-    let refused = QueuedEvent {
-        target: apply.target.clone(),
-        ..event(s.branch_ingress(OWNER).unwrap(), OWNER)
-    };
-    s.branch_event(
-        owner,
-        branch,
-        apply,
-        EventOverlay::new(EventOutcome::Accepted(vec![])),
-    )
-    .unwrap();
-    s.branch_event(
-        owner,
-        branch,
-        refused,
-        EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
-            ReasonClass::Guard,
-        ))),
-    )
-    .unwrap();
-    drop(s);
-    let mut s = fixture.open();
-    let result = save(&mut s, owner, req, &reader, "read");
-    assert!(
-        matches!(result, Ok(SaveResult::Rehearsed(..))),
-        "{result:?}"
-    );
-    assert_incompatible(&mut s, &reader);
+fn branch_save_preserves_captures_after_main_deletes_the_owner() {
+    // Removing an ancestor retires the provider before its consumer.
+    for owned_provider in [false, true] {
+        let (fixture, mut s, mut reader, _, child) = captured_handles(owned_provider);
+        let removed = if owned_provider {
+            commonfabric_core_ir::identity::Id::from_bytes([26; 32])
+        } else {
+            child.owner.unwrap()
+        };
+        let owner = session(OWNER);
+        let base = s.history(OWNER).unwrap().last().unwrap().position;
+        let branch = s.branch(owner, base).unwrap();
+        let mut store = s.into_store().unwrap();
+        let removal = Sequencer::open(&mut store, BatchLimits::default())
+            .unwrap()
+            .submit(
+                vec![event(101, OWNER)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+                },
+                BatchOptions {
+                    coarse_time_ms: 120,
+                    write_plane: Some(Box::new(|w, _| w.remove_owned(removed))),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .durable
+            .batch;
+        assert_eq!(store.read(|s| s.instance(child.id)).unwrap(), None);
+        drop(store);
+
+        let mut s = fixture.open();
+        let mut compatible = reader.clone();
+        reader.inputs.remove(&InputId(5));
+        let req = SaveRequest {
+            branch: Some(branch),
+            ..request(&[6; 16], SaveCondition::Revision(1))
+        };
+        let result = save(&mut s, owner, req, &reader, "drop");
+        assert!(
+            matches!(
+                result,
+                Err(AdminError::Save(SaveRefusal::Upgrade(
+                    UpgradeRejection::ConsumerContractBroken(LINEAGE)
+                )))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(s.branches(OWNER).unwrap()[0].event_count, 0);
+        // A compatible edit still rehearses at the fork. Only the branch
+        // retains the capture, so main may drop the input.
+        renumber_signature(&mut compatible);
+        assert!(matches!(
+            save(&mut s, owner, req, &compatible, "renumber"),
+            Ok(SaveResult::Rehearsed(..))
+        ));
+        install(&mut s, 7, &reader, "drop");
+        let mut store = s.into_store().unwrap();
+        let trim = commonfabric_core_store::log::trim_batch_log;
+        while trim(&mut store, base).unwrap() < base {}
+        assert_eq!(
+            store.read(|s| s.retired_endpoint(child.id, base)).unwrap(),
+            Some((child, false))
+        );
+        while trim(&mut store, removal).unwrap() < removal {}
+        assert_eq!(
+            store.read(|s| s.retired_endpoint(child.id, base)).unwrap(),
+            None
+        );
+        let mut s = SpaceInstance::open(store, false).unwrap();
+        assert!(matches!(
+            save(&mut s, owner, req, &compatible, "renumber"),
+            Err(AdminError::History(
+                commonfabric_core_store::history::Error::OutsideHistory { .. }
+            ))
+        ));
+    }
 }

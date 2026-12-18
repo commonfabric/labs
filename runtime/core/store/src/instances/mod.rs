@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS bindings(
     instance BLOB NOT NULL, input INTEGER NOT NULL, payload BLOB NOT NULL,
     PRIMARY KEY(instance,input)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS retired_instances(
+    removed_batch INTEGER, id BLOB, created_batch INTEGER, plan BLOB NOT NULL,
+    owner BLOB NOT NULL, lineage BLOB NOT NULL, linked INTEGER NOT NULL, inputs BLOB NOT NULL,
+    PRIMARY KEY(removed_batch,id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS retired_by_id ON retired_instances(id,removed_batch);
 CREATE TABLE IF NOT EXISTS captured_verbs(
     handle BLOB PRIMARY KEY, child BLOB NOT NULL, payload BLOB NOT NULL, published INTEGER NOT NULL
 ) WITHOUT ROWID;
@@ -226,7 +232,7 @@ impl Store {
                 'external_instances','instance_labels','pattern_versions',
                 'root_events','space_root','instances',
                 'instances_lineage','linked_instances',
-                'instances_owner','bindings','captured_verbs',
+                'instances_owner','bindings','captured_verbs','retired_instances','retired_by_id',
                 'captured_children','owner_state','overrides',
                 'override_marks','interface_rows','interface_versions','interface_inputs',
                 'interface_keys','interface_asc','interface_desc',
@@ -236,13 +242,18 @@ impl Store {
              AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('pattern_references','upgrade_instances'))",
             [],
             |r| r.get::<_, usize>(0),
-        )? == [27]
+        )? == [29]
         {
             return Ok(());
         }
         self.write(|writer| writer.write_op(|db| {
             if !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pattern_references'", [], |_| Ok(()))?.is_empty() {
                 db.batch("ALTER TABLE pattern_references RENAME TO pattern_refs")?;
+            }
+            // Earlier deletions cannot be reconstructed from live instances.
+            if db.query("SELECT 1 FROM sqlite_schema WHERE name='retired_instances'", [], |_| Ok(()))?.is_empty() {
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('instance_history_floor', ?)",
+                    [crate::log::meta(db, "batch")?.to_le_bytes()])?;
             }
             db.batch("DROP TRIGGER IF EXISTS upgrade_instances")?;
             db.batch(SCHEMA)?;
@@ -514,6 +525,7 @@ impl Writer<'_> {
                     [id.as_bytes()],
                     |row| row.get::<_, [u8; 32]>(0),
                 )? {
+                    upgrade::retire(db, Id::from_bytes(child), self.instance_batch()?)?;
                     db.execute("DELETE FROM captured_verbs WHERE child=?", [child])?;
                     db.execute("DELETE FROM bindings WHERE instance=?", [child])?;
                     db.execute("DELETE FROM instance_labels WHERE instance=?", [child])?;

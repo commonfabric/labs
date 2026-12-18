@@ -4,13 +4,13 @@
 
 use super::create::Live;
 use commonfabric_core_exec::space_instance::{
-    AdminError, BranchView, PrincipalId, Saved, decode_branch_installation,
+    AdminError, BranchView, PrincipalId, PrivatePlan, Saved, decode_branch_installation,
 };
 use commonfabric_core_ir::{
     identity::Id,
     plan::{LineageId, PlanHash},
 };
-use commonfabric_core_store::binding::Error;
+use commonfabric_core_store::{binding::Error, log::LoggedArgument};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -26,6 +26,21 @@ pub(super) struct Version {
     pub succession: Vec<u8>,
     pub lock: Option<Vec<u8>>,
     pub executable: Option<Vec<u8>>,
+    // The fork image precedes all private installs. Replay restores their imports.
+    #[serde(skip)]
+    imports: Vec<LoggedArgument>,
+}
+
+impl Version {
+    pub fn binding_plan(&self) -> (PlanHash, Option<PrivatePlan<'_>>) {
+        (
+            PlanHash(self.hash),
+            self.executable.as_deref().map(|root| PrivatePlan {
+                root,
+                imports: &self.imports,
+            }),
+        )
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +90,7 @@ impl Image {
                 succession,
                 lock,
                 executable: None,
+                imports: vec![],
             });
         }
         Ok(Self {
@@ -105,7 +121,7 @@ impl Image {
                 image.install(
                     installation.saved,
                     installation.lock,
-                    installation.executable.to_vec(),
+                    installation.executable,
                 );
                 continue;
             }
@@ -151,7 +167,7 @@ impl Image {
         self.position += 1;
     }
 
-    pub fn install(&mut self, saved: Saved, lock: Vec<u8>, executable: Vec<u8>) {
+    pub fn install(&mut self, saved: Saved, lock: Vec<u8>, executable: PrivatePlan<'_>) {
         let mut succession = vec![];
         if let Some(i) = self
             .versions
@@ -174,7 +190,8 @@ impl Image {
             bundle: saved.bundle_id,
             succession,
             lock: Some(lock),
-            executable: Some(executable),
+            executable: Some(executable.root.to_vec()),
+            imports: executable.imports.to_vec(),
         });
         self.position += 1;
     }
@@ -210,6 +227,7 @@ mod storage_tests {
                 succession: vec![1, 2, 3],
                 lock: Some(vec![]),
                 executable: Some(plan.clone()),
+                imports: vec![],
             }],
             removed: vec![[224; 32]],
             edits: vec![],

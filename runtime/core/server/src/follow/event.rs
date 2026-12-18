@@ -114,7 +114,7 @@ impl Shared {
         commonfabric_core_exec::space_instance::AdminError,
     > {
         use commonfabric_core_store::{log::EventOutcome, signers};
-        let [_, _, _, arguments, release, delegation] = input.arguments.as_slice() else {
+        let [_, _, _, arguments, release, delegation, ..] = input.arguments.as_slice() else {
             return Err(ReasonClass::Guard.into());
         };
         let args = commonfabric_core_abi::space::read_arguments(&arguments.value)

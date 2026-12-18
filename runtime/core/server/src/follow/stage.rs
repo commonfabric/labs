@@ -300,11 +300,7 @@ impl Prepared<'_> {
             view.base_batch,
             &image.removed,
             input,
-            |lineage| {
-                image
-                    .version(lineage)
-                    .map(|v| (PlanHash(v.hash), v.executable.as_deref()))
-            },
+            |lineage| image.version(lineage).map(|v| v.binding_plan()),
         )? {
             return Err("guard: incompatible branch binding".into());
         }
@@ -341,6 +337,7 @@ impl Prepared<'_> {
             vec![event.session.acts_for.into()],
         ]
         .into_iter()
+        .chain(self.material.imports.iter().map(|(_, bytes)| bytes.clone()))
         .map(|value| LoggedArgument { value, label: 0 })
         .collect();
         let queued = QueuedEvent {

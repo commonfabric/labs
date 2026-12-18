@@ -1,7 +1,7 @@
 //! Checks the stored field and parameter identities at both ends of a binding.
 
 use super::*;
-use crate::space_instance::SpaceInstance;
+use crate::space_instance::{PrivatePlan, SpaceInstance};
 use commonfabric_core_store::instances::{RetainedBinding, VerbSource};
 use commonfabric_core_verify::{InstalledPlan, PlanSchema};
 
@@ -68,7 +68,7 @@ pub fn rehearsal_bindings_fit<'a>(
     base: u64,
     removed: &[[u8; 32]],
     input: &UpgradeCheckInput<'_>,
-    version: impl Fn(LineageId) -> Option<(PlanHash, Option<&'a [u8]>)>,
+    version: impl Fn(LineageId) -> Option<(PlanHash, Option<PrivatePlan<'a>>)>,
 ) -> binding::Result<bool> {
     Ok(broken_branch_binding(
         space,
@@ -87,7 +87,7 @@ pub(crate) fn broken_branch_binding<'a>(
     removed: &[[u8; 32]],
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
-    version: impl Fn(LineageId) -> Option<(PlanHash, Option<&'a [u8]>)>,
+    version: impl Fn(LineageId) -> Option<(PlanHash, Option<PrivatePlan<'a>>)>,
 ) -> binding::Result<Option<UpgradeRejection>> {
     check_bindings(
         space.store(),
@@ -149,17 +149,11 @@ fn check_bindings<'a>(
     view: View<'_>,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
-    version: impl Fn(Instance) -> (PlanHash, Option<&'a [u8]>),
+    version: impl Fn(Instance) -> (PlanHash, Option<PrivatePlan<'a>>),
 ) -> binding::Result<Option<UpgradeRejection>> {
     let mut plans = BTreeMap::new();
     let mut consumer = old.header.lineage;
     let fits = store.read(|home| {
-        if let View::Branch { base, .. } = view
-            && !(commonfabric_core_store::log::history_floor(home)?..=home.image_positions()?.batch)
-                .contains(&base)
-        {
-            return Ok(false);
-        }
         let accepts = |edge: RetainedBinding| {
             consumer = edge.child.lineage;
             if let View::Branch {
@@ -190,8 +184,14 @@ fn check_bindings<'a>(
             } else if edge.consumer_moves
                 && (handle || matches!(edge.binding.source, Source::Reference(_)))
             {
-                let Some((provider, linked)) =
-                    view.find(home, |s| s.binding_endpoint(edge.provider))?
+                let Some((provider, linked)) = view.find(home, |s| {
+                    if let View::Branch { base, .. } = view
+                        && let Some(endpoint) = s.retired_endpoint(edge.provider, base)?
+                    {
+                        return Ok(Some(endpoint));
+                    }
+                    s.binding_endpoint(edge.provider)
+                })?
                 else {
                     return Ok(false);
                 };
@@ -265,6 +265,7 @@ fn check_bindings<'a>(
                 removed,
             } => home.branch_bindings_fit(
                 old.header.lineage,
+                base,
                 |id, input| {
                     (space.instance_at(id, base) && !removed.contains(id.as_bytes()))
                         .then(|| space.prior_binding_batch(id, input, base))
@@ -327,9 +328,26 @@ fn load_plan(
     home: &binding::Snapshot<'_>,
     view: &View<'_>,
     root: PlanHash,
-    private: Option<&[u8]>,
+    private: Option<PrivatePlan<'_>>,
     plans: &mut BTreeMap<PlanHash, InstalledPlan>,
 ) -> binding::Result<bool> {
+    if plans.contains_key(&root) {
+        return Ok(true);
+    }
+    if let Some(private) = private
+        && !private.imports.is_empty()
+    {
+        let imports = private.checked_imports()?;
+        let Ok(plan) = InstalledPlan::install_with_imports(
+            private.root,
+            root,
+            &imports.iter().collect::<Vec<_>>(),
+        ) else {
+            return Ok(false);
+        };
+        plans.insert(root, plan);
+        return Ok(true);
+    }
     let mut stack = vec![(root, None::<Vec<u8>>)];
     while let Some((hash, pending)) = stack.pop() {
         if plans.contains_key(&hash) {
@@ -342,8 +360,8 @@ fn load_plan(
             };
             plans.insert(hash, plan);
         } else {
-            let bytes = if let Some(bytes) = private.filter(|_| hash == root) {
-                bytes.to_vec()
+            let bytes = if let Some(private) = private.filter(|_| hash == root) {
+                private.root.to_vec()
             } else if let Some(bytes) = view.find(home, |s| s.plan_bytes(hash))? {
                 bytes
             } else if let Some(bytes) =

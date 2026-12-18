@@ -125,6 +125,19 @@ pub(crate) fn trim_one(
         )?;
     }
     let next = floor + 1;
+    if !db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE name='retired_instances'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.execute(
+            "DELETE FROM retired_instances WHERE removed_batch <= ?",
+            [next],
+        )?;
+    }
     db.execute(
         "INSERT INTO meta VALUES ('history_floor', ?)
          ON CONFLICT(k) DO UPDATE SET v = excluded.v",

@@ -33,6 +33,7 @@ use commonfabric_core_store::{
     space::Provenance,
 };
 use commonfabric_core_verify::{
+    InstalledPlan, PlanSchema,
     upgrade::{
         ConsumerContract, LockSnapshot, LockUpgradeInput, RowWork, SchemaChange, UpgradeCheckInput,
         UpgradeRejection, verify_upgrade,
@@ -929,7 +930,7 @@ impl SpaceInstance {
             }
         }
         let mut private = None;
-        let mut peers = BTreeMap::<LineageId, (Saved, &[u8])>::new();
+        let mut peers = BTreeMap::<LineageId, (Saved, PrivatePlan<'_>)>::new();
         let mut removed = Vec::new();
         if let Some(branch) = &branch {
             let instance = reserved_instance(&self.store)?;
@@ -973,10 +974,20 @@ impl SpaceInstance {
             .as_ref()
             .zip(previous)
             .map(|(plan, saved)| {
-                commonfabric_core_verify::PlanSchema::stored(plan, saved.plan_hash)
+                if let Some((_, private)) = peers.get(&lineage)
+                    && !private.imports.is_empty()
+                {
+                    let imports = private.checked_imports()?;
+                    return PlanSchema::stored_with_imports(
+                        plan,
+                        saved.plan_hash,
+                        &imports.iter().collect::<Vec<_>>(),
+                    )
+                    .map_err(|_| INVALID);
+                }
+                PlanSchema::stored(plan, saved.plan_hash).map_err(|_| INVALID)
             })
-            .transpose()
-            .map_err(|_| INVALID)?;
+            .transpose()?;
         let verified = prior.as_ref().unwrap_or(&candidate);
         let prior_lock = match previous {
             None => Some(compiled.lock),
@@ -1251,9 +1262,35 @@ pub fn reserved_instance(store: &Store) -> binding::Result<Id> {
     ))
 }
 
+/// Executable bytes scoped to one branch installation. Followed imports
+/// are journaled in dependency order after the signed Apply arguments.
+#[derive(Clone, Copy)]
+pub struct PrivatePlan<'a> {
+    pub root: &'a [u8],
+    pub imports: &'a [LoggedArgument],
+}
+
+impl PrivatePlan<'_> {
+    /// Rebuilds the dependency closure without installing it on main.
+    pub(crate) fn checked_imports(&self) -> binding::Result<Vec<InstalledPlan>> {
+        let mut imports = Vec::with_capacity(self.imports.len());
+        for arg in self.imports {
+            let hash = PlanHash(content_hash(&arg.value));
+            let plan = InstalledPlan::install_with_imports(
+                &arg.value,
+                hash,
+                &imports.iter().collect::<Vec<_>>(),
+            )
+            .map_err(|_| INVALID)?;
+            imports.push(plan);
+        }
+        Ok(imports)
+    }
+}
+
 /// The executable and lock installed by a private source save or release.
 pub struct BranchInstallation<'a> {
-    pub executable: &'a [u8],
+    pub executable: PrivatePlan<'a>,
     pub saved: Saved,
     pub plan: ExecutablePlan,
     pub lock: Vec<u8>,
@@ -1271,7 +1308,10 @@ pub fn decode_branch_installation(
         let (receipt, plan) = rehearsal_details(event, index)?;
         return Ok(Some(BranchInstallation {
             saved: receipt.saved,
-            executable: &event.arguments[0].value,
+            executable: PrivatePlan {
+                root: &event.arguments[0].value,
+                imports: &[],
+            },
             plan,
             lock: receipt.lock,
         }));
@@ -1284,7 +1324,7 @@ pub fn decode_branch_installation(
     if !event.outcome.applied() || event.target != apply.encode() {
         return Ok(None);
     }
-    let [code, lock, _, ..] = event.arguments.as_slice() else {
+    let [code, lock, _, _, _, _, imports @ ..] = event.arguments.as_slice() else {
         return Err(INVALID);
     };
     let (plan, hash) =
@@ -1304,7 +1344,10 @@ pub fn decode_branch_installation(
         saved,
         plan,
         lock: lock.value.clone(),
-        executable: &code.value,
+        executable: PrivatePlan {
+            root: &code.value,
+            imports,
+        },
     }))
 }
 
