@@ -375,7 +375,9 @@ impl Read<'_> {
                     let mut evaluate = || {
                         let source = q.nodes.first().and_then(|n| match n.operator {
                             Operator::Scan { relation }
-                                if !historical && !has_text && !restrict_index =>
+                                if !historical && !has_text && !restrict_index
+                                    // Indexed reads bypass display-only masking.
+                                    && !demand.display_views.contains(&id) =>
                             {
                                 Some(indexed::Source::Sqlite(snapshot, key(plan, relation)))
                             }
@@ -832,7 +834,7 @@ impl ExecSpaceCore {
         }
         .project_at(&verified, &mut demand, &mut Worlds::default(), true)?;
         policy.mounts = mounts;
-        host.bind_slots(&mut policy, &demand, &applied)?;
+        let inputs = policy.inputs.clone();
         let mut rows = world::rows(
             old.sequenced(),
             plan,
@@ -850,6 +852,7 @@ impl ExecSpaceCore {
             read.labels,
             &views,
         )?);
+        host.bind_slots(&mut policy, &demand, &applied, &rows)?;
         let support = demand.support(
             old.sequenced(),
             plan,
@@ -887,6 +890,7 @@ impl ExecSpaceCore {
         if !changes.is_empty() {
             projections.insert(sub, changes);
         }
+        policy.inputs = inputs;
         let root = host.root.as_ref().ok_or("Missing current image")?;
         let mut rows = world::rows(
             root,
@@ -941,7 +945,7 @@ impl ExecSpaceCore {
             .ok_or("Missing current policy")?
             .mounts
             .clone();
-        host.bind_slots(&mut policy, current, &current.applied)?;
+        host.bind_slots(&mut policy, current, &current.applied, &rows)?;
         let release = Release {
             plan: &verified,
             session: &peer.session,

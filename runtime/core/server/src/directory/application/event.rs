@@ -245,7 +245,7 @@ impl Live {
             || plan.policies.values().any(|p| p.condition(atom_kind::REVIEWED_HANDLER).is_none())
             || !configured && (!plan.interface.requires.is_empty()
                 || plan.inputs.values().any(|i| i.wish.is_some()))
-            || settings.requires_review(&installed, handler, Some(VerbId(m.handler)))
+            || settings.requires_review(&installed, handler)
             || plan.interface.opened_handlers.contains(&handler)
             || plan
                 .relations
@@ -466,7 +466,7 @@ impl Live {
                 .access(&self)
                 .is_none_or(|r| !r.can_write() || r < role)
                 || !self.core.admits_verb(actor, Some(role))
-                || settings.requires_review(&installed, handler, Some(VerbId(m.handler)))
+                || settings.requires_review(&installed, handler)
             {
                 break;
             }
@@ -1102,12 +1102,8 @@ impl Live {
                     time,
                     seed,
                 );
-                let missing_evidence = message.evidence.is_none()
-                    && settings.requires_review(
-                        &installed,
-                        handler,
-                        installed.ui.is_none().then_some(VerbId(message.handler)),
-                    );
+                let missing_evidence =
+                    message.evidence.is_none() && settings.requires_review(&installed, handler);
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
                 {
                     Err(ReasonClass::Evidence)
@@ -2206,15 +2202,12 @@ impl Execution<'_> {
             } else {
                 None
             };
-            let surface = settings
-                .filter(|_| installed.ui.is_none() || template.is_some())
-                .and_then(|settings| {
-                    settings.surface(
-                        installed.hash,
-                        message.handler,
-                        template.as_ref().map(|(action, state)| (action, state)),
-                    )
-                });
+            let surface = settings.and_then(|settings| match template.as_ref() {
+                Some((action, state)) => {
+                    settings.surface(installed.hash, handler.0, Some((action, state)))
+                }
+                None => settings.surface(installed.hash, definition.exported_verb?.0, None),
+            });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
                 let approval = crate::directory::gesture::verify_gesture(
                     &mut self.reader.borrow_mut(),

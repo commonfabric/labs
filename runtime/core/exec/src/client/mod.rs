@@ -1746,6 +1746,8 @@ impl BrowserCore {
                     &verified, &world, &session, &identity, &bindings, &authority,
                 ),
                 &policy,
+                &request,
+                &self.session_local,
                 &mut delivered,
                 &mut self.labels,
             )?;

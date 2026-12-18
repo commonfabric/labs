@@ -186,7 +186,7 @@ async fn mount(
     let template = plan.templates.values().next().unwrap();
     let template_hash = template_hash(template).unwrap();
     let mut settings = policy(json!({
-        "plan": hex::encode(hash), "verb": export.handler.0,
+        "plan": hex::encode(hash), "kind": "template", "verb": export.handler.0,
         "template": hex::encode(template_hash), "action": "0",
         "purpose": "save", "inputs": {"0": "detail"}
     }));

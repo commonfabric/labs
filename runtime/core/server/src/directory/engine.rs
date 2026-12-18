@@ -568,7 +568,7 @@ pub(super) fn invocation(
     let handler = HandlerId(event.handler);
     (event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
-        || policy.requires_review(&installed, handler, None)
+        || policy.requires_review(&installed, handler)
         || installed.plan.interface.opened_handlers.contains(&handler))
     .then_some(Invocation::Action)
 }
@@ -757,10 +757,24 @@ impl Live {
         mut self,
         peer: &Arc<Peer>,
         message: ClientMessage,
+        once: bool,
         policy: &CreationPolicy,
     ) -> HostResult<Self> {
         let id = self.core.space_id();
         let root = self.reader.borrow_mut().read(|s| s.root_instance())?;
+        let one_shot = match &message {
+            ClientMessage::Subscribe(m) if once => {
+                if peer.subs.lock().unwrap().contains_key(&m.sub_id) {
+                    peer.refuse(&crate::http::socket::Request::View(
+                        message,
+                        Default::default(),
+                    ));
+                    return Ok(self);
+                }
+                Some(m.sub_id)
+            }
+            _ => None,
+        };
         let target = match &message {
             ClientMessage::Subscribe(m) => Some(m.instance.as_slice()),
             ClientMessage::Event(m) => Some(m.instance.as_slice()),
@@ -876,7 +890,7 @@ impl Live {
             });
         }
         match &message {
-            ClientMessage::Subscribe(m) => {
+            ClientMessage::Subscribe(m) if !once => {
                 peer.subs.lock().unwrap().insert(m.sub_id, id.to_vec());
             }
             ClientMessage::Unsubscribe(m) => {
@@ -890,7 +904,17 @@ impl Live {
         if matches!(message, ClientMessage::Event(_)) {
             engine.clients[&peer.id].session.expect_reply();
         }
-        queue.request(engine.clients[&peer.id].session.clone(), message, size)?;
+        let mode = if one_shot.is_some() {
+            crate::queue::ViewMode::Once
+        } else {
+            crate::queue::ViewMode::Live
+        };
+        queue.request_with_mode(
+            engine.clients[&peer.id].session.clone(),
+            message,
+            size,
+            mode,
+        )?;
         if writing {
             let directory = self
                 .application
@@ -900,6 +924,9 @@ impl Live {
             engine.publication = directory.stage_engine_rules(&store, id, peer)?;
         }
         let store = Self::pump(&mut self.engine, store, self.generation)?;
+        if let Some(sub) = one_shot {
+            peer.ids.lock().unwrap().end(id, sub);
+        }
         if opening {
             self.core = SpaceInstance::open(store, policy.sender_role)?;
             policy.configure(&mut self.core);
@@ -974,12 +1001,21 @@ impl Live {
         }
     }
 
-    /// The proposer receives subscription ends with the delete receipt.
-    /// Retiring the other clients must leave its socket available to send it.
-    pub(super) fn detach_proposer(&mut self, peer: &Peer, ended: &mut Vec<(u32, u32)>) {
-        self.end_browser_reads(peer, ended);
+    /// A shell can submit deletion on a different session from its mounted
+    /// view. End every mount without closing the socket carrying the receipt.
+    pub(super) fn detach_browsers(&mut self, proposer: &Peer, ended: &mut Vec<(u32, u32)>) {
+        let Some(engine) = &self.engine else { return };
+        for peer in engine.clients.values().filter_map(|c| c.peer.upgrade()) {
+            if peer.id == proposer.id {
+                self.end_browser_reads(&peer, ended);
+            } else {
+                let mut reads = Vec::new();
+                self.end_browser_reads(&peer, &mut reads);
+                self.end_subscriptions(&peer, &reads);
+            }
+        }
         if let Some(engine) = &mut self.engine {
-            engine.clients.remove(&peer.id);
+            engine.clients.clear();
         }
     }
 
@@ -1373,7 +1409,17 @@ impl Engine {
                     if let Some(bytes) = client.session.next_write(Some(wake)) {
                         let message = ServerMessage::decode(&bytes);
                         if let Ok(message) = &message {
-                            peer.ids.lock().unwrap().delivery(self.id, message);
+                            let mut ids = peer.ids.lock().unwrap();
+                            ids.delivery(self.id, message);
+                            // Session inputs have synthesized keys and no stored rows.
+                            // Register them only for the lifetime of this delivered mount.
+                            if let ServerMessage::First(first) = message {
+                                let inputs = self
+                                    .core
+                                    .get_mut()
+                                    .session_inputs(client.session.acting.id, first.sub_id);
+                                ids.session_inputs(self.id, first.sub_id, inputs);
+                            }
                         }
                         if matches!(message, Ok(ServerMessage::Refusal(_)))
                             || matches!(

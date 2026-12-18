@@ -11,10 +11,20 @@ use commonfabric_core_kernel::trusted::{
 };
 use serde::Deserialize;
 
+#[derive(Clone, Copy, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(rename_all = "lowercase")]
+pub enum SurfaceKind {
+    #[default]
+    Verb,
+    Template,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Surface {
     pub plan: String,
+    #[serde(default)]
+    pub kind: SurfaceKind,
     pub verb: u32,
     pub template: String,
     pub action: String,
@@ -24,8 +34,8 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub fn matches(&self, plan: PlanHash, verb: u32) -> bool {
-        self.verb == verb && self.plan == hex(&plan.0)
+    pub fn matches_export(&self, plan: PlanHash, verb: VerbId) -> bool {
+        self.kind == SurfaceKind::Verb && self.verb == verb.0 && self.plan == hex(&plan.0)
     }
 }
 
@@ -40,7 +50,9 @@ fn exported_review_ignores_a_colliding_handler_number() {
     let mut plan = crate::exec_core::fixture::fixture();
     let mut handler = plan.handlers.values().next().unwrap().clone();
     handler.exported_verb = Some(VerbId(9));
-    plan.handlers.insert(HandlerId(7), handler);
+    plan.handlers.insert(HandlerId(7), handler.clone());
+    handler.exported_verb = Some(VerbId(7));
+    plan.handlers.insert(HandlerId(8), handler);
     let installed = super::views::InstancePlan {
         plan: plan.into(),
         hash: PlanHash([1; 32]),
@@ -52,6 +64,7 @@ fn exported_review_ignores_a_colliding_handler_number() {
     let policy = super::CreationPolicy {
         reviewed_actions: vec![Surface {
             plan: hex(&installed.hash.0),
+            kind: SurfaceKind::Verb,
             verb: 7,
             template: hex(&[2; 32]),
             action: "confirm".into(),
@@ -60,26 +73,28 @@ fn exported_review_ignores_a_colliding_handler_number() {
         }],
         ..Default::default()
     };
-    assert!(!policy.requires_review(&installed, HandlerId(7), Some(VerbId(9))));
-    assert!(policy.requires_review(&installed, HandlerId(8), Some(VerbId(7))));
-    assert!(!policy.requires_review(&installed, HandlerId(7), None));
+    assert!(!policy.requires_review(&installed, HandlerId(7)));
+    assert!(policy.requires_review(&installed, HandlerId(8)));
 }
 
 impl super::CreationPolicy {
-    /// A template binds a reviewed writer. Deployment verbs are matched
-    /// only against an exported invocation's wire ID.
+    /// Both wire identities of an exported handler share its deployment policy.
     pub(super) fn requires_review(
         &self,
         installed: &super::views::InstancePlan,
         handler: HandlerId,
-        export: Option<VerbId>,
     ) -> bool {
         installed.plan.interface.reviewed_writers.contains(&handler)
-            || export.is_some_and(|verb| {
-                self.reviewed_actions
-                    .iter()
-                    .any(|surface| surface.matches(installed.hash, verb.0))
-            })
+            || installed
+                .plan
+                .handlers
+                .get(&handler)
+                .and_then(|h| h.exported_verb)
+                .is_some_and(|verb| {
+                    self.reviewed_actions
+                        .iter()
+                        .any(|s| s.matches_export(installed.hash, verb))
+                })
     }
 
     /// Resolves the same endorsement at challenge and commit. An explicit
@@ -90,11 +105,15 @@ impl super::CreationPolicy {
         verb: u32,
         binding: Option<(&TemplateReview, &super::application::TemplateAction)>,
     ) -> Option<EndorsedSurface<'_>> {
-        let configured = self.reviewed_actions.iter().find(|s| {
-            s.matches(plan, verb)
-                && binding.is_none_or(|(a, _)| {
-                    s.template == hex(&a.template_hash) && s.action == a.action_node.to_string()
-                })
+        let configured = self.reviewed_actions.iter().find(|s| match binding {
+            None => s.matches_export(plan, VerbId(verb)),
+            Some((a, _)) => {
+                s.kind == SurfaceKind::Template
+                    && s.verb == verb
+                    && s.plan == hex(&plan.0)
+                    && s.template == hex(&a.template_hash)
+                    && s.action == a.action_node.to_string()
+            }
         });
         if let Some(surface) = configured {
             if binding.is_some_and(|(_, state)| state.inputs != surface.inputs) {
@@ -109,6 +128,7 @@ impl super::CreationPolicy {
         let endorsement = self.endorsed_plans.get(&hex(&plan.0))?;
         let surface = Surface {
             plan: endorsement.clone(),
+            kind: SurfaceKind::Template,
             verb,
             template: hex(&action.template_hash),
             action: action.action_node.to_string(),

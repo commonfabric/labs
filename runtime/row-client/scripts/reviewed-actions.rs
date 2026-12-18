@@ -34,6 +34,7 @@ pub fn reviewed_actions(plan: &ExecutablePlan) -> Vec<Value> {
             }
             actions.push(json!({
                 "plan": digest,
+                "kind": "template",
                 "verb": handler.0,
                 "template": hex(&template_hash(template).unwrap()),
                 "action": node.to_string(),

@@ -677,7 +677,7 @@ impl Running {
             None
         };
         let view = match &turn {
-            Turn::View(request) => Some(request),
+            Turn::View(request, _) => Some(request),
             _ => replacement.as_ref(),
         };
         if let Some(request) = view
@@ -710,16 +710,19 @@ impl Running {
             ));
             return Ok(true);
         }
-        if let Turn::View(Request {
-            session,
-            message:
-                ClientMessage::DesignateRoot {
-                    client_event_id,
-                    space,
-                    instance,
-                },
-            ..
-        }) = &turn
+        if let Turn::View(
+            Request {
+                session,
+                message:
+                    ClientMessage::DesignateRoot {
+                        client_event_id,
+                        space,
+                        instance,
+                    },
+                ..
+            },
+            _,
+        ) = &turn
         {
             if !session.closed.is_cancelled() {
                 let committed = *space == queue.id
@@ -766,7 +769,7 @@ impl Running {
             Turn::ReserveIngress => {}
             Turn::SourceChanged(id) => {
                 if let Some(request) = replacement {
-                    worker.view(queue, request, true)?;
+                    worker.view(queue, request, super::ViewMode::Replace)?;
                 }
                 if worker.subscribed.sessions.contains_key(&id) {
                     let delivery = worker.core.source_changed(
@@ -790,7 +793,7 @@ impl Running {
                 return Ok(true);
             }
 
-            Turn::View(request) => worker.view(queue, request, false)?,
+            Turn::View(request, mode) => worker.view(queue, request, mode)?,
         }
         worker.refresh_editors(&[], &[]);
         if pattern {
@@ -857,8 +860,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         &mut self,
         queue: &Queue,
         request: Request<ClientMessage>,
-        replacement: bool,
+        mode: super::ViewMode,
     ) -> HostResult<()> {
+        let replacement = mode == super::ViewMode::Replace;
         let session = request.session;
         if session.closed.is_cancelled() {
             return Ok(());
@@ -877,7 +881,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     .sessions
                     .entry(acting.id)
                     .or_insert_with(|| (acting, HashSet::new()));
-                if message.space != queue.id {
+                if message.space != queue.id
+                    || mode == super::ViewMode::Once && active.contains(&sub_id)
+                {
                     refusal(sub_id, request_id, Refusal::Refused)
                 } else if !active.contains(&sub_id)
                     && active.len() + session.clearing()
@@ -893,6 +899,20 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 } else {
                     let reply = self.core.subscribe(read, acting, message.clone())?;
                     match reply {
+                        ViewReply::Delivery(mut first) if mode == super::ViewMode::Once => {
+                            self.core.unsubscribe(
+                                CoreRead {
+                                    worlds: self.worlds,
+                                    sequencer: self.sequencer,
+                                    labels: self.labels,
+                                },
+                                acting,
+                                sub_id,
+                            );
+                            first.sub_id = sub_id;
+                            first.request_id = request_id;
+                            ServerMessage::First(first)
+                        }
                         ViewReply::Delivery(mut first) => {
                             active.insert(sub_id);
                             self.subscribed.demand_changed = true;
@@ -1336,7 +1356,7 @@ impl SpaceConfig {
                 return Ok(messages);
             }
             if let Some(request) = resync_request(worker.core, session.clone()) {
-                worker.view(&queue, request, true)?;
+                worker.view(&queue, request, super::ViewMode::Replace)?;
             }
         }
     }

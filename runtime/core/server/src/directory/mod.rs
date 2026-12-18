@@ -339,7 +339,7 @@ mod gesture;
 mod receipts;
 mod review;
 pub mod system;
-pub use gesture::Surface;
+pub use gesture::{Surface, SurfaceKind};
 mod routing;
 mod views;
 mod work;

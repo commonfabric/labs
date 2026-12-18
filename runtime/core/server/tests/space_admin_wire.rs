@@ -1970,19 +1970,28 @@ export const Page = pattern((s: PatternState<{title:Default<string,"Page">}>) =>
     let Value::Bytes(instance) = result(&frame) else {
         panic!("{frame:?}")
     };
-    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
-    let (mut browser, _) = socket::subscription(
-        browser,
-        target.0.to_vec(),
-        instance.clone(),
-        false,
-        lock.views.active["entry#Page.[UI]"],
-    )
-    .await;
+    let mount = || async {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        socket::subscription(
+            browser,
+            target.0.to_vec(),
+            instance.clone(),
+            false,
+            lock.views.active["entry#Page.[UI]"],
+        )
+        .await
+        .0
+    };
+    let mut browser = mount().await;
+    let mut observer = mount().await;
     let reply = commit(&mut browser, target, 9, SpaceVerb::Delete(target.0)).await;
     assert!(
         matches!(&reply.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition, Disposition::Committed { .. }))
     );
+    let (frame, ended) = FrameMessage::decode_batch(&receive(&mut observer).await).unwrap();
+    assert!(frame.replies.is_empty());
+    assert_eq!(ended.len(), 1);
+    assert_eq!((ended[0].sub_id, ended[0].request_id), (1, 42));
     server.stop().await;
 }
 

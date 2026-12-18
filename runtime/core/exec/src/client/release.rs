@@ -159,6 +159,14 @@ impl Recipient {
             .flat_map(|s| s.support.iter().map(|key| &s.rows[key]))
     }
 
+    /// Returns the last checked rows, including projected editor inputs.
+    pub fn confirmed_rows(&self, subscription: u32) -> impl Iterator<Item = &ConfirmedRow> {
+        self.subscriptions
+            .get(&subscription)
+            .into_iter()
+            .flat_map(|s| s.rows.values())
+    }
+
     /// Returns a row from the last checked image for this subscription.
     pub fn confirmed(&self, subscription: u32, id: &[u8; 32]) -> Option<&ConfirmedRow> {
         self.subscriptions.get(&subscription)?.rows.get(id)

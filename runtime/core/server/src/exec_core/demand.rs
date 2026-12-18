@@ -17,6 +17,9 @@ pub(super) struct Demand {
     pub applied: BTreeMap<Id, PlanHash>,
     pub member_interfaces: BTreeSet<InterfaceId>,
     pub slots: BTreeSet<views::Slot>,
+    pub user_editors: BTreeMap<InputId, UserEditor>,
+    pub display_views: BTreeSet<ViewId>,
+    pub session_inputs: BTreeSet<[u8; 32]>,
     pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub projected_only: bool,
@@ -35,6 +38,24 @@ pub(super) struct Demand {
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
     >,
+}
+
+pub(super) struct UserEditor {
+    field: FieldUse,
+    copies: BTreeSet<(ViewId, FieldId)>,
+}
+
+impl UserEditor {
+    fn shown(&self, image: &views::Image, value: &Stored) -> bool {
+        image.iter().any(|((view, _), output)| {
+            output.rows.iter().any(|row| {
+                row.fields.iter().any(|(&column, copy)| {
+                    self.copies.contains(&(*view, FieldId(column)))
+                        && copy.value.as_ref() == Some(value)
+                })
+            })
+        })
+    }
 }
 
 fn checked_destinations(plan: &ExecutablePlan) -> bool {
@@ -67,6 +88,45 @@ impl Demand {
         }
     }
 
+    // A private editor needs its stored value for the browser to verify
+    // the binding. Keep only direct copies already in the checked window.
+    fn editor_rows(
+        &self,
+        plan: &ExecutablePlan,
+        root: &image::Root,
+        reader: &Reader,
+        policy: &BrowserPolicy,
+        image: &views::Image,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        if self.user_editors.is_empty() || policy.inputs.is_empty() {
+            return Ok(vec![]);
+        }
+        let relations = self
+            .user_editors
+            .values()
+            .map(|editor| editor.field.relation)
+            .collect::<BTreeSet<_>>();
+        let mut rows = world::rows(root, plan, reader.clone(), relations)?;
+        if let Some(directory) = &reader.selection.directory {
+            directory.bind(plan, policy, &mut rows)?;
+        }
+        rows.retain_mut(|entry| {
+            let row = &mut entry.row;
+            // A sibling write must not change the browser's editor version.
+            row.version = 0;
+            row.fields.retain(|id, value| {
+                self.user_editors.values().any(|editor| {
+                    editor.field.relation == entry.relation
+                        && editor.field.field.0 == *id
+                        && editor.shown(image, value)
+                })
+            });
+            row.field_labels.retain(|id, _| row.fields.contains_key(id));
+            !row.fields.is_empty()
+        });
+        Ok(rows)
+    }
+
     /// A checked list can supply its storage keys only when the viewer can
     /// read the entire occurrence and the list released every stored value.
     /// Probe by the displayed IDs to bound work by the size of the window.
@@ -78,10 +138,11 @@ impl Demand {
         labels: &LabelStore,
         image: &views::Image,
     ) -> HostResult<Vec<ConfirmedRow>> {
-        if self.prediction.is_empty() {
-            return Ok(vec![]);
-        }
         let plan = release.plan.executable();
+        let mut confirmed = self.editor_rows(plan, root, &reader, release.policy, image)?;
+        if self.prediction.is_empty() {
+            return Ok(confirmed);
+        }
         let (viewer, display) = checked(release.policy.session(
             release.session,
             0,
@@ -120,7 +181,8 @@ impl Demand {
                 }
             }
         }
-        Ok(rows.into_values().collect())
+        confirmed.extend(rows.into_values());
+        Ok(confirmed)
     }
 
     pub fn empty_views(&self) -> views::Image {
@@ -143,6 +205,8 @@ impl Demand {
         let mut slots = BTreeSet::from([(subscription.view, 0)]);
         let mut mounted = BTreeSet::from([subscription.view]);
         let mut member_interfaces = BTreeSet::new();
+        let mut user_editors = BTreeMap::new();
+        let mut display_views = BTreeSet::new();
         let mut session_editors = BTreeMap::<ViewId, BTreeMap<FieldId, FieldUse>>::new();
         let mut text_properties = BTreeMap::<ViewId, BTreeMap<FieldId, SinkClass>>::new();
         let verified = assets
@@ -163,15 +227,35 @@ impl Demand {
             // An ordinary property can refuse text that the viewer may read.
             // Send a checked projection so a local query cannot refill the hole.
             for (&hole_id, hole) in &template.holes {
+                if matches!(
+                    hole.sink,
+                    SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
+                ) {
+                    display_views.insert(template.view);
+                }
                 if let Some(editor) = verified.text_editor(id, hole_id) {
                     if let Some(field) = policy.inputs.get(&editor.input)
-                        && plan.relations[&field.relation].scope == Scope::PerSession
                         && field.field == editor.field
                     {
-                        session_editors
-                            .entry(template.view)
-                            .or_default()
-                            .insert(hole.field, field.clone());
+                        match plan.relations[&field.relation].scope {
+                            Scope::PerUser => {
+                                user_editors
+                                    .entry(editor.input)
+                                    .or_insert_with(|| UserEditor {
+                                        field: field.clone(),
+                                        copies: BTreeSet::new(),
+                                    })
+                                    .copies
+                                    .insert((template.view, hole.field));
+                            }
+                            Scope::PerSession => {
+                                session_editors
+                                    .entry(template.view)
+                                    .or_default()
+                                    .insert(hole.field, field.clone());
+                            }
+                            Scope::PerSpace => {}
+                        }
                     }
                     continue;
                 }
@@ -332,6 +416,8 @@ impl Demand {
             // Deliver only the checked outputs for every view of this plan.
             remote.extend(&mounted);
             targets.clear();
+        } else {
+            user_editors.clear();
         }
         if mounted
             .iter()
@@ -370,6 +456,18 @@ impl Demand {
             slots,
             mounted,
             targets,
+            user_editors,
+            display_views,
+            session_inputs: policy
+                .inputs
+                .values()
+                .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)
+                .map(|field| {
+                    *client::session_key(policy.instance, field.relation, policy.partition)
+                        .id
+                        .as_bytes()
+                })
+                .collect(),
             session_editors,
             text_properties,
             remote,

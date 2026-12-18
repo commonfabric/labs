@@ -1480,14 +1480,19 @@ impl BrowserBindings {
         policy: &mut BrowserPolicy,
         demand: &Demand,
         members: &BTreeMap<Id, PlanHash>,
+        rows: &[ConfirmedRow],
     ) -> HostResult<()> {
         if demand.projected_only {
             let plan = self.assets.entries[&demand.subscription.plan]
                 .installed
                 .verified();
-            policy
-                .inputs
-                .retain(|_, f| plan.relations[&f.relation].scope == Scope::PerSession);
+            policy.inputs.retain(|id, f| {
+                plan.relations[&f.relation].scope == Scope::PerSession
+                    || demand.user_editors.contains_key(id)
+                        && rows.iter().any(|row| {
+                            row.relation == f.relation && row.row.fields.contains_key(&f.field.0)
+                        })
+            });
         }
         policy.members.clone_from(members);
         let children = self
@@ -1592,6 +1597,7 @@ impl BrowserBindings {
                 && !plan.relations[relation].indexes.is_empty()
                 && image.sequenced().relation(key(plan, *relation)).is_none()
                 && !columns::private(plan)
+                && !demand.display_views.contains(&view)
                 && !self.installations[&policy.instance].selection.scoped()
                 && projection::indexed(
                     &verified,
@@ -1670,7 +1676,7 @@ impl BrowserBindings {
             demand.mask_editor(plan, &policy.inputs, row);
         }
         policy.mounts = mounts;
-        self.bind_slots(&mut policy, &demand, &applied)?;
+        self.bind_slots(&mut policy, &demand, &applied, &rows)?;
         let support = demand.support(
             image.sequenced(),
             plan,
@@ -2014,12 +2020,10 @@ impl BrowserBindings {
                             })
                             .copied(),
                     );
-                    if !unavailable {
-                        self.bind_slots(&mut policy, demand, &applied)?;
-                    }
-                    applied_updates.push((sub, applied));
-                    if !demand.prediction.is_empty() {
-                        let rows = demand.prediction_rows(
+                    let rows = if unavailable {
+                        vec![]
+                    } else {
+                        demand.prediction_rows(
                             Release {
                                 plan: &verified,
                                 policy: &policy,
@@ -2029,14 +2033,16 @@ impl BrowserBindings {
                             self.reader(peer.actor.principal, instance),
                             labels,
                             &current,
-                        )?;
+                        )?
+                    };
+                    if !unavailable {
+                        self.bind_slots(&mut policy, demand, &applied, &rows)?;
+                    }
+                    applied_updates.push((sub, applied));
+                    if !demand.prediction.is_empty() || !demand.user_editors.is_empty() {
                         let mut removed = peer
                             .recipient
-                            .views(sub)
-                            .into_iter()
-                            .flat_map(|views| views.values())
-                            .flat_map(|output| &output.rows)
-                            .filter_map(|row| peer.recipient.confirmed(sub, row.id.as_bytes()))
+                            .confirmed_rows(sub)
                             .map(|entry| (entry.row.id, entry.relation))
                             .collect::<BTreeMap<_, _>>();
                         for row in rows {
@@ -2066,7 +2072,7 @@ impl BrowserBindings {
                         projections.insert(sub, changes);
                     }
                 } else if !unavailable {
-                    self.bind_slots(&mut policy, demand, &demand.applied)?;
+                    self.bind_slots(&mut policy, demand, &demand.applied, &[])?;
                 }
                 let policy_changed = role_changed
                     || peer
@@ -3282,6 +3288,16 @@ impl ExecSpaceCore {
             .flat_map(|peer| peer.demand.iter())
             .map(|(&sub, demand)| (sub, demand.request_id))
             .collect()
+    }
+
+    pub(crate) fn session_inputs(&self, id: SessionId, sub: u32) -> BTreeSet<[u8; 32]> {
+        self.bindings
+            .peers
+            .get(&id)
+            .and_then(|peer| peer.demand.get(&sub))
+            .filter(|d| d.withdrawn.is_none())
+            .map(|d| d.session_inputs.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn mounted(&self, id: SessionId, instance: [u8; 32], hash: PlanHash) -> bool {

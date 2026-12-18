@@ -1075,6 +1075,7 @@ async fn reviewed_commit(case: Reception) {
     for restart in [false, true] {
         let settings =
             serde_json::from_value(json!({"max_unspent_reviews":2,"reviewed_actions": [{
+                "kind": if reviewed { "template" } else { "verb" },
                 "plan": hash, "verb": binding, "template": template,
                 "action": action, "purpose": "save", "inputs": inputs
             }]}))

@@ -785,6 +785,7 @@ impl Directory {
                 || surface.purpose.is_empty()
                 || !actions.insert((
                     &surface.plan,
+                    surface.kind,
                     surface.verb,
                     &surface.template,
                     &surface.action,

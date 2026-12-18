@@ -841,33 +841,38 @@ impl Projection {
             ranges.push((relation, source, slots));
         }
         self.register(&changed)?;
-        for r in &changed {
-            if inputs.contains(&r.relation) {
-                if reader.selection.directory.is_some() {
-                    headers.push(r.clone());
-                    continue;
-                }
-                headers.push(ConfirmedRow {
-                    relation: r.relation,
-                    row: image::Row {
-                        id: r.row.id,
-                        labels: r.row.labels,
-                        expiry: r.row.expiry,
-                        ..Default::default()
-                    },
-                });
-            }
-        }
+        let header = |r: &ConfirmedRow| ConfirmedRow {
+            relation: r.relation,
+            row: image::Row {
+                id: r.row.id,
+                labels: r.row.labels,
+                expiry: r.row.expiry,
+                ..Default::default()
+            },
+        };
+        let singletons = changed.iter().filter(|r| inputs.contains(&r.relation));
         if let Some(directory) = &reader.selection.directory {
+            headers.extend(singletons.cloned());
             directory.bind(plan, policy, &mut headers)?;
             headers.retain(|r| plan.relations[&r.relation].scope != Scope::PerSession);
-        }
-        restore(&mut headers)?;
-        self.update(plan, policy, labels, headers, false)?;
-        if let Some(directory) = &reader.selection.directory {
+            restore(&mut headers)?;
+            // Bind the singleton keys first. Their fields can refer to rows
+            // in later batches, so decode them with the full visible index.
+            self.update(
+                plan,
+                policy,
+                labels,
+                headers.iter().map(header).collect(),
+                false,
+            )?;
+            self.update(plan, policy, labels, headers, true)?;
             directory.apply_references(plan, &mut self.world, &mut self.dictionary)?;
             crate::directory::application::inputs::attach(plan, policy, &mut self.world)
                 .ok_or("Invalid collection binding")?;
+        } else {
+            headers.extend(singletons.map(header));
+            restore(&mut headers)?;
+            self.update(plan, policy, labels, headers, false)?;
         }
         for (relation, source, slots) in ranges {
             for chunk in slots.chunks(BATCH) {

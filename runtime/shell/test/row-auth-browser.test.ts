@@ -62,6 +62,7 @@ async function withOwner(
     });
     expect(build.success, new TextDecoder().decode(build.stderr)).toBe(true);
     const target = Deno.env.get("CF_TARGET") ??
+      Deno.env.get("CARGO_TARGET_DIR") ??
       fromFileUrl(new URL("runtime/core/target", root));
     const cli = join(target, "debug/cf");
     const key = join(dir, "owner.key");

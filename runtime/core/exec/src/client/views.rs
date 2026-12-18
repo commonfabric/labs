@@ -1573,12 +1573,32 @@ pub(super) fn guarded_editor(
 pub(super) fn overlay(
     evaluator: &Evaluator,
     policy: &BrowserPolicy,
+    request: &BrowserSubscription,
+    local: &[SessionOverlay],
     outputs: &mut Delivered,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
     let plan = evaluator.plan();
     // A server projection cannot contain another tab's entries.
     outputs.retain(|(id, _), _| plan.queries[id].presence_fields(plan).is_empty());
+    // A server-only handler can update a captured argument even when the
+    // browser cannot replay its writes. A synthesized default is not a draft.
+    let edited: PlanSet<_> = local
+        .iter()
+        .filter(|state| {
+            state.space == request.space
+                && state.instance == request.instance
+                && state.plan == request.plan
+        })
+        .flat_map(|state| &state.edits)
+        .filter_map(|edit| match &edit.change {
+            RowChange::Set(key, field, _) => Some((key.relation, *field)),
+            _ => None,
+        })
+        .collect();
+    if edited.is_empty() {
+        return Ok(());
+    }
     for ((id, _), output) in outputs.iter_mut() {
         let query = &plan.queries[id];
         let (function, arguments, sources, array) =
@@ -1620,6 +1640,7 @@ pub(super) fn overlay(
                 }) = query.parameters.iter().find(|p| p.id == *id)
                 && let Some(field) = policy.inputs.get(input)
                 && plan.relations[&field.relation].scope == Scope::PerSession
+                && edited.contains(&(field.relation, field.field))
             {
                 copies.insert(
                     ValueId((sources.len() + i) as u32),

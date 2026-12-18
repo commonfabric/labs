@@ -529,7 +529,10 @@ impl<'a> Provider<'a> {
             } else if matches!(
                 plan.types[plan.inputs[&input].ty.0 as usize],
                 TypeDef::Array { .. }
-            ) {
+            ) && plan.inputs[&input].wish.is_none()
+            {
+                // The evaluator resolves a collection wish when its branch
+                // opens. Reading it here would bypass an isReady guard.
                 let collection =
                     Id::from_bytes(demand.subscription.instance.as_slice().try_into()?);
                 provider.array(evaluator, labels, input, collection)?;
@@ -557,7 +560,16 @@ impl<'a> Provider<'a> {
             else {
                 continue;
             };
-            if self.assets.provider(interface).is_some() {
+            // An inside link can name a different space. The recipient's
+            // link resolver checks it and replaces the handle with an
+            // address or withholds the destination before delivery.
+            if self.assets.provider(interface).is_some()
+                || plan.templates.values().filter(|t| t.view == view).any(|t| {
+                    t.holes
+                        .values()
+                        .any(|h| h.field == *id && h.sink == SinkClass::InsideLink)
+                })
+            {
                 continue;
             }
             for row in &mut output.rows {

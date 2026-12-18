@@ -2611,11 +2611,9 @@ impl Shared {
                         .get(&commonfabric_core_ir::plan::HandlerId(event.handler))
                         .and_then(|h| h.exported_verb)
                     && crate::describe::same_call(&old, &current.plan, verb)
-                    && !self.policy.requires_review(
-                        &current,
-                        current.plan.interface.verbs[&verb].handler,
-                        None,
-                    )
+                    && !self
+                        .policy
+                        .requires_review(&current, current.plan.interface.verbs[&verb].handler)
                     && !current
                         .plan
                         .interface
@@ -2638,7 +2636,8 @@ impl Shared {
                 {
                     m.positions = None;
                 }
-                return slot.update(|live| live.engine_turn(peer, message, &self.policy));
+                return slot
+                    .update(|live| live.engine_turn(peer, message, options.once, &self.policy));
             }
         }
         // Row clients and browser mounts resolve the same viewer-dependent
@@ -2762,11 +2761,9 @@ impl Shared {
                     let mut d = p.describe(m, access, peer, &live.core)?;
                     for e in &mut d.exports {
                         if e.callable.is_some() {
-                            e.needs_person |= self
-                                .policy
-                                .reviewed_actions
-                                .iter()
-                                .any(|s| s.matches(p.hash, e.id));
+                            e.needs_person |= self.policy.reviewed_actions.iter().any(|s| {
+                                s.matches_export(p.hash, commonfabric_core_ir::plan::VerbId(e.id))
+                            });
                         }
                     }
                     // RULING-PENDING(LABEL-100) Use the very existence check
@@ -3216,7 +3213,7 @@ impl Shared {
                 {
                     slot.update(|live| live.bindings_changed(&self.policy))?;
                 } else if committed && live.core.deleted() {
-                    live.detach_proposer(peer, &mut ended);
+                    live.detach_browsers(peer, &mut ended);
                 } else if changed && branch.is_none() {
                     live.retire_engine()?;
                 }
@@ -3814,6 +3811,16 @@ impl Live {
             self.clear_departed(before);
         }
         author_result
+    }
+
+    pub(super) fn end_subscriptions(&self, peer: &Peer, ended: &[(u32, u32)]) {
+        if !ended.is_empty()
+            && self
+                .send_batch(peer, frame(), ended, &[], None, &BTreeSet::new())
+                .is_err()
+        {
+            peer.closed.cancel();
+        }
     }
 
     /// Registers exactly the frame being queued. Only a subscription end
@@ -6311,6 +6318,7 @@ export const Form = pattern((s: PatternState<State>) => ({
                 default: Some(1),
                 reviewed_actions: vec![super::super::Surface {
                     plan: crate::auth::hex(&hash),
+                    kind: super::super::SurfaceKind::Verb,
                     verb: reset,
                     template: crate::auth::hex(&[9; 32]),
                     action: "reset".into(),

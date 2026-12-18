@@ -114,6 +114,7 @@ pub(crate) fn standalone(hash: PlanHash) -> bool {
 pub(super) fn decisions() -> [Surface; 3] {
     ["approve", "reject", "expire"].map(|name| Surface {
         plan: hex(&PROPOSALS.hash().0),
+        kind: super::SurfaceKind::Verb,
         verb: PROPOSALS.verb(name),
         template: hex(&PROPOSALS.hash().0),
         action: format!("{name} proposal"),

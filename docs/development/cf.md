@@ -438,8 +438,11 @@ reviewed values in the shell. In `creation.json`, list a plan's lowercase
 hex hash in `endorsed_plans` to let the directory derive reviewed controls
 and inputs from its verified templates. The list defaults to empty.
 
-To endorse a single binding, add a `reviewed_actions` entry naming its
-exact plan hash, verb, template hash, and action. This entry takes
+To endorse a single binding, add a `reviewed_actions` entry with
+`"kind": "template"`. Set `verb` to the handler ID and name the exact plan
+hash, template hash, and action node. An omitted `kind` or `"kind": "verb"`
+selects an exported verb by ID and requires review even when the browser
+addresses its handler directly. An explicit template binding takes
 precedence even for a listed plan. If its inputs differ from the mounted
 control's inputs, the directory refuses the action. Without either form
 of endorsement, the directory refuses review and commit. Calling the

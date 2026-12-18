@@ -35,7 +35,7 @@ import {
 import { rowLocation } from "../src/row/location.ts";
 import { publishFiles } from "./row-shell-directory.ts";
 
-const entry = "patterns/system/home/main.tsx";
+const entry = fromFileUrl(new URL("patterns/system/home/main.tsx", root));
 const chatRoom = "patterns/system/fabrichat/main.tsx";
 const chatManager = "patterns/system/fabrichat/manager.tsx";
 const systemPatterns = fromFileUrl(new URL("patterns/system", root));

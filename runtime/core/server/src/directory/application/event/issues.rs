@@ -543,7 +543,7 @@ impl Live {
                             settings
                                 .reviewed_actions
                                 .iter()
-                                .any(|s| s.matches(installed.hash, verb.0))
+                                .any(|s| s.matches_export(installed.hash, verb))
                         });
                     let prepared = if reviewed {
                         Err(ReasonClass::Evidence)
