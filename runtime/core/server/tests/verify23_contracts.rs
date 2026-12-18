@@ -48,7 +48,7 @@ use commonfabric_core_server::{
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
-        description_bytes, open_bytes, welcome_bytes,
+        description_bytes, open_proof, welcome_bytes,
     },
     protocol::{call::Value, *},
 };
@@ -220,10 +220,7 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
         client_nonce: [7; 16],
         keys,
         signing_key: key(1).public_key().to_vec(),
-        signature: key(1)
-            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()[1952..]
-            .to_vec(),
+        signature: open_proof(&key(1), &nonce, &identity, &addr.to_string()).unwrap(),
         chain,
         scope: None,
         client: None,

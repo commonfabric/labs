@@ -20,7 +20,7 @@ use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL},
     http::serve_directory,
-    lifecycle::{SessionConfig, description_bytes, open_bytes},
+    lifecycle::{SessionConfig, description_bytes, open_proof},
     protocol::*,
 };
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -120,10 +120,7 @@ impl Server {
             client_nonce: [2; 16],
             keys: vec![],
             signing_key: key(1).public_key().to_vec(),
-            signature: key(1)
-                .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))
-                .unwrap()[1952..]
-                .to_vec(),
+            signature: open_proof(&key(1), &nonce, &identity, &self.addr.to_string()).unwrap(),
             chain: vec![],
             scope: None,
             client: None,

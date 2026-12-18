@@ -10,7 +10,14 @@ import {
   verifyChain,
   verifySignature,
 } from "../../src/identity/mod.ts";
-import { decodeControl, encodeControl } from "../../src/protocol/mod.ts";
+import {
+  coseSign1,
+  coseToBeSigned,
+  decodeControl,
+  encodeControl,
+  type Open,
+  readCoseSign1,
+} from "../../src/protocol/mod.ts";
 
 const utf8 = new TextEncoder();
 
@@ -27,34 +34,42 @@ function decodeOpen(hex: string) {
   return open;
 }
 
+/**
+ * Applies the rule a server applies to the proof of an `open`.
+ *
+ * @returns The signer's identifier, or `undefined` when the check fails.
+ */
+function signerOf(open: Open) {
+  return verifySignature(
+    open.signingKey,
+    coseToBeSigned(challenge),
+    readCoseSign1(open.signature),
+  );
+}
+
 describe("session", () => {
   describe("decodeControl()", () => {
-    it("returns the signer's public key and its signature as the two fields of an `open`", () => {
+    it("returns the signer's public key and a `COSE_Sign1` as two fields of an `open`, which verify as the signer", () => {
       const open = decodeOpen(vectors.valid);
-      const proof = new SigningKey(Uint8Array.fromHex(vectors.seed))
-        .sign(challenge, true);
+      const key = new SigningKey(Uint8Array.fromHex(vectors.seed));
+      const signature = key.signBare(coseToBeSigned(challenge), true);
 
-      expect(open.signingKey).toEqual(proof.subarray(0, 1952));
-      expect(open.signature).toEqual(proof.subarray(1952));
-      expect(verifySignature(open.signingKey, challenge, open.signature))
-        .toBe(vectors.signer);
+      expect(open.signingKey).toEqual(key.publicKey);
+      expect(open.signature).toEqual(coseSign1(signature));
+      expect(signerOf(open)).toBe(vectors.signer);
     });
 
-    for (const { name, hex } of vectors.wrongLength) {
-      it(`throws given an \`open\` with ${name}`, () => {
-        expect(() => decodeOpen(hex)).toThrow(TypeError);
-      });
+    for (const { name, hex, decodes } of vectors.refused) {
+      if (decodes) {
+        it(`returns an \`open\` with ${name}, which does not verify`, () => {
+          expect(signerOf(decodeOpen(hex))).toBeUndefined();
+        });
+      } else {
+        it(`throws given an \`open\` with ${name}`, () => {
+          expect(() => decodeOpen(hex)).toThrow(TypeError);
+        });
+      }
     }
-
-    it("returns an `open` whose signature a key other than its signing key made, and that signature does not verify", () => {
-      const valid = decodeOpen(vectors.valid);
-      const open = decodeOpen(vectors.otherKey);
-
-      expect(open.signature).toEqual(valid.signature);
-      expect(open.signingKey).not.toEqual(valid.signingKey);
-      expect(verifySignature(open.signingKey, challenge, open.signature))
-        .toBeUndefined();
-    });
 
     it("returns a delegation without its issuer's key and that key in `keys`, which verify as a session of the issuer", () => {
       const open = decodeOpen(vectors.delegated);

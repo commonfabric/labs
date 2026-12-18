@@ -503,7 +503,7 @@ async fn welcome_sends_limits_only_to_sessions_listing_presence() {
     use commonfabric_core_server::{
         auth::{Auth, PROTOCOL},
         http::serve_directory,
-        lifecycle::{SessionConfig, open_bytes},
+        lifecycle::{SessionConfig, open_proof},
     };
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::{
@@ -563,10 +563,7 @@ async fn welcome_sends_limits_only_to_sessions_listing_presence() {
             client_nonce: [1; 16],
             keys: vec![],
             signing_key: signer.public_key().to_vec(),
-            signature: signer
-                .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-                .unwrap()[1952..]
-                .to_vec(),
+            signature: open_proof(&signer, &nonce, &identity, &addr.to_string()).unwrap(),
             chain: vec![],
             scope: None,
             client: None,

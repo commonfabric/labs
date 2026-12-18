@@ -34,7 +34,7 @@ use commonfabric_core_server::{
     lifecycle::{
         SessionConfig,
         chain::{Policy, Revocations},
-        open_bytes,
+        open_proof,
     },
     protocol::*,
 };

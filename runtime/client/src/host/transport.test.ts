@@ -2,10 +2,11 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { SigningKey, verifyPrincipalSignature } from "../identity/mod.ts";
+import { openStatement, SigningKey, verifySignature } from "../identity/mod.ts";
 import { deliveryFragment } from "../protocol/binary.ts";
 import {
   type Bytes,
+  coseToBeSigned,
   decodeClientMessage,
   decodeControl,
   decodeMessage,
@@ -13,6 +14,7 @@ import {
   encodeControl,
   encodeMessage,
   type Positions,
+  readCoseSign1,
   type SubscribeMessage,
 } from "../protocol/mod.ts";
 import { attachSession, sessionAnchor } from "../trusted/interaction.ts";
@@ -117,17 +119,14 @@ async function challenge(
   const open = decodeControl(await response);
   if (open.kind !== "open") throw new Error("Missing open");
   const authority = new URL(client.url).host;
+  expect(open.signingKey).toEqual(key.publicKey);
   expect(
-    verifyPrincipalSignature(
-      key.did,
-      Uint8Array.of(
-        ...utf8.encode("cf-row/open\0"),
-        ...nonce,
-        ...utf8.encode(deployment.did + authority),
-      ),
-      open.signature,
+    verifySignature(
+      key.publicKey,
+      coseToBeSigned(openStatement(nonce, deployment.did, authority)),
+      readCoseSign1(open.signature),
     ),
-  ).toBe(true);
+  ).toBe(key.did);
   const renewalNonce = crypto.getRandomValues(new Uint8Array(16));
   const serverSignature =
     (fault === "signature" ? new SigningKey() : deployment).sign(
@@ -199,12 +198,12 @@ describe("WebSocketRowTransport", {
       const renew = decodeControl(await renewal);
       if (renew.kind !== "renew") throw new Error("Missing renewal");
       expect(
-        verifyPrincipalSignature(
-          key.did,
+        verifySignature(
+          key.publicKey,
           Uint8Array.of(...utf8.encode("cf-row/renew\0"), ...renewalNonce),
           renew.signature,
         ),
-      ).toBe(true);
+      ).toBe(key.did);
       const delivery = next(client);
       server.send(
         encodeControl({

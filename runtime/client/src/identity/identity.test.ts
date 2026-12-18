@@ -79,15 +79,16 @@ describe("T-IDENT-13 compiled row identity", () => {
     it(vector.comment, () => {
       const payload = Uint8Array.fromHex(vector.payload);
       const proof = Uint8Array.fromHex(vector.signature);
-      const accepted = vector.proof === "mldsa65";
+      const first = vectors.seeds[0];
+      const key = new SigningKey(Uint8Array.fromHex(first.seed));
+      // The specification signs in the context of the signer's identifier.
+      // The row protocol signs under the empty context, so of the
+      // specification's proofs it accepts the one made that way and no other.
+      const accepted = key.sign(payload, true).toHex() === vector.signature;
       expect(verifyPrincipalSignature(vector.principal, payload, proof)).toBe(
         accepted,
       );
-      const first = vectors.seeds[0];
-      if (accepted) {
-        const key = new SigningKey(Uint8Array.fromHex(first.seed));
-        expect(key.sign(payload, true).toHex()).toBe(vector.signature);
-      } else if (!parseDid(vector.principal)) {
+      if (!accepted && !parseDid(vector.principal)) {
         expect(verifyPrincipalSignature(first.mldsa65Did, payload, proof)).toBe(
           false,
         );

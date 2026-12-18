@@ -28,14 +28,19 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
 
 - **IDENT-1.** A principal is the identifier of an ML-DSA-65 key. A
   _self-describing signature_ by a principal is that 1,952-byte key
-  identifier followed by its 3,309-byte ML-DSA-65 signature, as the hybrid
-  identity specification (`docs/specs/hybrid-identity.md`) defines an
-  ML-DSA-65 identifier and an ML-DSA-65 principal's signature; on an
+  identifier followed by its 3,309-byte ML-DSA-65 signature, where the
+  hybrid identity specification (`docs/specs/hybrid-identity.md`) defines
+  the ML-DSA-65 identifier; on an
   authenticated session or in a space's batch log, a _key-indexed session
   signature_ pairs a `session_slot` ([CONN-26](17-connection-and-compatibility.md))
   or `signer_id` ([STORE-86](06-store-and-commit.md)) with the same raw
   3,309-byte ML-DSA-65 signature verified against the bound ML-DSA-65 key
-  ([CLIENT-112](09-client-and-rendering.md), D52). One identity library
+  ([CLIENT-112](09-client-and-rendering.md), D52). Every signature is made
+  under the empty ML-DSA context, where that specification signs in the
+  context of the signer's identifier, and a signature made in that context
+  is refused. The signed bytes do not name the signer for the signature's
+  sake: the signer is the key the signature verifies with, and its
+  identifier is derived from that key. One identity library
   implements both representations, in TypeScript and in Rust, and each
   implementation reads that specification's vectors. The server, the core's
   hosts, and every client this repository ships verify signatures and
@@ -97,6 +102,11 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Not before, expires | The times between which it holds |
   | Issuer's key | The public key that the issuer's identifier is derived from. The signature does not cover it |
   | Signature | By the issuer's key (IDENT-1), alone |
+
+  The signature covers the purpose `cf-row/delegation` and every part ahead
+  of the issuer's key. A verifier derives an identifier from the issuer's
+  key and refuses the delegation where that identifier differs from the
+  issuer, then verifies the signature with that key.
 
   A delegation is stored, recorded, and passed on with its issuer's key
   directly ahead of the signature. In `open`, on a connection that has the
@@ -387,7 +397,13 @@ social space, and a profile exists so that it does not.
   specification, and a file of delegations, chains, control statements,
   and revocations, each with the result a verifier returns, are verified
   by the Rust library and by the TypeScript library with equal results.
-  Every refused vector differs from an accepted one in one part.
+  Every refused vector differs from an accepted one in one part. Among the
+  refused are a delegation and a revocation that another key than the
+  issuer's signed, a delegation whose signature covers the same parts
+  under another purpose, and one signed in the ML-DSA context of the
+  issuer's identifier. Of that specification's signatures, each library
+  accepts the one made under the empty context and refuses the one made
+  in the context of the signer's identifier.
 - **T-IDENT-2. Chains.** A chain is refused when a link has a wider list
   of spaces, a higher role, a verb its predecessor lacks, a looser bound
   on reads, a later expiry, a predecessor that forbids further delegation,
@@ -452,7 +468,7 @@ social space, and a profile exists so that it does not.
   delegation, a revocation, evidence of a gesture, and a server's
   description: a signature by an ML-DSA-65 principal is accepted, and a bare
   Ed25519 signature, a signature in the bound form with a valid binding, and
-  an ML-DSA-65 signature made as another principal with the same key are
+  an ML-DSA-65 signature made in the ML-DSA context of an identifier are
   each refused. Wherever an identifier is text (an address, the
   configuration, `open`, a delegation), the identifier of an Ed25519 key is
   refused, and a genesis whose signing key does not hash to the space's

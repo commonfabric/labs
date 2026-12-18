@@ -2692,14 +2692,8 @@ mod recovery {
                 client_nonce: nonce,
                 keys: vec![],
                 signing_key: key.public_key().to_vec(),
-                signature: key
-                    .try_sign(&crate::lifecycle::open_bytes(
-                        &nonce,
-                        auth.identity(),
-                        authority,
-                    ))
-                    .unwrap()[1952..]
-                    .to_vec(),
+                signature: crate::lifecycle::open_proof(&key, &nonce, auth.identity(), authority)
+                    .unwrap(),
                 chain: vec![],
                 scope: None,
                 client: None,

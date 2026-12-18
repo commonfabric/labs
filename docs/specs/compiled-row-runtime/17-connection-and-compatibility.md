@@ -173,12 +173,21 @@ reads them only after it has sent `welcome`.
   from an engine client, the plan formats and execution profiles its core
   runs. It may carry a name and a build of the client, which the server
   records for diagnosis and which decide nothing.
-  The public key and the signature are separate fields of 1,952 and 3,309
-  bytes, each in the encoding FIPS 204 gives it. The server refuses an
-  `open` in which either has another length. It derives the signing key's
-  identifier from the public key, verifies the signature with that key in
-  the context of that identifier, tests the chain against the identifier,
-  and derives `session_anchor` (CONN-26) from the public key.
+  The public key is a field of 1,952 bytes, in the encoding FIPS 204 gives
+  it. The signature field holds a `COSE_Sign1` of RFC 9052: tagged, with an
+  empty unprotected header and a detached payload. Its protected header
+  holds the algorithm alone, ML-DSA-65 as RFC 9964 numbers it. The payload
+  is the statement: the purpose `cf-row/open`, the server's nonce, the
+  deployment's identity, and the authority. The signature is 3,309 bytes
+  in the encoding FIPS 204 gives it, and covers the `Sig_structure` of that
+  header and payload with no external data, under the empty ML-DSA
+  context. The structure has one encoding. The server refuses an `open`
+  whose key has another length or whose signature field holds any other
+  bytes. It verifies the signature with the public key, derives the
+  signing key's identifier from that key, tests the chain against the
+  identifier, and derives `session_anchor` (CONN-26) from the public key.
+  The signed bytes do not name the signer: the signer is the key the
+  signature verifies with.
   A connection presents each public key once. The first `open` that a key
   signs on a connection carries the key, and a later `open` it signs there
   carries the key's identifier in the same field. A delegation in the
@@ -274,7 +283,7 @@ struct Open {
     requires: Vec<Feature>,
     client_nonce: [u8; 16],
     signing_key: SigningKey, // the public key, or its identifier once presented
-    signature: [u8; 3309], // made with it, with no key ahead of it
+    signature: [u8; 3321], // a COSE_Sign1 whose signature that key made
     chain: Vec<Delegation>, // each without its issuer's key
     keys: Vec<[u8; 1952]>, // of the issuers named, where not yet presented
     scope: Option<Scope>,
@@ -488,8 +497,15 @@ struct Welcome {
   deployment's identity ends a connection whose `welcome` carries a
   signature by another key. The Rust and the TypeScript implementation
   read one file of `open` envelopes. Each verifies the valid one as the
-  same signing key, refuses one whose public key or signature has another
-  length, and refuses one whose signature another key made.
+  same signing key. Each refuses to decode one whose public key has
+  another length, and one whose signature field is not the one encoding of
+  the structure: a byte short or long, the signature alone, the structure
+  without its tag, with another algorithm, with a payload present, or with
+  a protected header that names the signer. Each decodes, and refuses to
+  verify, one that carries another key, one whose signature covers a
+  statement of another purpose, one whose signature covers the statement
+  without the `Sig_structure`, and one whose signature was made in the
+  ML-DSA context of the signer's identifier.
 - **T-CONN-5. Reconnection.** The connection is cut with subscriptions
   open and events unsettled, with and without a restart of the server.
   On the new session the client receives the changes since its positions

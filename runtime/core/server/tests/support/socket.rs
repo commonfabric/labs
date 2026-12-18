@@ -211,7 +211,7 @@ pub(super) async fn open_with_features(
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
     let (mut socket, _) = connect_async(request).await.unwrap();
     use commonfabric_core_abi::session::{Control, Open};
-    use commonfabric_core_server::lifecycle::open_bytes;
+    use commonfabric_core_server::lifecycle::open_proof;
     let Control::Challenge {
         nonce, identity, ..
     } = Control::decode(&socket.next().await.unwrap().unwrap().into_data()).unwrap()
@@ -231,10 +231,7 @@ pub(super) async fn open_with_features(
         client_nonce: [8; 16],
         keys,
         signing_key: key(signer).public_key().to_vec(),
-        signature: key(signer)
-            .try_sign(&open_bytes(&nonce, &identity, &authority))
-            .unwrap()[1952..]
-            .to_vec(),
+        signature: open_proof(&key(signer), &nonce, &identity, &authority).unwrap(),
         chain: vec![],
         scope: None,
         client: None,

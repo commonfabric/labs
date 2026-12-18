@@ -104,7 +104,8 @@ pub struct Open {
     /// server derives the signer's identifier. Where the connection has
     /// presented that key before, this is the identifier's text.
     pub signing_key: Vec<u8>,
-    /// The signature alone, [`SIGNATURE_BYTES`] long, made with that key.
+    /// A `COSE_Sign1` that [`crate::cose::sign1`] wrote, whose signature
+    /// that key made.
     pub signature: Vec<u8>,
     /// Delegations without their issuers' keys. Each names its issuer by
     /// identifier, and the connection presents that issuer's key once.
@@ -355,7 +356,11 @@ impl Control {
                     requires: f.names(3)?,
                     client_nonce: f.array(4)?,
                     signing_key: f.signing_key(5)?,
-                    signature: f.exact(6, SIGNATURE_BYTES)?,
+                    signature: {
+                        let proof = f.get(6)?;
+                        crate::cose::read_sign1(proof).ok_or(Error::Encoding)?;
+                        proof.to_vec()
+                    },
                     keys: f.keys(12)?,
                     chain: f.read(7, |r| {
                         (0..r.count(4, 4)?)

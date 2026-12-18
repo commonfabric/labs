@@ -21,7 +21,7 @@ use commonfabric_core_server::{
     auth::{Auth, PROTOCOL},
     http::serve_directory,
     lifecycle::{
-        Features, SessionConfig, Sessions, description_bytes, open_bytes, renew_bytes,
+        Features, SessionConfig, Sessions, description_bytes, open_proof, renew_bytes,
         welcome_bytes,
     },
     protocol::{ClientMessage, ServerMessage, SubscribeMessage, ViewWindow, with_generation},
@@ -165,10 +165,7 @@ impl Server {
         assert!(offers.contains(&"base".to_string()));
         let mut client_nonce = [0; 16];
         getrandom::fill(&mut client_nonce).unwrap();
-        let signature = key(1)
-            .try_sign(&open_bytes(&nonce, server, authority))
-            .unwrap()[1952..]
-            .to_vec();
+        let signature = open_proof(&key(1), &nonce, server, authority).unwrap();
         (
             socket,
             Open {
@@ -470,7 +467,7 @@ async fn t_conn_4_nonce_is_single_use_and_bound_to_identity_authority_and_deadli
     for i in 0..4 {
         let (mut s, mut m) = server.challenge().await;
         match i {
-            0 => m.signature[0] ^= 1,
+            0 => *m.signature.last_mut().unwrap() ^= 1,
             1 => m.signing_key = key(2).public_key().to_vec(),
             2 => m.chain.push(vec![1]),
             _ => m.scope = Some(vec![]),
@@ -788,7 +785,7 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
             match reason {
                 Refused::Features => m.requires.push("unsupported".into()),
                 Refused::UpdateRequired => m.understands.clear(),
-                Refused::Authentication => m.signature[0] ^= 1,
+                Refused::Authentication => *m.signature.last_mut().unwrap() ^= 1,
                 Refused::Unavailable => unreachable!(),
             }
             let refusal = exchange(&mut denied, m).await;

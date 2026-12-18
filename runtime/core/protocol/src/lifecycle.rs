@@ -67,6 +67,26 @@ pub fn open_bytes(nonce: &Nonce, identity: &str, authority: &str) -> Vec<u8> {
     .concat()
 }
 
+/// Signs the statement of an `open` and returns the `COSE_Sign1` that the
+/// `open` carries as its signature (CONN-8).
+pub fn open_proof(
+    key: &commonfabric_core_identity::SigningKey,
+    nonce: &Nonce,
+    identity: &str,
+    authority: &str,
+) -> Result<Vec<u8>, commonfabric_core_identity::IdentityError> {
+    sign_open(key, &open_bytes(nonce, identity, authority))
+}
+
+/// Signs `statement` as [`open_proof`] signs the statement of an `open`.
+pub fn sign_open(
+    key: &commonfabric_core_identity::SigningKey,
+    statement: &[u8],
+) -> Result<Vec<u8>, commonfabric_core_identity::IdentityError> {
+    let signature = key.try_sign_bare(&crate::cose::to_be_signed(statement))?;
+    Ok(crate::cose::sign1(&signature))
+}
+
 pub fn welcome_bytes(nonce: &Nonce, principal: &str) -> Vec<u8> {
     [b"cf-row/welcome\0".as_slice(), nonce, principal.as_bytes()].concat()
 }

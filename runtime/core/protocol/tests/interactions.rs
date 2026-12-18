@@ -38,10 +38,11 @@ fn c1_interactions() {
                 match Control::decode(&f).unwrap() {
                     Control::Open(o) => {
                         let public = o.signing_key.as_slice().try_into().unwrap();
+                        use commonfabric_core_protocol::cose;
                         commonfabric_core_identity::verify_signature(
                             &public,
-                            &open_bytes(&[1; 16], server, "example.org"),
-                            &o.signature,
+                            &cose::to_be_signed(&open_bytes(&[1; 16], server, "example.org")),
+                            cose::read_sign1(&o.signature).unwrap(),
                         )
                         .unwrap();
                         assert_eq!(

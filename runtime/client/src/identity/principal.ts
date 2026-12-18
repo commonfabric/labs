@@ -100,7 +100,12 @@ function isStatement(payload: Uint8Array) {
   return reserved.every((byte, index) => payload[index] === byte);
 }
 
-/** Holds a session signer with its DID fixed as the FIPS 204 context. */
+/**
+ * Holds a signing key and the identifier derived from its public key. Every
+ * statement of the row protocol is signed under the empty FIPS 204 context:
+ * the algorithm binds a signature to the key that made it, and a verifier
+ * derives the signer's identifier from that key.
+ */
 export class SigningKey {
   readonly #secret: Uint8Array;
   readonly #public: Uint8Array;
@@ -127,10 +132,21 @@ export class SigningKey {
   /** Signs a payload with fresh randomness unless reproducible bytes are required. */
   sign(payload: Uint8Array, deterministic = false) {
     if (isStatement(payload)) throw new Error("Unsupported identity statement");
-    const signature = ml_dsa65.sign(payload, this.#secret, {
-      context: utf8.encode(this.#did),
+    return this.#proof(this.signBare(payload, deterministic));
+  }
+
+  /**
+   * Signs as `sign()` does and returns the signature alone, for a message that
+   * carries the key elsewhere.
+   */
+  signBare(payload: Uint8Array, deterministic = false) {
+    if (isStatement(payload)) throw new Error("Unsupported identity statement");
+    return ml_dsa65.sign(payload, this.#secret, {
       extraEntropy: deterministic ? false : undefined,
     });
+  }
+
+  #proof(signature: Uint8Array) {
     const proof = new Uint8Array(PRINCIPAL_SIGNATURE_LENGTH);
     proof.set(this.#public);
     proof.set(signature, keyLength);
@@ -139,8 +155,7 @@ export class SigningKey {
 }
 
 /**
- * Checks a raw signature against a public key that travels apart from it, in
- * the context of that key's identifier.
+ * Checks a raw signature against a public key that travels apart from it.
  *
  * @returns The key's identifier, or `undefined` when the check fails.
  */
@@ -153,12 +168,10 @@ export function verifySignature(
     key.length !== keyLength || signature.length !== SIGNATURE_LENGTH ||
     isStatement(payload)
   ) return;
-  const did = didFromPublicKey(key);
-  const context = utf8.encode(did);
-  if (ml_dsa65.verify(signature, payload, key, { context })) return did;
+  if (ml_dsa65.verify(signature, payload, key)) return didFromPublicKey(key);
 }
 
-/** Checks the exact proof form, key identifier, payload and principal context. */
+/** Checks the exact proof form, key identifier and payload. */
 export function verifyPrincipalSignature(
   did: string,
   payload: Uint8Array,
@@ -170,7 +183,5 @@ export function verifyPrincipalSignature(
   ) return false;
   const key = proof.subarray(0, keyLength);
   return didFromPublicKey(key) === did &&
-    ml_dsa65.verify(proof.subarray(keyLength), payload, key, {
-      context: utf8.encode(did),
-    });
+    ml_dsa65.verify(proof.subarray(keyLength), payload, key);
 }

@@ -171,11 +171,13 @@ fn shared_vectors() {
             .position(|s| s == link.issuer.as_str())
             .unwrap();
         let key = SigningKey::from_seed(&[index as u8 + 1; 32]);
-        let proof = key
-            .try_sign_deterministic(&link.signing_bytes().unwrap())
-            .unwrap();
-        assert_eq!(proof[..PUBLIC_KEY_LEN], link.issuer_key[..]);
-        assert_eq!(proof[PUBLIC_KEY_LEN..], link.signature);
+        assert_eq!(key.public_key(), &*link.issuer_key);
+        assert_eq!(
+            key.try_sign_bare_deterministic(&link.signing_bytes().unwrap())
+                .unwrap()
+                .as_slice(),
+            link.signature
+        );
     }
 }
 
@@ -249,6 +251,40 @@ fn only_the_live_representative_can_sign_a_delegated_revocation() {
     assert!(proof.verify(&chain, 2, |_| false).is_err());
 }
 
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+#[test]
+fn a_delegation_names_the_issuer_whose_key_signs_it() {
+    let issuer = SigningKey::from_seed(&[1; 32]);
+    let device = SigningKey::from_seed(&[2; 32]);
+    let link = Delegation::issue(
+        &issuer,
+        device.did().clone(),
+        Kind::Represents,
+        Scope::ALL,
+        0,
+        Some(500),
+    )
+    .unwrap();
+    link.verify(200).unwrap();
+
+    // Another key signs the same statement and travels beside it.
+    let mut substituted = link.clone();
+    *substituted.issuer_key = *device.public_key();
+    substituted.signature = device
+        .try_sign_bare(&substituted.signing_bytes().unwrap())
+        .unwrap()
+        .to_vec();
+    assert_eq!(substituted.verify(200), Err(IdentityError::KeyMismatch));
+
+    // The issuer's signature in the ML-DSA context of its identifier.
+    let mut contextual = link.clone();
+    contextual.signature = issuer
+        .try_sign_hybrid(&link.signing_bytes().unwrap())
+        .unwrap()[PUBLIC_KEY_LEN..]
+        .to_vec();
+    assert_eq!(contextual.verify(200), Err(IdentityError::InvalidSignature));
+}
+
 #[test]
 fn rejects_noncanonical_sets_and_flags() {
     let did = MlDsa65Did::from_digest([4; 32]);
@@ -270,9 +306,10 @@ fn shared_read_and_chain_vectors() {
         let bytes = hex::decode(&statement.bytes).unwrap();
         let key = SigningKey::from_seed(&[statement.signed_by + 1; 32]);
         let (payload, proof) = bytes.split_at(bytes.len() - PRINCIPAL_SIGNATURE_LEN);
+        assert_eq!(proof[..PUBLIC_KEY_LEN], key.public_key()[..]);
         assert_eq!(
-            key.try_sign_deterministic(payload).unwrap().as_slice(),
-            proof
+            proof[PUBLIC_KEY_LEN..],
+            key.try_sign_bare_deterministic(payload).unwrap()[..]
         );
         if let Ok(grant) = ReadDelegation::decode(&bytes) {
             assert!(Delegation::decode(&bytes).is_err());

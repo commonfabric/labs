@@ -30,6 +30,7 @@ import {
   fullScope,
   issueDelegation,
   parseDid,
+  proveOpen,
   type Scope,
   SigningKey,
   signRevocation,
@@ -447,6 +448,7 @@ export class DeviceIdentity {
       (this.#persona
         ? [this.#persona.control, this.#statement]
         : [this.#statement]).map(detachDelegation);
+    const proof = proveOpen(this.#key, challenge, server.host);
     const message: Open = {
       kind: "open",
       ...(core
@@ -455,9 +457,7 @@ export class DeviceIdentity {
       ...interactionFeatures([...understands, "release-session"]),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.publicKey,
-      signature: this.#key.sign(
-        challengeBytes("open", challenge.nonce, identity + server.host),
-      ).subarray(1952),
+      signature: proof,
       chain: links.map((link) => link.statement),
       keys: links.map((link) => link.issuerKey),
       ...(this.#persona?.readsFor

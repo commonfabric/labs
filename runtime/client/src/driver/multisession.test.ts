@@ -6,16 +6,19 @@ import {
   encodeDetachedDelegation,
   fullScope,
   issueDelegation,
+  openStatement,
   parseDid,
   SigningKey,
   verifySignature,
 } from "../identity/mod.ts";
 import {
   type Bytes,
+  coseToBeSigned,
   decodeClientMessage,
   decodeControl,
   encodeControl,
   encodeMessage,
+  readCoseSign1,
 } from "../protocol/mod.ts";
 import {
   attachSession,
@@ -105,12 +108,10 @@ describe("RowDriver", () => {
           );
           expect(verifySignature(
             key.publicKey,
-            Uint8Array.of(
-              ...utf8("cf-row/open\0"),
-              ...nonce(n),
-              ...utf8(identity + new URL(socket.url).host),
+            coseToBeSigned(
+              openStatement(nonce(n), identity, new URL(socket.url).host),
             ),
-            open.signature,
+            readCoseSign1(open.signature),
           )).toBe(key.did);
           return {
             ...open,

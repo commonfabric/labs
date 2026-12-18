@@ -14,7 +14,7 @@ fn vector_key() -> SigningKey {
 }
 
 #[test]
-fn t_ident_13_review_binds_the_principal_context_and_refuses_transition_statements() {
+fn t_ident_13_review_takes_the_empty_context_and_refuses_transition_statements() {
     use commonfabric_core_exec::label_test::Authenticate;
     use commonfabric_core_kernel::trusted::VerifiedSigner;
     use commonfabric_core_server::plans::ReviewCrypto;
@@ -32,13 +32,15 @@ fn t_ident_13_review_binds_the_principal_context_and_refuses_transition_statemen
     assert_eq!(space_digest(key.did().as_str()), Some(key.did().digest()));
     let cases = &corpus["signatures"];
     let payload = hex::decode(cases[0]["payload"].as_str().unwrap()).unwrap();
-    for index in [0, 6, 7, 11] {
+    // Of the specification's proofs over this payload, the one made under
+    // the empty ML-DSA context is the only one a review accepts.
+    for index in [0, 6, 7, 11, 15] {
         assert_eq!(cases[index]["payload"], cases[0]["payload"]);
         let proof = hex::decode(cases[index]["signature"].as_str().unwrap()).unwrap();
-        assert_eq!(surface.verify(&payload, &proof), index == 0);
+        assert_eq!(surface.verify(&payload, &proof), index == 15);
         assert_eq!(
             VerifiedSigner::verify(&ReviewCrypto, key.did().digest(), &payload, &proof).is_some(),
-            index == 0
+            index == 15
         );
     }
     for kind in ["bindingStatements", "replacementStatements"] {

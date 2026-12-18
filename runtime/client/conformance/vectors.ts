@@ -285,10 +285,8 @@ function checkDelegations() {
     const key = new SigningKey(
       new Uint8Array(32).fill(delegations.keys.indexOf(link.issuer) + 1),
     );
-    assertEquals(
-      key.sign(delegationBytes(link), true),
-      Uint8Array.of(...link.issuerKey, ...link.signature),
-    );
+    assertEquals(link.issuerKey, key.publicKey);
+    assertEquals(key.signBare(delegationBytes(link), true), link.signature);
   }
   for (const hex of Object.values(delegations.records)) {
     assertEquals(
@@ -334,14 +332,16 @@ function checkIdentity() {
   for (const v of identity.signatures) {
     const bytes = Uint8Array.fromHex(v.payload);
     const proof = Uint8Array.fromHex(v.signature);
-    const valid = v.proof === "mldsa65";
+    // The specification signs in the context of the signer's identifier. The
+    // row protocol signs under the empty context, so of the specification's
+    // proofs it accepts the one made that way and no other.
+    const valid = key.sign(bytes, true).toHex() === v.signature;
     assertEquals(
       verifyPrincipalSignature(v.principal, bytes, proof),
       valid,
       v.comment,
     );
-    if (valid) assertEquals(key.sign(bytes, true), proof);
-    else if (!parseDid(v.principal)) {
+    if (!valid && !parseDid(v.principal)) {
       assertEquals(verifyPrincipalSignature(key.did, bytes, proof), false);
     }
   }

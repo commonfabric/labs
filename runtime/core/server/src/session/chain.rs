@@ -11,6 +11,7 @@ use commonfabric_core_identity::{
     verify_chain, verify_principal_signature, verify_signature,
 };
 use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
+use commonfabric_core_protocol::cose;
 use commonfabric_core_store::events::PrincipalId;
 
 use crate::{HostResult, protocol::ReasonClass};
@@ -222,7 +223,9 @@ pub(super) fn verify_session(
             presented.get(&id).ok_or(invalid)?
         }
     };
-    let signer = verify_signature(&public_key, challenge, &open.signature).map_err(|_| invalid)?;
+    let signature = cose::read_sign1(&open.signature).ok_or(invalid)?;
+    let signer = verify_signature(&public_key, &cose::to_be_signed(challenge), signature)
+        .map_err(|_| invalid)?;
     presented.present(public_key)?;
     for key in &open.keys {
         presented.present(key.as_slice().try_into().map_err(|_| invalid)?)?;

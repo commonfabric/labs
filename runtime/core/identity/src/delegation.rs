@@ -6,8 +6,8 @@ pub(crate) mod wire;
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
 use crate::SigningKey;
 use crate::{
-    IdentityError, MAX_DELEGATION_CHAIN_LEN, MlDsa65Did, PublicKey, verify_principal_signature,
-    verify_signature,
+    IdentityError, MAX_DELEGATION_CHAIN_LEN, MlDsa65Did, PublicKey, did_from_public_key,
+    verify_principal_signature, verify_signature,
 };
 
 type Result<T> = std::result::Result<T, IdentityError>;
@@ -172,7 +172,7 @@ impl<K: wire::WireKind> SignedDelegation<K> {
             issuer_key: Box::new(*key.public_key()),
             signature: vec![],
         };
-        link.signature = key.try_sign(&link.signing_bytes()?)?[crate::PUBLIC_KEY_LEN..].to_vec();
+        link.signature = key.try_sign_bare(&link.signing_bytes()?)?.to_vec();
         Ok(link)
     }
 
@@ -180,10 +180,12 @@ impl<K: wire::WireKind> SignedDelegation<K> {
         if !self.holds_at(time) {
             return Err(Invalid);
         }
-        let signer = verify_signature(&self.issuer_key, &self.signing_bytes()?, &self.signature)?;
-        if signer != self.issuer {
+        // The key travels apart from the signed bytes, so it has to be the
+        // one the issuer's identifier is derived from.
+        if did_from_public_key(&self.issuer_key) != self.issuer {
             return Err(IdentityError::KeyMismatch);
         }
+        verify_signature(&self.issuer_key, &self.signing_bytes()?, &self.signature)?;
         Ok(())
     }
 }

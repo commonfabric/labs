@@ -4422,7 +4422,7 @@ pub(super) mod tests {
             client_nonce: [4; 16],
             keys: chain.iter().map(|l| l.issuer_key.to_vec()).collect(),
             signing_key: signer.public_key().to_vec(),
-            signature: signer.try_sign(&challenge).unwrap()[1952..].to_vec(),
+            signature: crate::lifecycle::sign_open(&signer, &challenge).unwrap(),
             chain: chain.iter().map(|l| l.encode_detached().unwrap()).collect(),
             scope,
             client: None,

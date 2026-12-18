@@ -6,6 +6,7 @@ import {
   type Delegation,
   encodeDetachedDelegation,
   encodeScope,
+  proveOpen,
   type Scope,
   type SigningKey,
   verifyChain,
@@ -129,8 +130,8 @@ class Opening {
     this.bound = readsFor
       ? verifyReadsFor(actor, readsFor, time, () => false).expires
       : actor.expires;
-    const proof = this.key.sign(signed("open", nonce, identity + authority));
-    const publicKey = proof.subarray(0, 1952);
+    const proof = proveOpen(this.key, challenge, authority);
+    const publicKey = this.key.publicKey;
     this.anchor = sessionAnchor(identity, nonce, this.nonce, publicKey);
     const issued = (readsFor ? [...chain, readsFor] : chain).filter((link) =>
       link.issuer !== this.key.did && !presented.has(link.issuer)
@@ -144,7 +145,7 @@ class Opening {
       signingKey: presented.has(this.key.did)
         ? new TextEncoder().encode(this.key.did)
         : publicKey,
-      signature: proof.subarray(1952),
+      signature: proof,
       ...interactionFeatures(
         this.options.releaseSession
           ? ["base", "presence", "release-session"]

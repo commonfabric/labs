@@ -10,6 +10,7 @@ import {
   didFromDigest,
   didFromPublicKey,
   parseDid,
+  proveOpen,
   type SigningKey,
   verifyPrincipalSignature,
 } from "../identity/mod.ts";
@@ -614,17 +615,15 @@ export function authenticateSocket(
         started = performance.now();
         serverTime = message.time;
         nonce = crypto.getRandomValues(new Uint8Array(16));
-        const proof = key.sign(
-          signed("open", message.nonce, identity + authority),
-        );
-        const signingKey = proof.subarray(0, 1952);
+        const proof = proveOpen(key, message, authority);
+        const signingKey = key.publicKey;
         anchor = sessionAnchor(identity, message.nonce, nonce, signingKey);
         const links = (options.chain ?? []).map(detachDelegation);
         socket.send(encodeControl({
           kind: "open",
           clientNonce: nonce,
           signingKey,
-          signature: proof.subarray(1952),
+          signature: proof,
           ...interactionFeatures(
             [
               ...(options.understands ?? ["base", "presence"]),

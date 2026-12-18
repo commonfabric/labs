@@ -7,6 +7,7 @@ import {
   readEnvelope,
   type Session,
 } from "./binary.ts";
+import { readCoseSign1 } from "./cose.ts";
 import { checkPresenceLimits, type PresenceLimits } from "./presence.ts";
 
 /** Formats and execution profiles accepted by an engine. */
@@ -36,7 +37,7 @@ export type Open = Session & {
    * has presented that key before, this is the text of its identifier.
    */
   signingKey: Bytes;
-  /** The raw ML-DSA-65 signature made with that key, 3,309 bytes. */
+  /** A `COSE_Sign1` that `coseSign1()` wrote, whose signature that key made. */
   signature: Bytes;
   /** Delegations without their issuers' keys. */
   chain: readonly Bytes[];
@@ -314,6 +315,10 @@ export function decodeControl(bytes: Bytes): Control {
     if (d.length !== 57) throw new TypeError("Invalid DID");
     return d;
   };
+  const proof = (tag: number) => {
+    readCoseSign1(field(tag));
+    return field(tag);
+  };
   const signingKey = (tag: number) => {
     const key = field(tag);
     if (key.length === didBytes) did(tag);
@@ -378,7 +383,7 @@ export function decodeControl(bytes: Bytes): Control {
         requires: list(3),
         clientNonce: field(4, 16),
         signingKey: signingKey(5),
-        signature: field(6, signatureBytes),
+        signature: proof(6),
         ...(fields.has(12) && { keys: keys(12) }),
         chain: read(7, (r) => r.list(() => r.blob(), 4)),
         ...(fields.has(8) ? { scope: field(8) } : {}),

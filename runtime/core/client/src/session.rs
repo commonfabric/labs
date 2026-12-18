@@ -16,7 +16,7 @@ use commonfabric_core_protocol::session::{
 };
 use commonfabric_core_protocol::{
     lifecycle::{D52_COMPACT, LOCK_EDITS, PROTOCOL, WRITE_BOUND},
-    lifecycle::{description_bytes, open_bytes, renew_bytes, welcome_bytes},
+    lifecycle::{description_bytes, open_proof, renew_bytes, welcome_bytes},
     protocol::{Refusal, ServerMessage},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -782,8 +782,7 @@ impl Opening {
             },
             client_nonce,
             signing_key,
-            signature: key.try_sign(&open_bytes(&nonce, identity, host))?[PUBLIC_KEY_LEN..]
-                .to_vec(),
+            signature: open_proof(key, &nonce, identity, host)?,
             chain: credentials
                 .chain
                 .iter()
