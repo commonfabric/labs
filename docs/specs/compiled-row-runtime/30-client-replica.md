@@ -59,14 +59,15 @@ or replaces.
   session's reads: its chain of delegations, its stated scope, and its
   `reads-for` delegation (CONN-8). Two sessions with the same principal and
   different scopes have different replicas. Nothing in one replica is read
-  by a session of another reader.
+  by a session of another reader. Every client instance of a reader on a
+  device uses the reader's one replica (REPLICA-53).
 - **REPLICA-2.** The replica is SQLite on every platform (D10). A native
   client links the core's native build, which has the SQLite binding
   (CORE-16), and keeps the database as a file in the application's private
   directory. The browser build includes SQLite compiled to WebAssembly and
   keeps the database in the origin private file system, through
-  synchronous access handles opened by the dedicated worker that runs the
-  core (CLIENT-1). The model, the tables, and the protocol are the same in
+  synchronous access handles opened by one dedicated worker at a time
+  (REPLICA-49). The model, the tables, and the protocol are the same in
   both. The differences are listed in
   [Platforms](#platforms).
 - **REPLICA-3.** A relation's rows are kept in the table layout of
@@ -84,6 +85,7 @@ or replaces.
   | `holds` | One row per hold (REPLICA-8): its space, instance, view, parameters, extent, plan hash, kind, generation, positions, whether it is complete, when the server last confirmed it, and when the client last used it |
   | `held_output` | For an output hold: the view's rows in window order, each with its labels |
   | `held_by` | For each hold, the rows of relation tables it accounts for, so a row is removed when its last hold is |
+  | `instances` | One row per client instance that has used the replica: its identifier, and the hold identifiers it has live (REPLICA-53) |
   | `labels` | Label entries as the server sent them, redacted for this reader (CLIENT-20), under numbers local to the replica |
   | `plans` | Verified plans by hash, with their templates and functions |
   | `events` | Unsettled events of this replica's client instances (REPLICA-33) |
@@ -98,15 +100,19 @@ or replaces.
   commitment the server sent in its place (CLIENT-89).
 - **REPLICA-6.** Each applied `first` or `frame` is one SQLite transaction
   that writes its rows, its label entries, and the new positions of every
-  hold it changed. After a crash the replica holds, for each hold, exactly
-  the rows of the positions it states. The host may defer the sync of a
-  transaction, and a sync that never happened costs a catch-up from the
-  earlier positions and nothing else.
+  hold it changed. After a crash the replica holds, for each hold, the
+  rows of the positions it states: exactly those rows where one client
+  instance writes the replica, and rows that are never older where
+  several do (REPLICA-55). The host may defer the sync of a transaction,
+  and a sync that never happened costs a catch-up from the earlier
+  positions and nothing else.
 - **REPLICA-7.** Only confirmed rows are written to relation tables and to
   `held_output`. A prediction, a remote provisional overlay (VIEW-93), a
   presence entry (CLIENT-96), and a streamed value are never written to the
   replica (CLIENT-42). The visible state is the replica's rows with pending
-  writes applied in memory (CLIENT-43).
+  writes applied in memory (CLIENT-43). A pending event is kept as its
+  record in `events` (REPLICA-33) and never as a change to a row, and its
+  prediction is made again from that record after a restart.
 - **REPLICA-51.** Nothing a person sees waits for a write to the replica.
   The core applies a message to its memory image and returns the change
   list first, and runs a prediction against the memory image. The write to
@@ -161,8 +167,120 @@ that is kept, caught up, and evicted.
 - **REPLICA-12.** A hold is _live_ while a session has its subscription
   open, and _dormant_ when the replica keeps its rows and positions and no
   subscription is open. A dormant hold costs the server nothing. Ending a
-  session, closing a view, and a `released` message (REPLICA-19) each make
+  session, closing a view, and a `released` message (REPLICA-28) each make
   a hold dormant and remove no row.
+
+### Several instances of one reader
+
+A person may have several tabs, several windows of an application, or
+several terminal clients open at once as the same reader. They share one
+replica.
+
+- **REPLICA-53.** A _client instance_ is one running core with its host: a
+  tab's worker, a native process, or a window that has a core of its own.
+  Every instance of a reader on a device opens the reader's one replica.
+  Each instance has its own session, its own subscriptions, its own
+  sequence of messages (CLIENT-14), and its own memory image, and the
+  server treats two instances as it treats any two sessions. Sessions may
+  share a connection (CONN-24) where the instances have a process in
+  common that owns it, and have one connection each otherwise. An instance
+  has an identifier that a reload or a restart of the same tab or
+  terminal keeps. While it runs it holds a lock named by that identifier:
+  an operating system file lock on a native client, and a browser lock in
+  a browser. An instance whose lock another can take is gone. An
+  instance that finds the lock of its identifier held, as a duplicated
+  tab does, takes a new identifier. Each instance records in `instances`
+  the holds it has live, and a hold is live (REPLICA-12) while any
+  running instance has it live.
+- **REPLICA-54.** One write transaction is applied to a replica at a time.
+  On a native client the instances open the file with SQLite's own
+  locking and its write-ahead log, so a read does not wait for a write. In
+  a browser one worker holds the file and applies the transactions of
+  every instance (REPLICA-49). No instance waits for another's write
+  before it shows anything (REPLICA-51).
+- **REPLICA-55.** Each instance's frames arrive in order, and the frames
+  of two instances reach the replica in any order. The replica takes the
+  newer state and never an older one over it, by these rules, which
+  every write transaction applies.
+  - _A hold's own record._ Two instances with the same space, instance, view,
+    parameters, extent, and kind share one row of `holds`. An instance that
+    applies a `frame` from positions $a$ to positions $b$ reads the positions
+    $p$ the hold states. Where $b$ is not later than $p$ in any partition, it
+    writes nothing for the hold. Where $b$ is at or after $p$ in every
+    partition and later in one, and $a$ is at or before $p$ in every
+    partition, it applies the frame and sets the positions to $b$. This is
+    correct because what is written is the values of rows and the rows
+    removed, and never an operation on an earlier value, so the changes from
+    $a$ to $b$ applied to the state at $p$ give the state at $b$. Where $b$ is
+    as in the second case and $a$ is later than $p$ in some partition, it
+    writes the hold whole from its memory image at $b$, as it would apply a
+    `first`. A `first` at $b$ is written where $b$ is at or after $p$ in every
+    partition and later in one. In every other case the instance writes
+    nothing for the hold. A position is compared with a position of the same
+    partition and generation only (CLIENT-15).
+  - _A row of a relation table._ A row may be accounted for by several
+    holds, which advance apart. A row is put only where its `version`
+    (STORE-43) is later than the version of the row the table holds. A
+    put that is not written still adds the hold's entry in `held_by`. A
+    delta that states an operation on an earlier value and not the
+    value, as a delta of a collaborative text may, is written as the
+    row's resulting value from the memory image.
+  - _A removal._ A row that a frame removes from a hold, whether it was
+    deleted, left the hold's extent, or left the reader's reach, loses
+    that hold's entry in `held_by`, and is deleted from its table when
+    no hold accounts for it. A `first` removes in this way each row the
+    hold accounted for that the `first` lacks.
+  - _A read._ An instance that opens a hold loads the rows the hold
+    accounts for in `held_by`, and no other row of the tables. A row
+    that another hold still accounts for, and that this hold's frames
+    removed, is therefore not read for this hold.
+
+  A hold's rows in `held_output`, and the set of rows it accounts for,
+  are therefore exactly those of the positions it states. The value of a
+  row of a relation table may be later than the positions of a hold that
+  accounts for it, and is never earlier. A view drawn from the replica
+  in the state `stored` may for that reason show values of two
+  positions. It does so only until its hold is caught up, and a catch-up
+  from the stated positions gives the state at the new positions
+  whatever later values the table held.
+- **REPLICA-56.** After a write transaction commits, the instance that
+  made it posts a _notice_ to the other instances of the reader. A notice
+  names what changed by identifier: holds that advanced, were added, or
+  were removed, events that reached an outcome, entries added to the list
+  of REPLICA-37, and the removal of the whole replica. It carries no row
+  and no value. An instance that gets a notice reads the replica for
+  what it shows from it: a view in the state `stored`, a pending event of
+  another instance's queue it is sending (REPLICA-57), and the list of
+  REPLICA-37, which every instance shows. A notice is an aid and nothing
+  depends on its arrival: an instance reads the replica's change counter
+  before it reads a hold and at an interval. The one exception is the
+  removal of the replica (REPLICA-40). The instance that removes it
+  posts the notice before it deletes the key, and each instance that gets
+  it drops the reader's rows from memory and ends its session. An
+  instance the notice did not reach finds the replica or its key gone at
+  its next read or write and does the same. How notices travel is in
+  [Platforms](#platforms).
+- **REPLICA-57.** The unsettled events of an instance are sent by one
+  instance at a time. The right to send a queue is a lock named by the
+  queue's instance identifier, apart from the lock of REPLICA-53. An
+  instance takes the lock of its own queue when it starts. An instance
+  that finds, in `events`, the queue of an instance that is gone takes
+  that queue's lock and sends its events as REPLICA-35 states, in their
+  order, as events of its own session, each with the identifier it was
+  recorded with. An instance that starts again and finds its queue's lock
+  held shows those events as waiting and takes the lock when it is free.
+  With this, an unsent event is sent by one session, and an uncertain
+  event is resolved once (REPLICA-32). Session rows are not taken over:
+  they stay for their instance (REPLICA-36).
+- **REPLICA-58.** Eviction (REPLICA-43) and the removals of REPLICA-40
+  are write transactions like any other. Eviction treats a hold as live
+  while any running instance has it live, and removes of it only the
+  part of its extent that is outside the window of every such instance
+  (REPLICA-43). A removal that REPLICA-40 requires is made whatever
+  instances have the hold live, and the notice tells them. Two
+  instances that show the same view each receive its deltas from the
+  server. The server computes the view once for their viewer class
+  (VIEW-44), so the added cost is the bytes sent twice.
 
 ### Starting from the replica
 
@@ -359,7 +477,8 @@ client hold anything.
 - **REPLICA-35.** On a new session the client catches up the holds its
   queued events read or name (REPLICA-19), runs each prediction again on
   the caught-up rows (CLIENT-45), and sends the events of each client
-  instance in their order with their dependencies (CLIENT-47). The server
+  instance in their order with their dependencies (CLIENT-47). REPLICA-57
+  says which instance sends a queue. The server
   runs each as an ordinary event at its place in the space's order.
   Nothing is merged: an offline event is decided by its handler against
   the rows the space holds when it runs. Each event ends in one outcome of
@@ -484,18 +603,33 @@ client hold anything.
 | --- | --- | --- | --- |
 | Core | The WebAssembly build with SQLite, in a dedicated worker | The native build, linked in the process | The native build, linked in the process |
 | File | The origin private file system, by synchronous access handles | A file in the application's container | A file in a directory of mode `0700` under the user's data directory, as the event journal is today |
-| One writer | One worker holds the file. Other tabs of the same reader run without it (REPLICA-49) | One process holds the file by SQLite's lock | The same |
+| Several instances | One worker holds the file, chosen by a browser lock, and applies the writes and serves the reads of every tab of the reader (REPLICA-49) | Each process opens the file. SQLite's file locking and write-ahead log order the writes (REPLICA-54) | The same. Several terminal clients run at once |
+| Instance and queue locks | Browser locks, named by the reader and the instance | Operating system file locks on files beside the replica | The same |
+| Notices | A broadcast channel of the origin, named by the reader | A local socket beside the replica, or the file's change counter read at an interval | The same |
 | Key | Kept by the page only where the person's unlock supplies it (open question). Otherwise the file is not encrypted, and the browser profile and the device's disk encryption are what protect it | The keychain, for this device only, readable after first unlock. The file has the platform's file protection as well | The platform's secret service where there is one. Otherwise the file is not encrypted, has mode `0600`, and the client says so once |
 | Loss of the file | The browser may delete an origin's storage under pressure, and some delete it after a period without a visit. The client asks for persistent storage when its queue first holds an unsent event | Not deleted by the system | Not deleted by the system |
-| Unsettled events | In `events` for the worker that holds the file. A tab without the file keeps its queue in the host's record store, as it does today | In `events` | In `events` |
+| Unsettled events | In `events`, written through the worker that holds the file | In `events` | In `events` |
 | Starting with no network | A service worker serves the build's files | The application's own binary | The binary |
 
 - **REPLICA-49.** In a browser, one worker at a time holds a replica's
-  file, decided by a lock the browser grants. A client instance that does
-  not hold it runs as a client with no replica: its rows are in memory,
-  it opens as CLIENT-57 states, and it writes nothing to the file. When
-  the holder goes, another instance takes the file at its next start.
-  Sharing one core among the tabs of a reader is an open question.
+  file, decided by a lock the browser grants and named by the reader. It
+  opens the file with the file layer that keeps its access handles open,
+  which needs no cross-origin isolation of the page. Every other instance
+  of the reader sends its write transactions and its reads of the replica
+  to that worker over a message channel of the origin, and the worker
+  applies them one at a time under the rules of REPLICA-55. Each instance
+  is still a client instance as REPLICA-53 states, with its own core,
+  memory image, and session. The hop to the holder is on no path a person
+  waits on apart from the two REPLICA-51 names: a start, and the record
+  of an event before it is sent. When the holder goes, its lock is
+  released, another instance takes it and opens the file, and each
+  instance sends again every transaction the earlier holder did not
+  acknowledge, which REPLICA-55 makes safe to repeat. An instance that
+  waits for a holder takes the lock itself. The channel is confined to
+  the origin, whose pages are all the one build (CONN-20), and a request
+  on it is served from the replica of the reader it names only by a
+  holder that has opened that reader's replica. Opening the file from
+  several workers at once is an open question.
 - **REPLICA-50.** The size ceiling of the browser build (CLIENT-12,
   CORE-17) is measured with SQLite included. The build's files are kept by
   digest after the first load, so a start from the replica transfers none
@@ -536,6 +670,10 @@ question.
 | A second principal on one device reads the first one's kept rows | REPLICA-1, REPLICA-40 | T-REPLICA-9 | |
 | A session with a narrower scope reads rows that a wider session of the same principal kept | REPLICA-1 | T-REPLICA-9 | |
 | A crash between writing rows and writing positions leaves rows that the stated positions do not describe, and a catch-up skips or repeats a change | REPLICA-6 | T-REPLICA-2 | |
+| Two instances of one reader write frames out of order, and an older value replaces a newer one or a removed row is put back | REPLICA-55 | T-REPLICA-14 | |
+| An event queued by a tab that was closed is never sent, or two instances both send it | REPLICA-57 | T-REPLICA-14 | |
+| A person signs out in one tab and another tab goes on showing the reader's rows | REPLICA-56 | T-REPLICA-14 | |
+| One instance evicts a hold that another has mounted | REPLICA-58 | T-REPLICA-14 | |
 | A label number of an earlier session is read under a later session's numbering | REPLICA-5 | T-REPLICA-3 | |
 | A prediction or a provisional overlay is written as a confirmed row and survives a refusal | REPLICA-7 | T-REPLICA-2 | |
 | A client claims positions or a hold it never had and is told the identifiers of rows removed before its access began | REPLICA-21, REPLICA-52 | T-REPLICA-6 | |
@@ -563,11 +701,11 @@ process.
   round trip, and the bytes received are proportional to the changes made
   in between and not to the windows. A hold of an instance nothing wrote
   is confirmed with no row read on the server, counted.
-- **T-REPLICA-2. One transaction per message.** The client's process is
-  ended at each point between receiving a frame and syncing it, by fault
-  injection in the file layer. After each, every hold's rows equal a fresh
-  read at the positions the hold states. With a pending event and a
-  provisional overlay on screen, no table of the replica holds a row of
+- **T-REPLICA-2. One transaction per message.** The client's process is ended
+  at each point between receiving a frame and syncing it, by fault injection
+  in the file layer. After each, with one instance writing, every hold's rows
+  equal a fresh read at the positions the hold states. With a pending event
+  and a provisional overlay on screen, no table of the replica holds a row of
   either.
 - **T-REPLICA-3. Labels across sessions.** Two sessions in turn deliver
   rows whose label entries have different session numbers for equal
@@ -590,15 +728,15 @@ process.
 - **T-REPLICA-6. Access changes while away.** While a client is away, its
   reader loses access to some rows, to a whole space, and gains access to
   others. On return the client is sent a `first` for each hold and holds
-  exactly what a new client of that reader is sent. While another client
-  is away, a different principal joins the space and a third leaves: that
-  client is caught up by changes. In two worlds that differ in a row the reader could not
-  read at either time, every byte sent to the reader is equal. A reader
-  that states positions from before its access began, and one that left
-  and joined again in between, is each sent a `first`. A reader whose
-  access is unchanged states positions and a hold it never had: it is
-  sent no removal for a row it could not read then, where the two worlds
-  differ in such a row that was removed in between.
+  exactly what a new client of that reader is sent. While another client is
+  away, a different principal joins the space and a third leaves: that client
+  is caught up by changes. In two worlds that differ in a row the reader could
+  not read at either time, every byte sent to the reader is equal. A reader
+  that states positions from before its access began, and one that left and
+  joined again in between, is each sent a `first`. A reader whose access is
+  unchanged states positions and a hold it never had: it is sent no removal
+  for a row it could not read then, where the two worlds differ in such a row
+  that was removed in between.
 - **T-REPLICA-7. Holding ahead.** A client holds an extent of 500 rows
   around a window of 50 and scrolls through it with no message sent. It
   holds ten linked instances and opens one with no wait. A request over
@@ -644,14 +782,32 @@ process.
   second and third are caught up by changes, and every view equals a new
   client's. A queued event whose handler the new plan keeps commits, and
   one whose handler it lacks is listed.
-- **T-REPLICA-13. Platforms.** A second tab of the same reader runs with
-  no file and corrupts nothing. With the origin's storage deleted, the
+- **T-REPLICA-13. Platforms.** With the origin's storage deleted, the
   client starts as a new one. On each platform that has a key store, the
   file read without the key yields no row. The time from start to a drawn
   screen from the replica, and the WebAssembly build's size with SQLite,
   are reported. With every write to the file delayed, the time from a
   gesture to its change list and from a frame to its change list is what
   it is with no delay (REPLICA-51).
+- **T-REPLICA-14. Several instances.** Three instances of one reader, as tabs
+  in the browser run and as processes in the native run, hold overlapping
+  extents of one list, a shared input hold, and a view each of their own. A
+  generated schedule delays each instance's writes by a different amount while
+  commits put, change, and remove rows. After every write transaction, each
+  hold's `held_output` equals a fresh read at the positions the hold states,
+  no row of a relation table is older than the positions of a hold that
+  accounts for it, and no hold accounts for a row that a frame at or before
+  its positions removed. After all three catch up, every table equals a fresh
+  read. The instance that holds the file in the browser run is ended while the
+  others have writes outstanding: another takes the file, no write is lost,
+  and none is applied to a worse effect by being repeated. An instance with
+  three unsent events is ended and does not return: one other instance sends
+  each once, and with both others started at the same moment still one sends
+  them. That instance returns while its queue is being sent and sends nothing
+  of it. With a small budget, eviction in one instance removes nothing inside
+  a window another has mounted. A person signs out in one instance: the others
+  stop showing the reader's rows and end their sessions, both with the notice
+  delivered and with it dropped.
 
 ## Interfaces to other modules
 
@@ -702,9 +858,24 @@ Each is built as proposed, behind a setting that is off by default
   when the person unlocks their identity, and what a tab does before the
   unlock, depends on how the shell holds keys
   ([Identity and delegation](22-identity-and-delegation.md)).
-- **One core for the tabs of a reader.** REPLICA-49 gives the file to one
-  tab. Serving every tab from the worker that holds it would give them one
-  replica and one queue, and needs a transfer when that tab closes.
+- **Opening the file from several tabs at once.** REPLICA-49 has one
+  worker hold the file. SQLite's WebAssembly build has a second file
+  layer that takes and releases its access handles around each operation
+  so that several workers take turns, and one browser has an access mode
+  that is not exclusive. The first needs cross-origin isolation of the
+  page, which limits what the shell embeds. The cost of each per
+  transaction, the rate of contention with several tabs applying frames,
+  and the behavior of each of the three browsers are not measured. Until
+  they are, the single holder stands.
+- **One core for several surfaces.** REPLICA-58 sends two instances the
+  same deltas. One core that serves every tab or window of a reader
+  would have one session, one memory image, and one queue. It needs an
+  owner that outlives a tab, and in an application with webviews it is
+  the native process. The replica's tables do not change for it.
+- **Showing another instance's pending events.** REPLICA-7 writes no
+  prediction to a row, so one tab does not show what another has pending.
+  It could, by reading the other's records in `events` and predicting
+  them itself. Whether a person expects that is not known.
 - **The cost of SQLite in the browser build.** REPLICA-50 measures it. If
   the build exceeds its ceiling, the alternatives are a second file loaded
   after the first screen, or a browser replica that keeps output holds

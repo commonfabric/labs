@@ -306,7 +306,9 @@ defined once, here or in the module that owns it, and the module is named.
   of each pending event applied in order.
 - **Replica.** The SQLite file an engine client keeps on its device for
   one deployment and one reader: rows, positions, label entries, plans,
-  and unsettled events ([30](30-client-replica.md)).
+  and unsettled events ([30](30-client-replica.md)). Every _client
+  instance_ of the reader on the device, which is one running core with
+  its host, uses the same file.
 - **Hold.** A subscription whose rows a client keeps in its replica. An
   _output hold_ keeps a view's rows as the server computed them. An _input
   hold_ keeps the rows the view reads, and the client evaluates the view.
