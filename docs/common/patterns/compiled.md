@@ -114,6 +114,11 @@ configuration and policy. If only one designated principal may send the verb,
 take `context` as the handler's third argument and check `context.issuer`
 against that principal before writing.
 
+In `cf test`, ordinary handlers require `writer` even for view-only actions. For
+a `reader` to filter, search, or select an item to inspect, wrap the event in
+`AdmitsSender<Event>` and write only `PerSession` state. Reserve shared
+`PerSpace` writes for `writer` or `owner`.
+
 To choose which controls to show, get `viewer` from the pattern body's second
 argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
 `@commonfabric/pattern-language` and read the viewer's role in the current space
@@ -178,6 +183,12 @@ export const shares = test("shares a count", (t) => {
   ];
 });
 ```
+
+In `cf test`, set `aria-label` directly on `<input>`, `<textarea>`,
+`<cf-input>`, or `<cf-textarea>` for `field(name)` and on `<select>` for
+`control("combobox", name)`. Without it, the runner uses child text, so a
+wrapping `<label>` or `placeholder` alone leaves an input's accessible name
+empty.
 
 Run `cf test .` in the directory. Directory discovery selects `.test.tsx` and
 `.test.ts`. If you name a file `test.tsx`, run `cf test test.tsx` explicitly.
