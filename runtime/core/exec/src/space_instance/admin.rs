@@ -972,6 +972,15 @@ impl SpaceInstance {
                 input.consumers = compiled.consumers;
                 verify_upgrade(&input)
             });
+        let comparison = match comparison {
+            Ok(_)
+                if prior.is_some()
+                    && !crate::upgrade::retained_links_fit(&self.store, verified, &candidate)? =>
+            {
+                Err(UpgradeRejection::ConsumerContractBroken(lineage))
+            }
+            result => result,
+        };
         let (changes, mut refusal) = match comparison {
             Ok(report) => (report.changes, None),
             Err(reason) => {
@@ -1300,7 +1309,7 @@ fn compatible_value(
 
 /// Bindings supplied by the executor have passed the source's type, label
 /// and capability checks. This entry point verifies the destination slot.
-fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
+pub(crate) fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
     match (&slot.kind, &binding.source) {
         (InputKind::Value, Source::Value(value)) => {
             compatible_value(&plan.types, slot.ty, &value.value)

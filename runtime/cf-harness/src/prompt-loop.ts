@@ -43,6 +43,7 @@ import {
 import {
   confidentialityOnlyIfcLabel,
   type HarnessCfcModelContext,
+  harnessCfcModelContextLabelAssumed,
   type HarnessCfcModelContextObservationInput,
 } from "./contracts/cfc-model-context.ts";
 import {
@@ -2273,8 +2274,12 @@ const createStructuredSubagentReturn = async (
         {
           source: `delegate_task:${options.childRunId}`,
           // A child whose observations were all public seals what it
-          // returns, as one that observed nothing does.
-          referentLabel: options.returnReferents
+          // returns, as one that observed nothing does; so does one whose
+          // label is assumed, since its strings' label is not known.
+          referentLabel: options.returnReferents &&
+              !harnessCfcModelContextLabelAssumed(
+                options.childEngine.getRunState().cfcModelContext,
+              )
             ? confidentialityOnlyIfcLabel(
               options.childEngine.getRunState().cfcModelContext?.label ?? {},
             )
@@ -2516,6 +2521,62 @@ const sandboxedOutcomeOf = (
     : undefined;
 
 /**
+ * The tools whose output needs no observation of its own: what they show the
+ * model is public by construction (skills, the command catalog, the published
+ * pattern index, the documentation corpus) or a receipt of what the model
+ * itself sent, or the tool records its output's label another way (a
+ * delegated child's return carries the child's label, `research` records its
+ * evidence's label when the evidence arrives). Every other tool's output that
+ * comes back with no observation is marked assumed
+ * (`unobservedOutputObservations`).
+ */
+const SELF_LABELLED_OUTPUT_TOOL_IDS: ReadonlySet<string> = new Set([
+  "list_commands",
+  "search_skills",
+  "acquire_skill",
+  "read_skill_resource",
+  "search_patterns",
+  "research",
+  "assign_slug",
+  "record_feedback",
+  "finish_task",
+  "submit_result",
+  "report_progress",
+  "answer",
+  "delegate_task",
+]);
+
+/**
+ * The observation an output makes when nothing labelled it: none of its
+ * label, which is unknown, so the run's label is assumed from then on
+ * (`harnessCfcModelContextLabelAssumed`). An output is unlabelled when no
+ * observation was made for its call (`observed`), the harness did not decide
+ * what of it the model sees (`mediated`: a sandbox step's outcome released or
+ * withheld under its label, or an output replaced whole by a denial), and its
+ * tool does not label its output itself (`SELF_LABELLED_OUTPUT_TOOL_IDS`): a
+ * host answer shown
+ * whole (`weaver_action`, `loom_inspect`, `loom_authoring_context`), or a raw
+ * sandbox output exposed with no mediation metadata under `observe`.
+ */
+const unobservedOutputObservations = (
+  resultRef: ToolResultRef,
+  toolCallId: string,
+  observed: readonly HarnessCfcModelContextObservationInput[],
+  mediated: boolean,
+): HarnessCfcModelContextObservationInput[] =>
+  mediated || SELF_LABELLED_OUTPUT_TOOL_IDS.has(resultRef.toolId) ||
+    observed.some((observation) => observation.toolCallId === toolCallId)
+    ? []
+    : [{
+      toolCallId,
+      toolId: resultRef.toolId,
+      outputId: resultRef.outputId,
+      channels: ["output"],
+      label: { confidentiality: [] },
+      labelAssumed: true,
+    }];
+
+/**
  * The observation a sandboxed step's outcome makes, where `output`'s tool
  * released that outcome under a label. Whatever the model is then shown of
  * `output`, even a denial in its place, tells it the outcome.
@@ -2525,14 +2586,20 @@ const outcomeObservations = (
   resultRef: ToolResultRef,
   toolCallId: string,
 ): HarnessCfcModelContextObservationInput[] => {
-  const label = sandboxedOutcomeOf(resultRef.toolId, output)?.outcomeLabel;
-  return label === undefined ? [] : [{
-    toolCallId,
-    toolId: resultRef.toolId,
-    outputId: resultRef.outputId,
-    channels: ["output"],
-    label,
-  }];
+  // an outcome the sandbox released public is observed with an empty label,
+  // so it is not taken for an unlabelled output; one released with no
+  // mediation behind it (`rawOutcome`) has no label to observe
+  const outcome = sandboxedOutcomeOf(resultRef.toolId, output);
+  return outcome === undefined ||
+      (outcome.outcomeLabel === undefined && outcome.rawOutcome === true)
+    ? []
+    : [{
+      toolCallId,
+      toolId: resultRef.toolId,
+      outputId: resultRef.outputId,
+      channels: ["output"],
+      label: outcome.outcomeLabel ?? { confidentiality: [] },
+    }];
 };
 
 /**
@@ -3206,14 +3273,30 @@ const hasDirectCommandBinding = (
   promptSlotBinding?: PromptSlotBinding,
 ): boolean => promptSlotBinding?.role === "direct-command";
 
+/**
+ * Decides whether a call runs. `sinkVerdict` is what the labels say of what a
+ * `write` writes into the place it writes (`builtinToolWriteSinkVerdict`):
+ * under `observe` and `enforce-explicit` a write they admit (`fits`) needs
+ * no direct command, since what the labels allow is a legal flow whichever
+ * slot asked for it, and one they refuse is refused for that reason. A side
+ * effect, and every call under `enforce-strict`, still needs a direct
+ * command.
+ */
 const evaluateToolPolicy = (
   cfcEnforcementMode: CfcEnforcementMode,
   descriptor: HarnessToolDescriptor,
   effectClass: HarnessToolEffectClass,
   promptSlotBinding?: PromptSlotBinding,
   input?: Record<string, unknown>,
+  sinkVerdict: "none" | "unknown" | "exceeds" | "fits" = "none",
 ): ToolPolicyDecision => {
   const directCommand = hasDirectCommandBinding(promptSlotBinding);
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/131 A write from a
+  // slot that is not a direct command, admitted because its known label fits
+  // the sink its host declares (§14.2.2, proposed).
+  const labelled = effectClass === "write" && !directCommand
+    ? sinkVerdict
+    : "none";
   if (descriptor.toolId === "write_file") {
     const decision = evaluateHarnessWriteFileAuthorization({
       enforcementMode: cfcEnforcementMode,
@@ -3278,6 +3361,7 @@ const evaluateToolPolicy = (
     descriptor.toolId,
     effectClass,
     directCommand,
+    labelled,
   );
 };
 
@@ -3287,11 +3371,20 @@ function evaluateEffectPolicy(
   toolId: string,
   effectClass: HarnessToolEffectClass,
   directCommand: boolean,
+  labelled: "none" | "unknown" | "exceeds" | "fits" = "none",
 ): ToolPolicyDecision {
   switch (cfcEnforcementMode) {
     case "disabled":
       return { allowed: true, reasonCodes: ["cfc_disabled"] };
     case "observe":
+      if (labelled === "fits") {
+        return {
+          allowed: true,
+          reasonCodes: ["cfc_observe_write_fits_sink"],
+          warningDetail:
+            `${toolId} writes what its sink admits; enforce-strict would require direct-command authorization`,
+        };
+      }
       if (!directCommand && effectClass !== "read") {
         return {
           allowed: true,
@@ -3309,6 +3402,32 @@ function evaluateEffectPolicy(
         ],
       };
     case "enforce-explicit":
+      if (labelled === "fits") {
+        return {
+          allowed: true,
+          reasonCodes: ["cfc_enforce_explicit_write_fits_sink"],
+        };
+      }
+      if (labelled === "exceeds") {
+        return {
+          allowed: false,
+          reasonCodes: ["cfc_enforce_explicit_write_exceeds_sink"],
+          denial: makeObservationDenied("not-authorized", {
+            detail:
+              `${toolId} would write what this run holds (its prompt and what it has read) into a place whose readers may not see it`,
+          }),
+        };
+      }
+      if (labelled === "unknown") {
+        return {
+          allowed: false,
+          reasonCodes: ["cfc_enforce_explicit_write_label_unknown"],
+          denial: makeObservationDenied("not-authorized", {
+            detail:
+              `${toolId} requires direct-command authorization in enforce-explicit, since the label of what it would write is not known`,
+          }),
+        };
+      }
       if (effectClass === "read" || directCommand) {
         return {
           allowed: true,
@@ -5760,6 +5879,14 @@ export class CfHarnessPromptLoop {
           callEffectClass,
           promptSlotBinding,
           input,
+          callEffectClass === "write" &&
+            !hasDirectCommandBinding(promptSlotBinding)
+            ? await this.engine.builtinToolWriteSinkVerdict(
+              toolId,
+              input,
+              signal,
+            )
+            : "none",
         );
     let policyDecision: HarnessToolPolicyDecision = "allowed";
     const policyDecisionReasonCodes = [...decision.reasonCodes];
@@ -6143,10 +6270,21 @@ export class CfHarnessPromptLoop {
       toolCall.id,
       recordPolicyEvent,
     );
-    const facingObservations = [
+    const labelledObservations = [
       ...(facing.cfcModelContextObservations ?? []),
       ...(result.cfcModelContextObservations ?? []),
       ...outcomeObservations(result.output, result.resultRef, toolCall.id),
+    ];
+    const facingObservations = [
+      ...labelledObservations,
+      ...unobservedOutputObservations(
+        result.resultRef,
+        toolCall.id,
+        labelledObservations,
+        cfcResultFromOutput(result.output) !== undefined ||
+          (isObjectNotArray(facing.output) &&
+            facing.output.type === "cf-harness.observation-denied"),
+      ),
     ];
     // The main agent of a run with browser sessions observes no text a page
     // wrote. Its browsing tools hand it typed values, and anything else that
@@ -6696,11 +6834,17 @@ export class CfHarnessPromptLoop {
         ),
       };
     }
-    if (toolId === "read_value" && isObjectNotArray(output)) {
-      // The value reaches the model; its label stays on the artifact as the
-      // observation the run's model context accumulates.
+    if (
+      (toolId === "read_value" || toolId === "pattern_preview" ||
+        toolId === "read_piece_source") &&
+      isObjectNotArray(output)
+    ) {
+      // The label stays on the artifact and the model-context observation; a
+      // value measured public is observed with an empty label.
       const { cfc, ...publicOutput } = output;
-      const label = isObjectNotArray(cfc) ? cfc.observedLabel : undefined;
+      const label = isObjectNotArray(cfc)
+        ? cfc.observedLabel ?? { confidentiality: [] }
+        : undefined;
       return {
         output: stripInternalToolFields(publicOutput),
         ...(label !== undefined
@@ -7667,6 +7811,9 @@ export class CfHarnessPromptLoop {
     // returned, a summary, a referent — was derived from what the child
     // observed, so this run's model context observes the child's label.
     const childLabel = childRunState.cfcModelContext?.label;
+    const childAssumed = harnessCfcModelContextLabelAssumed(
+      childRunState.cfcModelContext,
+    );
     return {
       output: result.output,
       resultRef: result.resultRef,
@@ -7678,10 +7825,37 @@ export class CfHarnessPromptLoop {
             outputId: output.outputId,
             channels: ["output"],
             label: childLabel,
+            ...(childAssumed ? { labelAssumed: true as const } : {}),
           }],
         }
         : {}),
     };
+  }
+
+  /**
+   * Records in the run's model context that a child of agent browsing it
+   * ran observed something under an assumed label, where it did: what the
+   * child hands back was derived from it, so this run's label is assumed
+   * too (`harnessCfcModelContextLabelAssumed`).
+   */
+  async #observeChildLabelAssumed(
+    childEngine: CfHarnessEngine,
+  ): Promise<void> {
+    if (
+      !harnessCfcModelContextLabelAssumed(
+        childEngine.getRunState().cfcModelContext,
+      )
+    ) {
+      return;
+    }
+    await this.engine.recordCfcModelContextObservations([{
+      toolCallId: childEngine.getRunState().runId,
+      toolId: "subagent",
+      outputId: this.engine.nextToolOutputId("subagent"),
+      channels: ["output"],
+      label: { confidentiality: [] },
+      labelAssumed: true,
+    }]);
   }
 
   /**
@@ -7929,6 +8103,7 @@ export class CfHarnessPromptLoop {
     if (root !== undefined) {
       await this.engine.recordBrowsingRun(root);
     }
+    await this.#observeChildLabelAssumed(childEngine);
     const confidentiality = [
       ...childEngine.getRunState().cfcModelContext?.label.confidentiality ??
         [],
@@ -8329,6 +8504,7 @@ export class CfHarnessPromptLoop {
         });
       }
     }
+    await this.#observeChildLabelAssumed(childEngine);
     const confidentiality = [
       ...(childEngine.getRunState().cfcModelContext?.label.confidentiality ??
         []),

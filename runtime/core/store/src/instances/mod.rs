@@ -175,7 +175,13 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    rmp_serde::from_slice(bytes).map_err(|_| Error::Format("Invalid composition record"))
+    let mut decoder = rmp_serde::Deserializer::new(std::io::Cursor::new(bytes));
+    let value =
+        T::deserialize(&mut decoder).map_err(|_| Error::Format("Invalid composition record"))?;
+    if decoder.position() != bytes.len() as u64 {
+        return Err(Error::Format("Trailing bytes in composition record"));
+    }
+    Ok(value)
 }
 
 /// Mints an instance at a pattern application site (DATA-17).
@@ -635,6 +641,28 @@ impl Snapshot<'_> {
             .pop())
     }
 
+    /// Checks the bindings carried by the instance upgrade trigger. A malformed
+    /// binding fails the contract. A database read failure aborts the check.
+    pub fn retained_bindings_fit(
+        &self,
+        lineage: LineageId,
+        mut accepts: impl FnMut(InputId, &Binding) -> bool,
+    ) -> Result<bool> {
+        let mut fits = true;
+        self.db().scan(
+            "SELECT b.input,b.payload FROM instances i JOIN bindings b ON b.instance=i.id
+             WHERE i.lineage=? AND i.id NOT IN (SELECT id FROM linked_instances)",
+            [lineage.0],
+            |row| {
+                let id = InputId(row.get(0)?);
+                let payload: Vec<u8> = row.get(1)?;
+                fits = decode(&payload).is_ok_and(|binding| accepts(id, &binding));
+                Ok(fits)
+            },
+        )?;
+        Ok(fits)
+    }
+
     /// Loads the input map once when planning this instance.
     pub fn bindings(&self, id: Id) -> Result<BTreeMap<InputId, Binding>> {
         let mut bindings = BTreeMap::new();
@@ -956,5 +984,50 @@ fn current_pattern(db: &Database, reference: &PatternReference) -> Result<PlanHa
         Ok(hash)
     } else {
         Ok(PlanHash(reference.hash))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_row_link_must_consume_the_whole_binding() {
+        let binding = Binding {
+            source: Source::Reference(Link {
+                instance: [1; 32],
+                relation: 2,
+                row: [3; 32],
+                field: 4,
+                label: 0,
+                supplier: 0,
+                writable: false,
+            }),
+            fields: [(5, 4)].into(),
+            allow_skip: false,
+        };
+        let mut bytes = encode(&binding).unwrap();
+        assert_eq!(decode::<Binding>(&bytes).unwrap(), binding);
+        assert!(decode::<Binding>(&bytes[..bytes.len() - 1]).is_err());
+        bytes.push(0);
+        assert!(decode::<Binding>(&bytes).is_err());
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("space");
+        let mut store = Store::open(&path).unwrap();
+        store.prepare_instances().unwrap();
+        let lineage = LineageId([6; 32]);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO instances VALUES(zeroblob(32),zeroblob(32),NULL,?)",
+            [lineage.0],
+        )
+        .unwrap();
+        db.execute("INSERT INTO bindings VALUES(zeroblob(32),1,?)", [bytes])
+            .unwrap();
+        let fits = || store.read(|s| s.retained_bindings_fit(lineage, |_, _| true));
+        assert!(!fits().unwrap());
+        db.execute("DROP TABLE bindings", []).unwrap();
+        assert!(matches!(fits(), Err(Error::Sqlite(_))));
     }
 }

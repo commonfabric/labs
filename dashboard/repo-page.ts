@@ -352,23 +352,26 @@ const STYLES = `
   /* A snapshot's runs: a bar for each, as tall as the run took. */
   .runs section+section{margin-top:18px}
   .chart-frame{max-width:calc(var(--bars) * 24px + 64px);margin-left:auto}
-  /* The top margin holds a star over the diamond of a failed run cut square. */
+  /* The top margin holds a star over the mark of a run cut square: the diamond
+     of a failed run, or the triangle of one that passed on a later attempt. */
   .runs-chart{position:relative;height:96px;margin:24px 64px 0 0;border-bottom:1px solid var(--border-strong)}
   .bars{position:absolute;inset:0;display:flex;align-items:flex-end;justify-content:flex-end;gap:2px}
   .bar{flex:1 1 0;max-width:22px;min-width:2px;border-radius:4px 4px 0 0;position:relative;background:var(--status-unknown);opacity:.9;transition:opacity .1s}
   .bar:hover{opacity:1;outline:1px solid var(--text-muted);outline-offset:1px}
-  .bar.green{background:var(--status-good)}.bar.red{background:var(--status-bad)}.bar.run{background:var(--running);opacity:.6}
+  .bar.green{background:var(--status-good)}.bar.amber{background:var(--status-warn)}.bar.red{background:var(--status-bad)}.bar.run{background:var(--running);opacity:.6}
   .bar.over{border-radius:0}
-  .bar.red::after{content:"";position:absolute;left:50%;top:-10px;width:7px;height:7px;transform:translateX(-50%);background:var(--status-bad);clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%)}
-  /* A star stands over its bar, and over the diamond of a failed run. */
+  .bar.red::after,.bar.amber::after{content:"";position:absolute;left:50%;top:-10px;width:7px;height:7px;transform:translateX(-50%);background:var(--status-bad);clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%)}
+  .bar.amber::after{background:var(--status-warn);clip-path:polygon(50% 0,100% 100%,0 100%)}
+  /* A star stands over its bar, and over the mark of a failed run or one that
+     passed on a later attempt. */
   .bar span.green-star{position:absolute;left:50%;bottom:calc(100% + 2px);transform:translateX(-50%);margin:0;font-size:11px}
-  .bar.red span.green-star{bottom:calc(100% + 12px)}
+  .bar.red span.green-star,.bar.amber span.green-star{bottom:calc(100% + 12px)}
   .median{position:absolute;left:0;right:0;border-top:1px dashed var(--text-faint);pointer-events:none}
   .median span{position:absolute;left:100%;top:0;transform:translateY(-50%);margin-left:10px;font-size:10px;line-height:1.25;color:var(--text-muted);white-space:nowrap}
   .chart-foot{margin-right:64px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-top:5px;font-size:10px;color:var(--text-muted)}
   .legend{display:flex;gap:12px}.legend span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
   .key{width:8px;height:8px;border-radius:2px;background:var(--status-unknown)}
-  .key.green{background:var(--status-good)}.key.red{background:var(--status-bad)}.key.run{background:var(--running)}
+  .key.green{background:var(--status-good)}.key.amber{background:var(--status-warn)}.key.red{background:var(--status-bad)}.key.run{background:var(--running)}
   .latest{list-style:none;margin:8px 0 0;padding:0}
   .latest li{display:grid;grid-template-columns:auto minmax(0,1fr) auto auto auto;align-items:baseline;gap:10px;padding:4px 0;border-top:1px solid var(--divider);font-size:12px}
   .latest .what{color:var(--text);overflow:clip;overflow-clip-margin:3px;text-overflow:ellipsis;white-space:nowrap}

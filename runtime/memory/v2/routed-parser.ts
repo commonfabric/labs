@@ -5,7 +5,7 @@
 
 import { Gunzip, gzipSync } from "fflate";
 
-import { isCanonicalEd25519DID } from "@commonfabric/identity";
+import { isPrincipalDID } from "@commonfabric/identity";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
@@ -218,14 +218,14 @@ export function parseRoutedText(
     typeof body.type === "string" && /^[A-Za-z0-9./_:-]{1,64}$/.test(body.type),
   );
   if (body.space !== undefined) {
-    requireRouted(isCanonicalEd25519DID(body.space));
+    requireRouted(isPrincipalDID(body.space));
   }
   if (hint !== undefined) requireRouted(hint === (body.space ?? ""));
   for (const field of ["requestId", "sessionId"]) {
     if (body[field] !== undefined) routedIdentifier(body[field]);
   }
   if (body.principal !== undefined) {
-    requireRouted(isCanonicalEd25519DID(body.principal));
+    requireRouted(isPrincipalDID(body.principal));
   }
   if (body.session !== undefined) {
     const session = routedObject(body.session);
@@ -284,7 +284,7 @@ function routedEnvelope(
   const hintLength = view.getUint16(9);
   requireRouted(hintLength <= 64 && frame.length > 11 + hintLength);
   const hint = decoder.decode(frame.subarray(11, 11 + hintLength));
-  requireRouted(hint === "" || isCanonicalEd25519DID(hint));
+  requireRouted(hint === "" || isPrincipalDID(hint));
   const compressed = frame.subarray(11 + hintLength);
   // A routed envelope uses the minimal gzip header: no optional metadata or
   // extra members.

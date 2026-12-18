@@ -81,9 +81,11 @@ import type { FabricValue } from "@commonfabric/data-model";
 import {
   type CfcConfClause,
   type CfcLabelView,
+  cfcObservationFitsCeiling,
   type CfcPostureReport,
   type IFCLabel,
   inheritedCfcPostureReport,
+  joinCfcObservedConfidentiality,
   mergeCfcLabelViews,
 } from "@commonfabric/runner/cfc";
 import { mergeLabel } from "@commonfabric/runner/cfc/label-view-core";
@@ -144,6 +146,7 @@ import {
 import {
   createHarnessCfcModelContextInputLabels,
   type HarnessCfcModelContext,
+  harnessCfcModelContextLabelAssumed,
   type HarnessCfcModelContextObservationInput,
   mergeConfidentialityOnlyLabels,
 } from "./contracts/cfc-model-context.ts";
@@ -2986,6 +2989,43 @@ export class CfHarnessEngine {
   }
 
   /**
+   * What the labels say of what one call writes, for a call the prompt slot
+   * alone does not authorize. `none`: the tool declares no place the call
+   * writes into (`HarnessToolDefinition.sinkOf`), or declares one that
+   * requires integrity, which nothing here can show a written value
+   * carries, since the model context accumulates the confidentiality of
+   * what the run read but not its integrity. `unknown`: the label of what
+   * the call writes is not known, because the host declared no label for
+   * the run's prompt (`LoomRunManifestCfc.promptConfidentiality`) or an
+   * answer reached the model labeled only by its query
+   * (`harnessCfcModelContextLabelAssumed`).
+   * `exceeds`: the label of the call's input (`toolInputCfcLabel`: the
+   * prompt's declared confidentiality, everything the model context has
+   * observed, and the prompt slot's influence) does not fit the place's
+   * confidentiality. `fits`: it does.
+   */
+  async builtinToolWriteSinkVerdict(
+    toolId: BuiltinToolId,
+    input: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<"none" | "unknown" | "exceeds" | "fits"> {
+    const tool = getBuiltinTool(toolId) ?? getBrowsingTool(toolId);
+    if (tool === undefined) throw new Error(`unknown builtin tool: ${toolId}`);
+    const sink = await tool.sinkOf?.(
+      input,
+      this.#createToolContext(signal, false),
+    );
+    if (sink === undefined || sink.integrity.length > 0) return "none";
+    if (!this.#cfcLabelKnown()) return "unknown";
+    return cfcObservationFitsCeiling(
+        this.#researchTaskCfcLabel()?.confidentiality ?? [],
+        sink.confidentiality,
+      )
+      ? "fits"
+      : "exceeds";
+  }
+
+  /**
    * Runs one builtin tool and records its output on the run. A tool call is
    * one step of a run, not the run: the run's status is the driver's to
    * write, and this touches neither it nor `endedAt`. A tool that throws is
@@ -3401,6 +3441,13 @@ export class CfHarnessEngine {
     return invocation;
   }
 
+  /** See `HarnessToolContext.cfcLabelKnown`. */
+  #cfcLabelKnown(): boolean {
+    return this.#runState.runManifest?.cfc?.promptConfidentiality !==
+        undefined &&
+      !harnessCfcModelContextLabelAssumed(this.#runState.cfcModelContext);
+  }
+
   #researchTaskCfcLabel(): IFCLabel | undefined {
     const paths: readonly HarnessCfcInvocationInputLabelPath[] = [[
       "args",
@@ -3420,10 +3467,19 @@ export class CfHarnessEngine {
         paths,
       }),
     ]);
-    return view?.entries.reduce<IFCLabel | undefined>(
+    const label = view?.entries.reduce<IFCLabel | undefined>(
       (label, entry) => mergeLabel(label, entry.label),
       undefined,
     );
+    // What the host declared the prompt holds is part of what any
+    // model-authored argument can carry.
+    const declared = this.#runState.runManifest?.cfc?.promptConfidentiality;
+    return declared === undefined || declared.length === 0 ? label : {
+      ...label,
+      confidentiality: [
+        ...joinCfcObservedConfidentiality([label?.confidentiality, declared]),
+      ],
+    };
   }
 
   #createToolContext(
@@ -3547,6 +3603,7 @@ export class CfHarnessEngine {
       researchRuns: this.#runState.researchRuns ?? [],
       researchGoal: this.#runState.researchGoal,
       wellKnownGrants: this.#runState.wellKnownGrants ?? [],
+      cfcLabelKnown: () => this.#cfcLabelKnown(),
       ...(researchTaskCfcLabel !== undefined
         ? {
           researchTaskCfcLabel,

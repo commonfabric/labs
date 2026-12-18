@@ -1,6 +1,10 @@
 import { expect } from "@std/expect";
 
-import { type DIDKey, Identity, issueDelegation } from "@commonfabric/identity";
+import {
+  Identity,
+  issueDelegation,
+  type PrincipalDID,
+} from "@commonfabric/identity";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
@@ -50,13 +54,13 @@ describe("EmulatedStorageManager", () => {
       it("returns a copy of the chain added over a space, and nothing for another space", async () => {
         const toOwner = await issueDelegation(spaceKey, {
           aud: owner.did(),
-          sub: space as DIDKey,
+          sub: space as PrincipalDID,
           cmd: "/memory",
           pol: [],
         });
         const toGuest = await issueDelegation(owner, {
           aud: guest.did(),
-          sub: space as DIDKey,
+          sub: space as PrincipalDID,
           cmd: "/memory",
           pol: [],
         });

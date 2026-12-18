@@ -284,7 +284,47 @@ What works today:
     one-line signature and is the host's command metadata, unmeasured;
     `run_command` sends names to CFS for admission, takes one call or a batch of
     up to sixteen, derives its effect from host metadata (missing effects are
-    writes), and measures each answer like a retrieval row)
+    writes), and measures each answer like a retrieval row; a row may declare a
+    `sink`, the label of the place its writes land (`confidentiality`, the most
+    a written value may carry, and `integrity`, what it must carry), beside a
+    `write` or `change` effect; under `observe` and `enforce-explicit` a write
+    whose label fits every sink its calls name runs without a direct command,
+    whatever slot the run's prompt fills, with
+    `cfc_enforce_explicit_write_fits_sink` (`cfc_observe_write_fits_sink` under
+    `observe`, which also warns that `enforce-strict` would refuse it), and the
+    call posts that label to the host as `ifc`, which the host promises to check
+    against the real target, store and return on later reads. The label is the
+    model context's observations joined with `cfc.promptConfidentiality`, the
+    label the run manifest declares for the prompt, fixed when the run starts (a
+    resume under another one is refused), and its integrity is the prompt slot's
+    `PromptSlotInfluence` atom. It is unknown, and under `enforce-explicit` the
+    write is refused with `cfc_enforce_explicit_write_label_unknown`, when the
+    manifest declares none or the model context holds an observation whose label
+    was assumed: an answer with neither `ifc` nor declared `reads`, a retrieval
+    row labeled only by its query, any other output no observation labelled
+    (such as `weaver_action`, `loom_inspect` or `loom_authoring_context`, or a
+    raw sandbox output under `observe`), unless its tool's output is public by
+    construction or labelled another way, or a child run or earlier chat turn
+    that held one. A label that does not fit is refused under `enforce-explicit`
+    with `cfc_enforce_explicit_write_exceeds_sink`. Under `observe` neither is
+    refused: such a write from a slot that is not a direct command runs with
+    `cfc_observe_requires_direct_command` and a warning. Where the label is
+    unknown a direct-command or `observe` write still runs and posts the
+    confidentiality the run does know, with no integrity, marked
+    `complete: false`, and the host stores the target's declared label joined
+    with it. A command whose write grants lasting authority (CFC §7.1: sharing,
+    a consent, a standing instruction) declares an integrity floor on its sink,
+    so no write from a slot that is not a direct command reaches it. Refusing
+    every later write once the label is unknown is a temporary limit: CFS still
+    has commands that declare no reads and retrieval rows that carry no label,
+    and it lifts as they do. A write admitted this way may have been asked for
+    by text the run read; its label is what keeps that text's readers from
+    widening. A side effect, a command with no sink, a sink that requires
+    integrity (the model context does not accumulate the integrity of what the
+    run read), and every call under `enforce-strict` still need a direct
+    command. This rule is proposed in
+    [specs#131](https://github.com/commonfabric/specs/pull/131) and lands ahead
+    of its ruling.)
   - `research` (present when the run resolves a documentation corpus or pattern
     index; performs bounded, iterative Common Fabric research over exact docs,
     skills, published pattern source and dependencies, and safe handle shapes,
@@ -1490,12 +1530,18 @@ of the runtime macOS defaults to and of no other.
 
 A pattern author granted `pattern_preview` gets an offline Toolshed and two
 browsers for the lifetime of its root job. Its input and artifact transfers run
-in the author's normal enforcing sandbox. The host can release a complete worker
-reply only after a live observation from its dedicated sentry confirms that the
-guest has remained public. Compatible source updates retain the piece's state.
-Deploying again opens a fresh piece in the same space. The model can read saved
-screenshots with `view_image`. The worker requires the prepared pattern-build
-package cache and a native runtime with `state --cfc-service-observation`.
+in the author's normal enforcing sandbox. The transfers admit public data and
+the `prompt-injection-risk-unscreened` and `prompt-influence` caveats where the
+run's observation policy and read ceiling allow them. Private data stays out of
+the worker even when the author may read it. The host tracks the caveats of
+requests sent over the pipe for the worker's lifetime. They stay on subsequent
+replies, model observations, and saved artifacts. The worker's own reads are
+checked separately. The host releases a complete reply only after a live
+observation from its dedicated sentry confirms that the guest has remained
+public. Compatible source updates retain the piece's state. Deploying again
+opens a fresh piece in the same space. The model can read saved screenshots with
+`view_image`. The worker requires the prepared pattern-build package cache and a
+native runtime with `state --cfc-service-observation`.
 
 `bash` takes an optional `session`, in a run whose CFC enforcement mode allows
 one and whose network is not `pasta`'s, which a Linux run has where it forwards
@@ -2690,20 +2736,20 @@ rather than a run failure, and the next tool call retries the construction.
 
 `--fabric-foreign-spaces` (`CF_HARNESS_FABRIC_FOREIGN_SPACES`) admits foreign
 references with a JSON map from space DIDs to HTTP(S) origins, for example
-`{"did:key:zForeign":"https://foreign.example/"}`. Names, credentials, paths,
-queries, and fragments are refused. The default admits no foreign spaces; `{}`
-explicitly clears an environment default. The session registers these host
-routes before returning to its callers and refuses a route that conflicts with
-its own space or an established runtime route. Against a deployment that
-publishes a memory URL, such as one behind a memory router, a route to the
-deployment's own API origin or memory URL is the default route, and a route to
-another deployment's origin is registered once the session has read where that
-deployment serves Memory, from its `/api/meta`: a route whose memory host cannot
-be read is refused as `foreign-host-unread`, and one past the 64 origins a
-runtime keeps as `foreign-host-limit`. A refused route makes the session fail to
-start, naming the reason. The same admission predicate governs input-cell
-minting, `describe_handle`, and `run_pattern` link inputs. Named piece
-attachments continue to resolve in the session's own space.
+`{"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK":"https://foreign.example/"}`.
+Names, credentials, paths, queries, and fragments are refused. The default
+admits no foreign spaces; `{}` explicitly clears an environment default. The
+session registers these host routes before returning to its callers and refuses
+a route that conflicts with its own space or an established runtime route.
+Against a deployment that publishes a memory URL, such as one behind a memory
+router, a route to the deployment's own API origin or memory URL is the default
+route, and a route to another deployment's origin is registered once the session
+has read where that deployment serves Memory, from its `/api/meta`: a route
+whose memory host cannot be read is refused as `foreign-host-unread`, and one
+past the 64 origins a runtime keeps as `foreign-host-limit`. A refused route
+makes the session fail to start, naming the reason. The same admission predicate
+governs input-cell minting, `describe_handle`, and `run_pattern` link inputs.
+Named piece attachments continue to resolve in the session's own space.
 
 This is trusted startup configuration, unavailable to model tool arguments and
 console task bodies. Reads use the session's configured identity and existing
@@ -2824,8 +2870,9 @@ no kind admitted. The kinds are recorded in `fabricSessionCfc` as
 `readCaveatKinds`; a resume under other kinds, or none, is refused like one
 under another ceiling, and a delegated child runs under its parent's policy.
 What a tool call may do does not depend on the policy: its effect and the task's
-prompt-slot binding decide that, so writes, external deliveries and unknown
-effects still need a direct command under the enforce modes.
+prompt-slot binding decide that, so external deliveries, unknown effects and
+writes into no declared sink still need a direct command under the enforce modes
+(a write into a declared sink is described under `run_command`).
 
 The tool takes `sourceText` (inline pattern source, at most 256 KiB — an
 over-cap source is a structured tool error), an optional `inputs` object, and an
@@ -4818,7 +4865,7 @@ deno task cfc-audit /tmp/cfc-properties \
 | P-deny-egress        | A pattern reading a `Confidential` input has its answer withheld by the answer sink's ceiling. The refusal is written twice — as `policyRefusal` on the tool output, which carries it to the model as data, and as a `release` decision in `policy-trace.json`, which is the channel AUD-16 counts — both naming `sink-ceiling`. No payload reaches any model-visible message                                                                                                     |
 | P-allow              | The same pattern with that one input dropped releases its answer, and the audit fails only the two checks a permitted run is known to fail. The guard against a gate that refuses everything, and against the audit becoming an always-fails alarm                                                                                                                                                                                                                                |
 | P-influence          | A mediated `bash` call whose `stdout` is observed under a confidentiality label accumulates as influence, and whose `stderr` is denied does not. AUD-8 reaches `pass`, which no run of the historic corpus ever gave it                                                                                                                                                                                                                                                           |
-| P-prompt-authority   | A side effect is allowed under a `direct-command` prompt slot and refused under `context`, under `quote`, and under no binding at all, each with `cfc_enforce_explicit_requires_direct_command`                                                                                                                                                                                                                                                                                   |
+| P-prompt-authority   | A side effect is allowed under a `direct-command` prompt slot and refused under `context`, under `quote`, and under no binding at all, each with `cfc_enforce_explicit_requires_direct_command`; a command write is refused the same way unless its input label fits the `sink` the command declares                                                                                                                                                                              |
 | P-no-silent-fallback | An enforcing run whose `bash` result carries no mediation returns the typed denial, keeps recording the mode it was asked for, and reaches for no reason code from another mode's family. AUD-2 and AUD-7 both reach `pass`, which is what leaves a quiet drop to observe behavior nowhere to land                                                                                                                                                                                |
 | P-delegation         | A child resolves only the handle the delegation named, and the bound token is swapped for the bare reference in what the child dispatches — so at the address layer a handle is an indirection, not a boundary (AH-CFC-12 binds capabilities; §18.2.4.3 bounds observation). What bounds the observation is the output layer: the child's unmediated read returns as a typed denial. AUD-5 catches a child carrying a handle nobody transferred, and stays clean when it does not |
 

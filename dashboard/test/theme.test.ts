@@ -2,6 +2,7 @@ import { expect } from "@std/expect";
 import { Window } from "happy-dom";
 import {
   chartColorForLightTheme,
+  DARK_THEME_COLORS,
   DASHBOARD_THEME_CLIENT,
   DASHBOARD_THEME_HEAD,
   DASHBOARD_THEME_STYLES,
@@ -75,6 +76,15 @@ describe("theme", () => {
         ".theme-toggle{width:88px;margin-left:auto}",
       );
       expect(DASHBOARD_THEME_STYLES).not.toContain("position:fixed");
+    });
+
+    it("keeps the sign on a bar of lines removed or added readable in both themes", () => {
+      for (const colors of [DARK_THEME_COLORS, LIGHT_THEME_COLORS]) {
+        for (const bar of [colors["lines-removed"], colors["lines-added"]]) {
+          expect(contrastRatio(colors["accent-contrast"], bar))
+            .toBeGreaterThanOrEqual(4.5);
+        }
+      }
     });
 
     it("keeps every light-theme text token readable on its surfaces", () => {

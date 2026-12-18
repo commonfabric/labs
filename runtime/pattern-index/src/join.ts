@@ -6,7 +6,7 @@
  * they ran first.
  */
 
-import { decodeDelegation, type DIDKey } from "@commonfabric/identity";
+import { decodeDelegation, type PrincipalDID } from "@commonfabric/identity";
 import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { PatternIndexClient, type PatternIndexMember } from "./client.ts";
@@ -73,10 +73,10 @@ export interface JoinResult {
   role: PatternIndexMember["role"];
 
   /** The index-only root's DID. */
-  root: DIDKey;
+  root: PrincipalDID;
 
   /** The `cf` identity, now acting for the member. */
-  signer: DIDKey;
+  signer: PrincipalDID;
 
   /** False when this machine was already a member and only renewed its chain. */
   joined: boolean;

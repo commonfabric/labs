@@ -78,6 +78,13 @@ const IFRAME_BUNDLE_PACKAGES: readonly string[] = [
   "base/text",
 ];
 
+/** Data fixtures outside the source scans of the ruling and CFC gates. */
+const HARNESS_FIXTURE_EXCLUSIONS = [
+  "!runtime/core/harness/kit/scenarios/",
+  "!runtime/core/harness/model/recordings/",
+  "!runtime/core/harness/records/examples/",
+];
+
 /** The gates that read nothing but the working tree. */
 export const WORKING_TREE_GATES: readonly Gate[] = [
   {
@@ -128,6 +135,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     reachedBy: [
       "tasks/check-ruling-markers.ts",
       "runtime/core/",
+      ...HARNESS_FIXTURE_EXCLUSIONS,
       "runtime/row-client/",
       "runtime/lib-shell/src/row/",
       "runtime/shell/src/row/",
@@ -159,6 +167,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     reachedBy: [
       "runtime/core/",
       "!runtime/core/cf/",
+      ...HARNESS_FIXTURE_EXCLUSIONS,
       "runtime/row-client/src/",
       "base/pattern-compiler/src/",
       "runtime/cf-harness/console/display-ceiling.ts",
@@ -327,6 +336,14 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     run: denoTask("check-dependency-direction"),
     // Reads the same imports `check-package-cycles` reads, and every
     // production pattern module besides.
+    reachedBy: [],
+  },
+  {
+    name: "check-key-creation",
+    kind: "gate",
+    run: denoTask("check-key-creation"),
+    // Reads every tracked production source file, since a key can be made
+    // in any of them.
     reachedBy: [],
   },
   {

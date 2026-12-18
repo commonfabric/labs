@@ -9,11 +9,12 @@ import { once } from "./utils.ts";
  * The shape a key pair is stored in. IndexedDB carries a value by structured
  * cloning, which does not preserve a class, so the store holds the two keys
  * directly: `CryptoKey` handles where the pair has them -- cloning carries one
- * whole, extractability intact -- and bytes where it holds material.
+ * whole, extractability intact -- and bytes, with the algorithm's name, where
+ * it holds material. Bytes stored with no name are an Ed25519 pair's.
  */
 type StoredKeyPair =
   | CryptoKeyPair
-  | { publicKey: Uint8Array; privateKey: Uint8Array };
+  | { algorithm: string; publicKey: Uint8Array; privateKey: Uint8Array };
 
 /** The part of an `IDBRequest` a key store reads. */
 export interface KeyStoreRequest<T> extends EventTarget {
@@ -149,6 +150,7 @@ class DB {
 function storedFromKeyPair(keyPair: FabricKeyPair): StoredKeyPair {
   return keyPair.hasMaterial
     ? {
+      algorithm: keyPair.algorithm,
       publicKey: keyPair.publicKeyBytes.slice(),
       privateKey: keyPair.privateKeyBytes.slice(),
     }
@@ -156,9 +158,9 @@ function storedFromKeyPair(keyPair: FabricKeyPair): StoredKeyPair {
 }
 
 /**
- * Converts what this store holds back into a key pair. The algorithm is
- * supplied for the material arm, that arm being bytes and so saying nothing
- * about what they are for; a stored `CryptoKey` reports its own.
+ * Converts what this store holds back into a key pair. The material arm names
+ * its algorithm, or is Ed25519 when it names none; a stored `CryptoKey`
+ * reports its own.
  *
  * @throws If the stored value is neither arm's shape.
  */
@@ -167,12 +169,13 @@ function keyPairFromStored(stored: unknown): FabricKeyPair {
     throw new Error("common-identity: Could not read stored key.");
   }
 
-  const { publicKey, privateKey } = stored;
+  const { algorithm = ED25519_ALG, publicKey, privateKey } = stored;
 
   if (
-    (publicKey instanceof Uint8Array) && (privateKey instanceof Uint8Array)
+    typeof algorithm === "string" && (publicKey instanceof Uint8Array) &&
+    (privateKey instanceof Uint8Array)
   ) {
-    return new FabricKeyPair(ED25519_ALG, publicKey, privateKey);
+    return new FabricKeyPair(algorithm, publicKey, privateKey);
   } else if (
     globalThis.CryptoKey && (publicKey instanceof globalThis.CryptoKey) &&
     (privateKey instanceof globalThis.CryptoKey)

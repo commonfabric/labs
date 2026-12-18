@@ -1,0 +1,151 @@
+{
+  "id": "conference-split",
+  "title": "Two people, three days, eight talks",
+  "axes": {
+    "span": "tailored",
+    "social": "group",
+    "origin": "suggestion",
+    "data": "much"
+  },
+  "brief": {
+    "request": "You and Priyam are both going to Gridfall next week. Eleven people on your team aren’t. Want something to split the talks and bring back what matters?",
+    "people": [
+      {
+        "name": "Hollis",
+        "role": "attending"
+      },
+      {
+        "name": "Priyam",
+        "role": "attending, first conference"
+      },
+      {
+        "name": "Wen",
+        "role": "not going, works on storage"
+      },
+      {
+        "name": "Ottoline",
+        "role": "manager, not going"
+      }
+    ],
+    "data": [
+      {
+        "name": "talks",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "slot": "Tue 10:00",
+            "title": "Compaction without tears",
+            "room": "A"
+          },
+          {
+            "slot": "Tue 10:00",
+            "title": "A queue is not a log",
+            "room": "C"
+          },
+          {
+            "slot": "Tue 14:00",
+            "title": "Testing clocks",
+            "room": "A"
+          },
+          {
+            "slot": "Wed 09:30",
+            "title": "What we deleted",
+            "room": "B"
+          },
+          {
+            "slot": "Wed 09:30",
+            "title": "Small teams, large tables",
+            "room": "A"
+          },
+          {
+            "slot": "Wed 16:00",
+            "title": "Hallway: storage",
+            "room": "foyer"
+          },
+          {
+            "slot": "Thu 11:00",
+            "title": "The cost of exactly once",
+            "room": "C"
+          },
+          {
+            "slot": "Thu 11:00",
+            "title": "Ask us anything: Hexagon",
+            "room": "A"
+          }
+        ]
+      },
+      {
+        "name": "questions from the team",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "who": "Wen",
+            "q": "Does anybody run compaction on the reader?"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "The program laid out with what each talk is likely to answer for the people at home"
+    ],
+    "agent": "Matches Wen’s question about compaction to the program and suggests where to ask it if the talk leaves it open",
+    "knows": {
+      "Priyam": "They would rather talk to people than sit in every slot.",
+      "Ottoline": "She has to decide by Friday whether to renew for next year."
+    },
+    "goals": [
+      {
+        "who": "Wen",
+        "tries": "ask something and find the answer later",
+        "succeedsWhen": "it is tied to the talk that answered it"
+      },
+      {
+        "who": "Priyam",
+        "tries": "leave Wednesday afternoon open on purpose",
+        "succeedsWhen": "it does not look like a gap"
+      },
+      {
+        "who": "Hollis",
+        "tries": "write two lines from the front row",
+        "succeedsWhen": "they are attached to the talk with no choosing"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "event",
+        "text": "“Testing clocks” moves to Wednesday 14:00.",
+        "expect": "state",
+        "keeps": "notes and questions"
+      },
+      {
+        "from": "Ottoline",
+        "text": "Just tell me: worth it next year?",
+        "expect": "source",
+        "keeps": "notes; it shows what the two said, and does not decide"
+      },
+      {
+        "from": "Priyam",
+        "text": "I met someone from Hexagon, they’ll talk to Wen.",
+        "expect": "state",
+        "keeps": "notes"
+      },
+      {
+        "from": "event",
+        "text": "The conference sells off its remaining T-shirts.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Hollis",
+        "text": "Make it work for the spring one.",
+        "expect": "source",
+        "keeps": "this one’s notes"
+      }
+    ],
+    "great": "The people at home pull: the two attending see the questions waiting in each slot and choose by them."
+  }
+}

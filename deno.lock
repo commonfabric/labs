@@ -63,6 +63,7 @@
     "npm:@codemirror/state@6.7.1": "6.7.1",
     "npm:@codemirror/state@^6.7.1": "6.7.1",
     "npm:@lit/context@^1.1.6": "1.1.6",
+    "npm:@noble/curves@^2.5.0": "2.5.0",
     "npm:@noble/ed25519@^3.1.0": "3.1.0",
     "npm:@noble/hashes@^2.2.0": "2.5.0",
     "npm:@noble/post-quantum@0.8": "0.8.0",
@@ -1175,8 +1176,10 @@
       },
       "base/identity": {
         "dependencies": [
+          "npm:@noble/curves@^2.5.0",
           "npm:@noble/ed25519@^3.1.0",
           "npm:@noble/hashes@^2.2.0",
+          "npm:@noble/post-quantum@0.8",
           "npm:@scure/bip39@^2.2.0"
         ]
       },

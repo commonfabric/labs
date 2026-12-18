@@ -98,15 +98,52 @@ jobs:
             exit 1
           fi
 
+      # The runner's own OpenSSH reaches the bastion over a hybrid post-quantum
+      # key exchange and trusts only the host keys BASTION_HOST_KEYS lists.
+      # docs/development/deploying.md, "Reaching the bastion".
+      - name: 🔑 Pin the bastion's host keys
+        id: bastion
+        env:
+          BASTION_HOST: ${{ secrets.BASTION_HOST }}
+          BASTION_HOST_KEYS: ${{ vars.BASTION_HOST_KEYS }}
+          BASTION_SSH_PRIVATE_KEY: ${{ secrets.BASTION_SSH_PRIVATE_KEY }}
+        run: |
+          kex=$(printf '%s\n' mlkem768x25519-sha256 sntrup761x25519-sha512 sntrup761x25519-sha512@openssh.com |
+            grep -xFf <(ssh -Q kex) | paste -sd, -)
+          [[ -n "$kex" ]] || { echo "::error::The runner's OpenSSH implements no hybrid post-quantum key exchange."; exit 1; }
+          [[ -n "$BASTION_HOST_KEYS" ]] || { echo "::error::The BASTION_HOST_KEYS variable must list the bastion's host public keys."; exit 1; }
+          dir=$RUNNER_TEMP/bastion
+          umask 077
+          mkdir -p "$dir"
+          printf '%s\n' "$BASTION_SSH_PRIVATE_KEY" > "$dir/key"
+          sed 's/^/bastion /' <<< "$BASTION_HOST_KEYS" > "$dir/known_hosts"
+          cat > "$dir/config" <<EOF
+          Host bastion
+            HostName $BASTION_HOST
+            User bastion
+            IdentityFile "$dir/key"
+            IdentitiesOnly yes
+            BatchMode yes
+            HostKeyAlias bastion
+            UserKnownHostsFile "$dir/known_hosts"
+            GlobalKnownHostsFile /dev/null
+            StrictHostKeyChecking yes
+            ServerAliveInterval 60
+            KexAlgorithms $kex
+          EOF
+          ssh -F "$dir/config" -v bastion true 2> "$dir/check.log" || { cat "$dir/check.log"; exit 1; }
+          grep -E '^debug1: (kex: algorithm|kex: host key algorithm|Server host key): ' "$dir/check.log" ||
+            cat "$dir/check.log"
+
+      # The values travel on standard input, so the bastion's process list
+      # does not show the token.
       - name: 🚀 Install the replica service that infra selects
         id: deploy
-        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         env:
           GH_TOKEN: ${{ steps.reader.outputs.token }}
-        with:
-          host: ${{ secrets.BASTION_HOST }}
-          username: bastion
-          key: ${{ secrets.BASTION_SSH_PRIVATE_KEY }}
-          command_timeout: 30m
-          envs: GH_TOKEN,INFRA_SHA
-          script: /opt/cf/deploy-replica-service.sh "$INFRA_SHA"
+        run: |
+          set -o pipefail
+          {
+            declare -p GH_TOKEN INFRA_SHA
+            echo '/opt/cf/deploy-replica-service.sh "$INFRA_SHA"'
+          } | ssh -F "$RUNNER_TEMP/bastion/config" bastion bash -s

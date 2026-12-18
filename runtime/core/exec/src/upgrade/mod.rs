@@ -18,7 +18,7 @@ use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::PrincipalId,
-    instances::{Instance, Labeled, StateKey},
+    instances::{Instance, Labeled, Source, StateKey},
     labels::LabelStore,
     members::{Members, Role},
     schema::{Index, RelationKey, Value as Stored, outcome::Disposition},
@@ -32,6 +32,27 @@ use commonfabric_core_verify::{VerifiedPlan, upgrade::*, verify_plan};
 use crate::{Datum, Refusal, space_instance::role};
 pub use cutover::UpgradeSpace;
 pub use succession::{UpgradeEngine, can_upgrade_plan};
+
+/// A retained link keeps its producer contract across a consumer edit.
+/// Type numbers are local to a plan, so compare the referenced shapes.
+pub(crate) fn retained_links_fit(
+    store: &Store,
+    old: &commonfabric_core_verify::PlanSchema<'_>,
+    new: &VerifiedPlan<'_>,
+) -> binding::Result<bool> {
+    store.read(|snapshot| {
+        snapshot.retained_bindings_fit(old.header.lineage, |id, binding| {
+            if !matches!(binding.source, Source::Reference(_) | Source::Query { .. }) {
+                return true;
+            }
+            let Some((before, after)) = old.inputs.get(&id).zip(new.inputs.get(&id)) else {
+                return false;
+            };
+            crate::space_instance::compatible(new.executable(), after, binding)
+                && old.accepts_export(before.ty, new, after.ty)
+        })
+    })
+}
 
 /// Trusted diagnostics. A host applies its disclosure policy before release.
 #[derive(Debug)]

@@ -24,6 +24,7 @@ export function tilePageRoute(
       return livePageResponse({
         title: escapeHtml(page.title),
         styles: `${TILE_STYLES}
+  body{max-width:none}
   .note .key{display:inline-flex;align-items:center;gap:5px;margin-right:14px}`,
         body: `<div id="${TILE_PAGE_HOLDER}">${renderTile(label, shown)}</div>${
           page.note === undefined ? "" : `<p class="note">${page.note}</p>`

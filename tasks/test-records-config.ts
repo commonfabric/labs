@@ -40,16 +40,22 @@ export const KEY_HOLDER_PROJECT = "cf-test-record-keys";
  */
 export const LABS_KEY_NAMES: KeyNames = {
   dir: "commonfabric",
-  legacy: { dir: "common-fabric", identityFile: "test-records-identity.json" },
+  legacy: {
+    dir: "common-fabric",
+    deliveryFiles: [
+      "test-records-identity.json",
+      "test-records-pending-identity.json",
+      "test-records-key.json.new",
+    ],
+  },
   file: "test-records-key.json",
-  identityFile: "test-records-pending-identity.json",
   accountPrefix: "test-records-gh-",
+  accountProject: KEY_HOLDER_PROJECT,
 };
 
 /**
  * The broker of personal keys, which this repository runs for every
- * repository that reports: the key tool dispatches its minting workflow
- * and collects from it.
+ * repository that reports: the key tool dispatches its minting workflow.
  */
 export const LABS_KEY_BROKER: KeyBroker = {
   repository: REPO,

@@ -1,0 +1,93 @@
+{
+  "id": "flat-chores",
+  "title": "Chores in a flat of four",
+  "axes": {
+    "span": "app",
+    "social": "household",
+    "origin": "person",
+    "data": "none"
+  },
+  "brief": {
+    "request": "Four of us share a flat and one person always ends up cleaning. Make something fair that isn’t a guilt machine.",
+    "people": [
+      {
+        "name": "Ilse",
+        "role": "does most of it now"
+      },
+      {
+        "name": "Bram",
+        "role": "says he does his share"
+      },
+      {
+        "name": "Noor",
+        "role": "often away for work"
+      },
+      {
+        "name": "Kofi",
+        "role": "moved in last month"
+      }
+    ],
+    "data": []
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "A fair first split, ready to argue with"
+    ],
+    "agent": "Looks up how to do the job nobody knows how to do, and how long it takes",
+    "knows": {
+      "Ilse": "She keeps count in a notebook and is ashamed of it."
+    },
+    "goals": [
+      {
+        "who": "Kofi",
+        "tries": "find out what needs doing this week and take one",
+        "succeedsWhen": "it is his and the others see it"
+      },
+      {
+        "who": "Noor",
+        "tries": "say she is away until the 14th",
+        "succeedsWhen": "nothing is assigned to her meanwhile"
+      },
+      {
+        "who": "Ilse",
+        "tries": "say the bathroom takes twice as long as the bins",
+        "succeedsWhen": "the share reflects it"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "Bram",
+        "text": "We got a dishwasher, drop washing up.",
+        "expect": "state",
+        "keeps": "past work"
+      },
+      {
+        "from": "Noor",
+        "text": "Can I swap with someone without asking in the group chat?",
+        "expect": "source",
+        "keeps": "assignments"
+      },
+      {
+        "from": "event",
+        "text": "Noor’s calendar shows a trip from the 20th to the 23rd.",
+        "expect": "state",
+        "keeps": "other people’s turns"
+      },
+      {
+        "from": "Kofi",
+        "text": "My girlfriend stays most weekends, should she be on it?",
+        "expect": "source",
+        "keeps": "the four-person history"
+      },
+      {
+        "from": "Ilse",
+        "text": "Two weeks in. Is it actually fairer?",
+        "expect": "nothing",
+        "keeps": "the page already answers it"
+      }
+    ],
+    "great": "It lets people disagree about what a chore is worth, and shows the balance without naming a culprit."
+  }
+}

@@ -223,6 +223,32 @@ describe("deploy", () => {
       expect(error.rawCauseMessage).toBe("SECRET_MARKER body");
     });
 
+    it("throws a lookup-stage error naming a data file kept on another machine", async () => {
+      const error = await prepareIndexedProgram(
+        deployOptions(
+          clientAnswering((id) =>
+            Promise.resolve({
+              ...recordFor(id, DOUBLING_SOURCE),
+              program: {
+                main: "/main.tsx",
+                files: [
+                  { name: "/main.tsx", contents: DOUBLING_SOURCE },
+                  { name: "/notes.json", sha256: "0".repeat(64) },
+                ],
+                dataFiles: ["/notes.json"],
+              },
+            })
+          ),
+        ),
+      ).then(() => undefined, (e) => e);
+
+      expect(error).toBeInstanceOf(IndexedPatternError);
+      expect(error.stage).toBe("lookup");
+      expect(error.message).toBe(
+        '"doubler" cannot be deployed here: /notes.json was kept only on the machine that made this version, and is not on this one',
+      );
+    });
+
     it("throws a lookup-stage error for a record without a program", async () => {
       const error = await prepareIndexedProgram(
         deployOptions(
@@ -313,6 +339,30 @@ describe("deploy", () => {
           getClient: undefined,
         }),
       ).toEqual([]);
+    });
+
+    it("throws naming an imported pattern whose data file was kept on another machine", async () => {
+      const error = await failureOf(
+        ["mine"],
+        clientAnswering((id) =>
+          Promise.resolve({
+            ...recordFor(id, DOUBLING_SOURCE),
+            program: {
+              main: "/main.tsx",
+              files: [
+                { name: "/main.tsx", contents: DOUBLING_SOURCE },
+                { name: "/notes.json", sha256: "0".repeat(64) },
+              ],
+              dataFiles: ["/notes.json"],
+            },
+          })
+        ),
+      );
+
+      expect(error).toBeInstanceOf(PatternCompositionError);
+      expect(error.message).toContain(
+        'the imported pattern "mine" cannot be composed here: /notes.json was kept only',
+      );
     });
 
     it("throws naming the ids when there is no index to read them from", async () => {

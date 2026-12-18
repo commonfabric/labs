@@ -243,14 +243,14 @@ export class PiecesController<T = unknown> {
     this.#space = this.#session.space;
     this.#spaceName = options.spaceName;
 
-    // A Home space's cell is the runtime's Home space cell. Any other space's
-    // cell is keyed by the space's DID, which every client of the space
-    // holds: the random key's DID for a space made by `createSpace`, or the
-    // DID a legacy space's name derives.
-    const isHomeSpace = this.#space === this.runtime.userIdentityDID;
-    this.#spaceCell = isHomeSpace
-      ? this.runtime.getHomeSpaceCell()
-      : this.runtime.getSpaceCell(this.#space);
+    // A space's cell is keyed by the space's DID, which every client of the
+    // space holds: the random key's DID for a space made by `createSpace`,
+    // the DID a legacy space's name derives, or, for a Home, its user's DID,
+    // which makes it the cell `Runtime.getHomeSpaceCell()` names. The space
+    // is the session's, so the cell is found without asking whose Home it
+    // is: on a serving runtime that question has an answer only inside a
+    // run, and a served lifecycle verb builds its controller before any run.
+    this.#spaceCell = this.runtime.getSpaceCell(this.#space);
 
     const syncSpaceCellContents = options.deferSpaceCellSync
       ? Promise.resolve()

@@ -129,3 +129,17 @@ test("KeyStore logs an open that is blocked and a later version change", async (
     ["KeyStore: VersionChange", 1, 2],
   ]);
 });
+
+test("KeyStore recovers an Ed25519 principal that binds an ML-DSA-65 key with both its seeds", async () => {
+  const store = await KeyStore.open("bound", new FakeIndexedDB());
+  const key = await Identity.fromRaw(new Uint8Array(32).fill(3), {
+    mldsa65Seed: new Uint8Array(32).fill(4),
+  });
+
+  await store.set("key", key);
+  const recovered = await store.get("key");
+
+  expect(recovered?.did()).toBe(key.did());
+  expect(recovered?.mldsa65Did).toBe(key.mldsa65Did);
+  expect(recovered?.namedSecret("x")).toEqual(key.namedSecret("x"));
+});

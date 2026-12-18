@@ -79,7 +79,11 @@ import {
 import { deployedPieceRef } from "@commonfabric/pattern-index/client";
 import { patternIndexDependencies } from "@commonfabric/pattern-index/deploy";
 import { PATTERN_DISCOVERABILITY_REASONS } from "../pattern-index/publish-render-gate.ts";
-import { cfcLabelViewForCellFailClosed } from "@commonfabric/runner/cfc";
+import {
+  cfcLabelViewForCellFailClosed,
+  type IFCLabel,
+} from "@commonfabric/runner/cfc";
+import { mergeConfidentialityOnlyLabels } from "../contracts/cfc-model-context.ts";
 import {
   createLLMFriendlyLink,
   parseLLMFriendlyLink,
@@ -159,6 +163,13 @@ export interface ReadPieceSourceToolSuccessOutput {
    * boundary that withholds something.
    */
   labels: DisclosedCfcLabel[];
+
+  /**
+   * The confidentiality of the piece's labels, joined, for the run's model
+   * context and never for the model (the prompt loop strips it): reading the
+   * source puts the run under it. Absent where every label is public.
+   */
+  cfc: { version: 1; observedLabel?: IFCLabel };
 }
 
 /**
@@ -781,6 +792,12 @@ export const readPieceSourceTool: HarnessToolDefinition<
     }
     const dataFiles =
       state.dataFiles?.filter((name) => !isStoredAsDataUrl(name)) ?? [];
+    // fail closed: a label that could not be read joins an atom no ceiling
+    // admits, so the run is under it rather than taken for public
+    const view = cfcLabelViewForCellFailClosed(piece.cell);
+    const observedLabel = mergeConfidentialityOnlyLabels(
+      (view?.entries ?? []).map((entry) => entry.label),
+    );
     return {
       outputId,
       status: "ok",
@@ -797,7 +814,8 @@ export const readPieceSourceTool: HarnessToolDefinition<
         ? { sourceRevisionId: state.currentRevisionId }
         : {}),
       provenance: provenanceOf(state),
-      labels: disclosedCfcLabels(cfcLabelViewForCellFailClosed(piece.cell)),
+      labels: disclosedCfcLabels(view),
+      cfc: { version: 1, ...(observedLabel ? { observedLabel } : {}) },
     };
   },
 };

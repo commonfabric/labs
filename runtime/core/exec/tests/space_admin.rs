@@ -11,7 +11,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::{
     binding::{Row, SourceFiles, SourcePlan, Store},
-    instances::{Binding, Labeled, Source},
+    instances::{Binding, Labeled, Link, Source},
     log::{EventOutcome, RefusalReason},
     schema::{
         Index, RelationKey, Value,
@@ -636,6 +636,76 @@ fn binding(n: i64) -> Binding {
         fields: BTreeMap::new(),
         allow_skip: false,
     }
+}
+
+#[test]
+fn check_and_save_refuse_dropped_or_retyped_row_links() {
+    let f = Fixture::new("retained-link");
+    let mut s = f.create();
+    let mut p = plan();
+    p.types.push(TypeDef::Reference {
+        kind: RefKind::RowRef { row_type: ROW },
+    });
+    p.inputs.insert(
+        INPUT,
+        InputDef {
+            ty: TypeId(3),
+            kind: InputKind::Reference {
+                reads: [F].into(),
+                writes: Default::default(),
+            },
+            default: None,
+            requires_integrity: None,
+            wish: None,
+            scope: None,
+        },
+    );
+    install(&mut s, 1, &p, "base");
+    let before = s.lineages(OWNER).unwrap();
+    let link = Binding {
+        source: Source::Reference(Link {
+            instance: [8; 32],
+            relation: R.0,
+            row: [7; 32],
+            field: F.0,
+            label: 0,
+            supplier: 0,
+            writable: false,
+        }),
+        fields: [(F.0, F.0)].into(),
+        allow_skip: false,
+    };
+    let owner = session(OWNER);
+    s.instantiate(owner, LINEAGE, &[(INPUT, link)].into(), false, 100)
+        .unwrap();
+    let req = request(&[2; 16], SaveCondition::Revision(1));
+    let check = SaveRequest { check: true, ..req };
+    let mut changed = p.clone();
+    changed.types.push(TypeDef::Row {
+        fields: [(F, field(BOOL))].into(),
+    });
+    changed.types[3] = TypeDef::Reference {
+        kind: RefKind::RowRef {
+            row_type: TypeId(4),
+        },
+    };
+    for candidate in [plan(), changed] {
+        let reason = SaveRefusal::Upgrade(UpgradeRejection::ConsumerContractBroken(LINEAGE));
+        let SaveResult::Checked(report) = save(&mut s, owner, check, &candidate, "edit").unwrap()
+        else {
+            panic!("Expected a preview");
+        };
+        assert_eq!(report.refusal, Some(reason));
+        assert!(matches!(
+            save(&mut s, owner, req, &candidate, "edit"),
+            Err(AdminError::Save(r)) if r == reason
+        ));
+        assert_eq!(s.lineages(OWNER).unwrap(), before);
+    }
+    assert!(matches!(
+        save(&mut s, owner, req, &p, "keep"),
+        Ok(SaveResult::Saved(_))
+    ));
 }
 
 #[test]

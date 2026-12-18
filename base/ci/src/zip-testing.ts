@@ -1,12 +1,11 @@
 /**
  * Building a zip, for tests that need a real one.
  *
- * Two paths in this repository read a zip and neither can be exercised
- * against a fixture nobody wrote: the artifact downloads a job's records
- * and metrics arrive in, and the sealed deliveries the record store
- * accepts. A zip built here is laid out the way an ordinary writer lays
- * one out, so what those readers are held to is the format rather than
- * this file's idea of it.
+ * The artifact downloads a job's records and metrics arrive in are zips,
+ * and their reader cannot be exercised against a fixture nobody wrote. A
+ * zip built here is laid out the way an ordinary writer lays one out, so
+ * what that reader is held to is the format rather than this file's idea
+ * of it.
  */
 
 // CRC32 of the deflate-format polynomial; zips carry one per member and a
