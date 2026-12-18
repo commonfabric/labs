@@ -342,6 +342,38 @@ which principal reads it.
   The wake itself grants no upgrade
   authority. Each space uses its own follow.
 
+## Share through the pattern index
+
+The pattern index lists patterns people share anonymously, under a
+pseudonym per lineage. These commands talk to it over HTTPS, signing each
+request as the selected key with CF1 first-party request headers. They open
+no space session. `--index URL` or `CF_INDEX_URL` selects another index.
+
+- `index enroll [--no-open]` prints the key's DID and the index's enroll
+  URL for it, and opens the URL unless the key is enrolled already. Signing
+  in there with Google adds the key to the person's membership.
+- `index search QUERY [--limit N]` prints the index's matches.
+- `index take REF DIR` writes a shared version's files into a new or empty
+  directory, without its lock. `REF` is a pseudonym, `PSEUDONYM@NUMBER` or a
+  link. The copy's first `save` starts a new lineage.
+- `index read REF [--into DIR]` prints a shared version's files.
+- `index share ENTRY --lock FILE --description TEXT [--root DIR]
+  [--name TEXT] [--tag TAG] [--channel beta|stable] [--parent
+  LINEAGE@NUMBER]` shares one bundle: the entry, its imports and guest
+  files, and the lock a `save` wrote, which names the lineage. Only the
+  member who first shared a lineage may share it again; anyone else is
+  refused with `guard` and shares a copy instead.
+- `index parents [DIR]` lists the versions recorded for a bundle directory.
+
+Where a shared pattern came from is recorded by default. `take` and `read`
+record the version they fetch in a provenance log against the bundle
+directory it feeds into: the directory `take` writes, or `read`'s `--into`,
+by default the current directory. `share` sends every version recorded for
+its bundle root as the shared version's `parents`, with any `--parent`
+added. A version of the shared lineage itself is never its parent. The log
+is `~/.cf/index/provenance.json`, or `--provenance FILE` or
+`CF_INDEX_PROVENANCE`.
+
 ## Read and call
 
 The native client uses JSON numbers for finite values except negative

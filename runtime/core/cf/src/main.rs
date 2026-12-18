@@ -11,6 +11,8 @@ mod confinement;
 #[cfg(not(target_arch = "wasm32"))]
 mod host;
 #[cfg(not(target_arch = "wasm32"))]
+mod index;
+#[cfg(not(target_arch = "wasm32"))]
 mod install;
 #[cfg(not(target_arch = "wasm32"))]
 mod source;
@@ -155,6 +157,7 @@ async fn run(cli: Cli) -> Result<Value> {
             return Ok(json!({"status":"identity","did":keys::restore(path, io::stdin())?}));
         }
         RecoveryPhrase => return keys::recovery_phrase(cli.key.as_deref()),
+        Index(args) => return index::run(&cli, args).await,
         Identity => {
             return Ok(
                 json!({"status":"identity","did":keys::signer(cli.key.as_deref())?.did().as_str()}),
@@ -219,6 +222,7 @@ async fn run(cli: Cli) -> Result<Value> {
         | Identity
         | RecoveryPhrase
         | Journal { .. }
+        | Index(_)
         | WakeFollowers { .. } => {
             unreachable!()
         }
