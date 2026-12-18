@@ -123,8 +123,8 @@ const AGENT_RUNNER_MANIFEST_KEYS: readonly string[] = [
 export interface LoomRunManifest {
   type: typeof LOOM_RUN_MANIFEST_TYPE;
   version: 1;
-  /** `loom` when the manifest names none. */
-  source: HarnessRunManifestSource;
+  /** Read as `loom` when the manifest names no source. */
+  source: "loom";
   instanceId?: string;
   wishId?: string;
   parentWishId?: string;
@@ -148,7 +148,31 @@ export interface LoomRunManifest {
   extra?: Record<string, unknown>;
 }
 
-export type HarnessRunManifest = LoomRunManifest;
+/**
+ * An agent runner's manifest: the prompt's declared label and nothing else.
+ * Every field of a Loom manifest beside it is `never`, so the type refuses
+ * what normalization refuses, and a reader of either shape reads them as
+ * absent.
+ */
+export type AgentRunnerRunManifest =
+  & {
+    type: typeof LOOM_RUN_MANIFEST_TYPE;
+    version: 1;
+    source: "agent-runner";
+    cfc?:
+      & Pick<LoomRunManifestCfc, "promptConfidentiality">
+      & {
+        [K in Exclude<keyof LoomRunManifestCfc, "promptConfidentiality">]?:
+          never;
+      };
+  }
+  & {
+    [
+      K in Exclude<keyof LoomRunManifest, "type" | "version" | "source" | "cfc">
+    ]?: never;
+  };
+
+export type HarnessRunManifest = LoomRunManifest | AgentRunnerRunManifest;
 
 export interface LoomLocalHostBinding {
   source: "loom";
@@ -309,7 +333,7 @@ const normalizeCredentialOwnerRef = (
 
 export const normalizeLoomRunManifest = (
   input: unknown,
-): LoomRunManifest => {
+): HarnessRunManifest => {
   if (!isObjectNotArray(input)) {
     throw new Error("run manifest must be a JSON object");
   }
@@ -387,12 +411,12 @@ export const normalizeLoomRunManifest = (
     ...(promptSlot !== undefined ? { promptSlot } : {}),
     ...(cfc !== undefined ? { cfc } : {}),
     ...(credentialOwner !== undefined ? { credentialOwner } : {}),
-  } as LoomRunManifest;
+  } as HarnessRunManifest;
 };
 
 export const parseLoomRunManifestJson = (
   text: string,
-): LoomRunManifest => {
+): HarnessRunManifest => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

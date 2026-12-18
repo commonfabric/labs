@@ -314,7 +314,11 @@ test("bindLoomLocalRunManifest rejects every conflicting caller binding", () => 
     },
     {
       label: "source",
-      manifest: { ...baseManifest, source: "agent-runner" },
+      manifest: {
+        type: "cf-harness.loom-run-manifest",
+        version: 1,
+        source: "agent-runner",
+      },
     },
     {
       label: "auth source",

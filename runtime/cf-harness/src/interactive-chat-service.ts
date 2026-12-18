@@ -2359,11 +2359,14 @@ export class HarnessInteractiveChatService {
       ...(this.#runIdForTurn !== undefined
         ? { runId: this.#runIdForTurn(session.sessionId, turnId) }
         : {}),
+      // A Loom-local binding is read from a Loom manifest, so the base one
+      // is that manifest whenever there is a binding.
       ...(this.#loomLocalHostBinding !== undefined &&
-          session.model !== undefined
+          session.model !== undefined &&
+          this.#basePromptLoopOptions.runManifest?.source === "loom"
         ? {
           runManifest: {
-            ...this.#basePromptLoopOptions.runManifest!,
+            ...this.#basePromptLoopOptions.runManifest,
             model: session.model,
           },
         }
