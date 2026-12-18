@@ -166,6 +166,12 @@ labeled disclosure, session, delivery and one-use event. It recomputes
 the binding under the caller. A digest identifies the template bytes.
 It says nothing about who vouched for them.
 
+A host may mark a binding as verified only after the server checks that
+the presentation returns its resolved disclosure unchanged and the host
+matches that delivery to the installed provider, protected verb, view and
+target template. Pattern code cannot supply the mark. It conveys neither
+publisher endorsement nor permission to commit the write.
+
 Any author can make a declaration in the development fixture. An installed
 fixture is insufficient for release. LABEL-103 requires a template in the
 handler's own plan. CLIENT-65, CLIENT-70 and CLIENT-73 require an endorsed

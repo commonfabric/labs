@@ -159,8 +159,12 @@ impl Frame {
             || shown["template"] != hex::encode(sha256(string(&review, "manifest")?.as_bytes()))
             || spec["slot"] != pin["slot"]
             || shown["slot"] != pin["slot"]
-            || !shown["action"].is_string()
-            || !shown["surface"].is_string()
+            || string(shown, "view")? != string(&pin["review"], "view")?
+            || string(shown, "verb")? != string(&pin["review"], "verb")?
+            || string(shown, "action")?.is_empty()
+            || string(shown, "surface")?.is_empty()
+            || hex::decode(string(shown, "contract")?)?.len() != 32
+            || hex::decode(string(shown, "owner")?)?.len() != 32
             || shown["wrapper"] != grant["plan"]
             || shown["plan"] != grant["providerPlan"]
             || string(shown, "provider")?
@@ -180,13 +184,18 @@ impl Frame {
         let detail =
             string(spec, if locked { "completed" } else { "text" })?.replace("{level}", level);
         let mut token = String::new();
+        // The server resolves the write policy. Only this host can add a
+        // badge after matching the delivery to the installed view and verb.
+        if ctx.receipt.get("user_position") != Some(&J::Null)
+            || !["render_seq", "position", "sub_id"]
+                .iter()
+                .all(|k| ctx.receipt[k].is_u64())
+        {
+            return Err("Invalid delivery evidence".into());
+        }
         if !locked {
             for key in ["render_seq", "position", "user_position", "sub_id"] {
-                review[key] = ctx
-                    .receipt
-                    .get(key)
-                    .ok_or("Missing delivery evidence")?
-                    .clone();
+                review[key] = ctx.receipt[key].clone();
             }
             token = hex::encode(random::<32>()?);
             let address = string(&pin["verbs"], string(spec, "verb")?)?;
@@ -197,6 +206,7 @@ impl Frame {
         }
         Ok(
             json!({"kind":format!("trusted-{}",string(spec,"kind")?),"key":spec["key"],
+          "reviewBadge":"Fabric · binding verified",
           "style":format!("{} · {detail}",string(spec,"title")?),"size":4,"value":0,"action":token,
           "text":if locked{""}else{string(spec,"label")?},"children":[]}),
         )

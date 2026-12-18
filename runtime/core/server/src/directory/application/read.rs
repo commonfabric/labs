@@ -1065,7 +1065,7 @@ impl Read {
             &eval,
             &display,
             &mut labels,
-            (template, native.as_deref()),
+            (template, native.as_ref().map(|args| args.params.as_slice())),
             None,
         )? {
             Ok(image) => image,
@@ -1085,6 +1085,9 @@ impl Read {
         )?;
         if !admits_image(peer, &image) {
             return None;
+        }
+        if let Some(args) = native {
+            args.check_mount(&image, subscription.view)?;
         }
         // Check direct editor copies against session defaults, as on a
         // browser mount. A row client receives no durable singleton state.

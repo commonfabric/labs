@@ -99,14 +99,19 @@
   source.onerror = stop;
   source.onmessage = (event) => {
     const { root } = JSON.parse(event.data);
-    if (root.kind !== "web-stack") return stop();
+    if (
+      root.kind !== "web-stack" ||
+      root.children.some((n) =>
+        n.kind !== "web-text" && n.kind !== "web-button" &&
+        (n.kind !== "trusted-web-button" || !n.reviewBadge)
+      )
+    ) return stop();
     view.replaceChildren(...root.children.map((n) => {
       if (n.kind === "web-text") return create("h1", n.text);
       if (n.kind === "web-button") return button(n);
-      if (n.kind !== "trusted-web-button") throw Error("Unknown control");
       const panel = create("aside", "");
       panel.append(
-        create("small", "Fabric · action details"),
+        create("small", n.reviewBadge),
         create("p", n.style),
       );
       if (n.action) panel.append(button(n));

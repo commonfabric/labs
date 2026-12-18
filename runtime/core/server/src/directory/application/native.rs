@@ -189,15 +189,42 @@ fn event(vars: &Vars, e: &J, b: &J, base: &str) -> Option<J> {
     })
 }
 
-pub(super) fn arguments(
-    live: &Live,
-    peer: &Peer,
-    req: &client::BrowserSubscription,
-    installed: &InstancePlan,
-    p: &mut Projection,
-    deps: &mut BTreeSet<[u8; 32]>,
-) -> Option<Option<Vec<Datum>>> {
-    compose(live, peer, req, installed, p, deps, &mut None)
+pub(super) struct Arguments {
+    pub params: Vec<Datum>,
+    descriptor: Option<String>,
+    active: Option<(J, String)>,
+}
+
+impl Arguments {
+    /// The presenter must return the exact descriptor resolved from the
+    /// provider. Admission repeats resolution when the person activates it.
+    pub fn check_mount(&self, image: &client::views::Image, view: ViewId) -> Option<()> {
+        let Some(expected) = &self.descriptor else {
+            return Some(());
+        };
+        let [row] = image.get(&(view, 0))?.rows.as_slice() else {
+            return None;
+        };
+        let mut fields = row.fields.values();
+        let root = fields.next()?.value.as_ref()?;
+        (fields.next().is_none() && matches_mount(root, expected)).then_some(())
+    }
+}
+
+// The positional UI record has children at 1. A single direct child
+// carries the reserved kind at 3 and the opaque descriptor at 0.
+fn matches_mount(root: &commonfabric_core_store::schema::Value, expected: &str) -> bool {
+    use commonfabric_core_store::schema::Value::{Record, Text};
+    let Record(node) = root else { return false };
+    let Some(Record(slots)) = node.get(&1) else {
+        return false;
+    };
+    let mut mounts = slots.values().filter_map(|child| {
+        let Record(fields) = child else { return None };
+        matches!(fields.get(&3), Some(Text(kind)) if kind == b"trusted-slot").then_some(fields)
+    });
+    matches!(mounts.next().and_then(|fields| fields.get(&0)), Some(Text(actual)) if actual == expected.as_bytes())
+        && mounts.next().is_none()
 }
 
 pub(super) fn disclosure(
@@ -220,28 +247,25 @@ pub(super) fn disclosure(
             count: Some(1),
         },
     };
-    let mut shown = None;
-    compose(
+    arguments(
         live,
         peer,
         &req,
         &installed,
         &mut p,
         &mut Default::default(),
-        &mut shown,
-    )??;
-    shown
+    )??
+    .active
 }
 
-fn compose(
+pub(super) fn arguments(
     live: &Live,
     peer: &Peer,
     req: &client::BrowserSubscription,
     installed: &InstancePlan,
     p: &mut Projection,
     deps: &mut BTreeSet<[u8; 32]>,
-    capture: &mut Option<(J, String)>,
-) -> Option<Option<Vec<Datum>>> {
+) -> Option<Option<Arguments>> {
     let Some(output) = installed.plan.interface.outputs.get(&req.view) else {
         return Some(None);
     };
@@ -503,6 +527,8 @@ fn compose(
         return None;
     }
     let mut adjustable = true;
+    let mut active = None;
+    let mut binding = None;
     if let Some(raw) = g["mounts"][&name].as_str() {
         use commonfabric_core_exec::cfc::ReviewTarget;
         use commonfabric_core_identity::sha256;
@@ -578,7 +604,7 @@ fn compose(
           "owner":hex(client::session_key(addr,relation,0).id.as_bytes()),
           "contract":ReviewTarget::template_hash(export.handler,&contract),"action":contract.action,"surface":contract.trusted_pattern});
         if adjustable {
-            *capture = Some((shown.clone(), cfg["providerPlan"].as_str()?.to_owned()));
+            active = Some((shown.clone(), cfg["providerPlan"].as_str()?.to_owned()));
         }
         let descriptor = json!({"manifest":raw,"shown":shown,"locked":locked}).to_string();
         view.insert(
@@ -588,6 +614,7 @@ fn compose(
                 scope.mark.clone(),
             ),
         );
+        binding = Some(descriptor);
     }
     if !g["view"].is_null() {
         view.insert(
@@ -638,7 +665,11 @@ fn compose(
     {
         return None;
     }
-    Some(Some(vec![data]))
+    Some(Some(Arguments {
+        params: vec![data],
+        descriptor: binding,
+        active,
+    }))
 }
 
 // Applying a restriction to row membership and applying one to all its
@@ -664,6 +695,25 @@ fn restrict_fixture_row<'a>(
 mod tests {
     use super::*;
     use commonfabric_core_kernel::{Atom, Label};
+
+    #[test]
+    fn review_slot_preserves_the_resolved_descriptor() {
+        use commonfabric_core_store::schema::Value::{Record, Text};
+        let slot = Record(BTreeMap::from([
+            (0, Text(b"provider disclosure".to_vec())),
+            (3, Text(b"trusted-slot".to_vec())),
+        ]));
+        let root = |children| Record(BTreeMap::from([(1, Record(children))]));
+        let one = root(BTreeMap::from([(2, slot.clone())]));
+        assert!(matches_mount(&one, "provider disclosure"));
+        assert!(!matches_mount(&one, "changed disclosure"));
+        assert!(!matches_mount(
+            &root(BTreeMap::new()),
+            "provider disclosure"
+        ));
+        let duplicate = root(BTreeMap::from([(2, slot.clone()), (3, slot)]));
+        assert!(!matches_mount(&duplicate, "provider disclosure"));
+    }
 
     #[test]
     fn fixture_restricts_only_the_selected_dimension() {

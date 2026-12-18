@@ -62,7 +62,25 @@ async fn run() -> Result<()> {
             .find(|e| e["op"] == "update")
             .unwrap();
         let raw = edit["fields"].as_object().unwrap().values().next().unwrap();
-        let (_, frame) = Frame::decode(raw, &pin, &packet, &[0; 32])?;
+        let (root, frame) = Frame::decode(raw, &pin, &packet, &[0; 32])?;
+        let children = root["children"].as_array().unwrap();
+        assert_eq!(
+            children.last().unwrap()["reviewBadge"],
+            "Fabric · binding verified"
+        );
+        assert!(
+            children[..children.len() - 1]
+                .iter()
+                .all(|n| n.get("reviewBadge").is_none())
+        );
+        for key in ["verb", "view"] {
+            let mut wrong = pin.clone();
+            wrong["review"][key] = json!("mismatch");
+            assert!(Frame::decode(raw, &wrong, &packet, &[0; 32]).is_err());
+        }
+        let mut missing = packet.clone();
+        missing["render_seq"] = J::Null;
+        assert!(Frame::decode(raw, &pin, &missing, &[0; 32]).is_err());
         let (address, mut review) = frame
             .controls
             .into_values()

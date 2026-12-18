@@ -116,7 +116,11 @@ fn draw(
         }
         "trusted-tui-button" => {
             let body = format!("{}     {}", string(n, "style"), string(n, "text"));
-            let panel = Block::bordered().title(" Fabric · action details ").cyan();
+            let badge = string(n, "reviewBadge");
+            if badge.is_empty() {
+                return;
+            }
+            let panel = Block::bordered().title(format!(" {badge} ")).cyan();
             f.render_widget(
                 Paragraph::new(
                     if area.width >= 78
@@ -418,11 +422,15 @@ fn main() -> io::Result<()> {
 #[test]
 fn review_requires_space_in_the_rendered_pane() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = Terminal::new(TestBackend::new(120, 24))?;
-    for (width, expected) in [(35, None), (82, Some("review"))] {
+    for (width, badge, expected) in [
+        (35, "Checked", None),
+        (82, "", None),
+        (82, "Checked", Some("review")),
+    ] {
         let root = json!({
             "kind":"tui-split",
             "children":[
-                {"kind":"trusted-tui-button", "size":width, "text":"Lock", "style":"Keep 20%", "action":"review"},
+                {"kind":"trusted-tui-button", "size":width, "reviewBadge":badge, "text":"Lock", "style":"Keep 20%", "action":"review"},
                 {"kind":"tui-text", "text":"Details"}
             ]
         });

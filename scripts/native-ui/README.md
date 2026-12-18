@@ -212,7 +212,14 @@ installer records the compiled graph beside the disposable space store in
 `presentations/` and supplies the selected declaration to each host. An author
 can edit the wording and reinstall without adding a hash to a client or server.
 The provider's installed write policy supplies the action and surface. The
-renderer reserves the control, and only the Rust host holds its receipt. The
+installer checks that the export requires a person and records its verb ID and
+the presentation's view ID. The server checks that the presenter returns the
+exact disclosure it resolved for the provider. The Rust host checks the two
+plans, instances, IDs and template before it supplies the **Fabric · binding
+verified** badge to the renderer. The badge describes the displayed binding. It
+certifies neither the author nor the viewer's permission to write.
+
+The renderer reserves the control, and only the Rust host holds its receipt. The
 browser sends an opaque activation token. The CLI session cannot sign a review
 supplied on standard input.
 

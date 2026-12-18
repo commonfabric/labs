@@ -175,8 +175,10 @@ public final class Panel extends Activity {
                 group.addView(submit);
                 return group;
             case "trusted-android-button":
+                String badge = node.getString("reviewBadge");
+                if (badge.isEmpty()) throw new JSONException("Missing review binding");
                 group.setBackgroundColor(0xffdaf3e9);
-                group.addView(label("Fabric · action details", 14, true));
+                group.addView(label(badge, 14, true));
                 group.addView(label(style, 18, false));
                 if (!text.isEmpty()) group.addView(control(node, text));
                 return group;

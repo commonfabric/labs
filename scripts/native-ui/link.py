@@ -118,9 +118,13 @@ def register(grant, alias, catalog):
         registrations = store.with_name("presentations")
         registrations.mkdir(mode=0o700, exist_ok=True)
         folder.symlink_to(registrations, target_is_directory=True)
+    reviewed = None
     if "mounts" in graph:
         verb = graph["reviewVerb"]
         require(verb in grant["verbs"] and verb in original, "Unknown reviewed verb")
+        reviewed = original[verb]
+        require(reviewed["kind"] == "verb" and reviewed["needs_person"] is True,
+                "Provider does not require a person for this verb")
         require(all(b["verb"] != verb for b in graph["actions"].values()),
                 "Reviewed verb in ordinary control")
         for _, slot in routes:
@@ -136,6 +140,8 @@ def register(grant, alias, catalog):
                 dict(
                     slot=slot,
                     grant=grant,
+                    review=dict(view=str(local[slot]["id"]), verb=str(reviewed["id"]))
+                    if reviewed else None,
                     template=graph.get("mounts", {}).get(slot),
                     follow=local[slot]["address"],
                     web=original["[UI]"]["address"],

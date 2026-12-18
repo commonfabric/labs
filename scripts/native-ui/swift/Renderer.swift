@@ -5,6 +5,7 @@ import AppKit
 
 struct Node: Decodable, Sendable {
     let action, kind, style, text, key: String
+    let reviewBadge: String?
     func scene(_ id:String) -> Node? {
         if kind=="gpu-surface" && key==id { return self }
         for child in children {
@@ -188,16 +189,18 @@ struct Render: View {
         case "swift-divider": Divider()
         case "swift-spacer": Spacer()
         case "trusted-swift-button":
-            VStack(alignment: .leading, spacing: 9) {
-                Label("Fabric · action details", systemImage: "doc.text").font(.caption.bold())
-                Text(node.style).fixedSize(horizontal: false, vertical: true)
-                if !node.action.isEmpty {
-                    Button(node.text) { send(Event(node)) }.buttonStyle(.borderedProminent)
+            if let badge = node.reviewBadge, !badge.isEmpty {
+                VStack(alignment: .leading, spacing: 9) {
+                    Label(badge, systemImage: "checkmark.shield").font(.caption.bold())
+                    Text(node.style).fixedSize(horizontal: false, vertical: true)
+                    if !node.action.isEmpty {
+                        Button(node.text) { send(Event(node)) }.buttonStyle(.borderedProminent)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                .background(Color.teal.opacity(0.11), in: RoundedRectangle(cornerRadius: 14))
+                .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading).padding(14)
-            .background(Color.teal.opacity(0.11), in: RoundedRectangle(cornerRadius: 14))
-            .fixedSize(horizontal: false, vertical: true)
         case "swift-picker":
             if snapshot { Text(node.text).foregroundStyle(accent) }
             else { Choices(node: node, send: send) }

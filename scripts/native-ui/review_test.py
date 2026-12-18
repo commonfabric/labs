@@ -54,6 +54,8 @@ def web_test(name):
                 nodes = next_root()
                 panel = nodes[-1]
                 assert panel["kind"] == "trusted-web-button" and panel["action"]
+                assert panel["reviewBadge"] == "Fabric · binding verified"
+                assert all("reviewBadge" not in node for node in nodes[:-1])
                 assert panel["text"] == "Keep office brightness"
                 print("Newly authored web label reached the unchanged host", flush=True)
                 event = json.dumps(dict(action=panel["action"], value=0)).encode()
