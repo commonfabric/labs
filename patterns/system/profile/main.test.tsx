@@ -2,6 +2,7 @@
 
 import {
   button,
+  control,
   field,
   mockFile,
   test,
@@ -69,5 +70,215 @@ export const publish =
       cy.sees(card.profile, undefined),
       ada.presses(button("Save name")),
       cy.sees(card.profile, { displayName: "Ada L." }),
+    ];
+  });
+
+/** The owner's device can publish and revoke without a UI gesture. */
+export const identityAccess =
+  test("only owners can publish and revoke external identities", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const cy = t.reader("Cy");
+    const eve = t.stranger("Eve");
+    const card = Profile({});
+    return [
+      cy.sees(card.verifiedIdentities, []),
+      ben.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }).refused("policy"),
+      cy.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }).refused("policy"),
+      eve.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }).refused("not-found"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }),
+      ben.sends(card.revokeVerifiedIdentity, { type: "github", value: "ada" })
+        .refused("policy"),
+      cy.sends(card.revokeVerifiedIdentity, { type: "github", value: "ada" })
+        .refused("policy"),
+      eve.sends(card.revokeVerifiedIdentity, { type: "github", value: "ada" })
+        .refused("not-found"),
+      cy.sees(card.verifiedIdentities, [{
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }]),
+      cy.sees(control("ul", "").textContent, "github ada"),
+      ada.sends(card.revokeVerifiedIdentity, { type: "github", value: "ada" }),
+      cy.sees(card.verifiedIdentities, []),
+      cy.lacks(control("ul", "")),
+    ];
+  });
+
+/** Both operations require canonical keys, and publication requires a time. */
+export const invalidIdentity =
+  test("rejects malformed identity fields", (t) => {
+    const ada = t.owner("Ada");
+    const card = Profile({});
+    return [
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "GitHub",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: " github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada ",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: " 2026-12-01T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.revokeVerifiedIdentity, { type: "", value: "ada" })
+        .refused("handler"),
+      ada.sends(card.revokeVerifiedIdentity, { type: "GitHub", value: "ada" })
+        .refused("handler"),
+      ada.sends(card.revokeVerifiedIdentity, { type: "github ", value: "ada" })
+        .refused("handler"),
+      ada.sends(card.revokeVerifiedIdentity, { type: "github", value: "" })
+        .refused("handler"),
+      ada.sends(card.revokeVerifiedIdentity, { type: "github", value: " ada" })
+        .refused("handler"),
+      ada.sees(card.verifiedIdentities, []),
+    ];
+  });
+
+/** A refresh and repeated revocation leave neighboring keys alone. */
+export const identityLifecycle =
+  test("readers see each identity until its exact key is revoked", (t) => {
+    const ada = t.owner("Ada");
+    const cy = t.reader("Cy");
+    const card = Profile({});
+    return [
+      ada.sends(card.rename, { displayName: "Ada" }),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "Ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "Ada",
+        verifiedAt: "2026-12-02T12:00:00Z",
+      }),
+      cy.sees(card.verifiedIdentities, [{
+        type: "github",
+        value: "Ada",
+        verifiedAt: "2026-12-02T12:00:00Z",
+      }]),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "signal",
+        value: "Ada",
+        verifiedAt: "2026-12-03T12:00:00Z",
+      }),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada-l",
+        verifiedAt: "2026-12-04T12:00:00Z",
+      }),
+      cy.sees(card.verifiedIdentities, [
+        { type: "github", value: "Ada" },
+        { type: "signal", value: "Ada" },
+        { type: "github", value: "ada-l" },
+      ]),
+      ada.sends(card.revokeVerifiedIdentity, { type: "github", value: "Ada" }),
+      ada.sends(card.revokeVerifiedIdentity, { type: "github", value: "Ada" }),
+      cy.sees(card.verifiedIdentities, [
+        { type: "signal", value: "Ada" },
+        { type: "github", value: "ada-l" },
+      ]),
+      cy.sees(card.profile, { displayName: "Ada" }),
+    ];
+  });
+
+/** An owner's publication cannot replace another owner's attested row. */
+export const identityPrincipal =
+  test("a named profile shows only its principal's identities", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.owner("Ben");
+    const cy = t.reader("Cy");
+    const card = Profile({});
+    return [
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "email",
+        value: "team@example.org",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }),
+      ben.sends(card.publishVerifiedIdentity, {
+        type: "email",
+        value: "team@example.org",
+        verifiedAt: "2026-12-02T12:00:00Z",
+      }),
+      cy.sees(
+        card.verifiedIdentities,
+        (rows) => rows.length === 2 && rows[0].principal !== rows[1].principal,
+      ),
+      ada.sends(card.rename, { displayName: "Ada" }),
+      cy.sees(card.verifiedIdentities, [{
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }]),
+      ben.sends(card.rename, { displayName: "Ben" }),
+      cy.sees(card.verifiedIdentities, [{
+        verifiedAt: "2026-12-02T12:00:00Z",
+      }]),
+      ben.sends(card.revokeVerifiedIdentity, {
+        type: "email",
+        value: "team@example.org",
+      }),
+      cy.sees(card.verifiedIdentities, []),
+      ada.sends(card.rename, { displayName: "Ada" }),
+      cy.sees(card.verifiedIdentities, []),
+    ];
+  });
+
+/** Creation inputs alone cannot attest to the principal they name. */
+export const unattestedIdentity =
+  test("readers never see an identity supplied for another principal", (t) => {
+    const ada = t.owner("Ada");
+    const cy = t.reader("Cy");
+    const card = Profile({
+      verifiedIdentities: [{
+        principal: cy,
+        type: "email",
+        value: "ada@example.org",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }],
+    });
+    return [
+      ada.sees(card.verifiedIdentities, []),
+      cy.sees(card.verifiedIdentities, []),
     ];
   });
