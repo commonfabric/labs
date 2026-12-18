@@ -1,4 +1,9 @@
-import { type Cell, cellRuntime, cellTx } from "../cell.ts";
+import {
+  assertCellNotCommitted,
+  type Cell,
+  cellRuntime,
+  cellTx,
+} from "../cell.ts";
 import { resolveLink } from "../link-resolution.ts";
 import { runtimeWritePolicyAuthorization } from "./types.ts";
 
@@ -23,6 +28,7 @@ import { runtimeWritePolicyAuthorization } from "./types.ts";
 export function applyCfcPolicyToExistingValue<T>(cell: Cell<T>): void {
   const tx = cellTx(cell);
   if (!tx) {
+    assertCellNotCommitted(cell);
     throw new Error("Transaction required for applyCfcPolicyToExistingValue");
   }
   cell.applyCfcSchemaToExistingValue();

@@ -78,8 +78,8 @@ import {
 } from "@commonfabric/piece/verb-listing";
 import {
   Cell,
+  cellBinding,
   cellRuntime,
-  cellTx,
   type ConsoleHandler,
   decomposeSchema,
   encodeJsonPointer,
@@ -1279,7 +1279,7 @@ async function resolveRegisteredDocumentOwner(
     current = cellRuntime(current).getCellFromLink(
       { ...resultLink, path: [], schema: undefined },
       undefined,
-      cellTx(current),
+      cellBinding(current),
       getCarriedCfcLabelView(current),
     );
   }
@@ -3597,7 +3597,7 @@ async function isDocumentOf(
   const document = cellRuntime(cell).getCellFromLink(
     { ...link, path: [], schema: undefined },
     undefined,
-    cellTx(cell),
+    cellBinding(cell),
   );
   await document.sync();
   const backLink = getMetaLink(document, "result");

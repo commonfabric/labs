@@ -118,14 +118,47 @@ the main thread under the worker arm and so are not on the worker.
   once, the refusal keeping its reasons, and a transaction whose effects a seal
   destination took over keeps them, since the destination flushes after its
   wave lands.
+- Cells and frames release a transaction once it has committed
+  (`transaction-hold.ts`, `committed-transaction-release.test.ts`). A cell kept
+  the transaction it was made in, and the frame it was made under carried the
+  same one, so the result cell the runner keeps for every running piece, the
+  input cells its nodes keep, and the query-result views taken through either
+  kept every transaction that made them. The cells bound to one transaction
+  now share a hold, which releases the transaction once it reports itself done,
+  and on a serving runtime once its wave has settled, and keeps what a cell
+  still asks of it: the scope identity, the local-read restriction and the
+  run's stamps. The hold clears the transaction from the frames that carried
+  it, and query-result views hold the hold. On a Topics board on a local
+  server, alternating four runs of the base with three of the change, the
+  worker kept 444-491 transactions at 80 creates before and 11-19 after; the
+  storage transactions in the holder table fell from 352-401 KB to 11-19 KB
+  per create, and the worker heap after a forced collection grew 2.86-2.91
+  MiB per create against 3.19-3.75 MiB, over creates 20 to 80. Worker CPU per
+  create over creates 61 to 80 was 0.66-0.74 s against 0.66-0.75 s. The
+  frozen-value caches took 327-340 KB per create on both sides, apart from
+  one run of the base at 637 KB. The scoped-input initializer that
+  `instantiatePattern` subscribes for a piece whose pattern takes a
+  session-scoped argument kept that piece's instantiation transaction as a
+  start's closures did, through the `actualTx` of the context it shared with
+  the instantiation, and so did the cancel that removed it from the selection;
+  `#subscribeScopedInputInitializer` in `runner.ts` builds both in a scope of
+  its own. On a FabriChat room, alternating two runs of each side, the room's
+  worker kept 140-148 transactions at 50 messages before and 7-8 after, the
+  storage transactions in the holder table fell from 257 KB to 7-8 KB per
+  message, and the worker heap after a forced collection grew 2.31 MiB per
+  message against 2.54-2.55 MiB. Profiled in the worker in process
+  (`node:inspector`), over messages 31 to 50 on the room and creates 61 to 80 on
+  the board, the added code took 0.11-0.45% of the worker's busy time,
+  0.23-0.72% with its callees, and GC took 9.8-11.5% of it against 11.0-15.5% on
+  the room and 5.6-7.7% against 5.5-7.3% on the board.
 
 ## What is left
 
 Per create on the worker rig, a demanded board, removing holders cumulatively in
 this order. The figures are from the holder table taken at 862 KB per create,
-before the last three changes under "Landed", which did not move them apart
-from the holders the settled-transaction and `deepFrozenCache` entries below
-describe.
+before the last four changes under "Landed", which did not move them apart
+from the holders the `deepFrozenCache` entry below describes and the settled
+transaction per create that the last of them removed.
 
 - Each Topic's documents, about 135 KB per create in `SpaceReplica.#docs` and
   shared with the session's watch view, and the watch bookkeeping that remains
@@ -139,21 +172,13 @@ describe.
   inputs again when a change dirties it, is the design in the introduction
   applied to a demanded piece's computations; it is the largest item left and
   a change to what the scheduler keeps, not to storage.
-- One settled transaction per create, 21 KB now that it releases its
-  preparation records (under "Landed"): its journal and the rest of its own
-  fields. It is the transaction of the start of a map element, which the
-  closure change under "Landed" does not reach on three paths: the map
-  builtin's action keeps the `inputsCell` the raw node hands it, which the
-  node's plan binds to the start's transaction (`inputsCell.withTx(tx)` in
-  `#buildRawNodeInputs`), and builtins read through that cell by `.key()` or
-  `.withTx(tx)` rather than through its own transaction, though several read it
-  directly during their setup, so each needs reading before the node hands them
-  a cell without one; the element's `resultCell` reaches `#startCore` bound to
-  the transaction from `#startWithTx`'s callers, and the start's closures
-  capture it, where the nodes' `cellTx(resultCell)` checks decide local-read
-  behavior from that binding; and the immutable cell store's snapshots keep a
-  query-result proxy made under the transaction. Cutting the paths one by one
-  has each next one take the charge over, so the three go together.
+- The transactions a cell or frame still keeps after the commit: one whose
+  commit failed, which its cells keep so that later operations report the
+  failure; one marked for lazy materialization; and one a frame was registered
+  for after its commit. On a Topics board at 80 creates these are 8-16
+  transactions whose wave-sealed commit failed, and three that
+  `precompiledModulesFor` keeps through its `readTx`, which do not grow with
+  creates; on a FabriChat room at 50 messages they are 5-6 and two.
 - The preparation records of a transaction whose post-commit effects a seal
   destination took over, which stay after the destination has flushed them.
   The transaction cannot tell from its flush calls when the last one has run:

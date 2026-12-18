@@ -151,6 +151,8 @@ export {
   type TransactionSummary,
 } from "./storage/transaction-summary.ts";
 export {
+  assertCellNotCommitted,
+  cellBinding,
   type CellLinkInput,
   cellRuntime,
   cellTx,
