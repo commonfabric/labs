@@ -13,6 +13,7 @@ use commonfabric_core_kernel::Clearance;
 
 #[derive(Default)]
 pub(super) struct Windows {
+    branch: Option<u64>,
     pub origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub mounts: Vec<views::Mount>,
@@ -22,6 +23,13 @@ pub(super) struct Windows {
 }
 
 impl Windows {
+    pub(super) fn new(installed: &InstancePlan) -> Self {
+        Self {
+            branch: installed.branch.as_ref().map(|(view, _)| view.branch_id),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn assets(
         &mut self,
         live: &Live,
@@ -75,12 +83,16 @@ impl Windows {
                             continue;
                         }
                         let id = projected::member(value)?;
-                        let mut installed = live.instance_plan(peer, *id.as_bytes(), None)?;
+                        let mut installed =
+                            live.instance_with_asset(peer, *id.as_bytes(), self.branch, |hash| {
+                                self.assets.get(&hash)?.installed_plan(hash)
+                            })?;
                         let hash = installed.hash;
                         let contract = host.interface.requires.get(interface)?;
                         let query = contract.queries.get(&ExportQueryId(view.0))?;
                         let assets = self.assets(live, hash)?;
-                        let provider = assets.entries.get(&hash)?.installed.verified();
+                        let asset = assets.installed_plan(hash)?;
+                        let provider = asset.installed.verified();
                         if !inputs::accepts(host, contract, &provider)
                             || !query.parameters.is_empty()
                         {
@@ -95,7 +107,9 @@ impl Windows {
                             &installed.plan,
                             *id.as_bytes(),
                         )?);
-                        let projection = live.composed(
+                        let mut execution = live.execution();
+                        execution.member_asset = Some(asset);
+                        let projection = execution.composed(
                             peer,
                             *id.as_bytes(),
                             &installed,
@@ -136,7 +150,8 @@ impl Windows {
                                     .get(use_id)
                                     .map(|o| *o.id.as_bytes())
                                     .unwrap_or(request.instance.as_slice().try_into().ok()?);
-                                let Some(source) = live.instance_plan(peer, origin, None) else {
+                                let Some(source) = live.instance_plan(peer, origin, self.branch)
+                                else {
                                     continue;
                                 };
                                 let Some(program) = compose::Program::load(live, &source) else {
@@ -509,16 +524,29 @@ pub(super) enum Review<'a> {
 // The wire slot is the ordinal of the containing list window. Region
 // templates inherit their parent's slot and the subscription root uses zero.
 fn review_slot(plan: &ExecutablePlan, root: ViewId, target: TemplateId) -> Option<views::Slot> {
-    let mut work = vec![(plan.views.get(&root)?.template?, 0)];
+    review_path(plan, root, target).map(|p| p.0)
+}
+
+fn review_path(
+    plan: &ExecutablePlan,
+    root: ViewId,
+    target: TemplateId,
+) -> Option<(views::Slot, std::collections::BTreeSet<ViewId>)> {
+    let mut work = vec![(
+        plan.views.get(&root)?.template?,
+        0,
+        std::collections::BTreeSet::from([root]),
+    )];
     let mut seen = std::collections::BTreeSet::new();
     let mut found = None;
-    while let Some((id, slot)) = work.pop() {
+    while let Some((id, slot, mut path)) = work.pop() {
         if !seen.insert((id, slot)) {
             continue;
         }
         let template = plan.templates.get(&id)?;
+        path.insert(template.view);
         if id == target {
-            if found.replace((template.view, slot)).is_some() {
+            if found.replace(((template.view, slot), path)).is_some() {
                 return None;
             }
             continue;
@@ -530,11 +558,13 @@ fn review_slot(plan: &ExecutablePlan, root: ViewId, target: TemplateId) -> Optio
                 | TemplateNode::Component { children, .. }
                 | TemplateNode::Fragment { children } => nodes.extend(children),
                 TemplateNode::List { window, item, .. } => {
-                    work.push((*item, views::window_id(plan, window).ok()?))
+                    work.push((*item, views::window_id(plan, window).ok()?, path.clone()))
                 }
-                TemplateNode::Region { arms, default, .. } => {
-                    work.extend(arms.values().chain(default).map(|id| (*id, slot)))
-                }
+                TemplateNode::Region { arms, default, .. } => work.extend(
+                    arms.values()
+                        .chain(default)
+                        .map(|id| (*id, slot, path.clone())),
+                ),
                 _ => {}
             }
         }
@@ -552,6 +582,28 @@ impl Live {
         dictionary: &mut LabelDictionary,
     ) -> Option<Action> {
         self.review_action(peer, instance, handler, action, Review::Fresh(dictionary))
+    }
+
+    /// Reconstructs a refused disclosure for audit only. It cannot authorize an event.
+    pub(super) fn original_action(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        handler: HandlerId,
+        action: &commonfabric_core_abi::space::TemplateReview,
+        installed: &InstancePlan,
+    ) -> Option<Action> {
+        let mut execution = self.execution();
+        execution.render_positions = Some(action.positions);
+        let mut original =
+            execution.composed(peer, instance, installed, true, LabelDictionary::new(), 0)?;
+        self.review_action(
+            peer,
+            instance,
+            handler,
+            action,
+            Review::Shared(installed.hash, &mut original),
+        )
     }
 
     pub(super) fn review_action(
@@ -584,7 +636,7 @@ impl Live {
         let mut fresh;
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
-                fresh = self.composed(
+                fresh = self.execution().composed(
                     peer,
                     instance,
                     &installed,
@@ -642,9 +694,33 @@ impl Live {
             &bindings,
             &authority,
         );
-        let members = ui::collection(self, &installed, labels)?;
+        let (_, selected) = review_path(plan, request.view, id)?;
+        let members = ui::collection(
+            &projection.classes,
+            &selected,
+            self,
+            peer,
+            &installed,
+            labels,
+            &eval,
+            &assets,
+            projection
+                .member_branch
+                .as_ref()
+                .map(|b| (b, &projection.contextual)),
+            projection.historical.as_deref_mut(),
+            &mut projection.dependencies,
+        )?;
+        let mut scoped;
+        if let Some(ui::Members::Configured(provider)) = &members
+            && !provider.deferred.is_empty()
+        {
+            scoped = eval.world.clone();
+            scoped.deferred.extend_from_slice(&provider.deferred);
+            eval.world = &scoped;
+        }
         if let Some(members) = &members {
-            eval.query_bindings = Some(members);
+            eval.query_bindings = Some(members.bindings());
         }
         let image = projection
             .mounted
@@ -655,6 +731,7 @@ impl Live {
                 &display,
                 labels,
                 ui::is_directory(&installed),
+                Some(&selected),
             )?
             .ok()?;
         let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;

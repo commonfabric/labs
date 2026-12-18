@@ -767,7 +767,10 @@ addEventListener("message",function listen(event) {
       false,
       {
         host_origins: [listed.origin],
-        features: { offers: ["base", "presence"], requires: ["base"] },
+        features: {
+          offers: ["base", "presence", "d52-compact"],
+          requires: ["base"],
+        },
         presence: {
           max_presence_bytes: 1024,
           max_presence_rate_per_sec: 30,

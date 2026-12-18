@@ -133,6 +133,23 @@ pub struct Me {
 }
 
 impl Members {
+    /// Reconstructs the display entries immediately before an authority change.
+    pub(crate) fn before(db: &Database, position: u64) -> Result<Self> {
+        let changes = db
+            .query(
+                "SELECT detail FROM authority_log WHERE position IN
+                 (SELECT max(position) FROM member_changes WHERE position < ? GROUP BY subject)",
+                [position],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?
+            .iter()
+            .map(|bytes| decode(bytes))
+            .collect::<Result<_>>()?;
+        let members = Self::default();
+        members.stage(changes)?.finish(&Ok(()));
+        Ok(members)
+    }
+
     /// Reads live entries and their stable identifiers under a single lock.
     pub fn snapshot(&self) -> Option<Vec<MemberEntry>> {
         let state = self.0.read().expect("member relation");
@@ -472,6 +489,18 @@ impl Store {
         self.write(|w| w.change_member(None, subject, role, Cause::Projection, None, None))
     }
 
+    /// The last membership transition, skipping invitation-only positions.
+    pub fn last_member_change(&self) -> Result<Option<Change>> {
+        let sql = "SELECT detail FROM authority_log
+                   WHERE detail IS NOT NULL ORDER BY position DESC LIMIT 1";
+        self.db()
+            .query(sql, [], |r| r.get::<_, Vec<u8>>(0))?
+            .pop()
+            .as_deref()
+            .map(decode)
+            .transpose()
+    }
+
     /// Reads the ordered owner view, before host authorization.
     pub fn member_changes(&self) -> Result<Vec<Change>> {
         self.db()
@@ -487,12 +516,17 @@ impl Store {
 
     /// Exports membership and invitation changes for the directory after sync.
     pub fn authority_records(&self) -> Result<Vec<AuthorityRecord>> {
+        self.authority_records_after(0)
+    }
+
+    /// Reads only the suffix not yet mirrored by the directory.
+    pub fn authority_records_after(&self, position: u64) -> Result<Vec<AuthorityRecord>> {
         let origin = self.db().identity()?.instance_id;
         let mut records = Vec::new();
         self.db().scan(
             "SELECT position,detail,event FROM authority_log
-             LEFT JOIN invitation_log USING(position) ORDER BY position",
-            [],
+             LEFT JOIN invitation_log USING(position) WHERE position > ? ORDER BY position",
+            [position],
             |r| {
                 records.push(AuthorityRecord {
                     origin,

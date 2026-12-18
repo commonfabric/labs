@@ -301,7 +301,7 @@ impl Live {
     ) -> HostResult<Self> {
         let actor = writer.actor;
         for target in targets {
-            self = self.with_ingress(settings)?;
+            self = self.with_ingress()?;
             let time = now() as i64;
 
             let Some(Admission::New(entry)) = self.application.reserved()?.admit(
@@ -525,7 +525,7 @@ impl Live {
                         retry = retry.into_iter().chain([deadline]).min();
                         continue;
                     }
-                    self = self.with_ingress(settings)?;
+                    self = self.with_ingress()?;
                     let Some(Admission::New(entry)) = self.application.reserved()?.admit(
                         actor,
                         target,
@@ -892,7 +892,7 @@ impl Live {
                 .ok_or("Missing notice field")?;
             values.insert(slot as u32, text);
         }
-        self = self.with_ingress(settings)?;
+        self = self.with_ingress()?;
         let time = now() as i64;
         let retry = commonfabric_core_ir::bundle::content_hash(
             &[n.source.as_slice(), &n.request, &n.ingress.to_be_bytes()].concat(),

@@ -1,4 +1,4 @@
-import { savedDevice } from "./device.fixture.ts";
+import { boundWelcome, savedDevice } from "./device.fixture.ts";
 import type { PendingEvents } from "../../row-client/src/host/pending-events.ts";
 import { binaryRecords } from "@commonfabric/row-client/host";
 import { expect } from "@std/expect";
@@ -498,8 +498,9 @@ describe("Compiled-row shell", () => {
     };
     expect(() => handshake.accept({ ...welcome, principal: device.did }))
       .toThrow();
-    handshake.accept(welcome);
-    expect(() => handshake.accept(welcome)).toThrow();
+    const bound = boundWelcome(welcome, server.did, nonce, open);
+    handshake.accept(bound);
+    expect(() => handshake.accept(bound)).toThrow();
     expect(
       verifyPrincipalSignature(
         device.did,

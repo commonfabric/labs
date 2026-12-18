@@ -16,13 +16,9 @@ mod installed;
 mod socket;
 
 use commonfabric_core_abi::session::ClientKind;
-use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_server::{auth::hex, exec_core::Bootstrap, http::PlanAssets, protocol::*};
-use commonfabric_core_store::{
-    binding::{Row, Store},
-    schema::{RelationKey, Value},
-};
+use commonfabric_core_server::{exec_core::Bootstrap, http::PlanAssets, protocol::*};
+use commonfabric_core_store::{binding::Store, schema::Value};
 use futures_util::SinkExt;
 use std::{fs, path::Path, process::Command};
 use tokio_tungstenite::tungstenite::Message;
@@ -51,12 +47,16 @@ type State = {
   files: PerSpace<Default<{file:BlobRef}[],[]>>;
   saved: TrustedActionWrite<Default<string, "">, typeof save>;
 };
+const batch = handler<{items:{rank:number}[]},Pick<State,"items">>(({items},s)=>{
+  for (const item of items) s.items.push({rank:item.rank});
+});
+const attach = handler<{file:BlobRef},Pick<State,"files">>(({file},s)=>{s.files.push({file});});
 const save = handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{
   s.saved=detail.value;
 });
 const bump = handler<void,Pick<State,"count">>((_,s)=>{s.count=s.count+1;});
 export const Board=pattern((s:PatternState<State>)=>({
-  page:s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50),
+  append:batch(s),attach:attach(s),page:s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50),
   count:s.count, bump:bump(s), save:save(s), saved:s.saved, [TITLE]:s.alias??"Guest",
   [UI]:<div>
     <a href="https://example.com">Link</a><button onClick={bump(s)}>Bump</button>
@@ -68,60 +68,9 @@ export const Board=pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-fn seed(
-    dir: &Path,
-    n: u8,
-    source: &str,
-    people: &[u8],
-) -> (
-    commonfabric_core_compiler::PlanLock,
-    ExecutablePlan,
-    PlanHash,
-) {
-    let response = compile_in_process(&CompileRequest {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    });
-    let CompileResponse::Analyzed {
-        executable: Some(compiled),
-        ..
-    } = response
-    else {
-        panic!("{response:?}")
-    };
-    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
-    let path = dir.join(format!("{}.plan", hex(&hash.0)));
-    fs::write(&path, &compiled.plan_bytes).unwrap();
-    let assets = PlanAssets::with_libraries(&[path], &[]).unwrap();
-    let mut inputs = bundle::singleton_inputs(&compiled.updated_lock);
-    let wishes = inputs
-        .iter()
-        .filter_map(|&[i, r, f]| {
-            plan.inputs
-                .get(&InputId(i))
-                .is_some_and(|def| def.wish.is_some())
-                .then_some((r, f))
-        })
-        .collect::<Vec<_>>();
-    inputs.retain(|[_, r, f]| !wishes.contains(&(*r, *f)));
-    installed::seed(
-        dir,
-        n,
-        &plan,
-        assets,
-        people,
-        Bootstrap {
-            inputs,
-            ..Default::default()
-        },
-    );
-    (compiled.updated_lock, plan, hash)
-}
-
+#[path = "support/board.rs"]
+mod board;
+use board::seed;
 async fn bump(tab: &mut socket::Socket, hash: PlanHash, handler: u32, nonce: u8) {
     let mut event = socket::browser_event(tab, 7, hash, &[nonce; 32]);
     event.handler = HandlerId(handler);
@@ -153,28 +102,8 @@ fn values(bytes: &[u8], delta: bool) -> Vec<Value> {
         assert_eq!(input.u32().unwrap(), 1);
         assert_eq!(input.byte().unwrap(), 3);
     } else {
-        let count = input.u32().unwrap();
-        assert_eq!(count, 50);
-        let mut ranks = vec![];
-        for _ in 0..count {
-            let _relation = input.u32().unwrap();
-            let id = input.fixed::<32>().unwrap();
-            assert_eq!(input.u64().unwrap(), 0);
-            assert_eq!(input.u32().unwrap(), 0);
-            assert_eq!(input.byte().unwrap(), 1);
-            let rank = input.u64().unwrap();
-            assert_eq!(&id[..8], rank.to_be_bytes());
-            assert_eq!(input.byte().unwrap(), 0);
-            assert_eq!(input.u32().unwrap(), 1);
-            let _field = input.u32().unwrap();
-            assert_eq!(input.u32().unwrap(), 0);
-            assert_eq!(input.byte().unwrap(), 1);
-            assert_eq!(input.byte().unwrap(), 3);
-            assert_eq!(f64::from_bits(input.u64().unwrap()), rank as f64);
-            ranks.push(rank);
-        }
-        ranks.sort();
-        assert_eq!(ranks, (9951..=10000).collect::<Vec<_>>());
+        assert_eq!(input.u32().unwrap(), 50);
+        assert_eq!(board::check_window(&mut input), 10_000.0);
     }
     let edits = commonfabric_core_protocol::payload::read_edits::<
         commonfabric_core_exec::client::views::Field,
@@ -370,88 +299,8 @@ async fn windows(dir: &Path) {
     assert!(!plan.interface.reviewed_writers.is_empty());
     assert!(!plan.interface.requires.is_empty());
     assert!(plan.inputs.values().any(|i| i.wish.is_some()));
-    let relation = *plan
-        .relations
-        .iter()
-        .find(|(_, d)| !d.indexes.is_empty())
-        .unwrap()
-        .0;
-    let key = RelationKey {
-        lineage: plan.header.lineage,
-        relation,
-    };
-    let rank = lock.fields[&relation.0].active["rank"];
-    let mut store = Store::open(installed::path(dir, 7)).unwrap();
-    let indexes = store.indexes(key).unwrap();
-    let owner = installed::id(1);
-    for start in (1..=10_000u64).step_by(256) {
-        store
-            .write(|w| {
-                for n in start..=10_000.min(start + 255) {
-                    let mut id = [0; 32];
-                    id[..8].copy_from_slice(&n.to_be_bytes());
-                    w.upsert(
-                        key,
-                        &Row {
-                            id,
-                            partition: 0,
-                            owner,
-                            issuer: None,
-                            labels: Default::default(),
-                            expiry: None,
-                            version: 0,
-                            occurrence: Some(n.to_be_bytes().to_vec()),
-                            fields: [(rank, Value::number(n as f64))].into(),
-                            field_labels: Default::default(),
-                            reference_labels: Default::default(),
-                            visibility: indexes.iter().map(|&i| (i, 0)).collect(),
-                        },
-                    )?;
-                }
-                Ok(())
-            })
-            .unwrap();
-    }
-    let (&files, fields) = lock
-        .fields
-        .iter()
-        .find(|(_, fields)| fields.active.contains_key("file"))
-        .unwrap();
-    let files = RelationKey {
-        lineage: plan.header.lineage,
-        relation: RelationId(files),
-    };
-    let indexes = store.indexes(files).unwrap();
-    let file = Value::Blob(Box::new(commonfabric_core_store::schema::BlobRef {
-        space: installed::id(7),
-        hash: [33; 32],
-        media_type: "image/png".into(),
-        size: 10,
-        upload: None,
-    }));
-    store
-        .write(|w| {
-            w.upsert(
-                files,
-                &Row {
-                    id: [44; 32],
-                    partition: 0,
-                    owner,
-                    issuer: None,
-                    labels: Default::default(),
-                    expiry: None,
-                    version: 0,
-                    occurrence: Some(1u64.to_be_bytes().to_vec()),
-                    fields: [(fields.active["file"], file.clone())].into(),
-                    field_labels: Default::default(),
-                    reference_labels: Default::default(),
-                    visibility: indexes.iter().map(|&i| (i, 0)).collect(),
-                },
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    store.park().unwrap();
+    let file = board::populate(dir, &plan, &lock, 10_000).await;
+    fs::write(std::env::var_os("CF_WORK_LOG").unwrap(), []).unwrap();
     let (addr, stop, task) = installed::serve(dir).await;
     let mut tabs = vec![];
     for person in 1..=16 {

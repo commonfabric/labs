@@ -1192,3 +1192,36 @@ fn embedded_branch_steps_recover_without_a_source_blob() {
         assert_eq!(recovered.fields, local.fields);
     }
 }
+
+#[test]
+fn branch_member_absence_respects_a_separate_membership_ceiling() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    let mut store = Store::open_in_memory().unwrap();
+    let mut plan = plan();
+    let ceiling = (R.lineage, PolicyId(2));
+    plan.policies.insert(ceiling.1, declaration(&[], None));
+    plan.relations
+        .get_mut(&R.relation)
+        .unwrap()
+        .policies
+        .write_ceiling = Some(ceiling.1);
+    store.install_plan(&plan).unwrap();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let mut branch = Branch::fork(&mut store, OWNER, 9, 0).unwrap();
+    let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+    assert!(
+        branch
+            .member_source(&store, OWNER, &public, R, &[7; 32])
+            .unwrap()
+            .is_none()
+    );
+    branch
+        .tighten(&mut store, OWNER, ceiling, declaration(&["secret"], None))
+        .unwrap();
+    assert!(matches!(
+        branch.member_source(&store, OWNER, &public, R, &[7; 32]),
+        Err(Error::Unauthorized(OWNER))
+    ));
+}

@@ -356,6 +356,37 @@ async fn t_conn_2_negotiates_features_and_engine_support_independently_of_builds
 }
 
 #[tokio::test]
+async fn compact_withdrawal_closes_signed_sessions_and_refuses_new_ones() {
+    use commonfabric_core_server::lifecycle::D52_COMPACT;
+    let server = Server::start().await;
+    let (mut socket, mut open) = server.challenge().await;
+    open.requires.push(D52_COMPACT.into());
+    assert!(
+        matches!(exchange(&mut socket, open).await, Control::Welcome { offers, .. }
+        if offers.iter().any(|name| name == D52_COMPACT))
+    );
+    let mut features = Features::default();
+    features.offers.retain(|f| f != D52_COMPACT);
+    server.sessions.set_features(features);
+    assert_eq!(server.sessions.active(), 0);
+    assert!(matches!(
+        control(&mut socket).await,
+        Control::Closing {
+            reason: Closing::Features,
+            ..
+        }
+    ));
+    let (mut again, mut open) = server.challenge().await;
+    open.requires.push(D52_COMPACT.into());
+    assert!(
+        matches!(exchange(&mut again, open).await, Control::Refused {
+        reason: Refused::Features, features, ..
+    } if features == [D52_COMPACT])
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn t_conn_3_retires_only_incompatible_sessions() {
     let server = Server::start().await;
     let (mut old, _) = server.reader().await;
@@ -737,7 +768,7 @@ async fn t_conn_12_description_is_signed_and_independent_of_spaces() {
         );
         assert_eq!(
             description["offers"],
-            json!(["base", "acts-for-write-bound", "lock-edits"])
+            json!(["base", "acts-for-write-bound", "lock-edits", "d52-compact"])
         );
         let (mut socket, welcome) = server.connect().await;
         let Control::Welcome {

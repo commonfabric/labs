@@ -1,7 +1,19 @@
 /** Inspects a test device in the non-browser structured clone store. */
 
 import { binaryRecords, recordBytes } from "@commonfabric/row-client/host";
+import {
+  type Bytes,
+  decodeControl,
+  encodeControl,
+  type Open,
+  type Welcome,
+} from "@commonfabric/row-client/protocol";
 import { isPlainObject } from "@commonfabric/js-values/types";
+
+import {
+  attachSession,
+  sessionAnchor,
+} from "../../row-client/src/trusted/interaction.ts";
 
 /** Returns the persisted byte fields after checking their representation. */
 export async function savedDevice(storage: object) {
@@ -16,4 +28,38 @@ export async function savedDevice(storage: object) {
     deviceSeed: data.deviceSeed,
     chain: [data.chain[0]],
   };
+}
+
+/** Attaches the deployment's interaction limits to a device welcome. */
+export function boundWelcome(
+  welcome: Welcome,
+  identity: string,
+  nonce: Bytes,
+  open: Open,
+) {
+  const bound = decodeControl(attachSession(
+    encodeControl({
+      ...welcome,
+      offers: ["base", "d52-compact"],
+    }),
+    {
+      sessionSlot: 0,
+      sessionAnchor: sessionAnchor(
+        identity,
+        nonce,
+        open.clientNonce,
+        open.signature.subarray(0, 1952),
+      ),
+      welcome: {
+        microMacKey: new Uint8Array(32),
+        sealAgeMs: 500,
+        maxUnsealedFrames: 32,
+        maxUnsealedBytes: 65536,
+        sealDeadlineMs: 1000,
+        renderValidityMs: 60000n,
+      },
+    },
+  ));
+  if (bound.kind !== "welcome") throw new Error("Expected welcome");
+  return bound;
 }

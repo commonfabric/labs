@@ -8,6 +8,7 @@ publish = false
 commonfabric-core-protocol = { path = "../protocol", features = ["tooling"] }
 
 [features]
+measure = ["commonfabric-core-identity/measure", "commonfabric-core-store/measure"]
 embed-assets = []
 
 [[bin]]
@@ -51,3 +52,4 @@ harness-kit = { path = "../harness/kit" }
 harness-records = { path = "../harness/records" }
 hex = "0.4"
 tokio-tungstenite = "0.29"
+commonfabric-core-server = { path = ".", features = ["measure"] }

@@ -674,25 +674,25 @@ impl Live {
         compiled: &super::source::Compilations,
         verb: SpaceVerbId,
         presented: Option<Presentation>,
-    ) -> HostResult<Outcome> {
+    ) -> HostResult<(Outcome, Option<bool>)> {
         if m.plan.is_some_and(|hash| hash != super::views::plan().0)
             || m.owning_row.is_some()
             || !m.dependencies.is_empty()
             || m.client_event_id.len() < 16
             || !matches!(m.session_values.as_slice(), [] | [0, 0, 0, 0])
         {
-            return Ok(rejected(ReasonClass::Invalid));
+            return Ok((rejected(ReasonClass::Invalid), None));
         }
         let actor = peer.session.principal;
         if let Some(id) = branch {
             if verb != SpaceVerbId::Remove || self.branch(peer, id).is_none() {
-                return Ok(rejected(ReasonClass::NotFound));
+                return Ok((rejected(ReasonClass::NotFound), None));
             }
             if let Some(r) = self
                 .branch_receipt(actor, id, &m.client_event_id)
                 .map_err(|_| "Cannot read branch receipt")?
             {
-                return Ok(Outcome::Receipt(Box::new(r)));
+                return Ok((Outcome::Receipt(Box::new(r)), None));
             }
         } else if verb != SpaceVerbId::Redeem
             && let Some(r) = self.core.store().space_receipt(
@@ -701,8 +701,14 @@ impl Live {
                 &m.client_event_id,
             )?
         {
-            return Ok(Outcome::Receipt(Box::new(r)));
+            return Ok((Outcome::Receipt(Box::new(r)), None));
         }
+        let guarded = branch.is_none() && matches!(m.handler, 1..=8 | 19 | 20);
+        let previous = guarded
+            .then(|| {
+                super::restore::Journal::begin(&mut self.application.journal, self.core.store())
+            })
+            .transpose()?;
         self.core.set_authenticated_call(
             Call {
                 instance: self.instance,
@@ -729,7 +735,7 @@ impl Live {
                 };
                 if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
                 {
-                    return Ok(rejected(class));
+                    return Ok((rejected(class), previous));
                 }
                 self.core.set_authenticated_call(
                     Call {
@@ -747,17 +753,20 @@ impl Live {
                 refusal?
             }
         };
-        if branch.is_none()
-            && matches!(m.handler, 1..=8 | 19 | 20)
-            && matches!(receipt.disposition, call::Disposition::Committed { .. })
-        {
-            super::restore::capture(self.core.store(), self.instance)?;
+        let positions = self.core.store().reader()?.read(|s| s.image_positions())?;
+        if guarded && matches!(receipt.disposition, call::Disposition::Committed { .. }) {
+            if verb == SpaceVerbId::Leave {
+                super::restore::Journal::append(
+                    &mut self.application.journal,
+                    self.core.store(),
+                    positions.batch,
+                )?;
+            } else {
+                super::restore::capture(self.core.store(), self.instance)?;
+            }
         }
-        self.position = self
-            .core
-            .store()
-            .read(|s| Ok(s.image_positions()?.space_position + 1))?;
-        Ok(Outcome::Receipt(Box::new(receipt)))
+        self.position = positions.space_position + 1;
+        Ok((Outcome::Receipt(Box::new(receipt)), previous))
     }
 
     fn execute_space(
@@ -803,9 +812,20 @@ impl Live {
                         time,
                     )?);
                 }
-                Ok(self
-                    .core
-                    .invoke(&ReviewCrypto, session, key, verb, evidence.as_ref(), time)?)
+                let writer = if verb.id() == SpaceVerbId::Leave {
+                    self.application.writer_turn(self.core.store())?
+                } else {
+                    None
+                };
+                Ok(self.core.invoke_in(
+                    &ReviewCrypto,
+                    session,
+                    key,
+                    verb,
+                    evidence.as_ref(),
+                    time,
+                    writer,
+                )?)
             }
             6 if m.evidence.as_deref().is_some_and(|b| {
                 commonfabric_core_protocol::interaction::Signed::decode(b).is_ok()

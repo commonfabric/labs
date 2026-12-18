@@ -126,30 +126,28 @@ impl Policy {
         let labels = LabelStore::open(store)?;
         let mut relations = BTreeMap::new();
         let mut declarations = PolicySet::new();
-        for plan in store.retained_plans()? {
-            let lineage = plan.header.lineage;
+        for plan in store.retained_declarations()?.iter() {
+            let lineage = plan.lineage;
             if let Some(head) = store.active_plan(lineage)?
-                && head
-                    != commonfabric_core_ir::plan::executable_hash(&plan)
-                        .map_err(binding::Error::from)?
+                && head != plan.hash
             {
                 continue;
             }
-            for (relation, def) in plan.relations {
+            for (&relation, def) in &plan.relations {
                 let key = RelationKey { lineage, relation };
-                if relations.get(&key).is_some_and(|prior| prior != &def) {
+                if relations.get(&key).is_some_and(|prior| prior != def) {
                     return Err(Error::AmbiguousPlan(key));
                 }
-                relations.insert(key, def);
+                relations.insert(key, def.clone());
             }
-            for (id, def) in plan.policies {
+            for (&id, def) in &plan.policies {
                 let key = (lineage, id);
-                if declarations.get(&key).is_some_and(|old| old != &def)
+                if declarations.get(&key).is_some_and(|old| old != def)
                     && !labels.policies().contains_key(&key)
                 {
                     return Err(Error::PolicyUnavailable(key));
                 }
-                declarations.insert(key, def);
+                declarations.insert(key, def.clone());
             }
         }
         declarations.extend(labels.policies().clone());
@@ -198,21 +196,29 @@ impl Policy {
         clearance: &commonfabric_core_kernel::Clearance,
         actor: PrincipalId,
     ) -> Result<()> {
-        let first = self.labels.next_class(0)?;
         for (_, class) in labels::row_label_positions(row) {
-            let effective = match class.checked_sub(first) {
-                Some(index) => self
-                    .staged
-                    .get(index as usize)
-                    .cloned()
-                    .ok_or(labels::Error::Write("Unknown rehearsal label"))?,
-                None => self.class(class)?,
-            };
-            if !clearance.allows(&effective) {
+            if !self.readable(class, clearance)? {
                 return Err(Error::Unauthorized(actor));
             }
         }
         Ok(())
+    }
+
+    pub fn readable(
+        &self,
+        class: LabelClassId,
+        clearance: &commonfabric_core_kernel::Clearance,
+    ) -> Result<bool> {
+        let first = self.labels.next_class(0)?;
+        let effective = match class.checked_sub(first) {
+            Some(index) => self
+                .staged
+                .get(index as usize)
+                .cloned()
+                .ok_or(labels::Error::Write("Unknown rehearsal label"))?,
+            None => self.class(class)?,
+        };
+        Ok(clearance.allows(&effective))
     }
 
     fn intern(&mut self, label: FactoredLabel) -> Result<LabelClassId> {
@@ -338,12 +344,29 @@ impl Policy {
                     return Err(Error::WriteDenied(location));
                 }
             }
-            if [p.declared_floor, p.existence, floor].contains(&Some(id)) {
+            if [p.declared_floor, p.existence, floor].contains(&Some(id))
+                || (location.field.is_none() && p.write_ceiling == Some(id))
+            {
                 declared.confidentiality =
                     join_confidentiality(&declared.confidentiality, &rule.label.confidentiality);
             }
         }
         Ok(declared)
+    }
+
+    /// Checks live and rehearsal floors when a source lookup misses.
+    pub fn public_absence(&mut self, relation: RelationKey, id: [u8; 32]) -> Result<bool> {
+        let floor = self.check(
+            Location {
+                relation,
+                id,
+                field: None,
+            },
+            &[],
+            &FactoredLabel::default(),
+            false,
+        )?;
+        Ok(self.failures.is_empty() && floor.confidentiality.is_empty())
     }
 
     pub fn delete(

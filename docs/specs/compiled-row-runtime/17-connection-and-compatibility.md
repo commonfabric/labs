@@ -100,6 +100,12 @@ named features.
   that the two sides compare to decide compatibility. The fixed header of a
   frame and the name of the transport's subprotocol identify the encoding of
   CONN-2. They are the same for every feature and are not such a number.
+  Signed sessions list `d52` and require `d52-compact`. For a reviewed
+  template action, the review path carries the subscription and view IDs
+  followed by the UTF-8 JSON confirmation payload. The server confirms
+  `d52-compact` in `welcome`. A client listing only `d52` for signed
+  interactions receives `update-required` naming `d52-compact`. A server
+  without the required feature refuses the open with `features` (CONN-7).
   The optional `lock-edits` feature allows a client to confirm declaration
   renames and retirements on a source save or preview in lock update mode.
   The client checks the offers in `welcome` before sending those decisions,

@@ -864,8 +864,29 @@ export function checkDelivery(
     : "invalid";
 }
 
-/** Verifies the assigned slot and both nonces before installing transport keys. */
-export function checkedWelcome(bytes: Bytes, slot: number, anchor: Bytes) {
+const compactEvidence = "d52-compact";
+
+/** Requires compact reviewed evidence on every signed session (CONN-7). */
+export function interactionFeatures(
+  understands: readonly string[],
+  requires: readonly string[] = ["base"],
+) {
+  return {
+    understands: [...new Set([...understands, "d52", compactEvidence])],
+    requires: [...new Set([...requires, compactEvidence])],
+  };
+}
+
+/** Verifies the evidence format and transcript before installing transport keys. */
+export function checkedWelcome(
+  bytes: Bytes,
+  slot: number,
+  anchor: Bytes,
+  offers: readonly string[] | undefined,
+) {
+  if (!offers?.includes(compactEvidence)) {
+    throw new Error("Missing required feature " + compactEvidence);
+  }
   const binding = decodeSession(bytes);
   check(
     binding.welcome !== undefined && binding.sessionSlot === slot &&
@@ -964,7 +985,6 @@ export function templateEvidence(
   render: { seq: bigint; bindings: Binding[] },
   sub: { subId: number; view: number },
   positions: { space: bigint; user?: bigint },
-  proof: Bytes,
   json: string,
 ) {
   const e = JSON.parse(json);
@@ -982,7 +1002,7 @@ export function templateEvidence(
     path: payload((w) => {
       w.u32(sub.subId);
       w.u32(sub.view);
-      w.bytes(proof);
+      w.bytes(text.encode(json));
     }),
     instanceHandle: Uint8Array.fromHex(e.instance),
     rowHandle: Uint8Array.fromHex(e.owning_row),

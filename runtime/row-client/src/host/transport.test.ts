@@ -15,6 +15,7 @@ import {
   type Positions,
   type SubscribeMessage,
 } from "../protocol/mod.ts";
+import { attachSession, sessionAnchor } from "../trusted/interaction.ts";
 import {
   authenticateSocket,
   discontinuity,
@@ -93,7 +94,11 @@ function next(socket: WebSocket) {
   });
 }
 
-async function challenge(client: WebSocket, server: WebSocket, wrong: boolean) {
+async function challenge(
+  client: WebSocket,
+  server: WebSocket,
+  fault?: "signature" | "binding" | "offer",
+) {
   const deployment = new SigningKey();
   const key = new SigningKey();
   const ready = authenticateSocket(client, { key, identity: deployment.did });
@@ -105,7 +110,7 @@ async function challenge(client: WebSocket, server: WebSocket, wrong: boolean) {
       nonce,
       time: 1n,
       identity: deployment.did,
-      offers: ["base"],
+      offers: ["base", "d52-compact"],
       requires: ["base"],
     }),
   );
@@ -124,15 +129,17 @@ async function challenge(client: WebSocket, server: WebSocket, wrong: boolean) {
     ),
   ).toBe(true);
   const renewalNonce = crypto.getRandomValues(new Uint8Array(16));
-  const serverSignature = (wrong ? new SigningKey() : deployment).sign(
-    Uint8Array.of(
-      ...utf8.encode("cf-row/welcome\0"),
-      ...open.clientNonce,
-      ...utf8.encode(key.did),
-    ),
-  );
-  server.send(encodeControl({
+  const serverSignature =
+    (fault === "signature" ? new SigningKey() : deployment).sign(
+      Uint8Array.of(
+        ...utf8.encode("cf-row/welcome\0"),
+        ...open.clientNonce,
+        ...utf8.encode(key.did),
+      ),
+    );
+  const welcome = encodeControl({
     kind: "welcome",
+    offers: fault === "offer" ? ["base"] : ["base", "d52-compact"],
     principal: key.did,
     expires: 1000n,
     renewalNonce,
@@ -140,7 +147,26 @@ async function challenge(client: WebSocket, server: WebSocket, wrong: boolean) {
     limits: { message: 100000, window: 100, eventsPerSecond: 10 },
     token: new Uint8Array(32),
     serverSignature,
-  }));
+  });
+  server.send(
+    fault === "binding" ? welcome : attachSession(welcome, {
+      sessionSlot: 0,
+      sessionAnchor: sessionAnchor(
+        deployment.did,
+        nonce,
+        open.clientNonce,
+        key.publicKey,
+      ),
+      welcome: {
+        microMacKey: new Uint8Array(32),
+        sealAgeMs: 500,
+        maxUnsealedFrames: 32,
+        maxUnsealedBytes: 65536,
+        sealDeadlineMs: 1000,
+        renderValidityMs: 60000n,
+      },
+    }),
+  );
   return { ready, key, renewalNonce };
 }
 
@@ -149,17 +175,25 @@ describe("WebSocketRowTransport", {
 }, () => {
   it("T-CONN-4 ends the connection when another deployment signs the welcome", () =>
     pair(async (client, server) => {
-      const { ready } = await challenge(client, server, true);
+      const { ready } = await challenge(client, server, "signature");
       await expect(ready).rejects.toThrow("Invalid deployment signature");
+      expect(client.readyState).not.toBe(WebSocket.OPEN);
+    }));
+  it("rejects a signed welcome without the interaction binding", () =>
+    pair(async (client, server) => {
+      const { ready } = await challenge(client, server, "binding");
+      await expect(ready).rejects.toThrow("Missing session binding");
+      expect(client.readyState).not.toBe(WebSocket.OPEN);
+    }));
+  it("rejects a signed welcome without the compact offer", () =>
+    pair(async (client, server) => {
+      const { ready } = await challenge(client, server, "offer");
+      await expect(ready).rejects.toThrow("d52-compact");
       expect(client.readyState).not.toBe(WebSocket.OPEN);
     }));
   it("T-CONN-7 signs the renewal nonce and consumes renewed outside delivery order", () =>
     pair(async (client, server) => {
-      const { ready, key, renewalNonce } = await challenge(
-        client,
-        server,
-        false,
-      );
+      const { ready, key, renewalNonce } = await challenge(client, server);
       const renewal = next(server);
       await ready;
       const renew = decodeControl(await renewal);

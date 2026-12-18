@@ -199,11 +199,14 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
         panic!("challenge")
     };
     assert_eq!(identity, did(&id(99)));
-    assert_eq!(offers, ["base", "acts-for-write-bound", "lock-edits"]);
+    assert_eq!(
+        offers,
+        ["base", "acts-for-write-bound", "lock-edits", "d52-compact"]
+    );
     assert_eq!(requires, ["base"]);
     Open {
         kind: ClientKind::Row,
-        understands: offers,
+        understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
         signing_key: did(&id(1)),
@@ -243,7 +246,7 @@ async fn t_conn_1_13_signed_description_extensions_and_feature_negotiation() {
     assert_eq!(body["identity"], did(&id(99)));
     assert_eq!(
         body["offers"],
-        json!(["base", "acts-for-write-bound", "lock-edits"])
+        json!(["base", "acts-for-write-bound", "lock-edits", "d52-compact"])
     );
     assert_eq!(body["requires"], json!(["base"]));
     verify_principal_signature(

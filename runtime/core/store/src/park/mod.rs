@@ -258,7 +258,7 @@ enum Lease {
 fn start_writer(store: &mut Store, limits: BatchLimits) -> binding::Result<SequencerState> {
     #[cfg(all(test, unix))]
     fault::wake("sequencer")?;
-    store.backfill_wal_for_wake()?;
+    store.backfill_wal()?;
     SequencerState::open(store, limits)
 }
 

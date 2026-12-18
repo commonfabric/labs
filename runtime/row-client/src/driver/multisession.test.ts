@@ -92,7 +92,7 @@ describe("RowDriver", () => {
               nonce: nonce(n),
               identity,
               time: 0n,
-              offers: ["base"],
+              offers: ["base", "d52-compact"],
               requires: [],
             }),
           );
@@ -126,6 +126,7 @@ describe("RowDriver", () => {
           peer.send(attachSession(
             encodeControl({
               kind: "welcome",
+              offers: ["base", "d52-compact"],
               session: id,
               maxSessions: 3,
               principal,

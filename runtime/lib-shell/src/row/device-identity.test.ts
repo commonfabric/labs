@@ -13,7 +13,7 @@ import {
   type Scope,
   SigningKey,
 } from "../../../row-client/src/identity/mod.ts";
-import { savedDevice } from "../../test/device.fixture.ts";
+import { boundWelcome, savedDevice } from "../../test/device.fixture.ts";
 import { DeviceIdentity } from "./device-identity.ts";
 
 const hour = 3_600_000n;
@@ -85,7 +85,19 @@ describe("DeviceIdentity", () => {
     expect(() => handshake.accept({ ...welcome, principal: server.did }))
       .toThrow();
     expect(device.needsRenewal).toBe(false);
-    handshake.accept(welcome);
+    const bound = boundWelcome(
+      welcome,
+      server.did,
+      new Uint8Array(16),
+      handshake.message,
+    );
+    expect(() => handshake.accept({ ...welcome, offers: bound.offers }))
+      .toThrow("Missing session binding");
+    expect(() => handshake.accept({ ...bound, offers: ["base"] })).toThrow(
+      "d52-compact",
+    );
+    expect(device.needsRenewal).toBe(false);
+    handshake.accept(bound);
     expect(device.needsRenewal).toBe(true);
     await expect(device.reviewBatch([], "Review", "")).rejects.toThrow(
       "Missing review details",

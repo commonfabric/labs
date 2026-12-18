@@ -93,13 +93,25 @@ pub async fn serve(
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
 ) {
-    fs::create_dir_all(root.join("public")).unwrap();
     fs::create_dir_all(root.join("spaces")).unwrap();
     fs::write(
         root.join("spaces/parking.json"),
         r#"{"idle_ms":0,"sweep_ms":10}"#,
     )
     .unwrap();
+    serve_with_policy(root, Default::default()).await
+}
+
+pub async fn serve_with_policy(
+    root: &Path,
+    policy: CreationPolicy,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+) {
+    fs::create_dir_all(root.join("public")).unwrap();
+    fs::create_dir_all(root.join("spaces")).unwrap();
     let auth = Auth::new(SigningKey::from_seed(&[99; 32]), Default::default()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -109,7 +121,7 @@ pub async fn serve(
         root.join("public"),
         auth,
         root.join("spaces"),
-        Default::default(),
+        policy,
         commonfabric_core_server::compile::CompileConfig {
             mode: commonfabric_core_server::compile::CompileMode::InProcess,
             ..Default::default()

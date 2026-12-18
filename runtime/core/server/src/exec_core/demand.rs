@@ -452,7 +452,15 @@ pub(super) fn dependencies(
             continue;
         }
         match input {
-            ViewInput::View { view } => pending.extend(plan.views[&view].inputs.iter().cloned()),
+            ViewInput::View { view } => {
+                let v = &plan.views[&view];
+                pending.extend(
+                    v.inputs
+                        .iter()
+                        .chain(&plan.queries[&v.query].inputs)
+                        .cloned(),
+                );
+            }
             ViewInput::Members {
                 collection: CollectionSource::Query { query },
                 ..

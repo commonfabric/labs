@@ -70,6 +70,8 @@ pub(crate) enum Mutation {
     Save(crate::kept::SaveReceipt),
     Child(Vec<u8>),
     Admission(u64, Option<i64>),
+    Interface(Key, Key, Vec<u8>, Vec<u32>),
+    RemoveInterface(Key, Key),
 }
 
 impl Writer<'_> {
@@ -81,6 +83,20 @@ impl Writer<'_> {
 }
 
 impl Changes {
+    /// The first membership transition in a space turn bounds the relation
+    /// visible before the turn, even when it changed several subjects.
+    pub(crate) fn first_member_change(record: &[u8]) -> Result<Option<u64>> {
+        let changes: Self = rmp_serde::from_slice(record)
+            .map_err(|_| Error::Format("Invalid space replay record"))?;
+        Ok(changes
+            .mutations
+            .iter()
+            .find_map(|mutation| match mutation {
+                Mutation::Authority(position, Some(_), _) => Some(*position),
+                _ => None,
+            }))
+    }
+
     pub(super) fn new(event: &SpaceEvent<'_>, applied: bool) -> Self {
         Self {
             space: event.space,
@@ -145,6 +161,15 @@ impl Changes {
         for mutation in self.mutations {
             use Mutation::*;
             match mutation {
+                RemoveInterface(c, o) => {
+                    writer.delete_interface(Id::from_bytes(c), Id::from_bytes(o))?
+                }
+                Interface(collection, occurrence, bytes, inputs) => writer.replay_interface(
+                    Id::from_bytes(collection),
+                    Id::from_bytes(occurrence),
+                    &bytes,
+                    inputs,
+                )?,
                 Authority(position, change, event) => {
                     if crate::members::next_position(writer.db())? != position {
                         return Err(Error::Format("Conflicting authority position"));

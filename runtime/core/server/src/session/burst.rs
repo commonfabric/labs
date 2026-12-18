@@ -137,6 +137,28 @@ impl Bursts {
         let Body::Seal { burst: b, .. } = &signed.body else {
             return Err(Error::Invalid);
         };
+        self.check_chain(session, b, &signed.space, now, |o, steps| {
+            let verifier = Verifier {
+                slot: session.session_slot,
+                anchor: session.session_anchor,
+                space_digest: o.space_digest,
+            };
+            signed
+                .verify(&verifier, key, [0; 32], [0; 32], Some(&o.target))
+                .map_err(|_| Error::Invalid)?;
+            admit(o, steps)
+        })
+    }
+
+    /// Match a signed descriptor to the exact chain authenticated on this socket.
+    pub(crate) fn check_chain(
+        &self,
+        session: &Session,
+        b: &commonfabric_core_protocol::interaction::LiveBurst,
+        space: &[u8],
+        now: Instant,
+        admit: impl FnOnce(&Opening, &[Vec<u8>]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let chain = self.0.get(&b.burst_slot).ok_or(Error::Expired)?;
         let o = &chain.opening;
         if now >= chain.deadline || o.burst_id != b.burst_id {
@@ -144,7 +166,7 @@ impl Bursts {
         }
         if chain.anchor != session.session_anchor
             || chain.session_slot != session.session_slot
-            || signed.space != o.space_digest
+            || space != o.space_digest
             || o.after_burst_id != b.after_burst_id
             || o.created_at_ms != b.created_at_ms
             || o.plan_hash != b.plan_hash
@@ -153,14 +175,6 @@ impl Bursts {
         {
             return Err(Error::Invalid);
         }
-        let verifier = Verifier {
-            slot: session.session_slot,
-            anchor: session.session_anchor,
-            space_digest: o.space_digest,
-        };
-        signed
-            .verify(&verifier, key, [0; 32], [0; 32], Some(&o.target))
-            .map_err(|_| Error::Invalid)?;
         if self.0.values().any(|p| {
             p.opening.space_digest == o.space_digest
                 && p.opening.target == o.target

@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [features]
+measure = []
 # Bare Wasm hosts provide their own random source. JavaScript hosts can
 # use Web Crypto through wasm-bindgen.
 wasm-js = ["dep:getrandom"]

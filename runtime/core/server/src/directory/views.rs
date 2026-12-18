@@ -436,10 +436,20 @@ impl Live {
         commonfabric_core_store::instances::Instance,
         commonfabric_core_kernel::Label,
     )> {
-        peer.read_access(self)?;
         if !self.core.live_instance(id) {
             return None;
         }
+        self.readable_instance(peer, id, branch)
+    }
+
+    /// Checks current authority and existence labels on a retained instance.
+    fn readable_instance(
+        &self,
+        peer: &super::Peer,
+        id: Id,
+        branch: Option<u64>,
+    ) -> Option<(commonfabric_core_store::instances::Instance, Label)> {
+        peer.read_access(self)?;
         let mut reader = self.reader.borrow_mut();
         let row = reader.read(|s| s.instance(id)).ok()??;
         let existence = if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
@@ -470,6 +480,28 @@ impl Live {
             Default::default()
         };
         Some((row, existence))
+    }
+
+    /// Reconstructs an audit-only provider from the member at the signed render batch.
+    pub(super) fn historical_member(
+        &self,
+        peer: &super::Peer,
+        member: commonfabric_core_exec::members::Member,
+        asset: &crate::http::PlanAsset,
+    ) -> Option<InstancePlan> {
+        let (row, existence) = self.readable_instance(peer, member.instance, None)?;
+        let plan = asset.executable(&self.core.executable_bytes(member.plan).ok()??)?;
+        if plan.header.lineage != row.lineage || asset.installed.verified().hash() != member.plan {
+            return None;
+        }
+        Some(InstancePlan {
+            existence,
+            ui: None,
+            hash: member.plan,
+            plan,
+            lock: None,
+            branch: None,
+        })
     }
 
     /// Inspects the current executable for routing. Reuse a verified engine plan
@@ -506,8 +538,24 @@ impl Live {
         id: [u8; 32],
         branch: Option<u64>,
     ) -> Option<InstancePlan> {
+        self.instance_with_asset(peer, id, branch, |_| None)
+    }
+
+    /// A member reuses the consumer's verified imports after the same visibility,
+    /// version and lineage checks as a direct request.
+    pub(super) fn instance_with_asset<'a>(
+        &self,
+        peer: &super::Peer,
+        id: [u8; 32],
+        branch: Option<u64>,
+        asset: impl FnOnce(PlanHash) -> Option<&'a crate::http::PlanAsset>,
+    ) -> Option<InstancePlan> {
         let id = Id::from_bytes(id);
-        let (row, existence) = self.visible_instance(peer, id, branch)?;
+        let (row, existence) = if branch.is_some() {
+            self.readable_instance(peer, id, branch)?
+        } else {
+            self.visible_instance(peer, id, None)?
+        };
         let mut hash = row.plan;
         let mut lock = None;
         let mut bytes = None;
@@ -515,13 +563,7 @@ impl Live {
         if let Some(branch) = branch {
             let view = self.private_branch(peer, branch)?;
             let image = super::branch::Image::load(self, view).ok()?;
-            if image.removed.contains(id.as_bytes())
-                || !self
-                    .core
-                    .instances(peer.session.principal)
-                    .ok()?
-                    .iter()
-                    .any(|i| i.instance_id == id && i.created_at_position <= view.base_batch)
+            if image.removed.contains(id.as_bytes()) || !self.core.instance_at(id, view.base_batch)
             {
                 return None;
             }
@@ -532,9 +574,15 @@ impl Live {
             snapshot = Some((view, image));
         }
         let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
-        let plan = self
-            .application
-            .executable(self.core.store(), hash, bytes)?;
+        let plan = if let Some(asset) = asset(hash) {
+            if hash != asset.installed.verified().hash() {
+                return None;
+            }
+            asset.executable(&bytes)?
+        } else {
+            self.application
+                .executable(self.core.store(), hash, bytes)?
+        };
         if plan.header.lineage != row.lineage {
             return None;
         }

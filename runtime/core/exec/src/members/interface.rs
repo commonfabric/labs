@@ -246,12 +246,20 @@ impl Interface {
                 .map(|(&id, f)| (id, f.kind))
                 .collect();
             self.index(writer, occurrence, Some(&row))?;
-            writer.put_interface(
+            let binding = commonfabric_core_store::instances::InterfaceBinding::View {
+                view: self.view.0,
+                columns: map
+                    .iter()
+                    .map(|(local, remote)| (local.0, remote.0))
+                    .collect(),
+            };
+            writer.write_interface(
                 self.collection,
                 occurrence,
                 &row,
                 &kinds,
                 &Vec::from_iter(inputs),
+                (None, binding),
             )?;
             Ok(Refresh {
                 occurrence,
@@ -507,6 +515,153 @@ impl Projection {
         counters: &mut crate::eval::EvalCounters,
         mut class: impl FnMut(&TimedLabel) -> Result<u32>,
     ) -> Result<Self> {
+        Self::evaluate_with(
+            evaluator,
+            view,
+            labels,
+            budget,
+            counters,
+            false,
+            |_, label| class(label),
+        )?
+        .ok_or(Error::Format("Missing member projection"))
+    }
+
+    /// Resolves a direct binding in the authenticated source world. An omitted
+    /// occurrence has no output label, so only public absence can be released.
+    pub fn stored(
+        evaluator: &crate::eval::Evaluator<'_>,
+        labels: &mut LabelDictionary,
+        classes: &commonfabric_core_store::labels::LabelStore,
+        source: &commonfabric_core_store::instances::InterfaceSource,
+        current: Option<&commonfabric_core_store::binding::Row>,
+        row: &mut InterfaceRow,
+    ) -> Result<bool> {
+        let denied = || Error::Format("Unavailable stored member");
+        let plan = evaluator.plan();
+        let relation = RelationId(source.relation);
+        let definition = plan.relations.get(&relation).ok_or_else(denied)?;
+        if source.lineage != plan.header.lineage.0
+            || definition.scope != Scope::PerSpace
+            || source.columns.is_empty()
+            || source.columns.keys().ne(row.fields.keys())
+        {
+            return Err(denied());
+        }
+        let shape = |id| classes.class_shape(id).ok_or_else(denied);
+        let world = evaluator.world;
+        let membership = crate::cfc::membership(world, relation, labels).map_err(|_| denied())?;
+        let mut existence =
+            shape(row.existence)?.join(labels.resolve(&membership).map_err(|_| denied())?);
+        let Some(current) = current else {
+            return if existence == Default::default() {
+                Ok(false)
+            } else {
+                Err(denied())
+            };
+        };
+        if current.partition != 0 || current.expiry.is_some() || current.id != source.row {
+            return Err(denied());
+        }
+        existence = existence.join(shape(current.labels.existence)?);
+        row.existence = classes.find_class(&existence).ok_or_else(denied)?;
+        for (&field, &column) in &source.columns {
+            let cell = row.fields.get_mut(&field).ok_or_else(denied)?;
+            let key = FieldId(column);
+            let ty = &definition.fields.get(&key).ok_or_else(denied)?.ty;
+            let declared = world
+                .field_labels
+                .get(&(relation, key))
+                .ok_or_else(denied)?;
+            let physical = current
+                .field_labels
+                .get(&column)
+                .copied()
+                .unwrap_or(current.labels.derived);
+            let stored = labels
+                .intern(shape(physical)?.clone())
+                .map_err(|_| denied())?;
+            let effective = crate::cfc::project_label(world, ty, &stored, declared, labels)
+                .map_err(|_| denied())?;
+            let combined = existence
+                .join(shape(cell.label())?)
+                .join(labels.resolve(&effective).map_err(|_| denied())?);
+            let label = classes.find_class(&combined).ok_or_else(denied)?;
+            *cell = match current.fields.get(&column) {
+                Some(value) => InterfaceCell::Value(Labeled {
+                    value: value.clone(),
+                    label,
+                }),
+                None => InterfaceCell::Mark {
+                    label,
+                    terminal: Some(Terminal::Refused),
+                },
+            };
+        }
+        Ok(true)
+    }
+
+    /// Recomputes the export with the same CFC checks as maintenance. Empty
+    /// results can disappear only when the caller may observe their absence.
+    pub fn reproject(
+        evaluator: &crate::eval::Evaluator<'_>,
+        view: ViewId,
+        labels: &mut LabelDictionary,
+        classes: &commonfabric_core_store::labels::LabelStore,
+        columns: &BTreeMap<u32, u32>,
+        row: &mut InterfaceRow,
+    ) -> Result<bool> {
+        let unavailable = || Error::Format("Unavailable branch member");
+        let Some(mut current) = Self::evaluate_with(
+            evaluator,
+            view,
+            labels,
+            1_000_000,
+            &mut Default::default(),
+            true,
+            |dictionary, label| {
+                classes
+                    .find_class(dictionary.resolve(label).map_err(|_| unavailable())?)
+                    .ok_or_else(unavailable)
+            },
+        )?
+        else {
+            if classes.class_shape(row.existence) != labels.resolve(&labels.public()).ok() {
+                return Err(unavailable());
+            }
+            return Ok(false);
+        };
+        let join = |old, new| {
+            let a = classes.class_shape(old).ok_or_else(unavailable)?;
+            let b = classes.class_shape(new).ok_or_else(unavailable)?;
+            classes.find_class(&a.join(b)).ok_or_else(unavailable)
+        };
+        row.existence = join(row.existence, current.existence)?;
+        if columns.is_empty() || columns.keys().ne(row.fields.keys()) {
+            return Err(unavailable());
+        }
+        for (&local, &remote) in columns {
+            let cell = row.fields.get_mut(&local).ok_or_else(unavailable)?;
+            let mut value = current
+                .fields
+                .remove(&FieldId(remote))
+                .ok_or_else(unavailable)?
+                .map_err(|_| unavailable())?;
+            value.label = join(cell.label(), value.label)?;
+            *cell = InterfaceCell::Value(value);
+        }
+        Ok(true)
+    }
+
+    fn evaluate_with(
+        evaluator: &crate::eval::Evaluator<'_>,
+        view: ViewId,
+        labels: &mut LabelDictionary,
+        budget: u64,
+        counters: &mut crate::eval::EvalCounters,
+        branch: bool,
+        mut class: impl FnMut(&LabelDictionary, &TimedLabel) -> Result<u32>,
+    ) -> Result<Option<Self>> {
         let plan = evaluator.plan();
         let export = plan
             .interface
@@ -521,8 +676,10 @@ impl Projection {
                 .map_err(|_| Error::Format("Invalid member label"))
         };
         let (existence, row) = match output {
+            Err(_) if branch => return Err(Error::Format("Branch member query failed")),
             Err(reason) => (reason.label.clone(), Err(reason.reason)),
             Ok(mut output) => match output.rows.len() {
+                0 if branch && output.existence == labels.public() => return Ok(None),
                 0 => (output.existence, Err(Reason::Syncing)),
                 1 => {
                     let row = output.rows.pop().unwrap();
@@ -535,7 +692,7 @@ impl Projection {
         for column in export.fields.values() {
             let field = column.field;
             let result = match &row {
-                Err(reason) => Err((class(&existence)?, reason.clone())),
+                Err(reason) => Err((class(labels, &existence)?, reason.clone())),
                 Ok(row) => {
                     let value = row
                         .field(field)
@@ -546,7 +703,7 @@ impl Projection {
                         label = join(labels, &label, &part.label)?;
                         pending.extend(part.children());
                     }
-                    let label = class(&label)?;
+                    let label = class(labels, &label)?;
                     if let Some(reason) = Unavailable::from_datum(value) {
                         Err((label, reason.reason))
                     } else {
@@ -558,9 +715,9 @@ impl Projection {
             };
             fields.insert(field, result);
         }
-        Ok(Self {
-            existence: class(&existence)?,
+        Ok(Some(Self {
+            existence: class(labels, &existence)?,
             fields,
-        })
+        }))
     }
 }

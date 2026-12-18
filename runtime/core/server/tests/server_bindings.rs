@@ -51,6 +51,18 @@ fn first(
     lineage: LineageId,
     held: Vec<[u8; 32]>,
 ) -> FirstMessage {
+    let ViewReply::Delivery(first) = subscribe(core, store, lineage, held) else {
+        panic!("Subscription refused")
+    };
+    first
+}
+
+fn subscribe(
+    core: &mut ExecSpaceCore,
+    store: &mut Store,
+    lineage: LineageId,
+    held: Vec<[u8; 32]>,
+) -> ViewReply<FirstMessage> {
     core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
     let request = SubscribeMessage {
         sub_id: 1,
@@ -80,10 +92,7 @@ fn first(
         sequencer: &sequencer,
         labels: &mut labels,
     };
-    let ViewReply::Delivery(first) = core.subscribe(read, actor(), request).unwrap() else {
-        panic!("Subscription refused")
-    };
-    first
+    core.subscribe(read, actor(), request).unwrap()
 }
 
 #[test]
@@ -265,14 +274,7 @@ fn a_predictable_create_keeps_only_the_requested_window_as_history_grows() {
     }
 }
 
-#[test]
-fn remote_members_read_the_installed_interface_in_occurrence_order() {
-    use commonfabric_core_ir::identity::Id;
-    use commonfabric_core_store::{
-        instances::{InterfaceCell, InterfaceRow, Labeled},
-        schema::key::Kind,
-    };
-    let dir = tempfile::tempdir().unwrap();
+fn member_reader(dir: &Path) -> (ExecSpaceCore, Store, LineageId) {
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
     let input = InputId(9);
@@ -352,11 +354,11 @@ fn remote_members_read_the_installed_interface_in_occurrence_order() {
     .into();
     plan.views.get_mut(&VIEW).unwrap().inputs = query.inputs.clone();
     let lineage = plan.header.lineage;
-    let plans = assets(dir.path(), &[plan]);
+    let plans = assets(dir, &[plan]);
     let seed = serde_json::from_value(json!({"members":{"9":{"collection":vec![8;32],"order":0}}}))
         .unwrap();
     let mut core = ExecSpaceCore::new(plans, vec![actor().principal], seed);
-    let mut store = Store::open(dir.path().join("db")).unwrap();
+    let mut store = Store::open(dir.join("db")).unwrap();
     store
         .set_member(
             commonfabric_core_store::members::Subject::Principal(actor().principal),
@@ -364,6 +366,18 @@ fn remote_members_read_the_installed_interface_in_occurrence_order() {
         )
         .unwrap();
     core.open(&mut store).unwrap();
+    (core, store, lineage)
+}
+
+#[test]
+fn remote_members_read_the_installed_interface_in_occurrence_order() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::{
+        instances::{InterfaceCell, InterfaceRow, Labeled},
+        schema::key::Kind,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (mut core, mut store, lineage) = member_reader(dir.path());
     store
         .write(|w| {
             for n in [1u8, 2] {
@@ -400,6 +414,79 @@ fn remote_members_read_the_installed_interface_in_occurrence_order() {
             .unwrap()
     };
     assert!(at(2) < at(1));
+}
+
+#[test]
+fn stored_member_order_requires_current_source_clearance() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_store::{
+        instances::{Instance, InterfaceSource},
+        schema::key::Kind,
+    };
+    for hidden in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut core, mut store, lineage) = member_reader(dir.path());
+        let relation = RelationKey {
+            lineage,
+            relation: REL,
+        };
+        let indexes = store.indexes(relation).unwrap();
+        let private = LabelStore::open(&store)
+            .unwrap()
+            .intern_labels(
+                &mut store,
+                &[Label {
+                    confidentiality: vec![vec![Atom::User("other".into())]],
+                    ..Default::default()
+                }],
+            )
+            .unwrap()[0];
+        store
+            .write(|w| {
+                let mut row = Row {
+                    id: [5; 32],
+                    owner: actor().principal.0,
+                    partition: 0,
+                    issuer: None,
+                    expiry: None,
+                    version: 0,
+                    occurrence: None,
+                    labels: Default::default(),
+                    reference_labels: Default::default(),
+                    field_labels: Default::default(),
+                    fields: [(KEY.0, Value::Int(42))].into(),
+                    visibility: indexes.iter().map(|&i| (i, 0)).collect(),
+                };
+                w.upsert(relation, &row)?;
+                let member = Instance {
+                    id: Id::from_bytes([42; 32]),
+                    plan: PlanHash([7; 32]),
+                    lineage,
+                    owner: None,
+                };
+                w.project_interface(
+                    Id::from_bytes([8; 32]),
+                    member.id,
+                    &member,
+                    InterfaceSource {
+                        lineage: lineage.0,
+                        relation: REL.0,
+                        row: row.id,
+                        columns: [(KEY.0, KEY.0)].into(),
+                    },
+                    &[(KEY, Kind::Int)].into(),
+                )?;
+                // The packed occurrence still carries the old public class.
+                if hidden {
+                    row.field_labels.insert(KEY.0, private);
+                }
+                w.upsert(relation, &row)
+            })
+            .unwrap();
+        let reply = subscribe(&mut core, &mut store, lineage, vec![]);
+        assert_eq!(matches!(reply, ViewReply::Refusal(_)), hidden);
+    }
 }
 
 #[test]

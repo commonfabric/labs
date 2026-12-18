@@ -37,7 +37,7 @@ pub(super) enum GrantRecord {
 }
 
 /// Consumed confidentiality scopes grouped by evidence ID.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ClaimScopes(HashMap<[u8; 32], Vec<FactoredLabel>>);
 
 impl ClaimScopes {
@@ -70,7 +70,7 @@ impl ReplayError {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct GrantState {
     pub active: BTreeMap<GrantId, Grant>,
     pub revoked: BTreeSet<GrantId>,

@@ -13,7 +13,7 @@ mod transaction;
 mod verbs;
 mod views;
 
-use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use commonfabric_core_ir::plan::LineageId;
 use commonfabric_core_store::{
@@ -83,8 +83,8 @@ pub struct SpaceInstance {
     position: u64,
     admin: admin::Administration,
     settings: InvitationSettings,
-    changes: Vec<MembershipChange>,
-    subjects: BTreeSet<Subject>,
+    changes: OnceLock<Vec<MembershipChange>>,
+    last_change: Option<MembershipChange>,
     call: Option<Call>,
     signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
     fenced: bool,
@@ -127,8 +127,8 @@ impl SpaceInstance {
             position: 0,
             admin: Default::default(),
             settings: Default::default(),
-            subjects: Default::default(),
-            changes: vec![],
+            last_change: None,
+            changes: OnceLock::new(),
             call: None,
             signer: None,
             fenced: false,
@@ -144,42 +144,16 @@ impl SpaceInstance {
     }
 
     fn refresh_members(&mut self) -> Result<()> {
-        use commonfabric_core_store::members::Cause;
-        for c in self
+        let change = self
             .store
-            .member_changes()?
-            .into_iter()
-            .skip(self.changes.len())
-        {
-            if c.after.is_some() {
-                self.subjects.insert(c.subject);
-            } else {
-                self.subjects.remove(&c.subject);
-            }
-            self.position = c.position;
-            self.changes.push(MembershipChange {
-                at: c.position,
-                by: c.actor,
-                subject: c.subject,
-                before: c.before,
-                after: c.after,
-                cause: match c.cause {
-                    Cause::Genesis => ChangeCause::Genesis,
-                    Cause::Grant => ChangeCause::Grant,
-                    Cause::Revoke => ChangeCause::Revoke,
-                    Cause::Leave => ChangeCause::Leave,
-                    Cause::Redemption(id) => ChangeCause::Redemption(id),
-                    Cause::Projection => ChangeCause::Projection,
-                },
-                surface: c.evidence.map(|e| e.surface),
-                evidence_digest: c.evidence.map(|e| e.digest),
-            });
-        }
-        if self.changes.is_empty() {
-            return Err(Error::Format("Missing founder"));
-        }
+            .last_member_change()?
+            .ok_or(Error::Format("Missing founder"))?;
+        self.position = change.position;
+        self.last_change = Some(change.into());
+        self.changes.take();
         Ok(())
     }
+
     /// Returns the identifier for directory validation, including on restart.
     pub fn space_id(&self) -> [u8; 32] {
         self.metadata.space_id
@@ -226,5 +200,28 @@ impl SpaceInstance {
 
     fn require_role(&self, principal: PrincipalId) -> std::result::Result<Role, ReasonClass> {
         self.role(principal).ok_or(ReasonClass::NotFound)
+    }
+}
+
+impl From<commonfabric_core_store::members::Change> for MembershipChange {
+    fn from(c: commonfabric_core_store::members::Change) -> Self {
+        use commonfabric_core_store::members::Cause;
+        Self {
+            at: c.position,
+            by: c.actor,
+            subject: c.subject,
+            before: c.before,
+            after: c.after,
+            cause: match c.cause {
+                Cause::Genesis => ChangeCause::Genesis,
+                Cause::Grant => ChangeCause::Grant,
+                Cause::Revoke => ChangeCause::Revoke,
+                Cause::Leave => ChangeCause::Leave,
+                Cause::Redemption(id) => ChangeCause::Redemption(id),
+                Cause::Projection => ChangeCause::Projection,
+            },
+            surface: c.evidence.map(|e| e.surface),
+            evidence_digest: c.evidence.map(|e| e.digest),
+        }
     }
 }

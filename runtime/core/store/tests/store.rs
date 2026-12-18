@@ -2003,3 +2003,108 @@ fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
         "{work:?}"
     );
 }
+
+#[test]
+fn upgraded_interface_rows_are_visible_at_the_baseline_batch()
+-> Result<(), Box<dyn std::error::Error>> {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::{
+        binding::Result,
+        instances::{InterfaceCell, InterfaceRow, Labeled},
+        log::EventOutcome,
+        schema::key::Kind,
+        sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("space.sqlite");
+    let mut store = Store::open(&path)?;
+    store.prepare_instances()?;
+    let collection = Id::from_bytes(id(1));
+    let occurrence = Id::from_bytes(id(2));
+    let row = InterfaceRow {
+        instance: id(3),
+        plan: id(4),
+        existence: 0,
+        allow_skip: false,
+        fields: [(
+            1,
+            InterfaceCell::Value(Labeled {
+                value: Value::Bool(true),
+                label: 0,
+            }),
+        )]
+        .into(),
+    };
+    let kinds = [(FieldId(1), Kind::Bool)].into();
+    let other = Id::from_bytes(id(5));
+    store.write(|w| {
+        w.put_interface(collection, occurrence, &row, &kinds, &[])?;
+        w.put_interface(other, occurrence, &row, &kinds, &[])
+    })?;
+    store.park()?;
+    Connection::open(&path)?.execute("DROP TABLE interface_versions", [])?;
+
+    let mut store = Store::open(&path)?;
+    store.prepare_instances()?;
+    let check = |store: &Store, collection: Id, current: Option<&InterfaceRow>| -> Result<()> {
+        for order in [None, Some(FieldId(1))] {
+            let scan = |batch, removed: &[[u8; 32]]| {
+                store.read(|s| {
+                    s.projected_interfaces(
+                        collection,
+                        order,
+                        batch,
+                        removed,
+                        |_, _| unreachable!(),
+                        |_, _, _| unreachable!(),
+                    )
+                })
+            };
+            assert_eq!(scan(Some(0), &[])?, [(occurrence, row.clone())]);
+            assert!(scan(Some(0), &[row.instance])?.is_empty());
+            let live = scan(None, &[])?;
+            assert_eq!(live, current.map(|r| (occurrence, r.clone())).as_slice());
+            assert_eq!(scan(Some(1), &[])?, live);
+        }
+        Ok(())
+    };
+    check(&store, collection, Some(&row))?;
+    check(&store, other, Some(&row))?;
+
+    let mut replacement = row.clone();
+    replacement.fields.insert(
+        1,
+        InterfaceCell::Value(Labeled {
+            value: Value::Bool(false),
+            label: 0,
+        }),
+    );
+    let event = QueuedEvent {
+        ingress: 1,
+        principal: id(6),
+        target: b"update members".to_vec(),
+        retry_key: None,
+        plan_hash: row.plan,
+        arguments: vec![],
+        evidence: None,
+        admitted_at_ms: 0,
+        random_seed: id(7),
+    };
+    Sequencer::open(&mut store, BatchLimits::default())?.submit(
+        vec![event],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+        },
+        BatchOptions {
+            write_plane: Some(Box::new(|w, _| {
+                w.put_interface(collection, occurrence, &replacement, &kinds, &[])?;
+                w.delete_interface(other, occurrence)
+            })),
+            ..Default::default()
+        },
+    )?;
+    check(&store, collection, Some(&replacement))?;
+    check(&store, other, None)?;
+    Ok(())
+}

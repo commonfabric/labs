@@ -2,7 +2,7 @@
 //! space owns one database. Only the directory retains restore authority.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -308,8 +308,33 @@ impl SpaceSlot {
 
 type Slot = Arc<SpaceMutex<SpaceSlot>>;
 
+/// A space has at most one pending turn. More work after dequeue goes
+/// behind all spaces that were waiting when that turn started.
+#[derive(Default)]
+struct Maintenance {
+    queue: VecDeque<SpaceId>,
+    pending: BTreeSet<SpaceId>,
+}
+
+impl Maintenance {
+    fn insert(&mut self, id: SpaceId) -> bool {
+        if !self.pending.insert(id) {
+            return false;
+        }
+        self.queue.push_back(id);
+        true
+    }
+
+    fn pop_first(&mut self) -> Option<SpaceId> {
+        let id = self.queue.pop_front()?;
+        self.pending.remove(&id);
+        Some(id)
+    }
+}
+
 #[derive(Default)]
 struct Registry {
+    maintenance: Maintenance,
     slots: BTreeMap<SpaceId, Resident>,
     signal: Option<mpsc::SyncSender<()>>,
 }
@@ -327,6 +352,7 @@ struct Resident {
 /// Every queued caller owns a lease, including while waiting for the writer.
 /// The last lease drops after its guard, even on cancellation.
 pub(super) struct Lease {
+    maintenance: bool,
     id: SpaceId,
     slot: Slot,
     registry: Arc<Mutex<Registry>>,
@@ -339,6 +365,11 @@ impl Drop for Lease {
         resident.callers -= 1;
         if resident.callers == 0 && !resident.open && !resident.fenced {
             registry.slots.remove(&self.id);
+        } else if self.maintenance
+            && registry.maintenance.insert(self.id)
+            && let Some(signal) = &registry.signal
+        {
+            let _ = signal.try_send(());
         }
     }
 }
@@ -347,6 +378,7 @@ pub(crate) struct Turn {
     pub(super) id: SpaceId,
     pub(super) slot: OwnedMutexGuard<SpaceSlot>,
     lease: Lease,
+    sweeping: bool,
 }
 
 impl Drop for Turn {
@@ -373,6 +405,13 @@ impl Drop for Turn {
                 .any(|s| s.peer.strong_count() != 0)
                 || live.engine.as_ref().is_some_and(|e| e.active() > 0)
         });
+        // The lease drops after the writer unlocks. Wake maintenance then.
+        self.lease.maintenance = !self.sweeping
+            && self
+                .slot
+                .live
+                .as_ref()
+                .is_some_and(|live| live.application.needs_maintenance());
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
         let changed = resident.open != self.slot.live.is_some()
@@ -394,6 +433,7 @@ impl Lease {
             id: self.id,
             slot,
             lease: self,
+            sweeping: false,
         }
     }
 
@@ -429,6 +469,7 @@ impl Sweeper {
         let interval = Duration::from_millis(settings.sweep_ms.get());
         let (signal, receiver) = mpsc::sync_channel(1);
         shared.registry.lock().unwrap().signal = Some(signal.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let thread = thread::Builder::new()
             .name("directory-parking".into())
             .spawn(move || {
@@ -436,11 +477,52 @@ impl Sweeper {
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 let mut trimmed = swept;
                 let mut signaled = false;
+                let mut deferred = BTreeSet::new();
                 if let Err(error) = shared.collect_files() {
                     eprintln!("File collection failed: {error}");
                 }
                 while !shared.stop.is_cancelled() {
+                    let next = shared.registry.lock().unwrap().maintenance.pop_first();
+                    if let Some(id) = next
+                        && let Some(mut turn) = runtime.block_on(shared.maintenance_turn(id))
+                        && let Some(live) = turn.slot.live.as_mut()
+                    {
+                        turn.sweeping = true;
+                        #[cfg(feature = "measure")]
+                        super::measurement::record(
+                            super::measurement::Observation::JournalMaintenance(true),
+                        );
+                        let passive = match live.application.maintain(&mut live.core) {
+                            Ok(passive) => {
+                                if live.application.needs_maintenance() {
+                                    deferred.insert(id);
+                                }
+                                passive
+                            }
+                            Err(error) => {
+                                eprintln!("Restore journal maintenance failed: {error}");
+                                turn.slot.fence();
+                                None
+                            }
+                        };
+                        drop(turn);
+                        if let Some(job) = passive
+                            && let Err(error) = job.run()
+                        {
+                            eprintln!("Passive restore checkpoint failed: {error}");
+                        }
+                        #[cfg(feature = "measure")]
+                        super::measurement::record(
+                            super::measurement::Observation::JournalMaintenance(false),
+                        );
+                    }
                     if swept.elapsed() >= interval {
+                        {
+                            let mut registry = shared.registry.lock().unwrap();
+                            for id in std::mem::take(&mut deferred) {
+                                registry.maintenance.insert(id);
+                            }
+                        }
                         if let Err(error) = shared.collect_files() {
                             eprintln!("File collection failed: {error}");
                         }
@@ -463,27 +545,12 @@ impl Sweeper {
                         }
                         swept = Instant::now();
                     }
-                    // A socket's last strong reference wakes the sweeper.
-                    // Until then a subscribed space cannot become idle.
                     let retry = interval.saturating_sub(swept.elapsed());
-                    let mut delay = shared
-                        .registry
-                        .lock()
-                        .unwrap()
-                        .slots
-                        .values()
-                        .filter(|s| s.open && (signaled || !s.subscribed))
-                        .map(|s| idle.saturating_sub(s.activity.elapsed()).max(retry))
-                        .min();
-                    if let Some(at) = shared.file_deadlines.lock().unwrap().values().min() {
-                        let files =
-                            Duration::from_millis(at.saturating_sub(crate::lifecycle::now()))
-                                .max(retry);
-                        delay = Some(delay.map_or(files, |d| d.min(files)));
-                    }
+                    // Check timers between turns even when writes keep the queue full.
+                    let mut delay = None;
                     match shared.catalog.earliest() {
                         Ok(Some(at)) => match at.duration_since(SystemTime::now()) {
-                            Ok(wait) => delay = Some(delay.map_or(wait, |d| d.min(wait))),
+                            Ok(wait) => delay = Some(wait),
                             Err(_) => match shared.wake_due(SystemTime::now()) {
                                 Ok(n) if n > 0 => continue,
                                 result => {
@@ -499,6 +566,32 @@ impl Sweeper {
                             eprintln!("Directory schedule failed: {error}");
                             delay = Some(retry);
                         }
+                    }
+                    if !shared.registry.lock().unwrap().maintenance.queue.is_empty() {
+                        continue;
+                    }
+                    // A socket's last strong reference wakes the sweeper.
+                    // Until then a subscribed space cannot become idle.
+                    let parking = shared
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .slots
+                        .values()
+                        .filter(|s| s.open && (signaled || !s.subscribed))
+                        .map(|s| idle.saturating_sub(s.activity.elapsed()).max(retry))
+                        .min();
+                    if let Some(wait) = parking {
+                        delay = Some(delay.map_or(wait, |d| d.min(wait)));
+                    }
+                    if !deferred.is_empty() {
+                        delay = Some(delay.map_or(retry, |d| d.min(retry)));
+                    }
+                    if let Some(at) = shared.file_deadlines.lock().unwrap().values().min() {
+                        let files =
+                            Duration::from_millis(at.saturating_sub(crate::lifecycle::now()))
+                                .max(retry);
+                        delay = Some(delay.map_or(files, |d| d.min(files)));
                     }
                     signaled = if let Some(delay) = delay {
                         receiver.recv_timeout(delay).is_ok()
@@ -607,6 +700,8 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> HostResult<()> {
     #[cfg(test)]
     super::restore::AUXILIARY_IO.set(super::restore::AUXILIARY_IO.get() + 1);
     persist(path, bytes)?.sync_all()?;
+    #[cfg(feature = "measure")]
+    super::measurement::record(super::measurement::Observation::Checkpoint(0));
     Ok(())
 }
 
@@ -623,6 +718,8 @@ fn persist(path: &Path, bytes: &[u8]) -> HostResult<File> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
+    #[cfg(feature = "measure")]
+    super::measurement::record(super::measurement::Observation::Checkpoint(bytes.len()));
     file.persist(path).map_err(|e| e.error)?;
     Ok(directory)
 }
@@ -1100,6 +1197,10 @@ impl SpaceSlot {
                 Registration::Deleted | Registration::Unknown => return Ok(()),
                 Registration::Fenced => return Err("Space needs recovery".into()),
             }
+            #[cfg(feature = "measure")]
+            crate::directory::measurement::record(
+                crate::directory::measurement::Observation::Wake(id),
+            );
             if let Some(inputs) = inputs {
                 directory.refresh_open(id, self, Some(inputs))?;
             } else {
@@ -1157,6 +1258,7 @@ impl Shared {
         });
         slot.callers += 1;
         Lease {
+            maintenance: false,
             id,
             slot: slot.slot.clone(),
             registry: self.registry.clone(),
@@ -1182,6 +1284,14 @@ impl Shared {
         let lease = self.lease(id);
         let guard = lease.slot.clone().lock_owned().await;
         lease.turn(guard)
+    }
+
+    // Queue behind earlier writers so a continuous stream cannot starve
+    // ingress replenishment. Shutdown must also release a waiting sweeper.
+    pub(super) async fn maintenance_turn(&self, id: SpaceId) -> Option<Turn> {
+        self.stop
+            .run_until_cancelled(self.projection_turn(id))
+            .await
     }
 
     pub(super) fn available(&self, id: SpaceId) -> Option<Turn> {
@@ -1490,5 +1600,18 @@ impl Shared {
             body["spaceKey"] = serde_json::Value::String(hex(&key));
         }
         Some(body)
+    }
+}
+
+#[test]
+fn requeued_maintenance_waits_for_every_other_pending_space() {
+    let mut pending = Registry::default().maintenance;
+    for id in [1, 2, 3] {
+        assert!(pending.insert([id; 32]));
+    }
+    for expected in [1, 2, 3, 1] {
+        assert_eq!(pending.pop_first(), Some([expected; 32]));
+        assert!(pending.insert([expected; 32]));
+        assert!(!pending.insert([expected; 32]));
     }
 }

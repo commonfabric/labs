@@ -979,14 +979,13 @@ impl Engine {
         if !principals.contains(&actor) {
             principals.push(actor);
         }
-        store = space.into_store()?;
         let config = SpaceConfig {
             id: id.to_vec(),
             database: Default::default(),
             limits,
         };
         let queue = config.queue(true)?;
-        let members = super::application::Members::new(&store, &assets, &seed)?;
+        let members = super::application::Members::new(space.store(), &assets, &seed)?;
         let mut core = if let Some(mut core) = existing {
             core.configure_directory(assets, principals, seed);
             core
@@ -1003,6 +1002,8 @@ impl Engine {
                 *ceiling,
             );
         }
+        core.bind_directory_instances(&space);
+        store = space.into_store()?;
         core.route_roots(
             id,
             commonfabric_core_exec::roles::SpaceRoles::new(store.members()),

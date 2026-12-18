@@ -278,6 +278,12 @@ impl Read<'_> {
                     Ok(provider) => provider,
                     Err(_) => return Ok(Err(Refusal::Refused)),
                 };
+                let mut scoped;
+                if !provider.deferred.is_empty() {
+                    scoped = evaluator.world.clone();
+                    scoped.deferred.extend_from_slice(&provider.deferred);
+                    evaluator.world = &scoped;
+                }
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
                 let mut counters = EvalCounters::default();

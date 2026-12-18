@@ -16,6 +16,7 @@ import {
 import { bindSigningSocket } from "../../../row-client/src/host/transport.ts";
 import {
   checkedWelcome,
+  interactionFeatures,
   sessionAnchor,
 } from "../../../row-client/src/trusted/interaction.ts";
 import { RowDriver } from "../../../row-client/src/driver/mod.ts";
@@ -322,8 +323,7 @@ export class DeviceIdentity {
       ...(core
         ? { clientKind: "engine" as const, core }
         : { clientKind: "row" as const }),
-      understands: [...new Set([...understands, "d52"])],
-      requires: ["base"],
+      ...interactionFeatures(understands),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.did,
       signature: this.#key.sign(
@@ -345,17 +345,23 @@ export class DeviceIdentity {
         ) {
           throw new Error("Invalid device session");
         }
-        if (socket && welcome.interaction) {
-          const anchor = sessionAnchor(
-            identity,
-            challenge.nonce,
-            clientNonce,
-            this.#key.publicKey,
-          );
+        const anchor = sessionAnchor(
+          identity,
+          challenge.nonce,
+          clientNonce,
+          this.#key.publicKey,
+        );
+        const binding = checkedWelcome(
+          encodeControl(welcome),
+          0,
+          anchor,
+          welcome.offers,
+        );
+        if (socket) {
           bindSigningSocket(
             socket,
             welcome,
-            checkedWelcome(encodeControl(welcome), 0, anchor),
+            binding,
             this.#key,
             [],
             identity,

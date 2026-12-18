@@ -11,6 +11,7 @@ import {
 import {
   checkedWelcome,
   decodeFailure,
+  interactionFeatures,
   type Session,
   sessionAnchor,
   signInvocation,
@@ -591,13 +592,10 @@ export function authenticateSocket(
           clientNonce: nonce,
           signingKey: key.did,
           signature,
-          understands: [
-            ...new Set([
-              ...(options.understands ?? ["base", "presence"]),
-              "d52",
-            ]),
-          ],
-          requires: options.requires ?? ["base"],
+          ...interactionFeatures(
+            options.understands ?? ["base", "presence"],
+            options.requires,
+          ),
           scope: options.scope,
           chain: options.chain ? [...options.chain] : [],
           client: options.client,
@@ -607,7 +605,7 @@ export function authenticateSocket(
         }));
         return;
       }
-      if (nonce && !active && message.kind === "welcome") {
+      if (nonce && anchor && !active && message.kind === "welcome") {
         if (
           message.principal !== key.did ||
           !verifyPrincipalSignature(
@@ -618,13 +616,10 @@ export function authenticateSocket(
         ) {
           throw new Error("Invalid deployment signature");
         }
+        const binding = checkedWelcome(bytes, 0, anchor, message.offers);
         schedule(message.expires, message.renewalNonce);
-        if (message.interaction && anchor) {
-          const binding = checkedWelcome(bytes, 0, anchor);
-          bindSigningSocket(socket, message, binding, key, options.spaceKeys);
-        }
+        bindSigningSocket(socket, message, binding, key, options.spaceKeys);
         active = true;
-        welcomes.set(socket, message);
         ready.resolve(message);
         return;
       }

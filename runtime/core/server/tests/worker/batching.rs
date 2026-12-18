@@ -981,6 +981,7 @@ async fn detached_signatures_split_queued_events_at_the_sequencer_bound() {
             InvocationProof {
                 signature: vec![id; SIGNATURE_LEN],
                 seal: false,
+                paired: None,
                 render_deadline: None,
             },
         ));

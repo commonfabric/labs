@@ -30,6 +30,32 @@ impl SpaceInstance {
         evidence: Option<&ReviewEvidence>,
         now_ms: i64,
     ) -> binding::Result<Outcome> {
+        self.invoke_in(
+            crypto,
+            session,
+            client_event_id,
+            verb,
+            evidence,
+            now_ms,
+            None,
+        )
+    }
+
+    /// A directory can lend its active admission and sequencer for this turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_in(
+        &mut self,
+        crypto: &dyn SessionCrypto,
+        session: Session,
+        client_event_id: &[u8],
+        verb: SpaceVerb,
+        evidence: Option<&ReviewEvidence>,
+        now_ms: i64,
+        writer: Option<(
+            &mut commonfabric_core_store::events::ReadAdmission,
+            &mut commonfabric_core_store::sequencer::SequencerState,
+        )>,
+    ) -> binding::Result<Outcome> {
         use commonfabric_core_store::{events::EventTarget, space::AdminChange};
         let actor = session.principal;
         let id = verb.id();
@@ -80,65 +106,87 @@ impl SpaceInstance {
             return Ok(previous);
         }
         let digest = verb.args_digest();
-        let call = self.invocation(actor, id, Some(client_event_id), digest, now_ms)?;
-        let decision = if verb == SpaceVerb::Leave {
-            self.check(session, verb, None).map(|_| None)
-        } else if !role.is_owner() {
-            Err(Reason::new(ReasonClass::Policy))
-        } else if matches!(verb, SpaceVerb::Withdraw(_)) {
-            Ok(None)
+        let (call, state, held) = if let Some((admission, state)) = writer {
+            let call = self.admit_call(
+                actor,
+                id as u32,
+                Some(client_event_id),
+                digest,
+                now_ms,
+                admission,
+            )?;
+            (call, Some(state), Some(admission))
         } else {
-            self.verify(crypto, session, id, digest, evidence, now_ms)
-                .and_then(|proof| {
-                    if !matches!(verb, SpaceVerb::Invite(_)) {
-                        self.check(session, verb, Some(proof))?;
-                    }
-                    Ok(Some(proof.into()))
-                })
+            (
+                self.invocation(actor, id, Some(client_event_id), digest, now_ms)?,
+                None,
+                None,
+            )
         };
-        let review = match decision {
-            Ok(r) => r,
-            Err(reason) => {
-                return call.submit(
+        let settled = (|| {
+            let decision = if verb == SpaceVerb::Leave {
+                self.check(session, verb, None).map(|_| None)
+            } else if !role.is_owner() {
+                Err(Reason::new(ReasonClass::Policy))
+            } else if matches!(verb, SpaceVerb::Withdraw(_)) {
+                Ok(None)
+            } else {
+                self.verify(crypto, session, id, digest, evidence, now_ms)
+                    .and_then(|proof| {
+                        if !matches!(verb, SpaceVerb::Invite(_)) {
+                            self.check(session, verb, Some(proof))?;
+                        }
+                        Ok(Some(proof.into()))
+                    })
+            };
+            let review = match decision {
+                Ok(r) => r,
+                Err(reason) => {
+                    return call.submit(
+                        &mut self.store,
+                        None,
+                        Some(reason.class()),
+                        |_| unreachable!(),
+                    );
+                }
+            };
+            if let SpaceVerb::Invite(args) = verb {
+                return self.issue(&call, actor, args, review);
+            }
+            let result = call.submit_in(&mut self.store, review, None, state, |tx| {
+                match verb {
+                    SpaceVerb::Grant(s, r) => tx.set_member(s, Some(r))?,
+                    SpaceVerb::Revoke(s) => tx.set_member(s, None)?,
+                    SpaceVerb::Leave => tx.leave()?,
+                    SpaceVerb::Delete(_) => tx.record_admin(AdminChange::Delete)?,
+                    SpaceVerb::Withdraw(i) => tx.withdraw(i)?,
+                    _ => unreachable!(),
+                }
+                Ok(Value::Unit)
+            });
+            match result {
+                Err(binding::Error::Format(_)) if id == SpaceVerbId::Withdraw => call.submit(
                     &mut self.store,
                     None,
-                    Some(reason.class()),
+                    Some(ReasonClass::Guard),
                     |_| unreachable!(),
-                );
+                ),
+                Ok(outcome) => {
+                    self.refresh_members()?;
+                    self.metadata.deleted = id == SpaceVerbId::Delete;
+                    Ok(outcome)
+                }
+                err => err,
             }
-        };
-        if let SpaceVerb::Invite(args) = verb {
-            return self.issue(&call, actor, args, review);
+        })();
+        if let Some(admission) = held {
+            admission.release(&call.entry);
         }
-        let result = call.submit(&mut self.store, review, None, |tx| {
-            match verb {
-                SpaceVerb::Grant(s, r) => tx.set_member(s, Some(r))?,
-                SpaceVerb::Revoke(s) => tx.set_member(s, None)?,
-                SpaceVerb::Leave => tx.leave()?,
-                SpaceVerb::Delete(_) => tx.record_admin(AdminChange::Delete)?,
-                SpaceVerb::Withdraw(i) => tx.withdraw(i)?,
-                _ => unreachable!(),
-            }
-            Ok(Value::Unit)
-        });
-        match result {
-            Err(binding::Error::Format(_)) if id == SpaceVerbId::Withdraw => call.submit(
-                &mut self.store,
-                None,
-                Some(ReasonClass::Guard),
-                |_| unreachable!(),
-            ),
-            Ok(outcome) => {
-                self.refresh_members()?;
-                self.metadata.deleted = id == SpaceVerbId::Delete;
-                Ok(outcome)
-            }
-            err => err,
-        }
+        settled
     }
 
     pub(super) fn owners(&self) -> impl Iterator<Item = super::PrincipalId> + '_ {
-        self.subjects.iter().filter_map(|&subject| match subject {
+        self.queue_roles().filter_map(|(subject, _)| match subject {
             Subject::Principal(id) if self.role(id) == Some(Role::Owner) => Some(id),
             _ => None,
         })

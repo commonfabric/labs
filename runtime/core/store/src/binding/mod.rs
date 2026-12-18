@@ -45,7 +45,8 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, LineageId, PlanHash, RelationId, encode_executable, executable_hash,
+    ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
+    encode_executable, executable_hash,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -428,6 +429,20 @@ impl TextMerges {
         }
         Ok(merges)
     }
+}
+
+/// The declarations history reads need from one retained executable.
+pub struct PlanDeclarations {
+    pub lineage: LineageId,
+    pub relations: BTreeMap<RelationId, RelationDef>,
+    pub(crate) hash: PlanHash,
+    pub(crate) policies: BTreeMap<PolicyId, PolicyDef>,
+}
+
+struct DeclarationCache {
+    version: i64,
+    changes: u64,
+    plans: Arc<[PlanDeclarations]>,
 }
 
 /// A locked space with one primary connection and a separate checkpointer for writes.
@@ -860,6 +875,56 @@ impl Store {
             .pop())
     }
 
+    /// Identifies the durable head and changes from other connections
+    /// within this writer's lifetime.
+    pub fn plan_cache_position(&self) -> Result<(u64, u64, i64)> {
+        let version = self.db.query("PRAGMA data_version", [], |r| r.get(0))?[0];
+        Ok((
+            crate::log::meta(&self.db, "generation")?,
+            crate::log::meta(&self.db, "batch")?,
+            version,
+        ))
+    }
+
+    /// Shares immutable declarations across branch reads. Active versions,
+    /// labels and overrides are resolved independently for each read.
+    pub fn retained_declarations(&self) -> Result<Arc<[PlanDeclarations]>> {
+        // Both counters belong to this connection. Only cache committed
+        // snapshots so a rollback cannot leave provisional declarations.
+        let changes = self.db.db.total_changes();
+        let version = self
+            .db
+            .query("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?[0];
+        let committed = self.db.db.is_autocommit();
+        if committed
+            && let Some(cache) = self.db.declarations.borrow().as_ref()
+            && cache.version == version
+            && cache.changes == changes
+        {
+            return Ok(cache.plans.clone());
+        }
+        let plans = self
+            .retained_plans()?
+            .into_iter()
+            .map(|plan| {
+                Ok(PlanDeclarations {
+                    hash: executable_hash(&plan)?,
+                    lineage: plan.header.lineage,
+                    relations: plan.relations,
+                    policies: plan.policies,
+                })
+            })
+            .collect::<Result<Arc<[_]>>>()?;
+        if committed {
+            self.db.declarations.replace(Some(DeclarationCache {
+                version,
+                changes,
+                plans: plans.clone(),
+            }));
+        }
+        Ok(plans)
+    }
+
     /// Returns retained executables for adopting an installation without a descriptor.
     pub fn retained_plans(&self) -> Result<Vec<ExecutablePlan>> {
         self.retained_plan_bytes()?
@@ -1138,6 +1203,7 @@ impl Store {
                 text_appends: RefCell::default(),
                 text_merges: RefCell::default(),
                 text_resets: RefCell::default(),
+                committing_batch: Cell::new(None),
                 space_changes: RefCell::default(),
                 membership: RefCell::default(),
                 failed: Cell::new(false),
@@ -1383,7 +1449,8 @@ impl Store {
         })
     }
 
-    pub(crate) fn backfill_wal_for_wake(&mut self) -> Result<()> {
+    /// Copies committed frames before an idle writer starts a new WAL cycle.
+    pub fn backfill_wal(&mut self) -> Result<()> {
         self.ensure_writable_connection()?;
         // Restore the backfill mark after SQLite rebuilds its WAL index.
         // A parked snapshot can keep reading older frames across the epoch.
@@ -1575,6 +1642,7 @@ pub struct Writer<'a> {
     text_resets: RefCell<BTreeMap<u32, Option<crate::search::Index>>>,
     pub(crate) text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
+    pub(crate) committing_batch: Cell<Option<u64>>,
     pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,

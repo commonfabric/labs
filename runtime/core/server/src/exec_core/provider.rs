@@ -10,8 +10,11 @@ use commonfabric_core_exec::{
     runtime::QueryOrder,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
-use commonfabric_core_store::instances::InterfaceCell;
+use commonfabric_core_store::instances::{InterfaceCell, InterfaceRow};
 use std::rc::Rc;
+
+type MemberText<'a> =
+    dyn FnMut(Member, InterfaceId, ExportFieldId, &mut LabelDictionary) -> Option<Datum> + 'a;
 
 pub(crate) struct Provider<'a> {
     plan: &'a ExecutablePlan,
@@ -22,6 +25,7 @@ pub(crate) struct Provider<'a> {
     members: BTreeMap<(InterfaceId, Id, Id), Datum>,
     handles: BTreeSet<(InterfaceId, Id)>,
     mounted: BTreeMap<Id, (Id, PlanHash)>,
+    pub(crate) deferred: Vec<(TypeId, Datum)>,
 }
 
 impl projection::Read<'_> {
@@ -97,6 +101,7 @@ impl<'a> Provider<'a> {
             members: BTreeMap::new(),
             handles: BTreeSet::new(),
             mounted: Default::default(),
+            deferred: Default::default(),
         };
         for view in plan.views.values() {
             for binding in &view.inputs {
@@ -159,6 +164,260 @@ impl<'a> Provider<'a> {
         Ok(())
     }
 
+    /// Resolve only the collections reachable from the requested windows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn configured(
+        evaluator: &Evaluator<'a>,
+        assets: &'a PlanAssets,
+        classes: &LabelStore,
+        views: &BTreeSet<ViewId>,
+        labels: &mut LabelDictionary,
+        seed: &Bootstrap,
+        mut project: impl FnMut(
+            Id,
+            Option<FieldId>,
+            &mut LabelDictionary,
+        ) -> binding::Result<Vec<(Id, InterfaceRow)>>,
+        check: impl Fn(&LabelStore, u32) -> HostResult<()>,
+        text: &mut MemberText<'_>,
+    ) -> HostResult<Self> {
+        let plan = evaluator.plan();
+        let mut provider = Self {
+            plan,
+            assets,
+            identity: evaluator.identity,
+            public: labels.public(),
+            inputs: Default::default(),
+            members: Default::default(),
+            handles: Default::default(),
+            mounted: Default::default(),
+            deferred: Default::default(),
+        };
+        for dep in demand::dependencies(plan, views.iter().map(|&view| ViewInput::View { view })) {
+            match dep {
+                ViewInput::Binding { input }
+                | ViewInput::Members {
+                    collection: CollectionSource::Binding { input },
+                    ..
+                } => {
+                    if let Some(binding) = seed.members.get(&input.0)
+                        && !provider.inputs.contains_key(&input)
+                    {
+                        provider.load_members(
+                            evaluator,
+                            labels,
+                            input,
+                            binding,
+                            classes,
+                            &|id| check(classes, id),
+                            &mut project,
+                            text,
+                            None,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(provider)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_members(
+        &mut self,
+        evaluator: &Evaluator,
+        labels: &mut LabelDictionary,
+        input: InputId,
+        binding: &MemberInput,
+        classes: &LabelStore,
+        check: &dyn Fn(u32) -> HostResult<()>,
+        project: impl FnOnce(
+            Id,
+            Option<FieldId>,
+            &mut LabelDictionary,
+        ) -> binding::Result<Vec<(Id, InterfaceRow)>>,
+        text: &mut MemberText<'_>,
+        mounted: Option<&BTreeSet<InterfaceId>>,
+    ) -> HostResult<()> {
+        let plan = self.plan;
+        let TypeDef::Reference {
+            kind: RefKind::Members { interface },
+        } = plan.types[plan.inputs[&input].ty.0 as usize]
+        else {
+            return Err("Expected member input".into());
+        };
+        let contract = plan
+            .interface
+            .requires
+            .get(&interface)
+            .or_else(|| plan.interface.provides.get(&interface))
+            .ok_or("Unknown member contract")?;
+        let mut existence = labels.public();
+        let mut rows = Vec::new();
+        let collection = Id::from_bytes(binding.collection);
+        let order = FieldId(binding.order);
+        let order_field = ExportFieldId(order.0);
+        let live_order = plan
+            .interface
+            .text_contracts
+            .get(&interface)
+            .is_some_and(|fields| fields.contains_key(&order_field));
+        let mut entries = project(collection, (!live_order).then_some(order), labels)?;
+        for (_, row) in &entries {
+            let Some(InterfaceCell::Value(field)) = row.fields.get(&order.0) else {
+                return Err("Missing member order".into());
+            };
+            for class in [row.existence, field.label] {
+                check(class)?;
+                let mark = labels.intern(portable_class(classes, class)?)?;
+                existence = labels.join_ids(&existence, &mark)?;
+            }
+        }
+        if !labels.can_access_id(evaluator.session.clearance(), &existence)? {
+            return Err("Member order unavailable".into());
+        }
+        // A live text contract replaces the packed key. Authorize the
+        // complete order before constructing any observable ordinal.
+        let mut live_keys = BTreeMap::new();
+        if live_order {
+            for (id, row) in &entries {
+                let Some(InterfaceCell::Value(cell)) = row.fields.get(&order.0) else {
+                    return Err("Missing member order".into());
+                };
+                check(cell.label)?;
+                let class = labels.intern(portable_class(classes, cell.label)?)?;
+                let mut value = text(
+                    Member {
+                        instance: Id::from_bytes(row.instance),
+                        plan: PlanHash(row.plan),
+                    },
+                    interface,
+                    order_field,
+                    labels,
+                )
+                .ok_or("Member order unavailable")?;
+                value.label = labels.join_ids(&value.label, &class)?;
+                existence = labels.join_ids(&existence, &value.label)?;
+                if !labels.can_access_id(evaluator.session.clearance(), &existence)? {
+                    return Err("Member order unavailable".into());
+                }
+                let Value::Text(key) = &*value.value else {
+                    return Err("Invalid text order".into());
+                };
+                live_keys.insert(*id, (key.index_key().to_vec(), value));
+            }
+            entries.sort_unstable_by(|(a, _), (b, _)| {
+                live_keys[a].0.cmp(&live_keys[b].0).then(a.cmp(b))
+            });
+        }
+        for (id, row) in entries {
+            let hash = PlanHash(row.plan);
+            if let Some(asset) = self.assets.entries.get(&hash) {
+                if !asset
+                    .installed
+                    .verified()
+                    .executable()
+                    .interface
+                    .provides
+                    .contains_key(&interface)
+                {
+                    return Err("Incompatible member interface".into());
+                }
+                // View IDs are local. The compositor resolves the export
+                // by name and uses the minimum when the view is absent.
+                if mounted.is_some_and(|set| set.contains(&interface)) {
+                    let binding = (Id::from_bytes(row.instance), hash);
+                    if self
+                        .mounted
+                        .insert(id, binding)
+                        .is_some_and(|old| old != binding)
+                    {
+                        return Err("Conflicting member occurrence".into());
+                    }
+                }
+            }
+            let instance = Id::from_bytes(row.instance);
+            check(row.existence)?;
+            let label = labels.intern(portable_class(classes, row.existence)?)?;
+            let mut fields = BTreeMap::new();
+            for (field, column) in &contract.outputs {
+                if *field == order_field
+                    && let Some((_, value)) = live_keys.remove(&id)
+                {
+                    fields.insert(field.0, value);
+                    continue;
+                }
+                let mut withhold = || {
+                    let leaf = Datum::new(Value::Reason(UnavailableReason::Refused), label.clone());
+                    self.deferred.push((column.ty.ty, leaf.clone()));
+                    fields.insert(field.0, leaf);
+                };
+                let Some(InterfaceCell::Value(cell)) = row.fields.get(&field.0) else {
+                    withhold();
+                    continue;
+                };
+                if check(cell.label).is_err() {
+                    withhold();
+                    continue;
+                }
+                let class = labels.intern(portable_class(classes, cell.label)?)?;
+                if !labels.can_access_id(evaluator.session.clearance(), &class)? {
+                    withhold();
+                    continue;
+                }
+                if plan
+                    .interface
+                    .text_contracts
+                    .get(&interface)
+                    .is_some_and(|fields| fields.contains_key(field))
+                {
+                    let Some(mut value) = text(
+                        Member {
+                            instance,
+                            plan: hash,
+                        },
+                        interface,
+                        *field,
+                        labels,
+                    ) else {
+                        withhold();
+                        continue;
+                    };
+                    value.label = labels.join_ids(&value.label, &class)?;
+                    fields.insert(field.0, value);
+                    continue;
+                }
+                let packed = views::Field {
+                    wrapped: false,
+                    value: Some(cell.value.clone()),
+                    labels: vec![portable_class(classes, cell.label)?],
+                    references: Default::default(),
+                };
+                fields.insert(field.0, checked(packed.restore(plan, &column.ty, labels))?);
+            }
+            self.handles.insert((interface, instance));
+            self.members.insert(
+                (interface, id, instance),
+                Datum::new(Value::Record(fields), label.clone()),
+            );
+            rows.push(OutputRow {
+                id,
+                record: Datum::new(Value::Reference(Reference::Handle(instance)), label),
+                order: Rc::new(QueryOrder::Ordinal(rows.len() as u64)),
+            });
+        }
+        self.inputs.insert(
+            input,
+            QueryOutput {
+                rows,
+                existence,
+                cursors: Default::default(),
+            },
+        );
+
+        Ok(())
+    }
+
     pub(super) fn load(
         read: &'a projection::Read,
         evaluator: &Evaluator<'a>,
@@ -176,6 +435,7 @@ impl<'a> Provider<'a> {
             members: BTreeMap::new(),
             handles: BTreeSet::new(),
             mounted: Default::default(),
+            deferred: Default::default(),
         };
         let mut worlds = Worlds::default();
         let inputs = demand
@@ -193,127 +453,53 @@ impl<'a> Provider<'a> {
             .collect::<BTreeSet<_>>();
         for input in inputs {
             if let Some(binding) = read.host.seed.members.get(&input.0) {
-                let TypeDef::Reference {
-                    kind: RefKind::Members { interface },
-                } = plan.types[plan.inputs[&input].ty.0 as usize]
-                else {
-                    return Err("Expected member input".into());
-                };
-                let contract = plan
-                    .interface
-                    .requires
-                    .get(&interface)
-                    .or_else(|| plan.interface.provides.get(&interface))
-                    .ok_or("Unknown member contract")?;
-                let mut existence = labels.public();
-                let mut rows = Vec::new();
-                let collection = Id::from_bytes(binding.collection);
-                let order = FieldId(binding.order);
-                for (row, field, _) in snapshot.interface_classes(collection, order)? {
-                    for class in [row, field] {
-                        let mark = labels.intern(portable_class(read.labels, class)?)?;
-                        existence = labels.join_ids(&existence, &mark)?;
-                    }
-                }
-                if !labels.can_access_id(evaluator.session.clearance(), &existence)? {
-                    return Err("Member order unavailable".into());
-                }
-                let mut entries = Vec::new();
-                snapshot.scan_interface(collection, order, false, |id, row| {
-                    if entries.len() >= 65_536 {
-                        return Err(binding::Error::Format("Member input limit exceeded"));
-                    }
-                    entries.push((id, row));
-                    Ok(true)
-                })?;
-                for (id, row) in entries {
-                    let hash = PlanHash(row.plan);
-                    if let Some(asset) = read.assets.entries.get(&hash) {
-                        if !asset
-                            .installed
-                            .verified()
-                            .executable()
-                            .interface
-                            .provides
-                            .contains_key(&interface)
-                        {
-                            return Err("Incompatible member interface".into());
-                        }
-                        // View IDs are local. The compositor resolves the export
-                        // by name and uses the minimum when the view is absent.
-                        if demand.member_interfaces.contains(&interface) {
-                            let binding = (Id::from_bytes(row.instance), hash);
-                            if provider
-                                .mounted
-                                .insert(id, binding)
-                                .is_some_and(|old| old != binding)
-                            {
-                                return Err("Conflicting member occurrence".into());
-                            }
-                        }
-                    }
-                    let instance = Id::from_bytes(row.instance);
-                    let label = labels.intern(portable_class(read.labels, row.existence)?)?;
-                    let mut fields = BTreeMap::new();
-                    for (field, column) in &contract.outputs {
-                        let Some(InterfaceCell::Value(cell)) = row.fields.get(&field.0) else {
-                            return Err("Unavailable member column".into());
-                        };
-                        if plan
-                            .interface
-                            .text_contracts
-                            .get(&interface)
-                            .is_some_and(|fields| fields.contains_key(field))
-                        {
-                            // A missing or refused provider withholds just the
-                            // text. Never fall back to stale interface bytes.
-                            let mut value = read
-                                .member_text(
-                                    evaluator.plan(),
-                                    Member {
-                                        instance,
-                                        plan: hash,
-                                    },
-                                    interface,
-                                    *field,
-                                    &mut worlds,
-                                    labels,
-                                )
-                                .unwrap_or_else(|_| {
-                                    Datum::new(Value::Text("".into()), labels.public())
-                                });
-                            let class = labels.intern(portable_class(read.labels, cell.label)?)?;
-                            value.label = labels.join_ids(&value.label, &class)?;
-                            fields.insert(field.0, value);
-                            continue;
-                        }
-                        let packed = views::Field {
-                            wrapped: false,
-                            value: Some(cell.value.clone()),
-                            labels: vec![portable_class(read.labels, cell.label)?],
-                            references: Default::default(),
-                        };
-                        fields.insert(field.0, checked(packed.restore(plan, &column.ty, labels))?);
-                    }
-                    provider.handles.insert((interface, instance));
-                    provider.members.insert(
-                        (interface, id, instance),
-                        Datum::new(Value::Record(fields), label.clone()),
-                    );
-                    rows.push(OutputRow {
-                        id,
-                        record: Datum::new(Value::Reference(Reference::Handle(instance)), label),
-                        order: Rc::new(QueryOrder::Ordinal(rows.len() as u64)),
-                    });
-                }
-                provider.inputs.insert(
+                provider.load_members(
+                    evaluator,
+                    labels,
                     input,
-                    QueryOutput {
-                        rows,
-                        existence,
-                        cursors: Default::default(),
+                    binding,
+                    read.labels,
+                    &|id| {
+                        read.roots
+                            .check_local(read.actor, read.labels, std::iter::once(id))
                     },
-                );
+                    |collection, order, dictionary| {
+                        snapshot.projected_interfaces_where(
+                            collection,
+                            order,
+                            None,
+                            |instance| {
+                                read.host
+                                    .directory_instances
+                                    .as_ref()
+                                    .is_none_or(|live| live.contains(&Id::from_bytes(*instance)))
+                            },
+                            |source, row| {
+                                commonfabric_core_exec::members::Projection::stored(
+                                    evaluator,
+                                    dictionary,
+                                    read.labels,
+                                    source,
+                                    snapshot.get(source.key(), &source.row)?.as_ref(),
+                                    row,
+                                )
+                            },
+                            |_, _, _| Err(binding::Error::Format("Unexpected branch projection")),
+                        )
+                    },
+                    &mut |member, interface, field, labels| {
+                        read.member_text(
+                            evaluator.plan(),
+                            member,
+                            interface,
+                            field,
+                            &mut worlds,
+                            labels,
+                        )
+                        .ok()
+                    },
+                    Some(&demand.member_interfaces),
+                )?;
             } else if matches!(
                 plan.types[plan.inputs[&input].ty.0 as usize],
                 TypeDef::Array { .. }
@@ -543,6 +729,7 @@ mod tests {
             members: Default::default(),
             handles: Default::default(),
             mounted: Default::default(),
+            deferred: Default::default(),
         };
         let reference = Datum::new(
             Value::Reference(Reference::Pattern {

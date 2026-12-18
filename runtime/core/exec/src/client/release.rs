@@ -55,7 +55,7 @@ pub struct Recipient {
 
 #[derive(Clone)]
 struct Admitted {
-    views: views::Image,
+    views: Arc<views::Image>,
     request: BrowserSubscription,
     policy: BrowserPolicy,
     rows: BTreeMap<[u8; 32], ConfirmedRow>,
@@ -96,7 +96,7 @@ impl Recipient {
         next.subscriptions.insert(
             message.subscription.id,
             Arc::new(Admitted {
-                views: first.views.clone(),
+                views: Arc::new(first.views.clone()),
                 request: message.subscription.clone(),
                 policy: message.policy.clone(),
                 rows: message
@@ -120,6 +120,19 @@ impl Recipient {
     /// The position of the last successfully admitted image.
     pub fn policy_position(&self, id: u32) -> Option<MemoPosition> {
         Some(self.subscriptions.get(&id)?.policy.position)
+    }
+
+    /// Share identical checked images, including labels, support and order.
+    /// Each recipient keeps its own authority and detaches on its next edit.
+    pub fn share_views(&mut self, id: u32, prior: &mut std::sync::Weak<views::Image>) {
+        if let Some(entry) = self.subscriptions.get_mut(&id) {
+            let views = &mut Arc::make_mut(entry).views;
+            if let Some(shared) = prior.upgrade().filter(|v| v.as_ref() == views.as_ref()) {
+                *views = shared;
+            } else {
+                *prior = Arc::downgrade(views);
+            }
+        }
     }
 
     pub fn views(&self, id: u32) -> Option<&views::Image> {
@@ -229,7 +242,7 @@ impl<'a> CheckedFrame<'a> {
                 state.request.window = window.clone();
             }
             if let Some(edits) = views.get(&sub) {
-                views::apply(&mut state.views, edits)?;
+                views::apply(Arc::make_mut(&mut state.views), edits)?;
             }
             let mut edited = BTreeSet::new();
             for edit in &delta.edits {

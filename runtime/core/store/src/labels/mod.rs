@@ -11,6 +11,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt,
     path::PathBuf,
+    sync::Arc,
 };
 
 use commonfabric_core_ir::plan::{
@@ -254,6 +255,14 @@ impl LabelPosition {
     }
 }
 
+// Only committed reader snapshots publish this immutable prefix. Writer
+// transactions can still roll back and must never advance a reader's cursor.
+pub(crate) struct GrantCache {
+    identity: DatabaseIdentity,
+    position: u64,
+    state: Arc<GrantState>,
+}
+
 /// The committed label dictionary and policy state of one space.
 #[derive(Default)]
 pub struct LabelStore {
@@ -265,7 +274,7 @@ pub struct LabelStore {
     shapes: HashMap<FactoredLabel, LabelClassId>,
     atoms: BTreeMap<StoredAtom, u32>,
     policies: PolicySet,
-    grant_state: GrantState,
+    grant_state: Arc<GrantState>,
     position: MemoPosition,
 }
 
@@ -292,7 +301,7 @@ impl LabelStore {
 
     /// Rebuilds a read-only label state from the same snapshot as its rows.
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
-        Self::load_db(&snapshot.db().read_only())
+        Self::load_cached(&snapshot.db().read_only(), Some(&snapshot.db().grants))
     }
 
     pub(crate) fn load_for_writer(store: &Store) -> Result<Self> {
@@ -302,8 +311,16 @@ impl LabelStore {
     }
 
     pub(crate) fn load_db(db: &binding::ReadOnlyDb<'_>) -> Result<Self> {
+        Self::load_cached(db, None)
+    }
+
+    fn load_cached(
+        db: &binding::ReadOnlyDb<'_>,
+        cache: Option<&std::cell::RefCell<Option<GrantCache>>>,
+    ) -> Result<Self> {
+        let identity = db.identity()?;
         let mut labels = Self {
-            identity: Some(db.identity()?),
+            identity: Some(identity),
             ..Self::default()
         };
         let mut atoms = Vec::new();
@@ -342,7 +359,19 @@ impl LabelStore {
         })?;
 
         let mut grants = GrantDelta::default();
-        scan(db, "grants", "record", |record| {
+        if let Some(cache) = cache
+            && let Some(prefix) = cache.take()
+            && prefix.identity == identity
+            && db.query("SELECT coalesce(max(id),0) FROM grants", [], |r| {
+                r.get::<_, u64>(0)
+            })?[0]
+                >= prefix.position
+        {
+            labels.position.grants = prefix.position;
+            labels.grant_state = prefix.state;
+        }
+        let start = labels.position.grants;
+        scan_after(db, "grants", "record", start, |record| {
             let position = check_position(record, labels.position.grants)?;
             let grant = codec::decode_grant(record)?;
             grants
@@ -353,7 +382,16 @@ impl LabelStore {
             labels.position.grants = position;
             Ok(())
         })?;
-        grants.apply(&mut labels.grant_state);
+        if start != labels.position.grants {
+            grants.apply(Arc::make_mut(&mut labels.grant_state));
+        }
+        if let Some(cache) = cache {
+            cache.replace(Some(GrantCache {
+                identity,
+                position: labels.position.grants,
+                state: labels.grant_state.clone(),
+            }));
+        }
         labels.dictionary.advance_positions(labels.position)?;
         Ok(labels)
     }
@@ -631,7 +669,9 @@ impl LabelStore {
         }
         self.atoms.extend(delta.atoms);
         self.policies.extend(delta.policies);
-        delta.grants.apply(&mut self.grant_state);
+        if delta.position.grants != self.position.grants {
+            delta.grants.apply(Arc::make_mut(&mut self.grant_state));
+        }
         self.position = delta.position;
         self.dictionary
             .advance_positions(self.position)
@@ -972,11 +1012,26 @@ fn scan(
     db: &binding::ReadOnlyDb<'_>,
     table: &'static str,
     column: &'static str,
+    visit: impl FnMut(Record<'_>) -> Result<()>,
+) -> Result<()> {
+    scan_after(db, table, column, 0, visit)
+}
+
+fn scan_after(
+    db: &binding::ReadOnlyDb<'_>,
+    table: &'static str,
+    column: &'static str,
+    start: u64,
     mut visit: impl FnMut(Record<'_>) -> Result<()>,
 ) -> Result<()> {
     let mut rejected = None;
+    let filter = if start == 0 {
+        String::new()
+    } else {
+        format!("WHERE id > {start}")
+    };
     db.scan(
-        &format!("SELECT id, {column} FROM {table} ORDER BY id"),
+        &format!("SELECT id, {column} FROM {table} {filter} ORDER BY id"),
         [],
         |row| {
             let id = row.get(0)?;

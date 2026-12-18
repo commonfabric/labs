@@ -158,6 +158,21 @@ pub(crate) struct DirectoryText {
 }
 
 impl DirectoryText {
+    /// A refused second invocation can leave the setter as the only edit.
+    pub(crate) fn include_setter(
+        &mut self,
+        store: &mut Store,
+        plan: Option<&ExecutablePlan>,
+        hash: PlanHash,
+        edit: &EventOverlay,
+    ) -> binding::Result<()> {
+        if !plan.is_some_and(|p| self.sites.contains_key(&p.header.lineage)) {
+            let setter = ExecSpaceCore::directory_text(store, plan, hash, edit)?;
+            self.sites.extend(setter.sites);
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare(&self) -> impl DeriveHook + '_ {
         Prepare(self.sites.clone(), &self.pending)
     }
@@ -419,6 +434,8 @@ impl DeriveHook for Prepare<'_> {
     }
     fn finish(&mut self, view: &BatchView) -> binding::Result<DerivedBatch> {
         let mut pending = self.1.0.borrow_mut();
+        // A page-budget retry prepares just the accepted prefix again.
+        pending.clear();
         for ((k, _), row) in view.changes() {
             if let Some(sites) = self.0.get(&k.lineage) {
                 for site in sites.values().filter(|site| site.relation == k.relation) {
@@ -449,12 +466,12 @@ impl Batch {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{fixture::*, *};
     use commonfabric_core_exec::eval::{EvalCounters, postings::Postings};
     use commonfabric_core_kernel::LabelDictionary;
 
-    fn search_plan() -> ExecutablePlan {
+    pub(crate) fn search_plan() -> ExecutablePlan {
         let mut plan = fixture();
         plan.handlers.clear();
         plan.templates.clear();
@@ -532,6 +549,82 @@ mod tests {
                 .unwrap();
         }
         site
+    }
+
+    #[test]
+    fn paired_text_page_retry_indexes_only_the_committed_setter() -> binding::Result<()> {
+        use commonfabric_core_store::{
+            log::{EventOutcome, RefusalReason},
+            sequencer::{BatchLimits, BatchOptions, OverlayView, QueuedEvent, Sequencer},
+        };
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        store.install_plan(&plan)?;
+        let relation = key(&plan, REL);
+        let indexes = store.indexes(relation)?;
+        let text = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash)?;
+        // Only two accepted outcomes grow the database past the early page
+        // check. On retry the send has a refusal and the setter fits.
+        let db = rusqlite::Connection::open(store.path())?;
+        let page_size: i64 = db.pragma_query_value(None, "page_size", |r| r.get(0))?;
+        db.execute_batch(&format!(
+            "CREATE TABLE padding(data BLOB);
+            CREATE TRIGGER oversized AFTER INSERT ON events
+            WHEN new.ingress=2 AND new.outcome=(SELECT outcome FROM events WHERE ingress=1) BEGIN
+                INSERT INTO padding VALUES(zeroblob({}));
+            END;",
+            page_size * (i64::from(binding::COMMIT_PAGES) + 1)
+        ))?;
+        let mut prepare = text.prepare();
+        let event = |ingress| QueuedEvent {
+            ingress,
+            principal: [3; 32],
+            target: vec![1],
+            retry_key: None,
+            plan_hash: hash.0,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: 12,
+            random_seed: [1; 32],
+        };
+        let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+            vec![event(1), event(2)],
+            &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut row = empty([event.ingress as u8; 32], [0; 32], 0, &indexes);
+                let value = if event.ingress == 1 {
+                    "alpha".to_owned()
+                } else {
+                    "alpha ".repeat(600)
+                };
+                row.fields
+                    .insert(KEY.0, Stored::text(&Text::from(value.as_str())));
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                overlay.upserts.push((relation, row));
+                Ok(overlay)
+            },
+            BatchOptions {
+                derive: Some(&mut prepare),
+                write_plane: Some(Box::new(|w, _| text.write(w))),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!((report.accepted, report.refused), (1, 1));
+        assert_eq!(
+            report.outcomes[1].1,
+            EventOutcome::Refused(RefusalReason::CommitPages)
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM search_members", [], |r| r
+                .get::<_, usize>(0))?,
+            1
+        );
+        let site = text.sites[&plan.header.lineage][&QUERY]
+            .clone()
+            .for_owners([[0; 32]].into());
+        assert_matches_scan(&store, &plan, &[(QUERY, site)].into(), Some(1));
+        Ok(())
     }
 
     #[test]
@@ -1601,7 +1694,7 @@ mod tests {
         assert_eq!(read(&store, &[REL].into()), expected);
     }
 
-    fn assert_matches_scan(
+    pub(crate) fn assert_matches_scan(
         store: &Store,
         plan: &ExecutablePlan,
         sites: &BTreeMap<QueryId, Site>,

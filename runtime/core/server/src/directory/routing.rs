@@ -855,6 +855,7 @@ impl Pending {
     /// Includes requests already in flight until their replies are released.
     fn charge(&self, peer: &Peer, m: &crate::protocol::EventMessage) -> Option<usize> {
         let bytes = m.arguments.len()
+            + peer.verified.paired_bytes(m).unwrap_or(0)
             + m.session_values.len()
             + m.evidence.as_ref().map_or(0, Vec::len)
             + m.dependencies.iter().map(Vec::len).sum::<usize>()
@@ -1963,7 +1964,15 @@ impl Shared {
                             return None;
                         }
                         let inputs = if current { inputs } else { BTreeSet::new() };
-                        Some(directory.refresh_sources(id, inputs, BTreeSet::new(), wake, cause))
+                        // A join can race a sibling's retry on their common
+                        // source. Reserve the input turns in space order before
+                        // evaluating it so both branches use one stable cut.
+                        let reservations = if inputs.len() > 1 && !wake {
+                            inputs.clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        Some(directory.refresh_sources(id, inputs, reservations, wake, cause))
                     })
                     .collect::<Vec<_>>();
                 for turn in turns {
@@ -2583,7 +2592,7 @@ impl Shared {
         if peer.engine
             && branch.is_none()
             && let Request::View(message, options) = &request
-            && !matches!(message, ClientMessage::Event(m) if access == Role::Sender || m.evidence.is_some())
+            && !matches!(message, ClientMessage::Event(m) if access == Role::Sender || m.evidence.is_some() || peer.verified.paired_bytes(m).is_some())
             && !matches!(message, ClientMessage::Event(m) if self.system_event(live,peer,m))
             && super::engine::handles(live, peer, message, &self.policy)
         {
@@ -3111,18 +3120,19 @@ impl Shared {
                 }
                 let previous = live.position;
                 let membership_position = live.core.membership_position();
-                let mut result = match live.settle(peer, m, branch, &compiled, verb, presented) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        for subscriber in live.subscribers.values() {
-                            if let Some(peer) = subscriber.peer.upgrade() {
-                                peer.closed.cancel();
+                let (mut result, guard) =
+                    match live.settle(peer, m, branch, &compiled, verb, presented) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            for subscriber in live.subscribers.values() {
+                                if let Some(peer) = subscriber.peer.upgrade() {
+                                    peer.closed.cancel();
+                                }
                             }
+                            slot.fence();
+                            return Err(error);
                         }
-                        slot.fence();
-                        return Err(error);
-                    }
-                };
+                    };
                 if let crate::protocol::Outcome::Receipt(r) = &mut result {
                     live.space_observation(peer, m.handler, r)?;
                 }
@@ -3140,17 +3150,21 @@ impl Shared {
                         return Err(error);
                     }
                 }
-                if invitation && !committed {
-                    peer.refuse(&request);
-                    return Ok(());
-                }
                 if committed
                     && live.position > previous
+                    && verb != SpaceVerbId::Leave
                     && matches!(m.handler, 1..=3 | 5 | 7 | 8 | 20)
                     && let Err(error) = super::create::checkpoint(&self.root, id, live.core.store())
                 {
                     slot.fence();
                     return Err(error);
+                }
+                if let Some(previous) = guard {
+                    super::restore::Journal::complete(&mut live.application.journal, previous);
+                }
+                if invitation && !committed {
+                    peer.refuse(&request);
+                    return Ok(());
                 }
                 if committed
                     && matches!(m.handler, 1..=4 | 8)
@@ -3196,14 +3210,22 @@ impl Shared {
                     Some(event),
                     changed || live.core.deleted(),
                     branch,
-                    if m.handler == SpaceVerbId::Bind as u32 && live.position > previous {
+                    if matches!(verb, SpaceVerbId::Bind | SpaceVerbId::Remove)
+                        && committed
+                        && (live.position > previous || branch.is_some())
+                    {
                         let Some(call::Value::Bytes(id)) =
                             commonfabric_core_abi::space::read_arguments(&m.arguments)
                                 .and_then(|mut args| args.remove(&1))
                         else {
-                            return Err("Missing instance for rebind".into());
+                            return Err("Missing instance for bind or remove".into());
                         };
-                        Publication::Rebind(id.as_slice().try_into()?)
+                        let instance = id.as_slice().try_into()?;
+                        if verb == SpaceVerbId::Remove {
+                            Publication::Removed(instance)
+                        } else {
+                            Publication::Rebind(instance)
+                        }
                     } else if m.handler == SpaceVerbId::Merge as u32 && live.position > previous {
                         Publication::Merge
                     } else if matches!(m.handler, 5 | 7 | 19 | 20) {
@@ -3273,10 +3295,35 @@ impl Shared {
                     if matches!(publication, Some(Publication::Session(..))) {
                         *write = false;
                     }
-                    if event.is_some() || publication.is_some() {
-                        live.publish(
-                            peer,
-                            event,
+                    let mut replies = vec![];
+                    if let Some(edit) = peer.verified.paired(m) {
+                        let target = commonfabric_core_store::events::EventTarget {
+                            instance: edit.instance.as_slice().try_into()?,
+                            handler: edit.handler,
+                            owning_row: None,
+                        };
+                        if let Some(receipt) =
+                            live.core
+                                .store()
+                                .space_receipt(actor, target, &edit.client_event_id)?
+                        {
+                            let mut kind = crate::protocol::Outcome::Receipt(Box::new(receipt));
+                            live.filter_receipt(peer, &edit, &mut kind)?;
+                            replies.push((
+                                peer.as_ref(),
+                                EventOutcome {
+                                    client_event_id: edit.client_event_id,
+                                    kind,
+                                },
+                            ));
+                        }
+                    }
+                    if let Some(event) = event {
+                        replies.push((peer.as_ref(), event));
+                    }
+                    if !replies.is_empty() || publication.is_some() {
+                        live.release(
+                            replies,
                             publication.is_some(),
                             branch,
                             publication.unwrap_or(Publication::Private),
@@ -3339,6 +3386,7 @@ pub(super) enum Publication {
     Space,
     Private,
     Rebind(SpaceId),
+    Removed(SpaceId),
     Application(SpaceId, Option<SpaceId>),
     Session(SpaceId),
 }
@@ -3484,7 +3532,13 @@ impl Live {
             }
             if changed && self.subscribers.contains_key(&caller.id) {
                 // Each socket waits for its reply before submitting another event.
-                authors.insert(caller.id, (event, delivery));
+                let entry = authors
+                    .entry(caller.id)
+                    .or_insert_with(|| (Vec::new(), None));
+                entry.0.push(event);
+                if delivery.is_some() {
+                    entry.1 = delivery;
+                }
             } else {
                 let mut batch = frame();
                 batch.replies.push(event);
@@ -3504,7 +3558,7 @@ impl Live {
             let mut fanout = super::application::Fanout::default();
             let mut pending = Vec::new();
             let mut publish = |subscriber: &mut Subscriber,
-                               outcome: Option<EventOutcome>,
+                               outcome: Option<Vec<EventOutcome>>,
                                delivery: Option<FrameDelivery>| {
                 let Some(peer) = subscriber.peer.upgrade() else {
                     return false;
@@ -3564,7 +3618,9 @@ impl Live {
                         }
                         // Cached previews depend on membership for writer access
                         // and the snapshot used when a writer disconnects.
-                        (Some(read), Publication::Space)
+                        (Some(read), Publication::Removed(instance))
+                            if demand.branch == branch && read.dependencies.contains(instance) => {}
+                        (Some(read), Publication::Space | Publication::Removed(_))
                             if read.overlay.is_some()
                                 || read
                                     .current(self, &peer, demand.branch)
@@ -3653,7 +3709,7 @@ impl Live {
                         false
                     }
                 });
-                batch.replies.extend(outcome);
+                batch.replies.extend(outcome.into_iter().flatten());
                 if super::application::combine_deliveries(&mut batch, delivery, rows, &mut policies)
                     .is_none()
                 {
@@ -5906,6 +5962,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             InvocationProof {
                 signature: vec![m.client_event_id[0]; commonfabric_core_identity::SIGNATURE_LEN],
                 seal: false,
+                paired: None,
                 render_deadline: None,
             },
         ));

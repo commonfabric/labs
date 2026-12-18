@@ -279,6 +279,10 @@ pub fn sign_as_principal_deterministic(keypair: &SigningKey, payload: &[u8]) -> 
         .expect("principal signing failed")
 }
 
+/// Counts calls at the cryptographic boundary in isolated measurements.
+#[cfg(feature = "measure")]
+pub static VERIFICATIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Returns the embedded key only after checking its DID and the pure
 /// ML-DSA-65 signature over the payload in that exact DID's context.
 pub fn verify_principal_signature(
@@ -299,6 +303,8 @@ pub fn verify_principal_signature(
     let public =
         ml_dsa_65::PublicKey::try_from_bytes(key).map_err(|_| IdentityError::InvalidSignature)?;
     let signature = signature.try_into().expect("fixed signature length");
+    #[cfg(feature = "measure")]
+    VERIFICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !public.verify(payload, signature, did.as_bytes()) {
         return Err(IdentityError::InvalidSignature);
     }
@@ -359,6 +365,8 @@ pub fn verify_indexed(
         .map_err(|_| IdentityError::InvalidLength)?;
     let public =
         ml_dsa_65::PublicKey::try_from_bytes(*key).map_err(|_| IdentityError::InvalidSignature)?;
+    #[cfg(feature = "measure")]
+    VERIFICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !public.verify(
         payload,
         signature,

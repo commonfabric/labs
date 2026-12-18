@@ -1008,7 +1008,7 @@ describe("D52 session-bound interactions", () => {
     });
   }
 
-  it("keeps the caller's SPACE-25 recovery ID even when the reply is lost", async () => {
+  function openDriver(offers: string[]) {
     const { key, binding } = fixture();
     const sent: Bytes[] = [];
     const socket = {
@@ -1035,16 +1035,39 @@ describe("D52 session-bound interactions", () => {
         nonce: bytes(16),
         identity: key.did,
         time: 0n,
-        offers: ["base"],
+        offers,
         requires: [],
       }),
     );
     const open = decodeControl(sent[0]);
     if (open.kind !== "open") throw new Error("Missing open");
+    return { key, binding, opening, sent, deliver, open, socket };
+  }
+
+  it("fails at open against a server offering only binary D52 evidence", async () => {
+    const offers = ["base", "d52"];
+    const { opening, sent, deliver, open } = openDriver(offers);
+    const missing = open.requires.filter((name) => !offers.includes(name));
+    expect(missing).toEqual(["d52-compact"]);
+    deliver(encodeControl({
+      kind: "refused",
+      reason: "features",
+      features: missing,
+    }));
+    await expect(opening).rejects.toThrow("features d52-compact");
+    expect(sent).toHaveLength(1);
+  });
+
+  function welcomeDriver(offers: string[], bind = true) {
+    const { key, binding, opening, sent, deliver, open, socket } = openDriver(
+      offers,
+    );
     const utf8 = (s: string) => new TextEncoder().encode(s);
-    deliver(attachSession(
+    const bindWelcome = bind ? attachSession : (bytes: Bytes) => bytes;
+    deliver(bindWelcome(
       encodeControl({
         kind: "welcome",
+        offers,
         principal: key.did,
         expires: 60000n,
         renewalNonce: bytes(16, 8),
@@ -1070,6 +1093,27 @@ describe("D52 session-bound interactions", () => {
         ),
       },
     ));
+    return { opening, sent, key, deliver, socket };
+  }
+
+  it("rejects a signed welcome without an interaction binding", async () => {
+    const { opening, sent } = welcomeDriver(["base", "d52-compact"], false);
+    await expect(opening).rejects.toThrow("Invalid row delivery");
+    expect(sent).toHaveLength(1);
+  });
+
+  it("rejects a signed welcome that omits the required compact format", async () => {
+    const { opening, sent } = welcomeDriver(["base", "d52"]);
+    await expect(opening).rejects.toThrow();
+    expect(sent).toHaveLength(1);
+  });
+
+  it("keeps the caller's SPACE-25 recovery ID even when the reply is lost", async () => {
+    const { opening, sent, key, deliver, socket } = welcomeDriver([
+      "base",
+      "d52",
+      "d52-compact",
+    ]);
     const driver = await opening;
     const resolving = driver.resolve("cf://localhost/" + key.did + "/~space");
     const instance = bytes(32, 3).toHex();
@@ -1324,7 +1368,6 @@ describe("D52 session-bound interactions", () => {
       { seq: 2n, bindings: mounted },
       { subId: 1, view: 1 },
       { space: 2n },
-      bytes(1),
       JSON.stringify({
         template_hash: bytes().toHex(),
         action_node: "0",
