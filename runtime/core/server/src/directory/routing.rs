@@ -1522,11 +1522,15 @@ impl Shared {
             && let Some(live) = slot.live.as_ref()
             && instance != live.instance
             && live.inspect_plan(peer, instance, |_, plan| {
-                plan.inputs.values().any(|i| {
-                    i.wish
-                        .as_ref()
-                        .is_some_and(|w| w.source == commonfabric_core_ir::plan::WishSource::Home)
-                })
+                let reads_home = |p: &commonfabric_core_ir::plan::ExecutablePlan| {
+                    p.inputs.values().any(|i| {
+                        i.wish.as_ref().is_some_and(|w| {
+                            w.source == commonfabric_core_ir::plan::WishSource::Home
+                        })
+                    })
+                };
+                reads_home(plan)
+                    || super::engine::any_provider(live, peer, instance, plan, reads_home)
             }) == Some(true)
         {
             for source in [Some(peer.session.principal), peer.verified.read_home()]
@@ -3205,6 +3209,12 @@ impl Shared {
                     )
                 {
                     slot.update(|live| live.membership_changed(&self.policy))?;
+                } else if committed
+                    && changed
+                    && branch.is_none()
+                    && matches!(verb, SpaceVerbId::Bind | SpaceVerbId::Remove)
+                {
+                    slot.update(|live| live.bindings_changed(&self.policy))?;
                 } else if changed && branch.is_none() {
                     live.retire_engine()?;
                 }

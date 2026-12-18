@@ -159,8 +159,8 @@ fn seed_board() -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
     seed_export(false)
 }
 
-fn seed_export(collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
-    let mut compiled = compile_board(BOARD);
+fn board_export(source: &str, collide: bool) -> Box<commonfabric_core_compiler::CompiledPlan> {
+    let mut compiled = compile_board(source);
     // Source locks reserve IDs across namespaces. A wire plan can use the
     // same number for two distinct operations.
     if collide {
@@ -176,6 +176,11 @@ fn seed_export(collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, Handler
         plan.interface.verbs.insert(new, export);
         compiled.plan_bytes = commonfabric_core_ir::plan::encode_executable(&plan).unwrap();
     }
+    compiled
+}
+
+fn seed_export(collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
+    let compiled = board_export(BOARD, collide);
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
     let verb = if collide {
@@ -635,4 +640,113 @@ async fn observer_receives_a_mixed_frame_when_a_later_browser_window_is_unchange
     drop((author, observer));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn mounted_child_prefers_its_ui_handler_over_a_colliding_verb() {
+    use commonfabric_core_abi::describe::{Describe, Described};
+    use commonfabric_core_store::schema::{RelationKey, Value as Stored};
+    use futures_util::StreamExt;
+    let compiled = board_export(
+        r#"
+import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+type Board = {title:Default<string,"">};
+const file = handler<void,Board>((_,s)=>{s.title="Filed";});
+const close = handler<void,Board>((_,s)=>{s.title="Closed";});
+export const Topics = pattern((s:PatternState<Board>)=>({
+  file:file(s), [UI]: <button onClick={close(s)}>{s.title}</button>
+}));
+"#,
+        true,
+    );
+    let (child_plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let lineage = child_plan.header.lineage;
+    let lock = compiled.updated_lock;
+    let dir = tempfile::tempdir().unwrap();
+    let child_path = dir.path().join("child.plan");
+    fs::write(&child_path, compiled.plan_bytes).unwrap();
+    use commonfabric_core_ir::plan::*;
+    let mut parent = fixture::fixture();
+    fixture::scan_template(&mut parent, fixture::REL, fixture::ROW);
+    parent.sub_plans.insert(
+        SubPlanUseId(1),
+        SubPlanUse {
+            site: SiteId([27; 32]),
+            target: SubPlanTarget::Plan { hash },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+        },
+    );
+    let template = parent.templates.get_mut(&TemplateId(0)).unwrap();
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            template.root.clone(),
+            TemplateNode::Application {
+                sub_plan: SubPlanUseId(1),
+                bindings: Default::default(),
+            },
+        ],
+    };
+    let path = dir.path().join("parent.plan");
+    fs::write(&path, encode_executable(&parent).unwrap()).unwrap();
+    installed::seed(
+        dir.path(),
+        7,
+        &parent,
+        PlanAssets::with_libraries(&[path], &[child_path]).unwrap(),
+        &[1],
+        Bootstrap {
+            inputs: bundle::singleton_inputs(&lock),
+            ..Default::default()
+        },
+    );
+    let db = installed::path(dir.path(), 7);
+    let child = *Store::open(&db)
+        .unwrap()
+        .configured_instance(lineage)
+        .unwrap()
+        .as_bytes();
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (mut browser, _) =
+        socket::connect(addr, 7, executable_hash(&parent).unwrap(), 1, false).await;
+    browser.instance = child;
+    // Directory resolution makes the child ID known on this socket.
+    let describe = Describe {
+        space: installed::id(7),
+        instance: child,
+        request_id: 9,
+    }
+    .encode()
+    .unwrap();
+    browser
+        .send(Message::Binary(describe.into()))
+        .await
+        .unwrap();
+    let reply = browser.next().await.unwrap().unwrap().into_data();
+    assert_eq!(Described::decode(&reply).unwrap().plan_hash.0, hash.0);
+    let mut click = socket::browser_event(&browser, 7, hash, &[3; 32]);
+    click.arguments.clear();
+    click.handler = HandlerId(lock.handlers.active["entry#close"]);
+    send(&mut browser, &click).await;
+    assert!(matches!(
+        receipt(&mut browser, &click).await,
+        Outcome::Committed { .. }
+    ));
+    drop(browser);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let store = Store::open(db).unwrap();
+    let relation = lock.relations.active["entry#Topics/PerSpace"];
+    let rows = store
+        .read(|s| {
+            s.scan_relation(RelationKey {
+                lineage,
+                relation: RelationId(relation),
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        rows[0].fields[&lock.fields[&relation].active["title"]],
+        Stored::text(&"Closed".into())
+    );
 }

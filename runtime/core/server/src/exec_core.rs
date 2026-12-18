@@ -575,6 +575,23 @@ impl BrowserBindings {
             .ok_or_else(|| "Instance input unavailable".into())
     }
 
+    fn base_policy(
+        &self,
+        instance: [u8; 32],
+        labels: &LabelStore,
+        actor: ActingSession,
+        time: i64,
+    ) -> BrowserPolicy {
+        BrowserPolicy {
+            viewer_role: role(actor.principal, &self.roots.roles),
+            time: time.max(0) as u64 / 1000,
+            position: labels.position(),
+            instance,
+            partition: partition(actor.principal),
+            ..Default::default()
+        }
+    }
+
     fn reader_policy(
         &self,
         instance: [u8; 32],
@@ -589,15 +606,8 @@ impl BrowserBindings {
             .filter(|s| s.lineage == plan.header.lineage)
             .ok_or("Unknown instance")?;
         let name = subject(actor.principal);
-        let mut policy = BrowserPolicy {
-            viewer_role: role(actor.principal, &self.roots.roles),
-            time: time.max(0) as u64 / 1000,
-            position: labels.position(),
-            inputs: state.inputs.clone(),
-            instance,
-            partition: partition(actor.principal),
-            ..Default::default()
-        };
+        let mut policy = self.base_policy(instance, labels, actor, time);
+        policy.inputs.clone_from(&state.inputs);
         if let Some(directory) = &state.selection.directory {
             if !directory.readable(actor.principal, labels, policy.time) {
                 return Ok(None);
@@ -1069,6 +1079,7 @@ impl BrowserBindings {
             &|id| {
                 crate::describe::visible_in(overlay.durable_snapshot(), actor.principal, labels, id)
             },
+            None,
             0,
         )?;
         let projection = &mut *guard;
@@ -1735,78 +1746,94 @@ impl BrowserBindings {
                     .verified();
                 let plan = verified.executable();
                 let root = self.root.as_ref().ok_or("Missing image")?;
-                let viewer = self.reader(
-                    peer.actor.principal,
-                    demand.subscription.instance.as_slice().try_into()?,
-                );
+                let instance = demand.subscription.instance.as_slice().try_into()?;
+                let removed = !self.installations.contains_key(&instance);
+                let policy = if removed {
+                    None
+                } else {
+                    self.reader_policy(instance, plan, labels, peer.actor, delivery_time)?
+                };
+                let unavailable = policy.is_none();
+                let mut policy = match policy {
+                    Some(policy) => policy,
+                    // A peer can watch both a provider and its consumers. Withdraw
+                    // the provider without releasing its bindings or closing the peer.
+                    None if demand.projected_only && request.is_none() => {
+                        demand.targets_read.clear();
+                        self.base_policy(instance, labels, peer.actor, delivery_time)
+                    }
+                    None => return Err("Instance input unavailable".into()),
+                };
                 let mut edits = Vec::new();
-                for &(k, id) in changed {
-                    if k.lineage != plan.header.lineage || !demand.relations.contains(&k.relation) {
-                        continue;
-                    }
-                    let source = root.relation(k).ok_or("Missing loaded relation")?;
-                    let current = source
-                        .slot(&id)
-                        .and_then(|slot| source.row(slot))
-                        .filter(|row| viewer.visible(plan, k.relation, row))
-                        .map(|row| {
-                            let mut row = confirmed_row(k.relation, row);
-                            demand.mask_editor(
-                                plan,
-                                &self.installations[demand.subscription.instance.as_slice()].inputs,
-                                &mut row,
-                            );
-                            row
-                        });
-                    match (current, peer.recipient.confirmed(sub, &id)) {
-                        (Some(row), prior) if prior.is_none_or(|old| old.row != row.row) => {
-                            edits.push(client::RowEdit::Put(Box::new(row)));
-                        }
-                        (None, Some(_)) => edits.push(client::RowEdit::Remove {
-                            relation: k.relation,
-                            id,
-                        }),
-                        _ => {}
-                    }
-                }
-                if !demand.targets.is_empty()
-                    && changed.iter().any(|(k, _)| {
-                        k.lineage == plan.header.lineage
-                            && (demand.relations.contains(&k.relation)
-                                || demand.targets.contains(&k.relation))
-                    })
-                {
-                    let rows =
-                        world::rows(root, plan, viewer.clone(), demand.relations.iter().copied())?;
-                    let support = demand.support(root, plan, viewer, &rows)?;
-                    let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
-                    for old in peer
-                        .recipient
-                        .support(sub)
-                        .filter(|r| !ids.contains(&r.row.id))
-                    {
-                        edits.push(client::RowEdit::Remove {
-                            relation: old.relation,
-                            id: old.row.id,
-                        });
-                    }
-                    for row in support {
-                        if peer
-                            .recipient
-                            .confirmed(sub, &row.row.id)
-                            .is_none_or(|old| old.row != row.row)
+                if !demand.projected_only {
+                    let viewer = self.reader(peer.actor.principal, instance);
+                    for &(k, id) in changed {
+                        if k.lineage != plan.header.lineage
+                            || !demand.relations.contains(&k.relation)
                         {
-                            edits.push(client::RowEdit::PutSupport(Box::new(row)));
+                            continue;
+                        }
+                        let source = root.relation(k).ok_or("Missing loaded relation")?;
+                        let current = source
+                            .slot(&id)
+                            .and_then(|slot| source.row(slot))
+                            .filter(|row| viewer.visible(plan, k.relation, row))
+                            .map(|row| {
+                                let mut row = confirmed_row(k.relation, row);
+                                demand.mask_editor(
+                                    plan,
+                                    &self.installations[&instance].inputs,
+                                    &mut row,
+                                );
+                                row
+                            });
+                        match (current, peer.recipient.confirmed(sub, &id)) {
+                            (Some(row), prior) if prior.is_none_or(|old| old.row != row.row) => {
+                                edits.push(client::RowEdit::Put(Box::new(row)));
+                            }
+                            (None, Some(_)) => edits.push(client::RowEdit::Remove {
+                                relation: k.relation,
+                                id,
+                            }),
+                            _ => {}
+                        }
+                    }
+                    if !demand.targets.is_empty()
+                        && changed.iter().any(|(k, _)| {
+                            k.lineage == plan.header.lineage
+                                && (demand.relations.contains(&k.relation)
+                                    || demand.targets.contains(&k.relation))
+                        })
+                    {
+                        let rows = world::rows(
+                            root,
+                            plan,
+                            viewer.clone(),
+                            demand.relations.iter().copied(),
+                        )?;
+                        let support = demand.support(root, plan, viewer, &rows)?;
+                        let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
+                        for old in peer
+                            .recipient
+                            .support(sub)
+                            .filter(|r| !ids.contains(&r.row.id))
+                        {
+                            edits.push(client::RowEdit::Remove {
+                                relation: old.relation,
+                                id: old.row.id,
+                            });
+                        }
+                        for row in support {
+                            if peer
+                                .recipient
+                                .confirmed(sub, &row.row.id)
+                                .is_none_or(|old| old.row != row.row)
+                            {
+                                edits.push(client::RowEdit::PutSupport(Box::new(row)));
+                            }
                         }
                     }
                 }
-                let mut policy = self.policy(
-                    demand.subscription.instance.as_slice().try_into()?,
-                    plan,
-                    labels,
-                    peer.actor,
-                    delivery_time,
-                )?;
                 let role_changed = demand.viewer_role != policy.viewer_role
                     || (plan.reads_membership()
                         && demand.role_revision != self.publication.role_revision);
@@ -1821,23 +1848,27 @@ impl BrowserBindings {
                     demand.subscription.window = window(&w.window)?;
                     demand.cache.park();
                 }
-                let mut refused = false;
+                let mut refused = removed;
                 if !demand.remote.is_empty() {
-                    let projected = projection::Read {
-                        roots: &self.roots,
-                        sites: &self.sites,
-                        assets: &self.assets,
-                        host: self,
-                        root,
-                        actor: peer.actor,
-                        session: &peer.session,
-                        labels,
-                        policy: &policy,
-                        identity: self.identity.as_ref().ok_or("Missing identity")?,
-                        revisions: &self.revisions,
-                        store: seq.store(),
-                    }
-                    .project(&verified, demand, worlds);
+                    let projected = if unavailable {
+                        Err(projection::MissingExport.into())
+                    } else {
+                        projection::Read {
+                            roots: &self.roots,
+                            sites: &self.sites,
+                            assets: &self.assets,
+                            host: self,
+                            root,
+                            actor: peer.actor,
+                            session: &peer.session,
+                            labels,
+                            policy: &policy,
+                            identity: self.identity.as_ref().ok_or("Missing identity")?,
+                            revisions: &self.revisions,
+                            store: seq.store(),
+                        }
+                        .project(&verified, demand, worlds)
+                    };
                     let (current, applied) = match projected {
                         // Withdraw the old values, keeping the demand live so a
                         // restored export can populate the same window again.
@@ -1871,7 +1902,9 @@ impl BrowserBindings {
                             })
                             .copied(),
                     );
-                    self.bind_slots(&mut policy, demand, &applied)?;
+                    if !unavailable {
+                        self.bind_slots(&mut policy, demand, &applied)?;
+                    }
                     applied_updates.push((sub, applied));
                     let changes = views::diff(
                         peer.recipient.views(sub).ok_or("Missing previous output")?,
@@ -1883,7 +1916,7 @@ impl BrowserBindings {
                         });
                         projections.insert(sub, changes);
                     }
-                } else {
+                } else if !unavailable {
                     self.bind_slots(&mut policy, demand, &demand.applied)?;
                 }
                 let policy_changed =
@@ -2157,7 +2190,8 @@ impl Bindings for BrowserBindings {
             peer.demand.values().any(|d| {
                 self.assets.root(d.subscription.plan).is_some_and(|asset| {
                     let plan = asset.installed.verified();
-                    plan.reads_membership()
+                    d.projected_only
+                        || plan.reads_membership()
                         || d.subscription
                             .instance
                             .as_slice()
@@ -3009,6 +3043,12 @@ impl ExecSpaceCore {
             peer.demand.values().any(|d| {
                 d.subscription.instance == instance && d.subscription.plan == hash
                     || d.applied.get(&Id::from_bytes(instance)) == Some(&hash)
+                    || d.children.contains(&hash)
+                        && self.assets.installed_plan(hash).is_some_and(|asset| {
+                            self.bindings
+                                .configured_state(asset.installed.verified().header.lineage)
+                                .is_some_and(|state| state.owner == instance)
+                        })
             })
         })
     }
@@ -3191,32 +3231,56 @@ impl ExecSpaceCore {
 
     /// Writers covered by `Everyone` can first appear after admission starts.
     pub(crate) fn prepare_writer(
-        &self,
+        &mut self,
         store: &mut Store,
         labels: &mut LabelStore,
         actor: PrincipalId,
     ) -> HostResult<()> {
-        let known = self
-            .bindings
-            .supplied
-            .read()
-            .map_err(|_| "Supplier lock poisoned")?
-            .contains_key(&actor);
-        if !known && role(actor, &self.bindings.roots.roles).is_some_and(Role::can_read) {
-            self.bindings.register_principals(store, labels, &[actor])?;
+        if self.update_reader(store, labels, actor)? {
+            self.publish_authority(store, labels, &[])?;
         }
         Ok(())
     }
 
-    /// Captures live providers for the queue's lifetime. The directory
-    /// retires the queue when top-level instance membership changes.
+    /// Returns whether the set of readers to publish roots for changed.
+    pub(crate) fn update_reader(
+        &mut self,
+        store: &mut Store,
+        labels: &mut LabelStore,
+        actor: PrincipalId,
+    ) -> HostResult<bool> {
+        let host = &mut self.bindings;
+        let readable = role(actor, &host.roots.roles).is_some_and(Role::can_read);
+        if readable == host.principals.contains(&actor) {
+            return Ok(false);
+        }
+        if readable {
+            host.register_principals(store, labels, &[actor])?;
+            host.principals.push(actor);
+        } else {
+            host.principals.retain(|&p| p != actor);
+        }
+        Ok(true)
+    }
+
+    /// Rebuilds authenticated input edges at the directory writer's cut.
     pub(crate) fn bind_directory_instances(
         &mut self,
         space: &commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<()> {
         self.bindings.directory_instances =
             Some(space.rule_instances().map(|i| i.instance_id).collect());
-        self.bindings.directory_states(space)
+        self.bindings.directory_states(space)?;
+        for peer in self.bindings.peers.values_mut() {
+            for demand in peer.demand.values_mut() {
+                demand.cache.park();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn refresh_binding_labels(&self, store: &mut Store) -> HostResult<LabelStore> {
+        self.bindings.prepare_labels(store)
     }
 
     pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {

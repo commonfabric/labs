@@ -339,7 +339,8 @@ impl BrowserBindings {
     ) -> HostResult<()> {
         let store = space.store();
         let mut labels = None;
-        self.installations.clear();
+        self.installations
+            .retain(|_, state| state.selection.directory.is_none());
         self.reference_consumers.clear();
         self.programs.clear();
         let mut locks = BTreeMap::new();

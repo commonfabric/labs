@@ -478,14 +478,7 @@ async fn a_direct_instance_export_recovers_with_its_providers_field() {
     link.write(&mut writer, 17, "entry#rename").await;
     assert_value(&direct_delta(&mut reader).await, text("updated"));
     link.write(&mut writer, 18, "entry#clear").await;
-    use commonfabric_core_protocol::payload::{Edit, decode_projection};
-    let removed = decode_projection(&direct_delta(&mut reader).await, true).unwrap();
-    assert!(
-        removed
-            .values()
-            .flatten()
-            .any(|e| matches!(e, Edit::Remove(_)))
-    );
+    assert_removed(&direct_delta(&mut reader).await);
     assert!(matches!(
         open(&link.server, 1, app, &page).await,
         ServerMessage::Refusal(_)
@@ -545,6 +538,13 @@ export const Page = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+const SPACE_WISH: &str = r#"
+import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{name?:Wish<string,"space","title">}>)=>({
+    [UI]: <p>{s.name ?? "missing"}</p>
+}));
+"#;
+
 #[tokio::test]
 async fn a_private_root_publishes_only_to_its_reader() {
     let dir = tempfile::tempdir().unwrap();
@@ -563,20 +563,296 @@ async fn a_private_root_publishes_only_to_its_reader() {
         matches!(outcome.outcomes[0].kind, Outcome::Committed { .. }),
         "{outcome:?}"
     );
-    let page = pattern(
-        &mut owner,
-        target,
-        r#"
-import {pattern,type PatternState,type Wish,UI} from "@commonfabric/pattern-language";
-export const Page = pattern((s:PatternState<{name?:Wish<string,"space","title">}>)=>({
-    [UI]: <p>{s.name ?? "missing"}</p>
-}));
-"#,
-        3,
-    )
-    .await;
+    let page = pattern(&mut owner, target, SPACE_WISH, 3).await;
     let app = instance(&mut owner, target, &page, 4, &[]).await;
     shows(open(&server, 1, app, &page).await, "Alice only");
     shows(open(&server, 2, app, &page).await, "missing");
+    server.stop().await;
+}
+
+async fn direct(owner: &mut Socket, target: Space, provider: Space) -> (Space, PlanLock) {
+    let page = pattern(owner, target, DIRECT, 30).await;
+    let app = instance(
+        owner,
+        target,
+        &page,
+        31,
+        &[("card", Value::Ref(provider.1))],
+    )
+    .await;
+    (app, page)
+}
+
+async fn watch(server: &Server, viewer: u8, app: Space, page: &PlanLock, expected: &str) -> Socket {
+    let reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), viewer).await;
+    let (reader, first) = socket::subscription(
+        reader,
+        app.0.to_vec(),
+        app.1.to_vec(),
+        false,
+        page.views.active["entry#Page.[UI]"],
+    )
+    .await;
+    assert_value(&first.rows, text(expected));
+    reader
+}
+
+#[tokio::test]
+async fn newly_granted_reader_sees_the_space_wish() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (_, _, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", CARD)], |lock| {
+            [(
+                lock.exports.active["input:entry#Page.title"],
+                text("shared"),
+            )]
+            .into()
+        })
+        .await;
+    let mut owner = server.connect(1).await;
+    let page = pattern(&mut owner, target, SPACE_WISH, 12).await;
+    let app = instance(&mut owner, target, &page, 13, &[]).await;
+    let _reader = watch(&server, 1, app, &page, "shared").await;
+    commit(
+        &mut owner,
+        target,
+        14,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    shows(open(&server, 3, app, &page).await, "shared");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn direct_provider_tracks_home_on_the_same_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (home, lock, home_space) = install_instance(
+        &server,
+        1,
+        "main.tsx",
+        &[("main.tsx", CARD)],
+        |lock| {
+            [(
+                lock.exports.active["input:entry#Page.title"],
+                text("initial"),
+            )]
+            .into()
+        },
+        true,
+    )
+    .await;
+    let Value::Bytes(instance_id) = result(&home) else {
+        panic!("{home:?}")
+    };
+    let home_id = instance_id.as_slice().try_into().unwrap();
+    let (mut owner, target) = setup(&server).await;
+    let card = pattern(
+        &mut owner,
+        target,
+        r#"
+import {pattern,type PatternState,type Wish} from "@commonfabric/pattern-language";
+export const Page = pattern((s:PatternState<{name?:Wish<string,"home","title">}>)=>({
+    title:s.name ?? "missing"
+}));
+"#,
+        11,
+    )
+    .await;
+    let provider = instance(&mut owner, target, &card, 12, &[]).await;
+    let (app, page) = direct(&mut owner, target, provider).await;
+    let mut reader = watch(&server, 1, app, &page, "initial").await;
+    bind_title(&mut owner, home_space, home_id, &lock, 13, text("renamed")).await;
+    assert_value(&direct_delta(&mut reader).await, text("renamed"));
+    let restricted = r#"
+import {pattern,type PatternState,type Confidential,type JSX,UI} from "@commonfabric/pattern-language";
+type Team = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"READER"}];
+export const Page = pattern((s:PatternState<{title:string}>):{title:Confidential<string,Team>;[UI]:JSX.Element}=>({
+    title:s.title, [UI]: <p>{s.title}</p>
+}));
+"#.replace("READER",&did(&id(2)));
+    let mut bytes = lock.to_json().unwrap().into_bytes();
+    let restored = CARD.replace("<p>", "<span>").replace("</p>", "</span>");
+    for (rev, source) in [(1, restricted.as_str()), (2, restored.as_str())] {
+        let (saved, _) = save_message(
+            &mut owner,
+            SourceMessage::SavePattern {
+                request_id: 4,
+                space: home_space.0.to_vec(),
+                expected_plan_hash: None,
+                lock_mode: LockMode::Update,
+                bundle: SourceBundle {
+                    entry: "main.tsx".into(),
+                    modules: [("main.tsx".into(), source.into())].into(),
+                    lock: Some(bytes),
+                },
+            },
+            options(13 + rev as u8, Condition::ExpectedRevision(rev)),
+        )
+        .await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?}")
+        };
+        bytes = lock;
+        let delta = direct_delta(&mut reader).await;
+        if rev == 1 {
+            assert_value(&delta, text("missing"));
+        } else {
+            assert_value(&delta, text("renamed"));
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn direct_provider_rebinds_and_withdraws_on_the_same_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut owner, target, class) = private_space(dir.path()).await;
+    let card = pattern(&mut owner, target, CARD, 11).await;
+    let provider = instance(
+        &mut owner,
+        target,
+        &card,
+        12,
+        &[("title", text("original"))],
+    )
+    .await;
+    let (app, page) = direct(&mut owner, target, provider).await;
+    let mut reader = watch(&server, 2, app, &page, "original").await;
+    // The same peer can also have the provider's own page open.
+    let view = card.views.active["entry#Page.[UI]"];
+    let bytes = exchange(&mut reader, subscription(provider.0, provider.1, view)).await;
+    shows(ServerMessage::decode(&bytes).unwrap(), "original");
+    let private = Value::Record([(1, text("hidden")), (2, Value::Int(class.into()))].into());
+    bind_title(&mut owner, target, provider.1, &card, 13, private).await;
+    assert_both_pages(&mut reader, None).await;
+    bind_title(&mut owner, target, provider.1, &card, 14, text("restored")).await;
+    assert_both_pages(&mut reader, Some("restored")).await;
+    result(
+        &invoke(
+            &mut owner,
+            event(target, 15, SpaceVerbId::Remove, one(provider.1), None),
+        )
+        .await,
+    );
+    assert_both_pages(&mut reader, None).await;
+    server.stop().await;
+}
+
+async fn assert_both_pages(reader: &mut Socket, expected: Option<&str>) {
+    let ServerMessage::Frame(frame) = ServerMessage::decode(&receive(reader).await).unwrap() else {
+        panic!("Expected both subscriptions to update")
+    };
+    assert_eq!(frame.deltas.len(), 2);
+    for delta in frame.deltas {
+        match expected {
+            Some(title) => assert_value(&delta.delta, text(title)),
+            None => assert_removed(&delta.delta),
+        }
+    }
+}
+
+async fn bind_title(
+    owner: &mut Socket,
+    target: Space,
+    id: [u8; 32],
+    card: &PlanLock,
+    n: u8,
+    value: Value,
+) {
+    let args = arguments(
+        &[
+            (1, Value::Bytes(id.to_vec())),
+            (
+                2,
+                Value::Int(card.exports.active["input:entry#Page.title"].into()),
+            ),
+            (3, value),
+        ]
+        .into(),
+    )
+    .unwrap();
+    result(&invoke(owner, event(target, n, SpaceVerbId::Bind, args, None)).await);
+}
+
+fn assert_removed(delta: &[u8]) {
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+    let removed = decode_projection(delta, true).unwrap();
+    assert!(
+        removed
+            .values()
+            .flatten()
+            .any(|e| matches!(e, Edit::Remove(_)))
+    );
+}
+
+#[tokio::test]
+async fn direct_provider_uses_the_viewers_field_override() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        10,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let card = pattern(&mut owner,target,r#"
+import {pattern,handler,type PatternState,type Default,type PerUser,UI} from "@commonfabric/pattern-language";
+type State = {items:{title:string;selected:PerUser<Default<boolean,false>>}[]};
+const select = handler<void,State>((_,s)=>{for (const item of s.items) item.selected=true;});
+export const Page = pattern((s:PatternState<State>)=>{
+    const item=s.items.at(0);
+    return {select:select(s),title:item !== undefined && item.selected ? "selected" : "clear",
+    [UI]: <div>{s.items.map(item=><p>{item.selected?"selected":"clear"}</p>)}</div>};
+});
+"#,11).await;
+    let provider = instance(
+        &mut owner,
+        target,
+        &card,
+        12,
+        &[("items", items(&card, "item"))],
+    )
+    .await;
+    let (app, page) = direct(&mut owner, target, provider).await;
+    invoke_unit(&mut owner, provider, "select", 13).await;
+    shows(open(&server, 1, provider, &card).await, "selected");
+    shows(open(&server, 1, app, &page).await, "selected");
+    shows(open(&server, 2, app, &page).await, "clear");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn direct_provider_observes_the_declared_export_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        10,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let source = r#"
+import {pattern,type PatternState,type Confidential} from "@commonfabric/pattern-language";
+type Owner = readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: "OWNER"}];
+export const Page = pattern((s:PatternState<{name:string}>):{title:Confidential<string, Owner>}=>({
+    title:s.name+" only"
+}));
+"#
+    .replace("OWNER", &did(&id(1)));
+    let card = pattern(&mut owner, target, &source, 11).await;
+    let provider = instance(&mut owner, target, &card, 12, &[("name", text("Alice"))]).await;
+    let (app, page) = direct(&mut owner, target, provider).await;
+    shows(open(&server, 1, app, &page).await, "Alice only");
+    assert!(matches!(
+        open(&server, 2, app, &page).await,
+        ServerMessage::Refusal(_)
+    ));
     server.stop().await;
 }

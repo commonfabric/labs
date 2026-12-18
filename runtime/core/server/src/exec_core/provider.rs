@@ -756,6 +756,7 @@ impl BrowserBindings {
         labels: &LabelStore,
         overlay: Option<&OverlayView>,
         visible: &dyn Fn(Id) -> bool,
+        mut demand: Option<&mut Demand>,
         depth: usize,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
         let mut arguments = BTreeMap::new();
@@ -842,6 +843,7 @@ impl BrowserBindings {
                 labels,
                 overlay,
                 visible,
+                demand.as_deref_mut(),
                 depth + 1,
             )?;
             let source = &mut *guard;
@@ -850,13 +852,24 @@ impl BrowserBindings {
             let (session, _) = checked(nested.session(browser, 0, &source.dictionary))?;
             let mut world = source.world.clone();
             let homes = self.roots.attach(actor, &plan, &mut world);
-            homes.bind(
+            if let Some(demand) = demand.as_deref_mut() {
+                homes.track(&self.roots, actor, &plan, &nested, demand, true);
+            }
+            if let Err(error) = homes.bind(
                 &plan,
                 &mut world,
                 &session,
                 identity,
                 &mut source.dictionary,
-            )?;
+            ) {
+                // A refused wish withdraws this provider. Continue tracking
+                // siblings so the consumer can recover in any order.
+                if demand.is_some() && error.is::<roots::WishRefused>() {
+                    unavailable(parent);
+                    continue;
+                }
+                return Err(error);
+            }
             let frame = composition::Frame::directory(
                 plan.hash(),
                 id,

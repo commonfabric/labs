@@ -221,12 +221,13 @@ impl WishInputs {
         plan: &ExecutablePlan,
         policy: &BrowserPolicy,
         demand: &mut Demand,
+        provider: bool,
     ) {
         use commonfabric_core_exec::eval::invalidation::ExportRevision;
-        demand.targets_read.clear();
         for (&input, def) in &plan.inputs {
             let Some(wish) = &def.wish else { continue };
-            if policy.inputs.contains_key(&input) || !demand.wishes.contains(&input) {
+            if policy.inputs.contains_key(&input) || (!provider && !demand.wishes.contains(&input))
+            {
                 continue;
             }
             let (space, source) = match wish.source {
@@ -238,14 +239,21 @@ impl WishInputs {
                         }
                         _ => (self.person.unwrap_or(actor.principal), self.root.as_ref()),
                     };
-                    demand.targets_read.insert(Target::Wish {
-                        space: person.0,
-                        instance: root.map(|r| r.policy.instance),
-                        name: wish.name.clone(),
-                    });
                     (person.0, root)
                 }
             };
+            if provider || wish.source == WishSource::Home {
+                demand.targets_read.insert(Target::Wish {
+                    space,
+                    instance: source.map(|r| r.policy.instance),
+                    name: wish.name.clone(),
+                });
+            }
+            // Input IDs are local to a plan. Composed views bypass the
+            // revision cache, so only the consumer owns binding positions.
+            if provider {
+                continue;
+            }
             let revision = source.map(|root| ExportRevision {
                 space,
                 generation: root.generation,

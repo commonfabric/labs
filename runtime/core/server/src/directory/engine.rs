@@ -622,6 +622,64 @@ pub(super) fn browser_handler(
     classify(&installed.plan)
 }
 
+/// Checks the plans a direct input can reach before choosing the projection
+/// path or loading a viewer's Home.
+pub(super) fn any_provider(
+    live: &Live,
+    peer: &Peer,
+    instance: SpaceId,
+    plan: &ExecutablePlan,
+    matches: impl Fn(&ExecutablePlan) -> bool,
+) -> bool {
+    use commonfabric_core_ir::{
+        identity::Id,
+        plan::{RefKind, TypeDef},
+    };
+    use commonfabric_core_store::instances::Source;
+    let has_edges = |p: &ExecutablePlan| {
+        p.inputs.values().any(|input| {
+            matches!(
+                p.types[input.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Instance { .. }
+                }
+            )
+        })
+    };
+    if !has_edges(plan) {
+        return false;
+    }
+    let mut pending = vec![instance];
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Ok(bindings) = live
+            .reader
+            .borrow_mut()
+            .read(|s| s.bindings(Id::from_bytes(id)))
+        else {
+            return true;
+        };
+        for binding in bindings.values() {
+            let Source::Instance(edge) = &binding.source else {
+                continue;
+            };
+            let Some(provider) = live.instance_plan(peer, edge.instance, None) else {
+                continue;
+            };
+            if matches(&provider.plan) {
+                return true;
+            }
+            if has_edges(&provider.plan) {
+                pending.push(edge.instance);
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn handles(
     live: &Live,
     peer: &Peer,
@@ -652,6 +710,7 @@ pub(super) fn handles(
         || matches!(message,ClientMessage::Subscribe(m) if plan.plan.interface.outputs.contains_key(&commonfabric_core_ir::plan::ViewId(m.view)))
         || !plan.plan.interface.opened_handlers.is_empty()
         || !plan.plan.interface.field_scopes.is_empty()
+        || any_provider(live,peer,instance,&plan.plan, |p| !p.interface.field_scopes.is_empty())
         || accepts_files(&plan.plan)
         || linked_child(live,&plan)
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
@@ -908,12 +967,48 @@ impl Live {
         Ok(self)
     }
 
+    pub(super) fn bindings_changed(mut self, policy: &CreationPolicy) -> HostResult<Self> {
+        self.application.clear_page();
+        let Some(engine) = &mut self.engine else {
+            self.retire_engine()?;
+            return Ok(self);
+        };
+        engine.landing = self.core.store().read(|s| s.root_instance())?;
+        engine.writer().bind_directory_instances(&self.core)?;
+        let (mut store, resume) = self.core.pause_rows()?;
+        let labels = engine.writer().refresh_binding_labels(&mut store)?;
+        engine.paused().replace_labels(labels);
+        self.core = resume(store)?;
+        engine.worlds.run_tracked(|worlds, _| {
+            worlds.invalidate_bindings();
+            Ok(())
+        })?;
+        for client in engine.clients.values() {
+            engine.queue.source_changed(client.session.acting.id);
+        }
+        self = self.sync_external(policy)?;
+        let (store, resume) = self.core.pause_rows()?;
+        self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
+        Ok(self)
+    }
+
     pub(super) fn membership_changed(mut self, policy: &CreationPolicy) -> HostResult<Self> {
         let store = self.core.store();
         let change = store
             .last_member_change()?
             .ok_or("Missing membership change")?;
         self.application.clear_page();
+        if let Some(engine) = &mut self.engine
+            && let Subject::Principal(actor) = change.subject
+        {
+            let (mut store, resume) = self.core.pause_rows()?;
+            let paused = engine.paused.as_mut().expect("paused engine");
+            engine
+                .core
+                .get_mut()
+                .update_reader(&mut store, paused.labels_mut(), actor)?;
+            self.core = resume(store)?;
+        }
         self.with_space_engine(|engine| {
             engine.publish_authority(
                 self.core.store(),

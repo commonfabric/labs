@@ -562,6 +562,11 @@ impl Worlds {
         self.entries.insert(key, projection);
     }
 
+    /// A binding change can replace seeded rows without a row edit.
+    pub(crate) fn invalidate_bindings(&mut self) {
+        self.entries.clear();
+    }
+
     pub(super) fn invalidate_instance(&mut self, instance: [u8; 32]) {
         self.entries.retain(|(_, owner, _), _| *owner != instance);
     }

@@ -160,6 +160,7 @@ impl Read<'_> {
             self.root,
             None,
         )?;
+        demand.targets_read.clear();
         if self.host.has_instances(self.policy.instance) {
             demand.cache.park();
             self.host.compose_inputs(
@@ -170,6 +171,7 @@ impl Read<'_> {
                 self.labels,
                 None,
                 &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+                Some(demand),
                 0,
             )?;
         }
@@ -183,6 +185,7 @@ impl Read<'_> {
         projection: &mut world::Projection,
     ) -> HostResult<world::Output> {
         self.check_existence()?;
+        demand.targets_read.clear();
         self.evaluate_at(verified, demand, projection, false)
     }
 
@@ -214,7 +217,7 @@ impl Read<'_> {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(self.actor, plan, world);
-        homes.track(self.roots, self.actor, plan, self.policy, demand);
+        homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {
             demand.cache.park();
         }
