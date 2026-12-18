@@ -2,7 +2,7 @@
 // @jsxImportSourceTypes @commonfabric/pattern-language
 
 /**
- * A profile: the name and picture a principal shows to others, as the root of
+ * A profile shows a principal's name, picture, and external identities in
  * a space of its own. The space's owners grant `everyone` the `reader` role
  * to make it public and revoke that entry to make it private, through the
  * shell's member controls or the command line.
@@ -36,6 +36,39 @@ export interface ProfileView {
   profile?: ProfileRecord;
 }
 
+/**
+ * An external account claim published by a space owner. The owner's client
+ * or connector is responsible for verifying the account before calling
+ * `publishVerifiedIdentity`. The server attests to the publisher through
+ * `RepresentsCurrentUser`. The pattern requires no cryptographic proof from
+ * the external service, so an owner can also supply a claim directly.
+ */
+export interface VerifiedIdentityRecord {
+  /** The principal that published the identity. */
+  principal: Principal;
+
+  /** Lowercase identifier for the service or address type. */
+  type: string;
+
+  /** The address or handle in the connector's canonical form. */
+  value: string;
+
+  /**
+   * The verification time reported by the publisher, in the strict RFC 3339
+   * subset `YYYY-MM-DDTHH:MM:SS(.f{1,9})?(Z|±HH:MM)` (uppercase `T`/`Z`,
+   * seconds `00`–`59`).
+   */
+  verifiedAt: string;
+}
+
+/** The core stamps the publisher on each external identity independently. */
+interface StoredVerifiedIdentity {
+  principal: RepresentsCurrentUser<Principal>;
+  type: string;
+  value: string;
+  verifiedAt: string;
+}
+
 /** The core stamps `principal` with the writer's own principal, or refuses. */
 interface Stored {
   principal: RepresentsCurrentUser<Principal>;
@@ -46,9 +79,16 @@ interface Stored {
 interface ProfileState {
   records: MaxConfidentiality<Default<Stored[], []>, readonly []>;
   draft: PerSession<Default<string, "">>;
+  verifiedIdentities: MaxConfidentiality<
+    Default<StoredVerifiedIdentity[], []>,
+    readonly []
+  >;
 }
 
 type Records = Pick<ProfileState, "records">;
+
+/** The only collection the identity verbs can change. */
+type Identities = Pick<ProfileState, "verifiedIdentities">;
 
 /** The record whose label attests the principal it names, if any. */
 function current(records: Stored[]): Stored | undefined {
@@ -97,6 +137,69 @@ const clearPicture = handler<RequiresOwner<void>, Records>(
   },
 );
 
+/** Rejects ambiguous keys before either verb looks up an identity. */
+function validateIdentity(type: string, value: string): void {
+  if (type.trim() === "" || type !== type.trim().toLowerCase()) {
+    throw new Error(
+      "Enter a lowercase identity type without surrounding spaces.",
+    );
+  }
+  if (value.trim() === "" || value !== value.trim()) {
+    throw new Error("Enter an identity value without surrounding spaces.");
+  }
+}
+
+/** Requires an explicit offset and at most nine fractional second digits. */
+function validateVerifiedAt(verifiedAt: string): void {
+  const validFormat =
+    /^[0-9]{4}-(0[1-9]|1[0-2])-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$/
+      .test(verifiedAt);
+  if (!validFormat) throw new Error("Enter a valid RFC 3339 timestamp.");
+
+  const year = Number(verifiedAt.slice(0, 4));
+  const month = Number(verifiedAt.slice(5, 7));
+  const day = Number(verifiedAt.slice(8, 10));
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const short = month === 4 || month === 6 || month === 9 || month === 11;
+  const lastDay = month === 2 ? (leap ? 29 : 28) : (short ? 30 : 31);
+  if (day < 1 || day > lastDay) {
+    throw new Error("Enter a valid RFC 3339 timestamp.");
+  }
+}
+
+/**
+ * Checks the canonical key and RFC 3339 time before replacing only the
+ * publishing owner's attested copy of this identity.
+ */
+const publishVerifiedIdentity = handler<
+  RequiresOwner<{ type: string; value: string; verifiedAt: string }>,
+  Identities
+>(({ type, value, verifiedAt }, state, { issuer }) => {
+  validateIdentity(type, value);
+  validateVerifiedAt(verifiedAt);
+  for (const r of state.verifiedIdentities.slice()) {
+    if (
+      r.type === type && r.value === value && r.principal === issuer &&
+      principalOf(r.principal, "represents-principal") === r.principal
+    ) state.verifiedIdentities.remove(r);
+  }
+  state.verifiedIdentities.push({ principal: issuer, type, value, verifiedAt });
+});
+
+/** Revokes only the calling owner's attested rows for this canonical key. */
+const revokeVerifiedIdentity = handler<
+  RequiresOwner<{ type: string; value: string }>,
+  Identities
+>(({ type, value }, state, { issuer }) => {
+  validateIdentity(type, value);
+  for (const r of state.verifiedIdentities.slice()) {
+    if (
+      r.type === type && r.value === value && r.principal === issuer &&
+      principalOf(r.principal, "represents-principal") === r.principal
+    ) state.verifiedIdentities.remove(r);
+  }
+});
+
 const editDraft = handler<
   { detail: { value: string } },
   Pick<ProfileState, "draft">
@@ -104,11 +207,28 @@ const editDraft = handler<
   state.draft = detail.value;
 });
 
-/** One profile per space. Only a record its own principal wrote is shown. */
+/**
+ * Shows only identities published by the principal the profile names.
+ * An unnamed profile exposes none. The UI lists identities read-only.
+ * Both identity verbs require the owner role through `RequiresOwner`.
+ */
 export const Profile = pattern(
   (state: PatternState<ProfileState>, { viewer }) => {
     const me = viewer;
     const record = current(state.records);
+    const verifiedIdentities = state
+      .verifiedIdentities
+      .filter((r) =>
+        record !== undefined &&
+        principalOf(r.principal, "represents-principal") === r.principal &&
+        r.principal === record.principal
+      )
+      .map((r): VerifiedIdentityRecord => ({
+        principal: r.principal,
+        type: r.type,
+        value: r.value,
+        verifiedAt: r.verifiedAt,
+      }));
     const save = rename(state);
     const owner = myRole() === "owner";
     return {
@@ -124,6 +244,9 @@ export const Profile = pattern(
       rename: save,
       setPicture: setPicture(state),
       clearPicture: clearPicture(state),
+      verifiedIdentities,
+      publishVerifiedIdentity: publishVerifiedIdentity(state),
+      revokeVerifiedIdentity: revokeVerifiedIdentity(state),
       [UI]: (
         <section>
           {record === undefined
@@ -137,6 +260,15 @@ export const Profile = pattern(
                 <cf-principal value={record.principal} />
               </cf-hstack>
             )}
+          {verifiedIdentities.length > 0 && (
+            <ul aria-label="External identities">
+              {verifiedIdentities.map((identity) => (
+                <li>
+                  <strong>{identity.type}</strong> {identity.value}
+                </li>
+              ))}
+            </ul>
+          )}
           {owner && (
             <div>
               <cf-input
