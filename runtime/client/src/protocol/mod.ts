@@ -74,6 +74,7 @@ export {
   encodeControl,
   type EndSession,
   type Open,
+  openKeys,
   type Welcome,
 } from "./session.ts";
 export {

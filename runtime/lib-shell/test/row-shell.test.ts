@@ -26,12 +26,12 @@ import { RowDisconnected } from "../../client/src/driver/connection.ts";
 import {
   decodeDelegation,
   decodeRevocation,
+  detachDelegation,
   encodeDelegation,
   fullScope,
   issueDelegation,
   SigningKey,
   verifyChain,
-  verifyPrincipalSignature,
   verifyRevocation,
   verifySignature,
 } from "../../client/src/identity/mod.ts";
@@ -609,7 +609,10 @@ describe("Compiled-row shell", () => {
     }, browserSupport);
     const open = decodeControl(encodeControl(handshake.message));
     if (open.kind !== "open") throw new Error("Expected open");
-    expect(open.chain).toEqual(records);
+    expect(open.chain).toEqual(
+      records.map((record) => detachDelegation(record).statement),
+    );
+    expect(open.keys).toEqual([root.publicKey]);
     expect(
       verifySignature(
         open.signingKey,
@@ -643,12 +646,12 @@ describe("Compiled-row shell", () => {
     handshake.accept(bound);
     expect(() => handshake.accept(bound)).toThrow();
     expect(
-      verifyPrincipalSignature(
-        device.did,
+      verifySignature(
+        device.publicKey,
         Uint8Array.of(...encoder.encode("cf-row/renew\0"), ...nonce),
         restored.renew(nonce).signature,
       ),
-    ).toBe(true);
+    ).toBe(device.did);
     expect(prompts).toBe(1);
     await restored.revoke(link.id, prompt, (verb, bytes) => {
       expect(verb).toBe("revoke-delegation");

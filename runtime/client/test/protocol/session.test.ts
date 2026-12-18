@@ -4,7 +4,12 @@ import { expect } from "@std/expect";
 import vectors from "../../../core/abi/vectors/open.json" with {
   type: "json",
 };
-import { SigningKey, verifySignature } from "../../src/identity/mod.ts";
+import {
+  decodeDetachedDelegation,
+  SigningKey,
+  verifyChain,
+  verifySignature,
+} from "../../src/identity/mod.ts";
 import { decodeControl, encodeControl } from "../../src/protocol/mod.ts";
 
 const utf8 = new TextEncoder();
@@ -49,6 +54,41 @@ describe("session", () => {
       expect(open.signingKey).not.toEqual(valid.signingKey);
       expect(verifySignature(open.signingKey, challenge, open.signature))
         .toBeUndefined();
+    });
+
+    it("returns a delegation without its issuer's key and that key in `keys`, which verify as a session of the issuer", () => {
+      const open = decodeOpen(vectors.delegated);
+      const person = new SigningKey(Uint8Array.fromHex(vectors.principalSeed));
+      const chain = open.chain.map((link) =>
+        decodeDetachedDelegation(
+          link,
+          (issuer) => issuer === person.did ? open.keys?.[0] : undefined,
+        )
+      );
+
+      expect(open.keys).toEqual([person.publicKey]);
+      expect(
+        verifyChain(
+          chain,
+          vectors.signer,
+          undefined,
+          BigInt(vectors.time),
+          () => false,
+        ).principal,
+      ).toBe(vectors.principal);
+    });
+
+    it("returns no `keys` for an `open` that leaves them out, whose delegation then names an issuer with no key", () => {
+      const open = decodeOpen(vectors.missingKey);
+
+      expect(open.keys).toBeUndefined();
+      expect(() => decodeDetachedDelegation(open.chain[0], () => undefined))
+        .toThrow(TypeError);
+    });
+
+    it("returns the identifier's text as the signing key of an `open` that names a key by its identifier", () => {
+      expect(decodeOpen(vectors.unknownKey).signingKey)
+        .toEqual(utf8.encode(vectors.signer));
     });
   });
 

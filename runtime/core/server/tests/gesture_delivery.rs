@@ -1661,6 +1661,7 @@ async fn signed_socket(addr: std::net::SocketAddr, signer: u8) -> socket::Socket
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [8; 16],
+        keys: vec![],
         signing_key: key(signer).public_key().to_vec(),
         signature: key(signer)
             .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))

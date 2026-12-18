@@ -109,6 +109,7 @@ impl RowDriver {
             understands: vec!["base".into()],
             requires: vec!["base".into()],
             client_nonce,
+            keys: vec![],
             signing_key: key.public_key().to_vec(),
             signature: key
                 .try_sign(&open_bytes(&nonce, server, &addr.to_string()))

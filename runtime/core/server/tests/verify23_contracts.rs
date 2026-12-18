@@ -212,11 +212,13 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
         ["base", "acts-for-write-bound", "lock-edits", "d52-compact"]
     );
     assert_eq!(requires, ["base"]);
+    let socket::Detached { chain, keys, .. } = socket::detach(&chain, None);
     Open {
         kind: ClientKind::Row,
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
+        keys,
         signing_key: key(1).public_key().to_vec(),
         signature: key(1)
             .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
@@ -871,9 +873,14 @@ async fn profile(
     grant: &[u8],
 ) -> (u32, Control) {
     let challenge = exchange(s, Further.encode()).await;
-    let open = Control::Open(signed_open(addr, &challenge, chain));
+    let mut open = signed_open(addr, &challenge, chain);
+    let socket::Detached { grant, keys, .. } = socket::detach(&[], Some(grant));
+    for key in keys {
+        open.present(&key);
+    }
+    let open = Control::Open(open);
     let message = Routing {
-        reads_for: Some(grant),
+        reads_for: grant.as_deref(),
         ..Default::default()
     }
     .attach(open.encode().unwrap())

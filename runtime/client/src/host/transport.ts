@@ -6,6 +6,7 @@ import {
   type SignedDescription,
 } from "../boot/reload.ts";
 import {
+  detachDelegation,
   didFromDigest,
   didFromPublicKey,
   parseDid,
@@ -38,6 +39,7 @@ import {
   encodeResolution,
   type EndSession,
   type EventMessage,
+  openKeys,
   outcomeQuery,
   type Positions,
   type SavePattern,
@@ -580,7 +582,7 @@ export function authenticateSocket(
       socket.send(
         encodeControl({
           kind: "renew",
-          signature: key.sign(signed("renew", renewalNonce)),
+          signature: key.sign(signed("renew", renewalNonce)).subarray(1952),
         }),
       );
     }, Math.floor(remaining / 2));
@@ -617,6 +619,7 @@ export function authenticateSocket(
         );
         const signingKey = proof.subarray(0, 1952);
         anchor = sessionAnchor(identity, message.nonce, nonce, signingKey);
+        const links = (options.chain ?? []).map(detachDelegation);
         socket.send(encodeControl({
           kind: "open",
           clientNonce: nonce,
@@ -630,7 +633,9 @@ export function authenticateSocket(
             options.requires,
           ),
           scope: options.scope,
-          chain: options.chain ? [...options.chain] : [],
+          chain: links.map((link) => link.statement),
+          ...(links.length > 0 &&
+            { keys: openKeys(links.map((link) => link.issuerKey)) }),
           client: options.client,
           ...(options.core
             ? { clientKind: "engine" as const, core: options.core }

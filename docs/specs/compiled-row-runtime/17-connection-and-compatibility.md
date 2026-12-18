@@ -154,7 +154,7 @@ reads them only after it has sent `welcome`.
 | `open` | Client to server | See CONN-8 |
 | `welcome` | Server to client | See CONN-9 |
 | `refused` | Server to client | A reason (CONN-11), the features it concerns, and a time to wait where one applies |
-| `renew` | Client to server | A signature over the nonce of the last `welcome` or `renewed` |
+| `renew` | Client to server | A signature over the nonce of the last `welcome` or `renewed`, made with the session's signing key and sent without it |
 | `renewed` | Server to client | The session's new expiry and a new nonce |
 | `closing` | Server to client | A reason (CONN-17) and a time to wait before a new connection |
 | `further` | Client to server | A request for a `challenge` for one more session on this connection (CONN-24) |
@@ -179,6 +179,16 @@ reads them only after it has sent `welcome`.
   identifier from the public key, verifies the signature with that key in
   the context of that identifier, tests the chain against the identifier,
   and derives `session_anchor` (CONN-26) from the public key.
+  A connection presents each public key once. The first `open` that a key
+  signs on a connection carries the key, and a later `open` it signs there
+  carries the key's identifier in the same field. A delegation in the
+  chain, and a `reads-for` delegation, is sent without its issuer's key
+  ([IDENT-5](22-identity-and-delegation.md#a-delegation)). In one more
+  field, `open` carries the keys of the issuers it names that the
+  connection has not presented, in increasing byte order. The server keeps
+  the keys that the sessions it welcomed on a connection presented, for as
+  long as the connection lasts, and refuses an `open` that names a key the
+  connection has not presented.
   The server advertises `acts-for-write-bound` in its description,
   challenge and the optional offers field of `welcome` (tag 9). A
   client can require it in `open` to ensure the server applies
@@ -263,9 +273,10 @@ struct Open {
     understands: Vec<Feature>,
     requires: Vec<Feature>,
     client_nonce: [u8; 16],
-    signing_key: [u8; 1952], // the public key
+    signing_key: SigningKey, // the public key, or its identifier once presented
     signature: [u8; 3309], // made with it, with no key ahead of it
-    chain: Vec<Delegation>,
+    chain: Vec<Delegation>, // each without its issuer's key
+    keys: Vec<[u8; 1952]>, // of the issuers named, where not yet presented
     scope: Option<Scope>,
     core: Option<CoreSupport>, // plan formats and execution profiles
     client: Option<ClientInfo>, // name and build, for diagnosis
@@ -309,7 +320,8 @@ struct Welcome {
 - **CONN-24.** A connection carries one session or several. After a
   `welcome`, a client sends `further`, the server sends a `challenge` with a
   new nonce, and the client sends `open` with the chain of the session it
-  adds. A `welcome` carries a number for its session, and every later
+  adds, naming by its identifier each key the connection has presented
+  (CONN-8). A `welcome` carries a number for its session, and every later
   message of either side states the number of the session it belongs to. A
   message with no number belongs to the connection's first session, and a
   message with a number never issued is refused. A message in flight for
@@ -319,7 +331,8 @@ struct Welcome {
   proof opened. It names no principal, and SERVER-14
   holds for each session. Sessions on one connection are as separate as
   sessions on two: each has its own principal, scope, expiry, limits,
-  subscriptions, and sequence, nothing sent on one depends on another, and
+  subscriptions, and sequence, nothing sent on one depends on another
+  apart from the keys the connection has presented, and
   the server records nothing that relates them. A `refused` for a further
   `open` ends neither the connection nor a session that is open, and a
   `closing` names the session it ends or the connection. A deployment's
@@ -550,7 +563,9 @@ struct Welcome {
   person. Each gets its own `welcome` and number. A subscription on one is
   sent nothing that only the other's principal may read, an event with the
   second number runs as the profile, and an event with no number runs as the
-  person. A further `open` with a chain that does not verify is refused, and
+  person. A further `open` names the signing key of the first by its
+  identifier where the same key signs it, and carries no key the first
+  presented. A further `open` with a chain that does not verify is refused, and
   both sessions continue. A message with a never-issued number is refused.
   A message on a retired number gets no second reply.
   One session expires and the other still renews. Releasing a session

@@ -154,7 +154,9 @@ describe("delegation", () => {
         new Uint8Array(32).fill(vectors.keys.indexOf(link.issuer) + 1),
       );
       expect(encodeDelegation(link).toHex()).toBe(hex);
-      expect(key.sign(delegationBytes(link), true)).toEqual(link.signature);
+      expect(key.sign(delegationBytes(link), true)).toEqual(
+        Uint8Array.of(...link.issuerKey, ...link.signature),
+      );
     }
     for (const hex of Object.values(records)) {
       expect(
@@ -175,7 +177,9 @@ describe("delegation", () => {
       expect(delegationBytes(link)).toEqual(
         wire.slice(0, -PRINCIPAL_SIGNATURE_LENGTH),
       );
-      expect(key.sign(delegationBytes(link), true)).toEqual(link.signature);
+      expect(key.sign(delegationBytes(link), true)).toEqual(
+        Uint8Array.of(...link.issuerKey, ...link.signature),
+      );
     }
   });
 

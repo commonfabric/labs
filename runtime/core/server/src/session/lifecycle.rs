@@ -19,7 +19,7 @@ use commonfabric_core_abi::session::{
     ClientKind, Closing, Control, Limits, Nonce, Open, RELEASE_SESSION, Refused,
 };
 
-use commonfabric_core_identity::{SigningKey, verify_principal_signature};
+use commonfabric_core_identity::{PublicKey, SigningKey, verify_signature};
 use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -332,18 +332,20 @@ impl Deployment {
         authority: &str,
         m: Open,
         reads_for: Option<&[u8]>,
+        keys: &mut chain::Keys,
     ) -> Result<(Lease, Control), Box<Control>> {
         let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
         let verified = chain::verify_session(
             &m,
             reads_for,
+            keys,
             &open_bytes(nonce, self.key.did().as_str(), authority),
             self.config.delegations.as_ref(),
             now(),
             *self.key.redaction_key(),
         )
         .map_err(|_| invalid())?;
-        let signing_key = verified.signer().to_string();
+        let signing_key = verified.public_key.clone();
         let interaction = commonfabric_core_protocol::interaction::Session {
             session_slot: 0,
             session_anchor: commonfabric_core_identity::session_anchor(
@@ -511,7 +513,8 @@ pub(crate) struct Lease {
 
     pub public_id: [u8; 32],
     pub engine: bool,
-    signing_key: String,
+    /// The key `open` authenticated, which signs each renewal.
+    signing_key: Arc<PublicKey>,
     renewal_nonce: Nonce,
     configured: u64,
     deadline: Option<u64>,
@@ -541,7 +544,7 @@ impl Lease {
     }
 
     pub fn renew(&mut self, signature: &[u8], lifetime: u64) -> Result<Control, Closing> {
-        verify_principal_signature(
+        verify_signature(
             &self.signing_key,
             &renew_bytes(&self.renewal_nonce),
             signature,

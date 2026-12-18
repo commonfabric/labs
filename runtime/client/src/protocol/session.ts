@@ -31,11 +31,20 @@ export type Open = Session & {
   understands: readonly string[];
   requires: readonly string[];
   clientNonce: Bytes;
-  /** The signer's raw ML-DSA-65 public key, 1,952 bytes. */
+  /**
+   * The signer's raw ML-DSA-65 public key, 1,952 bytes. Where the connection
+   * has presented that key before, this is the text of its identifier.
+   */
   signingKey: Bytes;
   /** The raw ML-DSA-65 signature made with that key, 3,309 bytes. */
   signature: Bytes;
+  /** Delegations without their issuers' keys. */
   chain: readonly Bytes[];
+  /**
+   * The public keys of the issuers that `chain` and `readsFor` name and that
+   * this connection has not presented before, in increasing byte order.
+   */
+  keys?: readonly Bytes[];
   scope?: Bytes;
   readsFor?: Bytes;
   client?: { name: string; build: string };
@@ -113,8 +122,30 @@ const tags = {
 const keyBytes = 1952;
 const signatureBytes = 3309;
 const proofBytes = keyBytes + signatureBytes;
+const didBytes = 57;
+/** One key for each link of a chain and one for a read grant. */
+const maxOpenKeys = 5;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Orders byte strings of one length as their bytes compare. */
+function compareBytes(a: Bytes, b: Bytes) {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+/**
+ * Returns the distinct keys among `keys` in the order the `keys` field of an
+ * `open` requires.
+ */
+export function openKeys(keys: Iterable<Bytes>): Bytes[] {
+  const sorted = [...keys].sort(compareBytes);
+  return sorted.filter((key, i) =>
+    i === 0 || compareBytes(sorted[i - 1], key) !== 0
+  );
+}
 
 function payload(write: (w: FrameWriter) => void) {
   const w = new FrameWriter("payload");
@@ -177,6 +208,10 @@ export function encodeControl(m: Control): Bytes {
             w.text(build);
           }),
         );
+      }
+      if (m.keys?.length) {
+        const keys = m.keys;
+        put(12, payload((w) => keys.forEach((key) => w.bytes(key))));
       }
       if (m.readsFor) put(11, m.readsFor);
       break;
@@ -248,7 +283,7 @@ export function decodeControl(bytes: Bytes): Control {
   const { kind, body } = readEnvelope(bytes);
   const lastTag = kind === tags.further
     ? 0
-    : [5, 11, 12, 3, 1, 2, 2][kind - 13];
+    : [5, 12, 12, 3, 1, 2, 2][kind - 13];
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
@@ -278,6 +313,29 @@ export function decodeControl(bytes: Bytes): Control {
     const d = decoder.decode(field(tag, 57));
     if (d.length !== 57) throw new TypeError("Invalid DID");
     return d;
+  };
+  const signingKey = (tag: number) => {
+    const key = field(tag);
+    if (key.length === didBytes) did(tag);
+    else field(tag, keyBytes);
+    return key;
+  };
+  const keys = (tag: number) => {
+    const all = field(tag);
+    const count = all.length / keyBytes;
+    if (!Number.isInteger(count) || count < 1 || count > maxOpenKeys) {
+      throw new TypeError("Invalid session keys");
+    }
+    const list = Array.from(
+      { length: count },
+      (_, i) => all.subarray(i * keyBytes, (i + 1) * keyBytes),
+    );
+    for (let i = 1; i < count; i++) {
+      if (compareBytes(list[i - 1], list[i]) >= 0) {
+        throw new TypeError("Invalid session keys");
+      }
+    }
+    return list;
   };
   const list = (tag: number) => {
     const names = read(tag, (r) => r.list(() => text(r), 256));
@@ -319,8 +377,9 @@ export function decodeControl(bytes: Bytes): Control {
         understands: list(2),
         requires: list(3),
         clientNonce: field(4, 16),
-        signingKey: field(5, keyBytes),
+        signingKey: signingKey(5),
         signature: field(6, signatureBytes),
+        ...(fields.has(12) && { keys: keys(12) }),
         chain: read(7, (r) => r.list(() => r.blob(), 4)),
         ...(fields.has(8) ? { scope: field(8) } : {}),
         ...(fields.has(11) && { readsFor: field(11) }),
@@ -389,7 +448,7 @@ export function decodeControl(bytes: Bytes): Control {
       };
     }
     case 17:
-      return { ...route, kind: "renew", signature: field(1, proofBytes) };
+      return { ...route, kind: "renew", signature: field(1, signatureBytes) };
     case 18:
       return {
         ...route,

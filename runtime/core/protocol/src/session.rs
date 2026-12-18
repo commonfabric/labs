@@ -67,6 +67,13 @@ pub const SIGNATURE_BYTES: usize = 3309;
 
 /// Public key and signature size in the ML-DSA-65 principal wire form.
 pub const PROOF_BYTES: usize = PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
+
+/// Most keys one `open` presents beside its signing key: one for each of
+/// the four links a chain may hold and one for a read grant.
+pub const MAX_OPEN_KEYS: usize = 5;
+
+/// Size of the text of a key's identifier.
+const IDENTIFIER_BYTES: usize = 57;
 pub type Nonce = [u8; 16];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,14 +100,30 @@ pub struct Open {
     pub understands: Vec<String>,
     pub requires: Vec<String>,
     pub client_nonce: Nonce,
-    /// The signer's public key, [`PUBLIC_KEY_BYTES`] long. The server
-    /// derives the signer's identifier from it.
+    /// The signer's public key, [`PUBLIC_KEY_BYTES`] long, from which the
+    /// server derives the signer's identifier. Where the connection has
+    /// presented that key before, this is the identifier's text.
     pub signing_key: Vec<u8>,
     /// The signature alone, [`SIGNATURE_BYTES`] long, made with that key.
     pub signature: Vec<u8>,
+    /// Delegations without their issuers' keys. Each names its issuer by
+    /// identifier, and the connection presents that issuer's key once.
     pub chain: Vec<Vec<u8>>,
+    /// The public keys of issuers that the chain and the read grant name
+    /// and that this connection has not presented before, each
+    /// [`PUBLIC_KEY_BYTES`] long and in strictly increasing order.
+    pub keys: Vec<Vec<u8>>,
     pub scope: Option<Vec<u8>>,
     pub client: Option<ClientInfo>,
+}
+
+impl Open {
+    /// Adds a public key to `keys`, which stay distinct and in order.
+    pub fn present(&mut self, key: &[u8]) {
+        if let Err(at) = self.keys.binary_search_by(|held| held.as_slice().cmp(key)) {
+            self.keys.insert(at, key.to_vec());
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -213,6 +236,30 @@ impl<'a> Fields<'a> {
         }
         Ok(bytes.to_vec())
     }
+    /// A public key, or the identifier of a key the connection holds.
+    fn signing_key(&self, tag: u8) -> Result<Vec<u8>> {
+        let bytes = self.get(tag)?;
+        let identifier = bytes.len() == IDENTIFIER_BYTES && bytes.is_ascii();
+        if bytes.len() != PUBLIC_KEY_BYTES && !identifier {
+            return Err(Error::Encoding);
+        }
+        Ok(bytes.to_vec())
+    }
+    /// An absent field holds no keys. A present one holds at least one.
+    fn keys(&self, tag: u8) -> Result<Vec<Vec<u8>>> {
+        let Some(bytes) = self.0.get(&tag) else {
+            return Ok(vec![]);
+        };
+        let keys: Vec<_> = bytes.chunks(PUBLIC_KEY_BYTES).map(<[u8]>::to_vec).collect();
+        if bytes.is_empty()
+            || bytes.len() % PUBLIC_KEY_BYTES != 0
+            || keys.len() > MAX_OPEN_KEYS
+            || keys.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(Error::Encoding);
+        }
+        Ok(keys)
+    }
     fn names(&self, tag: u8) -> Result<Vec<String>> {
         self.read(tag, |r| {
             let mut names = vec![];
@@ -258,7 +305,7 @@ impl Control {
         let (kind, mut reader) = Reader::message(bytes)?;
         let last_tag = match kind {
             13 => 5,
-            14 => 10,
+            14 => 12,
             15 => 12,
             16 => 3,
             17 => 1,
@@ -307,8 +354,9 @@ impl Control {
                     understands: f.names(2)?,
                     requires: f.names(3)?,
                     client_nonce: f.array(4)?,
-                    signing_key: f.exact(5, PUBLIC_KEY_BYTES)?,
+                    signing_key: f.signing_key(5)?,
                     signature: f.exact(6, SIGNATURE_BYTES)?,
+                    keys: f.keys(12)?,
                     chain: f.read(7, |r| {
                         (0..r.count(4, 4)?)
                             .map(|_| {
@@ -366,7 +414,7 @@ impl Control {
                 retry_after_ms: f.optional_u32(3)?,
             },
             17 => Self::Renew {
-                signature: f.proof(1)?,
+                signature: f.exact(1, SIGNATURE_BYTES)?,
             },
             18 => Self::Renewed {
                 expires: f.read(1, Reader::u64)?,
@@ -451,6 +499,9 @@ impl Control {
                     write_text(&mut w, &client.name)?;
                     write_text(&mut w, &client.build)?;
                     add(10, &w.finish());
+                }
+                if !m.keys.is_empty() {
+                    add(12, &m.keys.concat());
                 }
                 14
             }

@@ -22,6 +22,7 @@ import {
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
+  detachDelegation,
   didFromDigest,
   encodeDelegation,
   encodeRevocation,
@@ -442,9 +443,10 @@ export class DeviceIdentity {
     const serverTime = challenge.time;
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
     const expectedPrincipal = this.principal;
-    const chain = this.#persona
-      ? [this.#persona.control.slice(), this.#statement.slice()]
-      : [this.#statement.slice()];
+    const links =
+      (this.#persona
+        ? [this.#persona.control, this.#statement]
+        : [this.#statement]).map(detachDelegation);
     const message: Open = {
       kind: "open",
       ...(core
@@ -456,7 +458,8 @@ export class DeviceIdentity {
       signature: this.#key.sign(
         challengeBytes("open", challenge.nonce, identity + server.host),
       ).subarray(1952),
-      chain,
+      chain: links.map((link) => link.statement),
+      keys: links.map((link) => link.issuerKey),
       ...(this.#persona?.readsFor
         ? { readsFor: this.#persona.readsFor.slice() }
         : {}),
@@ -508,7 +511,7 @@ export class DeviceIdentity {
   renew(nonce: Bytes) {
     return {
       kind: "renew" as const,
-      signature: this.#key.sign(challengeBytes("renew", nonce)),
+      signature: this.#key.sign(challengeBytes("renew", nonce)).subarray(1952),
     };
   }
 

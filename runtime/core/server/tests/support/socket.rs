@@ -90,6 +90,37 @@ pub(super) fn key(n: u8) -> SigningKey {
     SigningKey::from_seed(&[n; 32])
 }
 
+/// The keyless forms of delegations and of a read grant that an `open`
+/// carries, and the keys of their issuers in the order an `open` requires.
+#[allow(dead_code)]
+pub(super) struct Detached {
+    pub chain: Vec<Vec<u8>>,
+    pub grant: Option<Vec<u8>>,
+    pub keys: Vec<Vec<u8>>,
+}
+
+/// Splits encoded delegations and an encoded read grant for an `open`.
+#[allow(dead_code)]
+pub(super) fn detach(chain: &[Vec<u8>], grant: Option<&[u8]>) -> Detached {
+    const KEY: usize = 1952;
+    const SIGNATURE: usize = 3309;
+    let mut keys = std::collections::BTreeSet::new();
+    let mut split = |bytes: &[u8]| {
+        let Some(at) = bytes.len().checked_sub(KEY + SIGNATURE) else {
+            return bytes.to_vec();
+        };
+        keys.insert(bytes[at..at + KEY].to_vec());
+        [&bytes[..at], &bytes[at + KEY..]].concat()
+    };
+    let chain = chain.iter().map(|link| split(link)).collect();
+    let grant = grant.map(&mut split);
+    Detached {
+        chain,
+        grant,
+        keys: keys.into_iter().collect(),
+    }
+}
+
 pub(super) async fn get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
     get_with_bearer(addr, path, None).await
 }
@@ -187,11 +218,18 @@ pub(super) async fn open_with_features(
     else {
         panic!()
     };
+    let Detached {
+        grant: reads_for,
+        keys,
+        ..
+    } = detach(&[], reads_for);
+    let reads_for = reads_for.as_deref();
     let open = Control::Open(Open {
         kind,
         understands,
         requires: vec![],
         client_nonce: [8; 16],
+        keys,
         signing_key: key(signer).public_key().to_vec(),
         signature: key(signer)
             .try_sign(&open_bytes(&nonce, &identity, &authority))

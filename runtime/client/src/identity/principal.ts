@@ -15,11 +15,18 @@ export { didFromDigest, parseDid };
 const utf8 = new TextEncoder();
 const domain = "commonfabric/identity/";
 const reserved = utf8.encode(domain);
-const keyLength = 1952;
 const peer2 = "did:peer:2";
 
+/** Byte length of an ML-DSA-65 public key. */
+export const PUBLIC_KEY_LENGTH = 1952;
+
+/** Byte length of a pure ML-DSA-65 signature alone. */
+export const SIGNATURE_LENGTH = 3309;
+
+const keyLength = PUBLIC_KEY_LENGTH;
+
 /** Byte length of a public key followed by a pure ML-DSA-65 signature. */
-export const PRINCIPAL_SIGNATURE_LENGTH = keyLength + 3309;
+export const PRINCIPAL_SIGNATURE_LENGTH = keyLength + SIGNATURE_LENGTH;
 
 function derive(seed: Uint8Array, purpose: string) {
   if (seed.length !== 32) {
@@ -143,8 +150,7 @@ export function verifySignature(
   signature: Uint8Array,
 ) {
   if (
-    key.length !== keyLength ||
-    signature.length !== PRINCIPAL_SIGNATURE_LENGTH - keyLength ||
+    key.length !== keyLength || signature.length !== SIGNATURE_LENGTH ||
     isStatement(payload)
   ) return;
   const did = didFromPublicKey(key);

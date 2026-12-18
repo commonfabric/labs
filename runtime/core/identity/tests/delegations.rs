@@ -171,12 +171,11 @@ fn shared_vectors() {
             .position(|s| s == link.issuer.as_str())
             .unwrap();
         let key = SigningKey::from_seed(&[index as u8 + 1; 32]);
-        assert_eq!(
-            key.try_sign_deterministic(&link.signing_bytes().unwrap())
-                .unwrap()
-                .as_slice(),
-            link.signature
-        );
+        let proof = key
+            .try_sign_deterministic(&link.signing_bytes().unwrap())
+            .unwrap();
+        assert_eq!(proof[..PUBLIC_KEY_LEN], link.issuer_key[..]);
+        assert_eq!(proof[PUBLIC_KEY_LEN..], link.signature);
     }
 }
 

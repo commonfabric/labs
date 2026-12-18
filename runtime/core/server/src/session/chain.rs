@@ -142,6 +142,30 @@ pub struct Verified {
     policy: Option<Policy>,
 }
 
+/// The public keys one connection has presented, by the identifier of each
+/// (CONN-8). A later `open` on the connection names one of them by its
+/// identifier and does not send it again.
+#[derive(Clone, Default)]
+pub struct Keys(std::collections::BTreeMap<MlDsa65Did, PublicKey>);
+
+impl Keys {
+    /// Bounds what one connection makes the server hold.
+    const LIMIT: usize = 64;
+
+    fn present(&mut self, key: PublicKey) -> Result<(), Refused> {
+        self.0
+            .insert(commonfabric_core_identity::did_from_public_key(&key), key);
+        if self.0.len() > Self::LIMIT {
+            return Err(Refused::Authentication);
+        }
+        Ok(())
+    }
+
+    fn get(&self, id: &MlDsa65Did) -> Option<PublicKey> {
+        self.0.get(id).copied()
+    }
+}
+
 /// Verifies the challenge before doing any work on the presented chain.
 /// RULING-PENDING(IDENT-4) RULING-PENDING(IDENT-17) RULING-PENDING(IDENT-23)
 pub fn verify_open(
@@ -151,24 +175,59 @@ pub fn verify_open(
     policy: Option<&Policy>,
     time: u64,
 ) -> Result<Verified, Refused> {
-    verify_session(open, None, challenge, policy, time, *host.redaction_key())
+    verify_further_open(host, open, &mut Keys::default(), challenge, policy, time)
 }
 
+/// Verifies an `open` on a connection that has presented `keys`. On success
+/// `keys` also holds the keys this `open` presented.
+pub fn verify_further_open(
+    host: &commonfabric_core_identity::SigningKey,
+    open: &Open,
+    keys: &mut Keys,
+    challenge: &[u8],
+    policy: Option<&Policy>,
+    time: u64,
+) -> Result<Verified, Refused> {
+    verify_session(
+        open,
+        None,
+        keys,
+        challenge,
+        policy,
+        time,
+        *host.redaction_key(),
+    )
+}
+
+/// On success, `keys` also holds the keys this `open` presented. A refused
+/// `open` leaves it as it was.
 pub(super) fn verify_session(
     open: &Open,
     reads_for: Option<&[u8]>,
+    keys: &mut Keys,
     challenge: &[u8],
     policy: Option<&Policy>,
     time: u64,
     redaction: [u8; 32],
 ) -> Result<Verified, Refused> {
     let invalid = Refused::Authentication;
-    let public_key: PublicKey = open
-        .signing_key
-        .as_slice()
-        .try_into()
-        .map_err(|_| invalid)?;
+    let mut presented = keys.clone();
+    let public_key: PublicKey = match open.signing_key.as_slice().try_into() {
+        Ok(key) => key,
+        Err(_) => {
+            let id = str::from_utf8(&open.signing_key)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .ok_or(invalid)?;
+            presented.get(&id).ok_or(invalid)?
+        }
+    };
     let signer = verify_signature(&public_key, challenge, &open.signature).map_err(|_| invalid)?;
+    presented.present(public_key)?;
+    for key in &open.keys {
+        presented.present(key.as_slice().try_into().map_err(|_| invalid)?)?;
+    }
+    let key_of = |id: &MlDsa65Did| presented.get(id);
     let stated = open
         .scope
         .as_deref()
@@ -182,7 +241,7 @@ pub(super) fn verify_session(
         .chain
         .iter()
         .map(|bytes| {
-            let link = Delegation::decode(bytes).map_err(|_| invalid)?;
+            let link = Delegation::decode_detached(bytes, &key_of).map_err(|_| invalid)?;
             policy
                 .filter(|p| p.accepts(&link))
                 .map(|_| link)
@@ -196,7 +255,7 @@ pub(super) fn verify_session(
     let read = reads_for
         .map(|bytes| {
             let p = policy.ok_or(invalid)?;
-            let grant = ReadDelegation::decode(bytes).map_err(|_| invalid)?;
+            let grant = ReadDelegation::decode_detached(bytes, &key_of).map_err(|_| invalid)?;
             if grant
                 .expires
                 .ok_or(invalid)?
@@ -215,6 +274,7 @@ pub(super) fn verify_session(
             Ok((grant, access))
         })
         .transpose()?;
+    *keys = presented;
     Ok(Verified {
         invocation: Default::default(),
         renders: Default::default(),

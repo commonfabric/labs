@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::directory::{DeliveryQueue, Peer};
-use crate::lifecycle::chain::Verified;
+use crate::lifecycle::chain::{Keys, Verified};
 use crate::protocol::{Outcome, ReadOptions};
 use crate::{
     lifecycle::{D52_COMPACT, Lease, refuse},
@@ -99,13 +99,14 @@ pub(super) fn upgrade(state: Arc<HttpState>, headers: HeaderMap, upgrade: RawUpg
             let _tracked = tracked;
             let state = state;
             let mut socket = socket;
+            let mut keys = Keys::default();
             let first = tokio::select! {
                 _ = state.stopping.cancelled() => return,
-                result = handshake(&state.auth, &authority, &mut socket) => result,
+                result = handshake(&state.auth, &authority, &mut socket, &mut keys) => result,
             };
             match first {
                 Ok(first) => {
-                    multiplex(&state, &authority, &mut socket, first).await;
+                    multiplex(&state, &authority, &mut socket, first, keys).await;
                 }
                 Err(reason) => {
                     let _ = timeout(WRITE_DEADLINE, send(&mut socket, *reason)).await;
@@ -127,6 +128,7 @@ pub(super) async fn handshake(
     auth: &Auth,
     authority: &str,
     socket: &mut WebSocket,
+    keys: &mut Keys,
 ) -> Result<Opened, Box<Control>> {
     let unavailable = || Box::new(refuse(Refused::Unavailable, vec![]));
     let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
@@ -155,7 +157,7 @@ pub(super) async fn handshake(
             _ => return Err(invalid()),
         }
     };
-    authenticate(auth, authority, &challenge, &bytes)
+    authenticate(auth, authority, &challenge, &bytes, keys)
 }
 
 fn authenticate(
@@ -163,6 +165,7 @@ fn authenticate(
     authority: &str,
     challenge: &crate::auth::PendingChallenge<'_>,
     bytes: &[u8],
+    keys: &mut Keys,
 ) -> Result<Opened, Box<Control>> {
     let invalid = || Box::new(refuse(Refused::Authentication, vec![]));
     let route = Route::decode(bytes)
@@ -177,7 +180,7 @@ fn authenticate(
     }
     let (lease, mut welcome) =
         auth.deployment
-            .open(&challenge.nonce, authority, open, route.reads_for)?;
+            .open(&challenge.nonce, authority, open, route.reads_for, keys)?;
     let (_, fields) =
         commonfabric_core_protocol::wire::Reader::message(bytes).map_err(|_| invalid())?;
     if fields.optional_fields::<14>().map_err(|_| invalid())?[13].is_some() {
@@ -1556,6 +1559,7 @@ async fn multiplex(
     authority: &str,
     socket: &mut WebSocket,
     first: Opened,
+    mut keys: Keys,
 ) -> Option<()> {
     let auth = &state.auth;
     let limit = auth.deployment.config.max_sessions;
@@ -1645,7 +1649,7 @@ async fn multiplex(
                     match pending
                         .take()
                         .ok_or_else(|| Box::new(invalid()))
-                        .and_then(|c| authenticate(auth, authority, &c, &bytes))
+                        .and_then(|c| authenticate(auth, authority, &c, &bytes, &mut keys))
                     {
                         Ok(session) => {
                             opened = Some(session);

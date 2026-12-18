@@ -1,9 +1,10 @@
 //! Canonical little-endian payloads. Each domain fixes the field order,
-//! DIDs are fixed ASCII, lengths count bytes or elements, and proofs are
-//! fixed-width suffixes. RULING-PENDING(IDENT-5) RULING-PENDING(IDENT-23)
+//! DIDs are fixed ASCII, lengths count bytes or elements, and a key, a
+//! signature and a proof are fixed-width suffixes. RULING-PENDING(IDENT-5)
+//! RULING-PENDING(IDENT-23)
 
 use super::*;
-use crate::{DID_LEN, PRINCIPAL_SIGNATURE_LEN};
+use crate::{DID_LEN, PRINCIPAL_SIGNATURE_LEN, SIGNATURE_LEN};
 
 const DELEGATION: &[u8] = b"cf-row/delegation\0";
 const REVOCATION: &[u8] = b"cf-row/revocation\0";
@@ -167,28 +168,67 @@ impl<K: WireKind> SignedDelegation<K> {
         Ok(out)
     }
 
+    /// Appends the issuer's key and then the signature to the signed bytes.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        signed(self.signing_bytes()?, &self.signature)
+        if self.signature.len() != SIGNATURE_LEN {
+            return Err(Invalid);
+        }
+        let proof = [self.issuer_key.as_slice(), &self.signature].concat();
+        signed(self.signing_bytes()?, &proof)
+    }
+
+    /// Encodes for a reader that already holds the issuer's key: the signed
+    /// bytes and then the signature, with no key between them.
+    pub fn encode_detached(&self) -> Result<Vec<u8>> {
+        let mut bytes = self.signing_bytes()?;
+        if self.signature.len() != SIGNATURE_LEN {
+            return Err(Invalid);
+        }
+        bytes.extend(&self.signature);
+        Ok(bytes)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::read(bytes, None)
+    }
+
+    /// Reads what [`Self::encode_detached`] wrote. `key_of` returns the key
+    /// the reader holds for an issuer. An issuer it holds no key for is
+    /// refused.
+    pub fn decode_detached(bytes: &[u8], key_of: KeyOf<'_>) -> Result<Self> {
+        Self::read(bytes, Some(key_of))
+    }
+
+    fn read(bytes: &[u8], key_of: Option<KeyOf<'_>>) -> Result<Self> {
         let mut r = Reader::new(bytes, DELEGATION)?;
+        let id = r.fixed()?;
+        let issuer = r.did()?;
+        let delegate = r.did()?;
+        let kind = K::decode_tag(r.byte()?)?;
+        let scope = {
+            let n = u32::from_le_bytes(r.fixed()?) as usize;
+            Scope::decode(r.take(n)?)?
+        };
+        let not_before = u64::from_le_bytes(r.fixed()?);
+        let expires = if r.flag()? {
+            Some(u64::from_le_bytes(r.fixed()?))
+        } else {
+            None
+        };
+        let issuer_key = Box::new(match key_of {
+            Some(key_of) => key_of(&issuer).ok_or(Invalid)?,
+            None => r.fixed()?,
+        });
         let link = Self {
-            id: r.fixed()?,
-            issuer: r.did()?,
-            delegate: r.did()?,
-            kind: K::decode_tag(r.byte()?)?,
-            scope: {
-                let n = u32::from_le_bytes(r.fixed()?) as usize;
-                Scope::decode(r.take(n)?)?
-            },
-            not_before: u64::from_le_bytes(r.fixed()?),
-            expires: if r.flag()? {
-                Some(u64::from_le_bytes(r.fixed()?))
-            } else {
-                None
-            },
-            signature: r.proof()?,
+            id,
+            issuer,
+            delegate,
+            kind,
+            scope,
+            not_before,
+            expires,
+            issuer_key,
+            signature: r.signature()?,
         };
         link.validate()?;
         Ok(link)
@@ -289,7 +329,15 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn proof(self) -> Result<Vec<u8>> {
-        if self.0.len() != PRINCIPAL_SIGNATURE_LEN {
+        self.rest(PRINCIPAL_SIGNATURE_LEN)
+    }
+
+    fn signature(self) -> Result<Vec<u8>> {
+        self.rest(SIGNATURE_LEN)
+    }
+
+    fn rest(self, len: usize) -> Result<Vec<u8>> {
+        if self.0.len() != len {
             return Err(Invalid);
         }
         Ok(self.0.to_vec())

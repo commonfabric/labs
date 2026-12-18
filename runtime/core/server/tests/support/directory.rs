@@ -176,11 +176,13 @@ async fn open_with_anchor(
         panic!()
     };
     assert!(requires.iter().all(|name| offers.contains(name)));
+    let socket::Detached { chain, keys, .. } = socket::detach(&chain, None);
     let open = Control::Open(Open {
         kind: ClientKind::Row,
         understands,
         requires,
         client_nonce: [8; 16],
+        keys,
         signing_key: key(n).public_key().to_vec(),
         signature: key(n)
             .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))

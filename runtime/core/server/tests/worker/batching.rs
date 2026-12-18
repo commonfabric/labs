@@ -932,6 +932,7 @@ async fn detached_signatures_split_queued_events_at_the_sequencer_bound() {
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [1; 16],
+        keys: vec![],
         signing_key: signer.public_key().to_vec(),
         signature: signer.try_sign(b"challenge").unwrap()[1952..].to_vec(),
         chain: vec![],

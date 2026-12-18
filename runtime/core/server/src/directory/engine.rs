@@ -2690,6 +2690,7 @@ mod recovery {
                 understands: vec!["base".into()],
                 requires: vec![],
                 client_nonce: nonce,
+                keys: vec![],
                 signing_key: key.public_key().to_vec(),
                 signature: key
                     .try_sign(&crate::lifecycle::open_bytes(
@@ -2703,7 +2704,10 @@ mod recovery {
                 scope: None,
                 client: None,
             };
-            let (lease, _) = auth.deployment.open(&nonce, authority, open, None).unwrap();
+            let (lease, _) = auth
+                .deployment
+                .open(&nonce, authority, open, None, &mut Default::default())
+                .unwrap();
             let (peer, output) = Peer::channel(
                 (
                     lease.public_id,
