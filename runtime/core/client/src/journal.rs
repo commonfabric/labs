@@ -8,6 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use commonfabric_core_identity::{PublicKey, did_from_public_key};
 use commonfabric_core_protocol::outcome::{self, Disposition};
 use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage, FrameMessage, Outcome};
 use commonfabric_core_protocol::{
@@ -173,6 +174,10 @@ impl Entry {
     }
 }
 
+fn space_key_name(key: &PublicKey) -> String {
+    format!("{}.space", hex::encode(did_from_public_key(key).digest()))
+}
+
 impl Journal {
     /// Creates the private journal directory, or checks that its path is a directory.
     pub fn prepare(&self) -> Result<()> {
@@ -187,6 +192,25 @@ impl Journal {
         }
         dir.recursive(true).create(&self.0)?;
         Ok(())
+    }
+
+    /// Publishes the replay key before the pending request. Key files are
+    /// synced before rename and immutable for a given digest. Publishing
+    /// the entry syncs the directory even if another writer just renamed
+    /// the same key into place.
+    fn publish_pending(&self, entry: &Entry, public: Option<&[u8]>) -> Result<()> {
+        if let Some(bytes) = public {
+            let key: &PublicKey = bytes.try_into()?;
+            let name = space_key_name(key);
+            let path = self.0.join(&name);
+            let matches = fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+                && fs::read(path).is_ok_and(|stored| stored == bytes);
+            if !matches {
+                self.publish(&name, true, |file| Ok(file.write_all(key)?))?;
+            }
+        }
+        self.publish_entry(entry)
     }
 
     fn publish_entry(&self, entry: &Entry) -> Result<()> {
@@ -472,12 +496,9 @@ impl Client {
         };
         let space_id = space(address)?;
         let public = self.space_keys.lock().unwrap().get(&space_id).cloned();
-        if let Some(bytes) = public {
-            self.remember_space_key(bytes.as_slice().try_into()?)?;
-        }
         let journal = self.journal.clone();
         let entry = tokio::task::spawn_blocking(move || -> Result<_> {
-            journal.publish_entry(&entry)?;
+            journal.publish_pending(&entry, public.as_deref())?;
             Ok(entry)
         })
         .await??;
@@ -880,16 +901,12 @@ impl Client {
     }
 
     /// Remembers the public space key for CLIENT-112 on digest-addressed routes.
-    pub fn remember_space_key(&self, key: &commonfabric_core_identity::PublicKey) -> Result<()> {
-        let id = commonfabric_core_identity::did_from_public_key(key).digest();
+    pub fn remember_space_key(&self, key: &PublicKey) -> Result<()> {
         self.journal
-            .publish(&format!("{}.space", hex::encode(id)), true, |w| {
-                Ok(w.write_all(key)?)
-            })
+            .publish(&space_key_name(key), true, |file| Ok(file.write_all(key)?))
     }
 
     pub(crate) fn space_key(&self, id: &[u8]) -> Result<Option<Vec<u8>>> {
-        use commonfabric_core_identity::did_from_public_key;
         let signer = &self.credentials.signer;
         if id == signer.did().digest() {
             return Ok(Some(signer.public_key().to_vec()));
@@ -1307,6 +1324,36 @@ mod tests {
             Entry::decode(&bytes),
             Err(commonfabric_core_protocol::Error::Limit)
         ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_requests_reuse_the_published_key_and_repair_missing_or_damaged_keys() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir()?;
+        let journal = Journal(dir.path().to_owned());
+        let signer = commonfabric_core_identity::SigningKey::from_seed(&[42; 32]);
+        let key = signer.public_key();
+        let path = dir.path().join(space_key_name(key));
+        let publish = |id| -> Result<()> {
+            let entry = pending([id; 32]);
+            journal.publish_pending(&entry, Some(key))?;
+            let reopened = Journal(dir.path().to_owned());
+            assert_eq!(reopened.load(entry.client_event_id)?, entry);
+            assert_eq!(fs::read(&path)?, key.as_slice());
+            Ok(())
+        };
+
+        publish(1)?;
+        let original = File::open(&path)?;
+        publish(2)?;
+        assert_eq!(original.metadata()?.ino(), path.metadata()?.ino());
+        fs::remove_file(&path)?;
+        publish(3)?;
+        fs::write(&path, vec![0; key.len()])?;
+        publish(4)?;
         Ok(())
     }
 

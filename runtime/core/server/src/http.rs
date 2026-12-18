@@ -1175,7 +1175,7 @@ pub async fn serve(
             biased;
             _ = &mut shutdown => break,
             Some(_) = http.join_next() => {},
-            (stream, peer) = Listener::accept(&mut listener) => {
+            (stream, peer) = accept_stream(&mut listener) => {
                 let router = router.clone().layer(Extension(ConnectInfo(peer)));
                 http.spawn(serve_connection(stream, router, stopping.clone()));
             }
@@ -1200,6 +1200,23 @@ pub async fn serve(
     state.directory.shutdown().await;
     tokio::task::spawn_blocking(move || drop(state)).await?;
     Ok(())
+}
+
+/// Sends consecutive WebSocket frames without waiting for the first frame's ACK.
+async fn accept_stream(listener: &mut TcpListener) -> (TcpStream, SocketAddr) {
+    let (stream, peer) = Listener::accept(listener).await;
+    let _ = stream.set_nodelay(true);
+    (stream, peer)
+}
+
+#[tokio::test]
+async fn accepted_streams_disable_nagle() {
+    let mut listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (stream, _) = accept_stream(&mut listener).await;
+    assert!(stream.nodelay().unwrap());
 }
 
 /// Serves one HTTP connection with graceful shutdown until its task is aborted.

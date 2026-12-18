@@ -1,7 +1,7 @@
 //! One model at one gateway: the implementation of the loop's `Gateway`
 //! for both adapters (AGENT-20, AGENT-21).
 //!
-//! A `send` makes one attempt: one request on one connection. Whether the
+//! A `send` makes one attempt. Whether the
 //! request is sent again is the loop's decision, from the failure this
 //! returns (AGENT-17).
 
@@ -12,8 +12,8 @@ use std::{
 };
 
 use harness_loop::{
-    BoxFuture, Gateway, GatewayFailure, ModelRequest, ModelResponse, ModelSupport, NativeTool,
-    Parts, Purpose,
+    BoxFuture, ContextItem, Gateway, GatewayFailure, ModelRequest, ModelResponse, ModelSupport,
+    NativeTool, Parts, Purpose,
 };
 use harness_records::{Attribution, CredentialBinding, WireFormat};
 use serde_json::Value;
@@ -708,9 +708,8 @@ impl ModelGateway {
                     return Err(failure::credential_repeated().into());
                 }
                 event?;
-                // Nothing after the last event is part of the response, so
-                // the connection is not waited on.
                 if reader.ended() {
+                    reply.finish_stream().await;
                     break 'body;
                 }
             }
@@ -858,6 +857,19 @@ impl ModelGateway {
             ),
         };
         let (headers, secrets, guard) = self.headers(&request, stream, &affinity, wait).await?;
+        // Leave room for the envelope so a large prompt need not be
+        // copied again as the serializer writes the closing fields.
+        let prompt_bytes: usize = request
+            .context
+            .iter()
+            .map(|item| match item {
+                ContextItem::Prompt { text, .. } => text.len(),
+                _ => 0,
+            })
+            .sum();
+        let mut encoded = Vec::with_capacity(prompt_bytes + 4096);
+        serde_json::to_writer(&mut encoded, &body).expect("a JSON value serializes");
+        drop(body);
         let sent = secrets.first().cloned();
         *redactor = Redactor::new(secrets);
         let pricing = self.pricing();
@@ -869,7 +881,7 @@ impl ModelGateway {
                 Outgoing {
                     path,
                     headers: &headers,
-                    body: serde_json::to_vec(&body).expect("a JSON value serializes"),
+                    body: encoded,
                     reading,
                 },
                 parts,

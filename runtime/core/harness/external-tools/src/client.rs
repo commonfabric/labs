@@ -1,23 +1,20 @@
-//! The HTTP client of the tool endpoint protocol: one request on one
-//! connection to a Unix socket or a loopback address (TOOL-40, TOOL-41).
-//!
-//! A connection is opened for each request and closed when the request's
-//! future is dropped, so a call that is canceled holds no connection. The
-//! client follows no redirect: a status in the 300s is returned as it is, so
-//! the secret is sent to the address of the profile's entry and to no other.
+//! HTTP/1.1 requests to one Unix socket or loopback address (TOOL-40,
+//! TOOL-41). The pool belongs to the endpoint and follows no redirects.
 
-use std::{future::Future, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
-use harness_model::Secret;
+use harness_model::{
+    Secret,
+    http::{HttpError, Pool},
+};
 use harness_records::{
     ENDPOINT_SECRET_HEADER, ENDPOINT_SECRET_SCHEME, EndpointAddress, SecretValue,
 };
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::{
     Request,
-    body::{Bytes, Incoming},
-    client::conn::http1,
-    header::{CONNECTION, CONTENT_TYPE, HOST, HeaderValue},
+    body::Bytes,
+    header::{CONTENT_TYPE, HOST, HeaderValue},
 };
 use hyper_util::rt::TokioIo;
 use tokio::{
@@ -110,6 +107,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 #[derive(Clone)]
 pub(crate) struct Client {
     address: Address,
+    pool: Pool,
     authorization: HeaderValue,
     secret: Secret,
     connect: Duration,
@@ -132,6 +130,7 @@ impl Client {
         authorization.set_sensitive(true);
         Ok(Self {
             address,
+            pool: Pool::default(),
             authorization,
             secret: Secret::new(&secret.value),
             connect,
@@ -165,7 +164,7 @@ impl Client {
         body: Option<Vec<u8>>,
         within: Duration,
     ) -> Result<Reply, ClientError> {
-        tokio::time::timeout(within, self.exchange(method, path, body))
+        tokio::time::timeout(within, self.exchange(method, path, body, within))
             .await
             .map_err(|_| ClientError::Late)?
     }
@@ -175,8 +174,8 @@ impl Client {
         method: &'static str,
         path: &str,
         body: Option<Vec<u8>>,
+        within: Duration,
     ) -> Result<Reply, ClientError> {
-        let broken = |error: &dyn std::fmt::Display| ClientError::Broken(error.to_string());
         let host = match &self.address {
             Address::Loopback(address) => address.to_string(),
             Address::Unix(_) => "localhost".into(),
@@ -185,34 +184,44 @@ impl Client {
             .method(method)
             .uri(path)
             .header(HOST, host)
-            .header(CONNECTION, "close")
             .header(ENDPOINT_SECRET_HEADER, self.authorization.clone());
         if body.is_some() {
             request = request.header(CONTENT_TYPE, "application/json");
         }
         let request = request
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
-            .map_err(|error| broken(&error))?;
-
-        let io = tokio::time::timeout(self.connect, self.open())
-            .await
-            .map_err(|_| ClientError::Broken("the connection was not made in time".into()))?
-            .map_err(|error| broken(&error))?;
-        let (mut sender, connection) = http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(|error| broken(&error))?;
-        let exchange = async {
-            let response = sender
-                .send_request(request)
-                .await
-                .map_err(|error| broken(&error))?;
-            let status = response.status().as_u16();
-            let body = self.read(response.into_body()).await?;
-            Ok(Reply { status, body })
+            .map_err(|error| ClientError::Broken(error.to_string()))?;
+        let failed = |error| match error {
+            HttpError::Connect(detail) | HttpError::Broken(detail) => ClientError::Broken(detail),
+            HttpError::Idle => ClientError::Late,
+            HttpError::TooLarge => ClientError::TooLarge,
+            HttpError::Request => ClientError::Broken("invalid request".into()),
         };
-        let reply = alongside(connection, exchange).await?;
-        self.check_body(&reply.body)?;
-        Ok(reply)
+        let mut response = self
+            .pool
+            .send(
+                self.address.to_string(),
+                request,
+                async {
+                    self.open()
+                        .await
+                        .map(TokioIo::new)
+                        .map_err(|e| HttpError::Connect(e.to_string()))
+                },
+                self.connect,
+                within,
+            )
+            .await
+            .map_err(failed)?;
+        let body = response
+            .collect(self.body_bytes as u64, || {})
+            .await
+            .map_err(failed)?;
+        self.check_body(&body)?;
+        Ok(Reply {
+            status: response.status,
+            body,
+        })
     }
 
     /// Checks both the wire response and the bytes of each decoded file.
@@ -221,34 +230,6 @@ impl Client {
             return Err(ClientError::SecretRepeated);
         }
         Ok(())
-    }
-
-    async fn read(&self, mut incoming: Incoming) -> Result<Vec<u8>, ClientError> {
-        let mut body = Vec::new();
-        while let Some(frame) = incoming.frame().await {
-            let frame = frame.map_err(|error| ClientError::Broken(error.to_string()))?;
-            if let Ok(data) = frame.into_data() {
-                if body.len() + data.len() > self.body_bytes {
-                    return Err(ClientError::TooLarge);
-                }
-                body.extend_from_slice(&data);
-            }
-        }
-        Ok(body)
-    }
-}
-
-/// Runs `work` while `connection` carries its bytes. Both are dropped
-/// together, which closes the connection.
-async fn alongside<T>(connection: impl Future, work: impl Future<Output = T>) -> T {
-    tokio::pin!(connection, work);
-    let mut open = true;
-    loop {
-        tokio::select! {
-            biased;
-            output = &mut work => return output,
-            _ = &mut connection, if open => open = false,
-        }
     }
 }
 
@@ -294,5 +275,53 @@ mod tests {
             );
             assert!(client.is_err(), "{value:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn keep_alive_reuses_a_drained_connection_until_the_peer_requests_close() {
+        use harness_kit::http::{Bind, Body, Reply, Request, Response, Server};
+        use std::sync::Arc;
+        let server = Server::start(
+            Bind::Loopback,
+            Arc::new(|request: Request| {
+                // The kit serves each accepted socket on its own thread.
+                let id = format!("{:?}", std::thread::current().id());
+                Reply::Respond(Response {
+                    status: 200,
+                    headers: if request.path() == "/close" {
+                        vec![("Connection".into(), "keep-alive, Close".into())]
+                    } else {
+                        Vec::new()
+                    },
+                    body: Body::Whole(id.into_bytes()),
+                })
+            }),
+        )
+        .unwrap();
+        let limit = Duration::from_secs(3);
+
+        let harness_kit::http::Address::Loopback(address) = server.address() else {
+            unreachable!()
+        };
+        let client = Client::new(
+            Address::Loopback(*address),
+            &SecretValue {
+                value: "test-secret".into(),
+            },
+            limit,
+            128,
+        )
+        .unwrap();
+        let send = async |path: &str| {
+            client
+                .send("POST", path, Some(vec![1]), limit)
+                .await
+                .unwrap()
+                .body
+        };
+
+        let first = send("/").await;
+        assert_eq!(first, send("/close").await);
+        assert_ne!(first, send("/").await);
     }
 }

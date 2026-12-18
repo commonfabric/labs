@@ -168,7 +168,7 @@ impl RequestView {
 
 /// The text parts of a tool output's content, joined, and the number of
 /// its parts that are not text.
-fn text_of(content: Option<&Value>) -> (String, usize) {
+fn text_of(content: Option<&mut Value>) -> (String, usize) {
     let (text, images, others) = parts_of(content);
     (text, images.len() + others)
 }
@@ -177,9 +177,9 @@ fn text_of(content: Option<&Value>) -> (String, usize) {
 /// number of its other parts. The Responses format writes an image as
 /// `{ "type": "input_image", "image_url": URL }`, and the Chat Completions
 /// format as `{ "type": "image_url", "image_url": { "url": URL } }`.
-fn parts_of(content: Option<&Value>) -> (String, Vec<String>, usize) {
+fn parts_of(content: Option<&mut Value>) -> (String, Vec<String>, usize) {
     match content {
-        Some(Value::String(text)) => (text.clone(), Vec::new(), 0),
+        Some(Value::String(text)) => (std::mem::take(text), Vec::new(), 0),
         Some(Value::Array(parts)) => {
             let mut text = String::new();
             let mut images = Vec::new();
@@ -190,10 +190,16 @@ fn parts_of(content: Option<&Value>) -> (String, Vec<String>, usize) {
                     Some("image_url") => part.pointer("/image_url/url").and_then(Value::as_str),
                     _ => None,
                 };
-                match (image, part.get("text").and_then(Value::as_str)) {
-                    (Some(image), _) => images.push(image.to_owned()),
-                    (None, Some(part)) => text.push_str(part),
-                    (None, None) => others += 1,
+                if let Some(image) = image {
+                    images.push(image.to_owned());
+                } else if let Some(Value::String(part)) = part.get_mut("text") {
+                    if text.is_empty() {
+                        text = std::mem::take(part);
+                    } else {
+                        text.push_str(part);
+                    }
+                } else {
+                    others += 1;
                 }
             }
             (text, images, others)
@@ -262,35 +268,34 @@ fn read_tools(body: &Value, view: &mut RequestView) {
     }
 }
 
-fn read_responses(body: &Value, view: &mut RequestView) {
+fn read_responses(body: &mut Value, view: &mut RequestView) {
     view.instructions = body
         .get("instructions")
         .and_then(Value::as_str)
         .map(str::to_owned);
     let mut calls = Calls::default();
-    match body.get("input") {
+    match body.get_mut("input") {
         Some(Value::String(text)) => view.items.push(Item::Message {
             role: "user".into(),
-            text: text.clone(),
+            text: std::mem::take(text),
             images: Vec::new(),
             other_parts: 0,
         }),
         Some(Value::Array(items)) => {
             for item in items {
                 let kind = item.get("type").and_then(Value::as_str);
-                let id = item.get("call_id").and_then(Value::as_str);
                 view.items.push(match kind {
                     Some("function_call") => calls.call(
-                        id,
+                        item.get("call_id").and_then(Value::as_str),
                         string_of(item.get("name")),
                         string_of(item.get("arguments")),
                     ),
                     Some("function_call_output") => {
-                        let (text, _) = text_of(item.get("output"));
-                        calls.output(id, text)
+                        let (text, _) = text_of(item.get_mut("output"));
+                        calls.output(item.get("call_id").and_then(Value::as_str), text)
                     }
                     None | Some("message") => {
-                        let (text, images, other_parts) = parts_of(item.get("content"));
+                        let (text, images, other_parts) = parts_of(item.get_mut("content"));
                         Item::Message {
                             role: string_of(item.get("role")),
                             text,
@@ -306,12 +311,12 @@ fn read_responses(body: &Value, view: &mut RequestView) {
     }
 }
 
-fn read_chat_completions(body: &Value, view: &mut RequestView) {
+fn read_chat_completions(body: &mut Value, view: &mut RequestView) {
     let mut calls = Calls::default();
-    let messages = body.get("messages").and_then(Value::as_array);
+    let messages = body.get_mut("messages").and_then(Value::as_array_mut);
     for message in messages.into_iter().flatten() {
         let role = string_of(message.get("role"));
-        let (text, images, other_parts) = parts_of(message.get("content"));
+        let (text, images, other_parts) = parts_of(message.get_mut("content"));
         if role == "tool" {
             let id = message.get("tool_call_id").and_then(Value::as_str);
             view.items.push(calls.output(id, text));
@@ -339,7 +344,7 @@ fn read_chat_completions(body: &Value, view: &mut RequestView) {
 
 /// Reads the body of a request of `format` into what it shows a model.
 pub fn read_request(format: WireFormat, body: &[u8]) -> Result<RequestView, String> {
-    let body: Value = serde_json::from_slice(body)
+    let mut body: Value = serde_json::from_slice(body)
         .map_err(|error| format!("the request's body is not JSON: {error}"))?;
     if !body.is_object() {
         return Err("the request's body is not a JSON object".into());
@@ -351,8 +356,8 @@ pub fn read_request(format: WireFormat, body: &[u8]) -> Result<RequestView, Stri
     };
     read_tools(&body, &mut view);
     match format {
-        WireFormat::Responses | WireFormat::CodexResponses => read_responses(&body, &mut view),
-        WireFormat::ChatCompletions => read_chat_completions(&body, &mut view),
+        WireFormat::Responses | WireFormat::CodexResponses => read_responses(&mut body, &mut view),
+        WireFormat::ChatCompletions => read_chat_completions(&mut body, &mut view),
     }
     Ok(view)
 }

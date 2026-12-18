@@ -1,10 +1,7 @@
-//! The HTTP client of the adapters: one request on one connection.
-//!
-//! A connection is opened for each request and closed when the request's
-//! future is dropped, so canceling a run closes the connection of its model
-//! request at once (AGENT-18). The client follows no redirect: a response
-//! with a status in the 300s is returned as it is, so a credential is sent
-//! to the address the configuration states and to no other (AGENT-22).
+//! HTTP/1.1 transport for model and tool requests. Each in-flight request
+//! owns its socket so cancellation closes it immediately (AGENT-18).
+//! Only fully drained responses can return it to the idle pool. The
+//! client follows no redirect (AGENT-22).
 
 use std::{future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration};
 
@@ -162,7 +159,7 @@ pub(crate) fn is_event_stream(content_type: &str) -> bool {
 
 /// How a request failed to return a whole response.
 #[derive(Debug)]
-pub(crate) enum HttpError {
+pub enum HttpError {
     /// The request could not be written as a request: a header's value
     /// holds a character a header cannot.
     Request,
@@ -194,8 +191,8 @@ async fn drive<T>(connection: &mut Option<Connection>, work: impl Future<Output 
         };
         tokio::select! {
             biased;
-            output = &mut work => return output,
             _ = running => *connection = None,
+            output = &mut work => return output,
         }
     }
 }
@@ -219,23 +216,171 @@ pub(crate) fn tls() -> Result<Arc<ClientConfig>, String> {
     Ok(Arc::new(config))
 }
 
-/// Sends requests, each on a connection of its own.
+type Sender = http1::SendRequest<Full<Bytes>>;
+
+/// A parked socket watches for EOF until it expires or a request claims it.
+struct Idle {
+    origin: String,
+    claim: tokio::sync::oneshot::Sender<()>,
+    socket: tokio::task::JoinHandle<Option<(Sender, Connection)>>,
+}
+
+/// Idle HTTP/1.1 connections shared by the clients of one configuration.
+#[derive(Clone, Default)]
+pub struct Pool(Arc<std::sync::Mutex<Vec<Idle>>>);
+
+const MAX_PER_ORIGIN: usize = 128;
+const MAX_IDLE: usize = 256;
+const IDLE_LIFETIME: Duration = Duration::from_secs(30);
+
+fn closes(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(hyper::header::CONNECTION)
+        .iter()
+        .any(|value| {
+            value.to_str().map_or(true, |tokens| {
+                tokens
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"))
+            })
+        })
+}
+
+impl Pool {
+    fn take(&self, origin: &str) -> Option<Idle> {
+        let mut idle = self.0.lock().unwrap();
+        idle.retain(|item| !item.claim.is_closed());
+        let index = idle.iter().rposition(|item| item.origin == origin)?;
+        Some(idle.swap_remove(index))
+    }
+
+    fn park(&self, origin: String, sender: Sender, mut connection: Connection) {
+        if !sender.is_ready() {
+            return;
+        }
+        let mut idle = self.0.lock().unwrap();
+        idle.retain(|item| !item.claim.is_closed());
+        if idle.len() >= MAX_IDLE
+            || idle.iter().filter(|item| item.origin == origin).count() >= MAX_PER_ORIGIN
+        {
+            return;
+        }
+        let (claim, claimed) = tokio::sync::oneshot::channel();
+        let expires = tokio::time::Instant::now() + IDLE_LIFETIME;
+        let socket = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = &mut connection => None,
+                _ = tokio::time::sleep_until(expires) => None,
+                result = claimed => result.ok().map(|()| (sender, connection)),
+            }
+        });
+        idle.push(Idle {
+            origin,
+            claim,
+            socket,
+        });
+    }
+
+    /// Sends a request to the exact origin served by `open`. The caller
+    /// owns the socket throughout the exchange, including body reads.
+    pub async fn send<I>(
+        &self,
+        origin: String,
+        mut request: Request<Full<Bytes>>,
+        open: impl Future<Output = Result<I, HttpError>>,
+        connect: Duration,
+        idle: Duration,
+    ) -> Result<Reply, HttpError>
+    where
+        I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    {
+        let keep = !closes(request.headers());
+        let mut reused = None;
+        if let Some(parked) = self.take(&origin)
+            && parked.claim.send(()).is_ok()
+        {
+            reused = tokio::time::timeout(connect, parked.socket)
+                .await
+                .map_err(|_| HttpError::Idle)?
+                .ok()
+                .flatten();
+        }
+        let mut open = Some(open);
+        loop {
+            let (mut sender, connection) = if let Some(pair) = reused.take() {
+                pair
+            } else {
+                let io = tokio::time::timeout(connect, open.take().unwrap())
+                    .await
+                    .map_err(|_| {
+                        HttpError::Connect("the connection was not made in time".into())
+                    })??;
+                let (sender, connection) = http1::handshake(io)
+                    .await
+                    .map_err(|error| HttpError::Connect(error.to_string()))?;
+                (sender, Box::pin(connection) as Connection)
+            };
+            let mut connection = Some(connection);
+            let result = tokio::time::timeout(
+                idle,
+                drive(&mut connection, sender.try_send_request(request)),
+            )
+            .await
+            .map_err(|_| HttpError::Idle)?;
+            match result {
+                Ok(response) => {
+                    let (head, body) = response.into_parts();
+                    let reusable = keep
+                        && head.version == hyper::Version::HTTP_11
+                        && !head.status.is_informational()
+                        && !closes(&head.headers);
+                    return Ok(Reply {
+                        status: head.status.as_u16(),
+                        headers: head.headers,
+                        body,
+                        connection,
+                        idle,
+                        sender: Some(sender),
+                        recycle: reusable.then(|| (self.clone(), origin)),
+                    });
+                }
+                Err(mut error) => {
+                    // Hyper returns the request only before serialization.
+                    // A closed socket alone cannot establish that a POST was unsent.
+                    if open.is_some()
+                        && let Some(unsent) = error.take_message()
+                    {
+                        request = unsent;
+                        continue;
+                    }
+                    return Err(HttpError::Connect(error.into_error().to_string()));
+                }
+            }
+        }
+    }
+}
+
+/// Sends requests using the gateway configuration and its connection pool.
 #[derive(Clone)]
 pub(crate) struct Client {
+    pub(crate) pool: Pool,
     pub(crate) tls: Arc<ClientConfig>,
     pub(crate) connect: Duration,
     pub(crate) idle: Duration,
 }
 
 /// A response whose status and headers have arrived.
-pub(crate) struct Reply {
-    pub(crate) status: u16,
+pub struct Reply {
+    /// HTTP status code.
+    pub status: u16,
     pub(crate) headers: HeaderMap,
     body: Incoming,
     connection: Option<Connection>,
     idle: Duration,
     // The connection stays open for the body while the sender lives.
-    _sender: http1::SendRequest<Full<Bytes>>,
+    sender: Option<Sender>,
+    recycle: Option<(Pool, String)>,
 }
 
 impl Client {
@@ -282,29 +427,15 @@ impl Client {
             .body(Full::new(Bytes::from(body)))
             .map_err(|_| HttpError::Request)?;
 
-        let io = tokio::time::timeout(self.connect, self.open(target))
+        self.pool
+            .send(
+                target.origin(),
+                request,
+                async { self.open(target).await.map(TokioIo::new) },
+                self.connect,
+                self.idle,
+            )
             .await
-            .map_err(|_| HttpError::Connect("the connection was not made in time".into()))??;
-        let (mut sender, connection) = http1::handshake(TokioIo::new(io))
-            .await
-            .map_err(|error| HttpError::Connect(error.to_string()))?;
-        let mut connection: Option<Connection> = Some(Box::pin(connection));
-        let response = tokio::time::timeout(
-            self.idle,
-            drive(&mut connection, sender.send_request(request)),
-        )
-        .await
-        .map_err(|_| HttpError::Idle)?
-        .map_err(|error| HttpError::Connect(error.to_string()))?;
-        let (head, body) = response.into_parts();
-        Ok(Reply {
-            status: head.status.as_u16(),
-            headers: head.headers,
-            body,
-            connection,
-            idle: self.idle,
-            _sender: sender,
-        })
     }
 }
 
@@ -322,7 +453,15 @@ impl Reply {
                     .await
                     .map_err(|_| HttpError::Idle)?;
             match frame {
-                None => return Ok(None),
+                None => {
+                    if let Some((pool, origin)) = self.recycle.take()
+                        && let (Some(sender), Some(connection)) =
+                            (self.sender.take(), self.connection.take())
+                    {
+                        pool.park(origin, sender, connection);
+                    }
+                    return Ok(None);
+                }
                 Some(Err(error)) => return Err(HttpError::Broken(error.to_string())),
                 Some(Ok(frame)) => {
                     // A frame that is not data holds trailers, which no
@@ -335,13 +474,19 @@ impl Reply {
         }
     }
 
+    /// Consumes a buffered HTTP terminator. A service can keep the
+    /// connection open indefinitely after the last server-sent event.
+    pub(crate) async fn finish_stream(&mut self) {
+        tokio::select! {
+            biased;
+            _ = self.chunk() => {}
+            _ = std::future::ready(()) => {}
+        }
+    }
+
     /// The whole body, where it is at most `bound` bytes. `arrived` is called
     /// when its first bytes have arrived.
-    pub(crate) async fn collect(
-        &mut self,
-        bound: u64,
-        arrived: impl Fn(),
-    ) -> Result<Vec<u8>, HttpError> {
+    pub async fn collect(&mut self, bound: u64, arrived: impl Fn()) -> Result<Vec<u8>, HttpError> {
         let mut body = Vec::new();
         while let Some(chunk) = self.chunk().await? {
             if body.is_empty() && !chunk.is_empty() {
@@ -437,5 +582,114 @@ mod tests {
     #[test]
     fn the_tls_configuration_is_built_with_the_webs_roots() {
         assert!(tls().is_ok());
+    }
+
+    #[tokio::test]
+    async fn keep_alive_reuses_a_drained_connection_until_the_peer_requests_close() {
+        use harness_kit::http::{Bind, Body, Reply, Request, Response, Server};
+        let server = Server::start(
+            Bind::Loopback,
+            Arc::new(|request: Request| {
+                // The kit serves each accepted socket on its own thread.
+                let id = format!("{:?}", std::thread::current().id());
+                Reply::Respond(Response {
+                    status: 200,
+                    headers: if request.path() == "/close" {
+                        vec![("Connection".into(), "keep-alive, Close".into())]
+                    } else {
+                        Vec::new()
+                    },
+                    body: Body::Chunks(vec![id.into_bytes()]),
+                })
+            }),
+        )
+        .unwrap();
+        let limit = Duration::from_secs(3);
+
+        let target = Target::parse(&server.address().url().unwrap()).unwrap();
+        let client = Client {
+            pool: Pool::default(),
+            tls: tls().unwrap(),
+            connect: limit,
+            idle: limit,
+        };
+        let send = async |path: &str| {
+            let mut reply = client
+                .send(&target, "POST", path, &[], vec![1])
+                .await
+                .unwrap();
+            reply.collect(128, || {}).await.unwrap()
+        };
+
+        let first = send("/").await;
+        assert_eq!(first, send("/close").await);
+        assert_ne!(first, send("/").await);
+    }
+
+    #[tokio::test]
+    async fn idle_eof_opens_a_fresh_connection_but_a_received_post_is_never_replayed() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+        async fn receive(reader: &mut BufReader<DuplexStream>) {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            assert_eq!(reader.read_u8().await.unwrap(), 42);
+        }
+
+        let pool = Pool::default();
+        let limit = Duration::from_secs(3);
+        let post = |open| {
+            pool.send(
+                "http://localhost".to_owned(),
+                Request::post("/")
+                    .body(Full::new(Bytes::from_static(&[42])))
+                    .unwrap(),
+                open,
+                limit,
+                limit,
+            )
+        };
+        let exchange = |stream| async move {
+            let mut reader = BufReader::new(stream);
+            receive(&mut reader).await;
+            reader
+                .get_mut()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            reader
+        };
+
+        for attempt in 0..2 {
+            let (client, server) = tokio::io::duplex(1024);
+            let peer = tokio::spawn(exchange(server));
+            let mut response = post(std::future::ready(Ok(TokioIo::new(client))))
+                .await
+                .unwrap();
+            assert_eq!(response.chunk().await.unwrap().unwrap(), &b"x"[..]);
+            response.finish_stream().await;
+            let mut socket = peer.await.unwrap();
+            assert_eq!(pool.0.lock().unwrap().len(), 1);
+            if attempt == 0 {
+                // Close only after the complete response has been pooled.
+                drop(socket);
+            } else {
+                let reset = async {
+                    receive(&mut socket).await;
+                    drop(socket);
+                };
+                let request = post(std::future::ready(Err(HttpError::Request)));
+                let (result, ()) = tokio::join!(request, reset);
+                assert!(matches!(result, Err(HttpError::Connect(_))));
+            }
+        }
     }
 }

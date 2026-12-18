@@ -66,11 +66,17 @@ pub(crate) fn affinity_override(model: &ModelChoice) -> Result<Option<&str>, Str
 }
 
 fn text_part(text: impl Into<String>) -> Value {
-    json!({ "type": "input_text", "text": text.into() })
+    Value::Object(Map::from_iter([
+        ("type".into(), "input_text".into()),
+        ("text".into(), Value::String(text.into())),
+    ]))
 }
 
 fn user(text: impl Into<String>) -> Value {
-    json!({ "role": "user", "content": [text_part(text)] })
+    Value::Object(Map::from_iter([
+        ("role".into(), "user".into()),
+        ("content".into(), Value::Array(vec![text_part(text)])),
+    ]))
 }
 
 /// What a continuation holds for this format: the items of a response that
@@ -99,6 +105,7 @@ struct Input<'a> {
     call_ids: HashMap<&'a CallId, String>,
     /// The messages among the items, which a compaction may retain.
     messages: Vec<Sent>,
+    compacting: bool,
 }
 
 /// A message of a request, as a compaction of the request is checked
@@ -144,9 +151,11 @@ impl Said {
 
 impl<'a> Input<'a> {
     /// Adds a message. `kept` is what a continuation keeps of it.
-    fn add(&mut self, item: Value, kept: Value) {
-        if let Some(said) = Said::of(&item) {
-            self.messages.push(Sent { said, kept });
+    fn add(&mut self, item: Value, kept: impl FnOnce() -> Value) {
+        if self.compacting
+            && let Some(said) = Said::of(&item)
+        {
+            self.messages.push(Sent { said, kept: kept() });
         }
         self.items.push(item);
     }
@@ -160,7 +169,7 @@ impl<'a> Input<'a> {
             "status": "completed",
             "content": [{ "type": "output_text", "text": text, "annotations": [] }],
         });
-        self.add(item, json!({ "kept": "message", "text": text }));
+        self.add(item, || json!({ "kept": "message", "text": text }));
     }
 
     /// Writes the items a compaction left in the place of the context. They
@@ -217,7 +226,7 @@ impl<'a> Input<'a> {
     fn summary(&mut self, text: &str) {
         self.add(
             user(render::summary(text)),
-            json!({ "kept": "summary", "text": text }),
+            || json!({ "kept": "summary", "text": text }),
         );
     }
 
@@ -226,7 +235,7 @@ impl<'a> Input<'a> {
     fn cited(&mut self, message: &Value) {
         let mut item = message.clone();
         item["role"] = "assistant".into();
-        self.add(item.clone(), json!({ "kept": "cited", "item": item }));
+        self.add(item.clone(), || json!({ "kept": "cited", "item": item }));
     }
 
     fn call(&mut self, call: &'a harness_loop::ContextCall, marker: Option<&Value>) {
@@ -333,12 +342,14 @@ impl<'a> Input<'a> {
         } else {
             user(text)
         };
-        let kept = json!({
-            "kept": "prompt",
-            "role": role,
-            "text": text,
-            "attachments": attachments,
-        });
+        let kept = || {
+            json!({
+                "kept": "prompt",
+                "role": role,
+                "text": text,
+                "attachments": attachments,
+            })
+        };
         self.add(item, kept);
         Ok(())
     }
@@ -375,13 +386,18 @@ impl<'a> Input<'a> {
 }
 
 /// The `input` of a request: the context, item by item.
-fn input<'a>(request: &'a ModelRequest<'a>, dialect: Dialect) -> Result<Input<'a>, GatewayFailure> {
+fn input<'a>(
+    request: &'a ModelRequest<'a>,
+    dialect: Dialect,
+    compacting: bool,
+) -> Result<Input<'a>, GatewayFailure> {
     let mut input = Input {
         request,
         dialect,
         items: Vec::new(),
         call_ids: HashMap::new(),
         messages: Vec::new(),
+        compacting,
     };
     for item in request.context {
         match item {
@@ -419,7 +435,7 @@ pub(crate) fn body(
     stream: bool,
     affinity: &str,
 ) -> Result<Value, GatewayFailure> {
-    let mut input = input(request, dialect)?.items;
+    let mut input = input(request, dialect, false)?.items;
     if request.purpose == Purpose::Summary {
         input.push(json!({
             "role": "developer",
@@ -497,7 +513,7 @@ pub(crate) fn body(
 pub(crate) fn compaction_body(
     request: &ModelRequest<'_>,
 ) -> Result<(Value, Vec<Sent>), GatewayFailure> {
-    let input = input(request, Dialect::Gateway)?;
+    let input = input(request, Dialect::Gateway, true)?;
     let mut body = Map::new();
     body.insert("model".into(), request.model.model.clone().into());
     if let Some(instructions) = request.instructions {

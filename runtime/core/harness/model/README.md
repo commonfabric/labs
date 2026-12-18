@@ -21,7 +21,7 @@ service's response back. It links `harness-loop` and `harness-records`, and
 | The credential file (RUN-21)                     | `src/credentials.rs` |
 | The Codex sign-in and its renewal                | `src/sign_in.rs`     |
 | Secrets and their removal from text              | `src/secret.rs`      |
-| One request on one connection                    | `src/http.rs`        |
+| HTTP/1.1 transport and idle connection pool      | `src/http.rs`        |
 | Server-sent events                               | `src/sse.rs`         |
 | Recorded traffic (T-HTEST-6)                     | `src/recording.rs`   |
 | Recordings                                       | `recordings/`        |

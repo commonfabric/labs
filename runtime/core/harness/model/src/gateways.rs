@@ -48,6 +48,7 @@ pub struct ModelGateways {
     credentials: CredentialFile,
     environment: Arc<dyn Environment>,
     tls: Arc<ClientConfig>,
+    pool: http::Pool,
     tap: Option<Arc<dyn Tap>>,
     unproven: Unproven,
 }
@@ -144,6 +145,7 @@ impl ModelGateways {
             credentials,
             environment,
             tls,
+            pool: http::Pool::default(),
             tap: None,
             unproven: Unproven::default(),
         })
@@ -211,6 +213,7 @@ impl ModelGateways {
     fn client(&self, entry: &Entry) -> Client {
         Client {
             tls: self.tls.clone(),
+            pool: self.pool.clone(),
             connect: Duration::from_millis(entry.config.bounds.connect_ms),
             idle: Duration::from_millis(entry.config.bounds.idle_ms),
         }

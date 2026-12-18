@@ -885,3 +885,32 @@ async fn query_field_names_follow_the_bound_export_across_view_ids() -> Result<(
     assert_eq!(query_field_name(1, Some(17)).await?, None);
     Ok(())
 }
+
+#[tokio::test]
+async fn discovery_and_websocket_streams_disable_nagle() -> Result<()> {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let discovery = discovery_stream("127.0.0.1", address.port()).await?;
+    assert!(discovery.nodelay()?);
+    let _discovery_peer = listener.accept().await?;
+
+    let peer = async {
+        let (stream, _) = listener.accept().await?;
+        let socket =
+            tokio_tungstenite::accept_hdr_async(stream, |_: &Request, mut reply: Response| {
+                reply
+                    .headers_mut()
+                    .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+                Ok(reply)
+            })
+            .await?;
+        Result::Ok(socket)
+    };
+    let url = format!("ws://{address}/ws");
+    let (socket, _peer) =
+        tokio::try_join!(connect_socket(&url, ClientConfig::default().tls()?), peer)?;
+    assert!(socket.get_ref().get_ref().nodelay()?);
+    Ok(())
+}

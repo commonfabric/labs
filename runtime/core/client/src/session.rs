@@ -137,6 +137,31 @@ pub struct Client {
     pub limits: Limits,
 }
 
+async fn discovery_stream(name: &str, port: u16) -> Result<TcpStream> {
+    let tcp = TcpStream::connect((name, port))
+        .await
+        .map_err(|e| ClientError::Unreachable(e.to_string()))?;
+    tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
+
+async fn connect_socket(url: &str, tls: Arc<TlsConfig>) -> Result<Socket> {
+    let mut request = url.into_client_request()?;
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", PROTOCOL.parse()?);
+    let (socket, response) =
+        connect_async_tls_with_config(request, None, true, Some(Connector::Rustls(tls))).await?;
+    if response
+        .headers()
+        .get("sec-websocket-protocol")
+        .is_none_or(|h| h != PROTOCOL)
+    {
+        return Err("Row protocol missing".into());
+    }
+    Ok(socket)
+}
+
 pub(crate) async fn http<B>(
     authority: &str,
     tls: bool,
@@ -149,9 +174,7 @@ where
 {
     let host = authority.parse::<hyper::http::uri::Authority>()?;
     let name = host.host().trim_matches(['[', ']']);
-    let tcp = TcpStream::connect((name, host.port_u16().unwrap_or(if tls { 443 } else { 80 })))
-        .await
-        .map_err(|e| ClientError::Unreachable(e.to_string()))?;
+    let tcp = discovery_stream(name, host.port_u16().unwrap_or(if tls { 443 } else { 80 })).await?;
     let stream = if tls {
         MaybeTlsStream::Rustls(
             TlsConnector::from(config.tls()?)
@@ -459,20 +482,7 @@ impl Client {
                 .as_str()
                 .filter(|p| p.starts_with('/') && !p.starts_with("//"))
                 .ok_or("Expected same-origin socket path")?;
-            let mut request = format!("{scheme}://{host}{path}").into_client_request()?;
-            request
-                .headers_mut()
-                .insert("sec-websocket-protocol", PROTOCOL.parse()?);
-            let (socket, response) =
-                connect_async_tls_with_config(request, None, false, Some(Connector::Rustls(tls)))
-                    .await?;
-            if response
-                .headers()
-                .get("sec-websocket-protocol")
-                .is_none_or(|h| h != PROTOCOL)
-            {
-                return Err("Row protocol missing".into());
-            }
+            let socket = connect_socket(&format!("{scheme}://{host}{path}"), tls).await?;
             let destination = Destination {
                 config,
                 endpoint: endpoint.into(),

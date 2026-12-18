@@ -542,14 +542,22 @@ fn write_response(writer: &mut impl Write, response: &Response) -> io::Result<()
         Body::Chunks(chunks) => {
             head.push_str("transfer-encoding: chunked\r\n\r\n");
             writer.write_all(head.as_bytes())?;
-            for chunk in chunks.iter().filter(|chunk| !chunk.is_empty()) {
+            let mut chunks = chunks.iter().filter(|chunk| !chunk.is_empty()).peekable();
+            if chunks.peek().is_none() {
+                writer.write_all(b"0\r\n\r\n")?;
+            }
+            while let Some(chunk) = chunks.next() {
                 let mut message = format!("{:x}\r\n", chunk.len()).into_bytes();
                 message.extend_from_slice(chunk);
                 message.extend_from_slice(b"\r\n");
+                // A stream reader can stop at the final event. Send the
+                // HTTP terminator with it so the socket can be reused.
+                if chunks.peek().is_none() {
+                    message.extend_from_slice(b"0\r\n\r\n");
+                }
                 writer.write_all(&message)?;
                 writer.flush()?;
             }
-            writer.write_all(b"0\r\n\r\n")?;
         }
     }
     writer.flush()
