@@ -10,6 +10,7 @@ import {
   decodeServerMessage,
 } from "@commonfabric/row-client";
 import {
+  decodeClientMessage,
   readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
@@ -596,6 +597,14 @@ it("T-CLIENT-27 reviews the proposed grant in Chrome and delivers one owner even
     }
   }));
 
+/** Home records the visit in the background. Count every write after it finishes. */
+async function waitForVisit(page: Page, address: string) {
+  const did = address.split("/")[3];
+  await page.locator("aside a").filter({ hasText: did }).waitFor({
+    state: "attached",
+  });
+}
+
 it("T-CLIENT-27 discloses and changes access for everyone in Chrome", () =>
   withPatterns(async ({ page, cli, install, open, recipient }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });
@@ -653,6 +662,7 @@ it("T-CLIENT-27 discloses and changes access for everyone in Chrome", () =>
       await open(room);
       const buttons = page.locator("cf-space-act button");
       await buttons.first().waitFor();
+      await waitForVisit(page, room);
       writes.length = 0;
       await buttons.nth(0).click();
       await page.getByText("Only an individual principal can be an owner.", {
@@ -986,7 +996,7 @@ it("T-SHARE-14 starts no run without a release or readable source", () =>
       });
       await open(list);
       await page.locator("cf-space-act button").waitFor({ timeout: 6500 });
-      // Linking the device registers its delegation on Home before the gesture.
+      await waitForVisit(page, list);
       writes.length = 0;
       await page.locator("cf-space-act button").click({ timeout: 6500 });
       await page.getByText(/requires a published release/).waitFor({
@@ -1271,7 +1281,72 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
     [chatManager, chatRoom],
   ));
 
+/** Holds subscriptions to Home until the test releases them. */
+async function holdHome(page: Page, did: string) {
+  const digest = spaceDigest(did);
+  const reading = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  await page.routeWebSocket("**/*", (socket) => {
+    const server = socket.connectToServer();
+    socket.onMessage(async (bytes) => {
+      if (typeof bytes !== "string" && bytes[5] === 0) {
+        const request = decodeClientMessage(new Uint8Array(bytes));
+        if (request.kind === "subscribe" && request.space !== digest) {
+          reading.resolve();
+          await resume.promise;
+        }
+      }
+      server.send(bytes);
+    });
+  });
+  return { reading: reading.promise, release: resume.resolve };
+}
+
 describe("row-assets", () => {
+  it("renders an exported view while Home is still loading", () =>
+    withPatterns(async ({ page, install, writer, open }) => {
+      const room = await install("patterns/examples/counter/main.tsx", "root");
+      await writer(room);
+      const home = await holdHome(page, room.split("/")[3]);
+      try {
+        await open(room + "/value");
+        await withStuckNet(home.reading, "Home directory read");
+        await page.locator("main ol li").getByText("0", { exact: true })
+          .waitFor({ timeout: 9000 });
+      } finally {
+        home.release();
+      }
+    }, true));
+
+  it("renders and commits a click while Home is still loading", () =>
+    withPatterns(async ({ page, install, writer, open }) => {
+      const room = await install("patterns/examples/counter/main.tsx", "root");
+      await writer(room);
+      const did = room.split("/")[3];
+      const home = await holdHome(page, did);
+      const increment = page.getByRole("button", { name: "+ Increment" });
+      await open(room);
+      let top: number;
+      try {
+        await withStuckNet(home.reading, "Home directory read");
+        await increment.click();
+        await page.getByText("Counter is the 1st number").waitFor();
+        await settled(page);
+        top = await increment.evaluate((button) =>
+          button.getBoundingClientRect().top
+        );
+      } finally {
+        home.release();
+      }
+      await page.locator("aside").getByRole("link", { name: did, exact: true })
+        .waitFor();
+      expect(
+        await increment.evaluate((button) =>
+          button.getBoundingClientRect().top
+        ),
+      ).toBe(top);
+    }, true));
+
   it("lists a direct grant in Home once without sending a room event", () =>
     withPatterns(async ({ page, install, writer, open }) => {
       const room = await install("patterns/examples/counter/main.tsx", "root");
@@ -1295,6 +1370,7 @@ describe("row-assets", () => {
         name: did,
         exact: true,
       });
+      await listing.waitFor();
       expect(await listing.count()).toBe(1);
       expect(await page.locator("aside").innerText()).toContain("· writer");
       expect(events.length).toBeGreaterThan(0);
@@ -1302,6 +1378,7 @@ describe("row-assets", () => {
       events.length = 0;
       await page.reload();
       await counter.waitFor();
+      await listing.waitFor();
       expect(await listing.count()).toBe(1);
       expect(events).toEqual([]);
       await page.getByRole("link", { name: "Personal space" }).click();

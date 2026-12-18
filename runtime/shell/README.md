@@ -6,6 +6,12 @@ Run `bin/cf dev` from the repository root to serve the application.
 [browser test](test/row-shell-browser.test.ts) exercises device linking, an
 action and a reload against a local server.
 
+When you open a pattern in another space, the shell starts the pattern's
+subscription before reading the list of spaces from Home. My Spaces appears
+below the pattern so that arriving links leave its controls in place. If an
+address is missing, the shell checks Home for a pending join that could grant
+access before showing the result.
+
 A host that serves the build from its own origin imports the build's main
 module, which starts the shell only on the shell's own page.
 `DeviceIdentity.request` makes the page's key and accepts the `represents`
