@@ -1317,6 +1317,83 @@ describe("runHarnessJob()", () => {
       });
     });
 
+    it("marks a passage minted under an assumed label and a result whose run's label is assumed, and neither otherwise", async () => {
+      const { resultSchema: _, ...spec } = plainSpec();
+      const read = {
+        type: "https://commonfabric.org/cfc/atom/User",
+        subject: "did:key:zPerson",
+      };
+      const context = (assumed: boolean) => ({
+        type: "cf-harness.cfc-model-context",
+        version: 1,
+        updatedAt: "2026-12-17T00:00:00.000Z",
+        label: { confidentiality: [read] },
+        observations: [{
+          at: "2026-12-17T00:00:00.000Z",
+          toolCallId: "call-1",
+          toolId: "loom_commands",
+          outputId: "loom_commands-1",
+          channels: ["output"],
+          policy: "observed",
+          label: { confidentiality: [read] },
+          ...(assumed ? { labelAssumed: true } : {}),
+        }],
+      });
+      const runFor = async (assumed: boolean) => {
+        const { result } = await runScripted(spec, (scripted) => {
+          const { sessions } = scripted.loopOptions.engine!.browsingStarter!;
+          const mint = (text: string, labelAssumed: boolean) =>
+            sessions.mintRef(
+              {
+                kind: "passage",
+                text,
+                site: "https://dentists.example",
+                confidentiality: [read],
+                ...(labelAssumed ? { labelAssumed: true as const } : {}),
+              } as Parameters<typeof sessions.mintRef>[0],
+            );
+          const marked = mint("Dr. Lee, 1 Main St", true);
+          const plain = mint("Dr. Kim, 2 Oak Ave", false);
+          const done = loopResult(runRoot, {
+            finalAssistantText: `Try [[${marked}]] or [[${plain}]].`,
+          });
+          return Promise.resolve({
+            ...done,
+            runState: {
+              ...done.runState,
+              cfcModelContext: context(assumed),
+            } as unknown as HarnessPromptLoopResult["runState"],
+          });
+        }, {
+          browserHost: new LocalJobBrowserHost(),
+          browsing: { authorizedBy: "intent_1", person: "did:key:zPerson" },
+        });
+        return result;
+      };
+
+      const assumed = await runFor(true);
+      const known = await runFor(false);
+
+      expect(assumed).toMatchObject({
+        outcome: "completed",
+        label: { confidentiality: [read] },
+        labelAssumed: true,
+        passages: [
+          { text: "Dr. Lee, 1 Main St", labelAssumed: true },
+          { text: "Dr. Kim, 2 Oak Ave" },
+        ],
+      });
+      const passages = assumed.outcome === "completed"
+        ? assumed.passages ?? []
+        : [];
+      expect(passages[1]).not.toHaveProperty("labelAssumed");
+      expect(known).toMatchObject({
+        outcome: "completed",
+        label: { confidentiality: [read] },
+      });
+      expect(known).not.toHaveProperty("labelAssumed");
+    });
+
     it("retains the completed loop report when cancellation wins before the job returns", async () => {
       const controller = new AbortController();
       const { result } = await runScripted(

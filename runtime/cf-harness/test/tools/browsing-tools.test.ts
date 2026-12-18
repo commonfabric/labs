@@ -134,18 +134,32 @@ describe("browsing tools", () => {
 
       /** The run's clock. */
       now?: () => string;
+
+      /** Whether the run's model context holds an assumed label. */
+      assumed?: boolean;
     } = {},
   ) =>
     new CfHarnessEngine({
       ...(options.now !== undefined ? { now: options.now } : {}),
-      ...(options.holding !== undefined
+      ...(options.holding !== undefined || options.assumed === true
         ? {
           inheritedCfcModelContext: {
             type: "cf-harness.cfc-model-context",
             version: 1,
             updatedAt: "2026-11-19T00:00:00.000Z",
-            label: { confidentiality: options.holding },
-            observations: [],
+            label: { confidentiality: options.holding ?? [] },
+            observations: options.assumed === true
+              ? [{
+                at: "2026-11-19T00:00:00.000Z",
+                toolCallId: "call-search",
+                toolId: "loom_commands",
+                outputId: "loom_commands-1",
+                channels: ["output"],
+                policy: "observed",
+                label: { confidentiality: [] },
+                labelAssumed: true,
+              }]
+              : [],
           },
         }
         : {}),
@@ -1027,6 +1041,44 @@ describe("browsing tools", () => {
 
       const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
       expect(passage.address?.url).toBe(`${SHOP}/orders/42`);
+    });
+
+    it("keeps no address for a page whose address it cannot parse", async () => {
+      const name = await open("locked-down", `${SHOP}/orders/42`);
+      host.reportAddress(name, "https://ann:k3y@shop.example:99999/orders/42");
+      host.setText(name, "Your order shipped.");
+      const access = loggedIn(name, { type: "passage" });
+      const engine = engineFor(access);
+      await engine.invokeBuiltinTool("page", { action: "snapshot" });
+      await engine.invokeBuiltinTool("answer", {
+        value: "Your order shipped.",
+      });
+
+      const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+      expect(passage.text).toBe("Your order shipped.");
+      expect(passage).not.toHaveProperty("address");
+    });
+
+    it("marks a passage read by an agent whose context holds an assumed label, and no other", async () => {
+      const read = async (assumed: boolean) => {
+        const name = await open("locked-down", `${SHOP}/help`);
+        host.setText(name, "Returns are free.");
+        const access = loggedIn(name, { type: "passage" });
+        const engine = engineFor(access, { assumed });
+        await engine.invokeBuiltinTool("page", { action: "snapshot" });
+        await engine.invokeBuiltinTool("answer", {
+          value: "Returns are free.",
+        });
+        const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+        return passage;
+      };
+
+      const assumed = await read(true);
+      const known = await read(false);
+
+      expect(assumed.labelAssumed).toBe(true);
+      expect(assumed.text).toBe("Returns are free.");
+      expect(known).not.toHaveProperty("labelAssumed");
     });
 
     describe("a session the run wrote into", () => {

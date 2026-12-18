@@ -42,6 +42,9 @@ interface FakeSession {
 
   /** The sites of the page's frames beside its own. */
   frames: string[];
+
+  /** An address the page reports in place of `url`, which sets its site. */
+  reported?: string;
 }
 
 /** An element that elevates nothing: a plain link with an ordinary name. */
@@ -190,6 +193,14 @@ export class FakeBrowserHost implements HarnessBrowserHost {
    */
   commit(name: string, url: string): void {
     this.#session(name).url = url;
+  }
+
+  /**
+   * Has the session `name`'s page report `url` as its address, while its site
+   * stays that of the address it was opened or committed at.
+   */
+  reportAddress(name: string, url: string): void {
+    this.#session(name).reported = url;
   }
 
   /** Sets the sites of the frames on the session `name`'s page but its own. */
@@ -448,7 +459,7 @@ export class FakeBrowserHost implements HarnessBrowserHost {
     }
     const site = fakeSiteOf(session.url);
     return {
-      url: session.url,
+      url: session.reported ?? session.url,
       title: session.title,
       site,
       sites: [site ?? "null", ...session.frames].sort(),

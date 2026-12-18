@@ -1288,7 +1288,11 @@ describe("local-jobs/lane", () => {
           });
           const job = await reached(store, id, "completed");
           expect(job.browses).toBeUndefined();
-          expect(job.report).toEqual({ ...report, resultLabel: label });
+          expect(job.report).toEqual({
+            ...report,
+            resultLabel: label,
+            resultLabelAssumed: false,
+          });
         }
       } finally {
         await lane.stop();
@@ -1311,6 +1315,7 @@ describe("local-jobs/lane", () => {
         expect((await reached(store, id, "completed")).report).toEqual({
           ...report,
           resultLabel: { confidentiality: [] },
+          resultLabelAssumed: false,
         });
 
         const failed = enqueue("b");
@@ -3194,32 +3199,53 @@ describe("local-jobs/lane", () => {
         }
       }
 
-      it("keeps the label of every job's result beside it, and none for a result the run gave no label", async () => {
+      it("keeps the label of every job's result beside it, with whether it is assumed, and none for a result the run gave no label", async () => {
         const { store, lane, nextRun, enqueue } = laneWith({
           profiles: BROWSING,
         });
         await lane.start();
+        const keys = ["a", "b", "c", "d"];
         for (
-          const [key, task, label] of [
-            ["a", "Buy me blue socks.", { confidentiality: ["did:key:zA"] }],
-            ["b", "What's in my inbox?", { confidentiality: ["did:key:zB"] }],
-            ["c", "What's in my inbox?", undefined],
+          const [key, task, label, assumed] of [
+            [
+              "a",
+              "Buy me blue socks.",
+              { confidentiality: ["did:key:zA"] },
+              false,
+            ],
+            [
+              "b",
+              "What's in my inbox?",
+              { confidentiality: ["did:key:zB"] },
+              false,
+            ],
+            ["c", "What's in my inbox?", undefined, false],
+            [
+              "d",
+              "What's in my inbox?",
+              { confidentiality: ["did:key:zD"] },
+              true,
+            ],
           ] as const
         ) {
           const id = enqueue(key, { ...DECLARED, task });
-          const run = await nextRun(["a", "b", "c"].indexOf(key));
+          const run = await nextRun(keys.indexOf(key));
           run.settle({
             outcome: "completed",
             structuredResult: "Done.",
             ...(label !== undefined
               ? { label: { confidentiality: [...label.confidentiality] } }
               : {}),
+            ...(assumed ? { labelAssumed: true as const } : {}),
             handleTable: {} as never,
             recordedRun: true,
           });
           await reached(store, id, "completed");
 
           expect(store.get(id)?.report?.resultLabel).toEqual(label);
+          expect(store.get(id)?.report?.resultLabelAssumed).toBe(
+            label !== undefined ? assumed : undefined,
+          );
         }
       });
 
@@ -3258,12 +3284,19 @@ describe("local-jobs/lane", () => {
             },
           },
         };
+        const marked = {
+          ref: "passage-2",
+          site: "https://dentists.example",
+          text: "Dr. Kim, 2 Oak Ave",
+          label: { confidentiality: ["did:key:zSpace"] },
+          labelAssumed: true as const,
+        };
         const cited = enqueue("a", DECLARED);
         const first = await nextRun(0);
         first.settle({
           outcome: "completed",
-          structuredResult: "Try [[passage-1]].",
-          passages: [passage],
+          structuredResult: "Try [[passage-1]] or [[passage-2]].",
+          passages: [passage, marked],
           handleTable: {} as never,
           recordedRun: true,
         });
@@ -3273,7 +3306,12 @@ describe("local-jobs/lane", () => {
         second.settle(done);
         await reached(store, plain, "completed");
 
-        expect(store.get(cited)?.passages).toEqual([passage]);
+        // Each passage the lane stores says whether its label is assumed, so
+        // one without the field was stored before it.
+        expect(store.get(cited)?.passages).toEqual([
+          { ...passage, labelAssumed: false },
+          marked,
+        ]);
         expect(store.get(plain)?.passages).toBeUndefined();
       });
 

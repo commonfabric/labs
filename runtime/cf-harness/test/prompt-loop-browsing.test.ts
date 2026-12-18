@@ -1311,6 +1311,9 @@ describe("prompt-loop with browser sessions", () => {
         artifactRoot?: string;
         fetchFn?: typeof fetch;
         readCeiling?: CreateHarnessEngineOptions["fabricSession"];
+
+        /** Whether the job's agent's context holds an assumed label. */
+        assumed?: boolean;
       } = {},
     ) => {
       const sessions = new BrowsingSessions(host, {
@@ -1347,6 +1350,26 @@ describe("prompt-loop with browser sessions", () => {
               : {}),
             ...(options.readCeiling !== undefined
               ? { fabricSession: options.readCeiling }
+              : {}),
+            ...(options.assumed === true
+              ? {
+                inheritedCfcModelContext: {
+                  type: "cf-harness.cfc-model-context" as const,
+                  version: 1 as const,
+                  updatedAt: "2026-12-17T00:00:00Z",
+                  label: { confidentiality: [] },
+                  observations: [{
+                    at: "2026-12-17T00:00:00Z",
+                    toolCallId: "call-search",
+                    toolId: "loom_commands",
+                    outputId: "loom_commands-1",
+                    channels: ["output" as const],
+                    policy: "observed" as const,
+                    label: { confidentiality: [] },
+                    labelAssumed: true as const,
+                  }],
+                },
+              }
               : {}),
           }),
           allowedToolIds: [...MAIN_TOOLS, "start_browsing"],
@@ -1821,6 +1844,44 @@ describe("prompt-loop with browser sessions", () => {
           status: "error",
           code: "invalid_input",
         });
+      } finally {
+        await Deno.remove(artifactRoot, { recursive: true });
+      }
+    });
+
+    it("gives a browsing run the assumed mark of the job's agent that starts it, and none where that agent's label is known", async () => {
+      const artifactRoot = await Deno.makeTempDir({
+        prefix: "cf-harness-start-browsing-",
+      });
+      try {
+        const runFor = async (assumed: boolean) => {
+          const { loop } = jobLoop(
+            new FakeBrowserHost(),
+            [
+              toolCallTurn("call-first", "start_browsing", {
+                task: "Find blue socks.",
+              }),
+              finalTurn("Shop A has them."),
+              finalTurn("Shop A has them."),
+            ],
+            [],
+            { artifactRoot, assumed },
+          );
+          const result = await loop.runPrompt({ prompt: "find me blue socks" });
+          expect(startsIn(result.transcript).at(-1)).toMatchObject({
+            status: "answered",
+          });
+          const record = await readHarnessRunArtifacts(
+            result.runState.browsingRun ?? "no run",
+          );
+          const state = JSON.parse(
+            await Deno.readTextFile(record.runStatePath),
+          );
+          return harnessCfcModelContextLabelAssumed(state.cfcModelContext);
+        };
+
+        expect(await runFor(true)).toBe(true);
+        expect(await runFor(false)).toBe(false);
       } finally {
         await Deno.remove(artifactRoot, { recursive: true });
       }
