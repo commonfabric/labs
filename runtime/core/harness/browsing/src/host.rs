@@ -36,6 +36,12 @@ struct Request<'a> {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    site: Option<String>,
+    #[serde(default)]
+    tls: bool,
+    #[serde(default, skip_serializing)]
+    actions: Vec<Action>,
     url: String,
     result: PageResult,
 }
@@ -49,14 +55,48 @@ enum PageResult {
     Screenshot { bytes: u64 },
 }
 
+/// The trusted host reports interventions made through another surface
+/// before this view, including input from another agent on the page.
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Action {
+    Evaluate,
+    Fill,
+    Type,
+    Select,
+    Press,
+    Handoff,
+    Takeover,
+    Click,
+    Check,
+    SignIn,
+}
+
+/// Strip user information only in the authority. The kernel validates the
+/// resulting address, and the binding checks its origin separately.
+fn address(url: &str) -> Option<String> {
+    let url = url.split('#').next()?;
+    if url.len() > 8192 || url.contains(['\\', '\n', '\r', '\t']) {
+        return None;
+    }
+    let rest = url.strip_prefix("https://")?;
+    let boundary = rest.find(['/', '?']).unwrap_or(rest.len());
+    let host = rest[..boundary].rsplit('@').next()?;
+    let tail = &rest[boundary..];
+    let slash = if tail.starts_with('?') { "/" } else { "" };
+    let clean = format!("https://{host}{slash}{tail}");
+    commonfabric_core_kernel::valid_fetch_url(&clean).then_some(clean)
+}
+
 pub(crate) struct Page {
+    written: bool,
     stream: TcpStream,
     pin: Option<SocketAddr>,
     url: String,
 }
 
 impl Page {
-    pub async fn connect(policy: &Policy) -> Option<Self> {
+    pub async fn connect(policy: &Policy, takeover: bool) -> Option<Self> {
         let mut stream = TcpStream::connect(policy.host).await.ok()?;
         let mut greeting = [0; READY.len()];
         stream.read_exact(&mut greeting).await.ok()?;
@@ -64,6 +104,7 @@ impl Page {
             return None;
         }
         Some(Self {
+            written: takeover,
             stream,
             pin: None,
             url: format!("{}/", policy.site),
@@ -74,6 +115,8 @@ impl Page {
         if self.pin.is_none() {
             self.pin = policy.pin().await.ok()?;
         }
+        // Input may take effect before the host acknowledges it.
+        self.written |= matches!(operation, Operation::Type { .. });
         let request = serde_json::to_vec(&Request {
             site: &policy.site,
             pin: self.pin,
@@ -91,8 +134,20 @@ impl Page {
         }
         let mut buffer = vec![0; size];
         self.stream.read_exact(&mut buffer).await.ok()?;
-        let reply: Reply = serde_json::from_slice(&buffer).ok()?;
-        policy.allows(&reply.url).then_some(reply)
+        let mut reply: Reply = serde_json::from_slice(&buffer).ok()?;
+        if reply.site.as_ref().is_some_and(|site| site != &policy.site) {
+            return None;
+        }
+        reply.url = match address(&reply.url) {
+            Some(url) if policy.allows(&url) => url,
+            None if reply.site.is_some() && !reply.url.contains("://") => policy.site.clone(),
+            _ => return None,
+        };
+        self.written |= reply
+            .actions
+            .iter()
+            .any(|action| !matches!(action, Action::Click | Action::Check));
+        Some(reply)
     }
 
     /// Accepts only a bounded PNG frame. The host masks input fields
@@ -127,7 +182,10 @@ impl Page {
             return Ok(None);
         };
         let mut view = ModelView::default();
-        let mut raw = Content::Inline(json!(reply));
+        let mut record = json!(reply);
+        record["written"] = json!(self.written);
+        record["credentialed"] = json!(policy.locked_down);
+        let mut raw = Content::Inline(record);
         let digest = match (operation, &reply.result) {
             (
                 Operation::Observe {
@@ -180,7 +238,13 @@ impl Page {
             _ => self.url.clone(),
         };
         self.url = reply.url;
-        let Ok(received_at) = OffsetDateTime::now_utc().format(&Rfc3339) else {
+        let time = match call.observations {
+            Some(run) => {
+                OffsetDateTime::from_unix_timestamp_nanos(i128::from(run.now().0) * 1_000_000).ok()
+            }
+            None => Some(OffsetDateTime::now_utc()),
+        };
+        let Some(received_at) = time.and_then(|t| t.format(&Rfc3339).ok()) else {
             return Ok(Some(failed(Class::fault())));
         };
         let mut outcome = ToolOutcome::of(Disposition::Ok);

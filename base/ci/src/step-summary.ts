@@ -12,6 +12,22 @@ import { unicodeWidth } from "@std/cli/unicode-width";
 
 import { maxOf } from "@commonfabric/collections/math";
 
+/** The most characters a line of a job's log holds before it is cut. */
+export const LINE_LIMIT = 1000;
+
+/**
+ * `line` as a log shows it: whole where it fits `limit`, and otherwise its
+ * start and how long it was. A runner takes tens of minutes over a line of
+ * a megabyte, and the job waits on its writes meanwhile, so nothing taken
+ * from records or from the tree, such as a test's name, reaches a log uncut.
+ */
+export function clipped(line: string, limit: number = LINE_LIMIT): string {
+  if (line.length <= limit) return line;
+  // Not between the halves of a character outside the basic plane.
+  const end = /[\uD800-\uDBFF]/.test(line[limit - 1]!) ? limit - 1 : limit;
+  return `${line.slice(0, end)}… (${line.length} characters)`;
+}
+
 /** The largest summary GitHub accepts. */
 export const SUMMARY_LIMIT = 1024 * 1024;
 
@@ -94,7 +110,9 @@ export function say(
   lines: readonly string[],
   log: (text: string) => void = console.log,
 ): void {
-  const text = `${lines.join("\n")}\n`;
+  const text = `${
+    lines.join("\n").split("\n").map((line) => clipped(line)).join("\n")
+  }\n`;
   log(drawTables(text));
   appendSummary(text);
 }

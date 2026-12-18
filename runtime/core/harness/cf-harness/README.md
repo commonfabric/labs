@@ -438,3 +438,31 @@ for commands that leave those files untouched. A file tool takes the label of
 the mount it walks. The runtime tracks further reads and writes and reports the
 resulting label on descriptor 4. An enforcing session withholds an outcome with
 no readable record.
+
+## Declaring the prompt label
+
+An operator or connection authorized to supply profiles may declare
+`promptConfidentiality` on `session.open`. Repeat the declaration on each
+`turn.start` and `turn.message`. A fixed deployment profile can supply its own
+label for the conversation. A missing label is unknown. An empty array declares
+that the entire prompt is public. Only the host that assembled the prompt can
+make this claim. The harness cannot verify it from the text.
+
+For `run`, pass `--run-manifest PATH` on the opening command and on each
+follow-up. The runner's version 1 file holds only the declaration. Use the Rust
+kernel's array of clauses. Each clause is a nonempty array of alternative atoms.
+The reader rejects unknown atom types.
+
+```json
+{
+  "type": "cf-harness.loom-run-manifest",
+  "version": 1,
+  "source": "agent-runner",
+  "cfc": { "promptConfidentiality": [[{ "user": "baker" }]] }
+}
+```
+
+This source leaves credential selection, ceiling and enforcement with the
+deployment. A retry or resume under another declaration fails before the next
+model request. A sink must admit the declared confidentiality joined with the
+run's reads and any held inputs.

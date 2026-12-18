@@ -526,3 +526,253 @@ fn a_private_prompt_labels_the_page_reply_and_later_screenshot() {
     }
     assert_eq!(checked, 2);
 }
+
+#[test]
+fn a_delegated_passage_keeps_the_read_and_the_starting_agents_mark() {
+    for assumed in [true, false] {
+        let host = BrowserHost::start(SITE, |_| {
+            let mut reply = Reply::page(
+                "https://user:password@bakery.test/menu?q=rye#top",
+                json!({"kind":"text","title":"Menu","text":"Fresh Rye\n  loaf today"}),
+            );
+            reply.body["tls"] = json!(true);
+            Some(reply)
+        })
+        .unwrap();
+        let mut page = entry(&host, &["browser_observe", "browser_passage"]);
+        page["source"]["built_in"]["settings"]["person"] = json!("baker");
+        page["source"]["built_in"]["settings"]["locked_down"] = json!(true);
+        let world = World::new(
+            vec![
+                calls(
+                    "delegate",
+                    json!({"profile":"reader","goal":"Read the menu."}),
+                ),
+                observe(),
+                calls("browser_passage", json!({"text":"Rye loaf"})),
+                says("Done."),
+                says("Done."),
+            ],
+            json!({"loop_tools":["delegate"],"child_profiles":["reader"]}),
+        );
+        let mut parent = world.profile.clone();
+        parent.providers.push(serde_json::from_value(page).unwrap());
+        let mut reader = parent.clone();
+        reader.child_profiles.clear();
+        reader.loop_tools.clear();
+        reader.prompt_confidentiality = Some(harness_records::Confidentiality(vec![]));
+        if !assumed {
+            parent.prompt_confidentiality = reader.prompt_confidentiality.clone();
+        }
+        world.write_named(&[("main", &parent), ("reader", &reader)]);
+        releases(&world, json!(Label::default()));
+        let (_, export) = turn(&world, false);
+        let events = export
+            .iter()
+            .find(|(path, _)| path.starts_with("children/") && path.ends_with("/events.jsonl"))
+            .unwrap()
+            .1;
+        let events: Vec<Value> = String::from_utf8_lossy(events)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let raw = |tool| {
+            events
+                .iter()
+                .find(|e| e["body"]["record"]["tool"] == tool)
+                .unwrap()["body"]["raw"]["outcome"]
+                .clone()
+        };
+        let read = raw("browser_observe");
+        let minted = raw("browser_passage");
+        let p = &minted["raw"]["inline"];
+        assert_eq!(p["text"], "Rye\n  loaf");
+        assert_eq!(p["label_assumed"], assumed);
+        assert_eq!(p["observed"]["observedAt"], read["origin"]["received_at"]);
+        assert_eq!(p["observed"]["credentialed"], true);
+        assert_eq!(p["observed"]["secure"], true);
+        assert_eq!(p["address"]["url"], "https://bakery.test/menu?q=rye");
+        assert!(!p["observed"].to_string().contains("menu"));
+        assert!(
+            !String::from_utf8_lossy(&serde_json::to_vec(&events).unwrap()).contains("password")
+        );
+        assert_eq!(host.recorded().len(), 1);
+        assert!(!request(&world, 3).to_string().contains("menu?q"));
+    }
+}
+
+fn passage_records(export: &harness_kit::expect::Export) -> Vec<Value> {
+    String::from_utf8_lossy(&export["events.jsonl"])
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["body"]["record"]["tool"] == "browser_passage")
+        .map(|event| event["body"]["raw"]["outcome"]["raw"]["inline"].clone())
+        .collect()
+}
+
+#[test]
+fn a_write_marks_later_reads_through_navigation_but_a_fresh_page_starts_clean() {
+    for action in [
+        "evaluate", "fill", "type", "select", "press", "handoff", "takeover",
+    ] {
+        let host = BrowserHost::start(SITE, move |request| {
+            let op = &request.body["operation"]["op"];
+            let result = if op == "observe" {
+                json!({"kind":"text","title":"","text":"abc"})
+            } else {
+                json!({"kind":"done"})
+            };
+            let mut page = Reply::page(SITE, result);
+            if op == "click" {
+                page.body["actions"] = json!([action]);
+            }
+            Some(page)
+        })
+        .unwrap();
+        let mut page = entry(
+            &host,
+            &[
+                "browser_observe",
+                "browser_passage",
+                "browser_type",
+                "browser_click",
+                "browser_navigate",
+                "browser_reset",
+            ],
+        );
+        let settings = &mut page["source"]["built_in"]["settings"];
+        settings["person"] = json!("baker");
+        settings["locked_down"] = json!(true);
+        let action = if action == "type" {
+            calls("browser_type", json!({"target":"field","text":"abc"}))
+        } else {
+            calls("browser_click", json!({"target":"button"}))
+        };
+        let select = || calls("browser_passage", json!({"text":"abc"}));
+        let world = World::new(
+            vec![
+                observe(),
+                action,
+                select(),
+                calls(
+                    "browser_navigate",
+                    json!({"url":"https://bakery.test/bread"}),
+                ),
+                observe(),
+                select(),
+                calls("browser_reset", json!({})),
+                observe(),
+                select(),
+                says("Done."),
+            ],
+            json!({"providers":[page],"limits":{"model_requests":12,"tool_calls":12}}),
+        );
+        releases(&world, json!(Label::default()));
+        let (_, export) = turn(&world, true);
+        let p = passage_records(&export);
+        assert_eq!(p.len(), 3);
+        for i in [0, 2] {
+            assert_eq!(
+                p[i]["observed"]["viewDigest"],
+                "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            );
+            assert!(p[i]["observed"].get("secure").is_none());
+            assert!(p[i].get("address").is_none());
+        }
+        assert_eq!(p[1]["text"], "abc");
+        assert!(p[1].get("observed").is_none());
+    }
+}
+
+#[test]
+fn the_latest_matching_read_supplies_the_text_and_only_citations_reach_the_result() {
+    let host = BrowserHost::start(SITE, |_| {
+        let mut page = Reply::page(
+            "not a URL",
+            json!({"kind":"text","title":"Bakery","text":format!("Rye{}loaf"," ".repeat(501))}),
+        );
+        page.body["site"] = json!(SITE);
+        Some(page)
+    })
+    .unwrap();
+    let mut page = entry(&host, &["browser_observe", "browser_passage"]);
+    page["source"]["built_in"]["settings"]["person"] = json!("baker");
+    let mut answer = says("{{capture.p}} and {{capture.p}}");
+    answer["capture"] = json!([{"name":"p","output_of":2}]);
+    let world = World::new(
+        vec![
+            observe(),
+            calls("browser_passage", json!({"text":"Bakery"})),
+            calls("browser_passage", json!({"text":"Rye loaf"})),
+            answer,
+        ],
+        json!({"providers":[page]}),
+    );
+    releases(&world, json!(Label::default()));
+    let (_, export) = turn(&world, false);
+    let p = passage_records(&export);
+    assert_eq!(p[1]["text"], "Rye loaf");
+    assert_eq!(p[1]["observed"]["credentialed"], false);
+    assert!(p[1].get("address").is_none());
+    assert_eq!(
+        p[1]["observed"]["viewDigest"],
+        format!("sha256:{}", harness_records::Digest::of(b"Rye loaf"))
+    );
+    let cited = harness_audit::cited_passages(&world.export_directory("browser"), None).unwrap();
+    assert_eq!(cited.len(), 1);
+    assert_eq!(cited[0].passages.len(), 1);
+    assert_eq!(cited[0].passages[0]["ref"], p[1]["ref"]);
+    assert_eq!(
+        cited[0].passages[0]["label"]["integrity"],
+        json!([p[1]["observed"]])
+    );
+
+    // Replay must reject a stronger claim than the host made, even before
+    // verifying the outer signature.
+    let path = world.export_directory("browser");
+    let changed = String::from_utf8_lossy(&export["events.jsonl"]).replace(
+        r#""credentialed":false,"harness""#,
+        r#""credentialed":true,"harness""#,
+    );
+    std::fs::write(path.join("events.jsonl"), changed.as_bytes()).unwrap();
+    assert_eq!(
+        harness_audit::audit(&path, None).unwrap_err(),
+        "BD34: inconsistent observation"
+    );
+}
+
+#[test]
+fn selecting_a_private_observation_never_sends_it_to_the_site() {
+    let host = host();
+    let mut page = entry(&host, &["browser_observe", "browser_passage"]);
+    page["source"]["built_in"]["settings"]["person"] = json!("baker");
+    let mut source = bakery();
+    source.calls[0].outcome.label = Some(serde_json::from_value(private()).unwrap());
+    let mut world = World::with_endpoint(
+        vec![
+            observe(),
+            calls("list_flavors", json!({})),
+            calls("browser_passage", json!({"text":WORDS})),
+            says("Done."),
+        ],
+        source,
+        0,
+    );
+    world
+        .profile
+        .providers
+        .push(serde_json::from_value(page).unwrap());
+    world.profile.ceiling = serde_json::from_value(private()).unwrap();
+    world.configure(&json!({"gateways":{"kit":{"service":private()}}}));
+    world.write_profiles();
+    releases(&world, json!(Label::default()));
+    let (_, export) = turn(&world, false);
+    let p = &passage_records(&export)[0];
+    assert_eq!(p["confidentiality"], private()["confidentiality"]);
+    assert_eq!(
+        p["address"]["confidentiality"],
+        json!([[{"user":"baker"}],{
+        "type":"https://commonfabric.org/cfc/atom/Resource","class":"url-address","subject":"baker","scope":{"site":SITE}}])
+    );
+    assert_eq!(host.recorded().len(), 1);
+}

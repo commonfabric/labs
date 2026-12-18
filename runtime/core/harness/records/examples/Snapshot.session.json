@@ -1,7 +1,8 @@
 {
+  "prompt_from_request": true,
   "schema": {
     "name": "Snapshot",
-    "revision": 3
+    "revision": 4
   },
   "session": "ses_7f3a",
   "opened": 1797238800000,

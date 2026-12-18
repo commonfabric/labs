@@ -164,11 +164,11 @@
   "records": [
     {
       "name": "Message",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "Request",
-      "revision": 4
+      "revision": 5
     },
     {
       "name": "Response",
@@ -200,11 +200,11 @@
     },
     {
       "name": "SessionOpenParams",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "SessionParams",
-      "revision": 1
+      "revision": 2
     },
     {
       "name": "SessionListParams",
@@ -220,11 +220,11 @@
     },
     {
       "name": "TurnStartParams",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "TurnMessageParams",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "TurnResult",
@@ -276,7 +276,7 @@
     },
     {
       "name": "Snapshot",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "TerminalReport",

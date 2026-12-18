@@ -847,6 +847,13 @@ impl Worker {
             Err(_) if row.task.is_some() => return self.record(row, String::new(), None).await,
             Err(e) => return Err(e),
         };
+        let prompt = match &profile {
+            ProfileChoice::Name(name) => self
+                .service
+                .profile(name)
+                .and_then(|p| p.prompt_confidentiality.clone()),
+            ProfileChoice::Inline(profile) => profile.prompt_confidentiality.clone(),
+        };
         let Ok(inputs) = self.inputs(row) else {
             return self.record(row, String::new(), None).await;
         };
@@ -866,6 +873,7 @@ impl Worker {
             .open_session(
                 &self.grant,
                 SessionOpenParams {
+                    prompt_confidentiality: None,
                     profile,
                     child_profiles: Default::default(),
                     idempotency_key: Some(self.key(row)),
@@ -916,6 +924,7 @@ impl Worker {
                 .start_with(
                     &self.grant,
                     TurnStartParams {
+                        prompt_confidentiality: prompt,
                         session: session.clone(),
                         parts,
                         idempotency_key: Some(self.key(row)),

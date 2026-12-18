@@ -392,9 +392,92 @@ impl Files for SessionFiles {
 /// instance stored in the session; any other digest is refused as one the
 /// session does not hold (AGENT-48).
 pub(crate) struct CallFiles<'a> {
+    pub(crate) selects: bool,
+    pub(crate) clock: &'a dyn crate::Clock,
+    pub(crate) assumed: bool,
+    pub(crate) provider: &'a harness_records::ProviderName,
+    pub(crate) run: &'a harness_records::RunId,
     pub(crate) files: &'a SessionFiles,
     pub(crate) passed: BTreeSet<Digest>,
     pub(crate) stored: &'a Mutex<BTreeSet<Digest>>,
+}
+
+impl crate::Observations for CallFiles<'_> {
+    fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
+    fn label_assumed(&self) -> bool {
+        self.assumed
+    }
+
+    fn visit(&self, visitor: &mut dyn FnMut(crate::Observation<'_>) -> bool) -> Result<(), Fault> {
+        if !self.selects {
+            return Ok(());
+        }
+        let SessionFiles { store, session } = self.files;
+        let mut end = store
+            .session(session)
+            .map_err(file_fault)?
+            .map_or(0, |s| s.next_position);
+        while end > 0 {
+            let from = end.saturating_sub(32);
+            let events = store
+                .events(session, from, end - from)
+                .map_err(file_fault)?;
+            end = from;
+            for event in events.into_iter().rev() {
+                if event.run.as_ref() != Some(self.run) {
+                    return Ok(());
+                }
+                let EventBody::ToolCallOutcome(out) = event.body else {
+                    continue;
+                };
+                if out.record.provider.as_ref() != Some(self.provider)
+                    || out.record.outcome.disposition != Disposition::Ok
+                {
+                    continue;
+                }
+                let Some(view) = out.record.outcome.view else {
+                    continue;
+                };
+                let Some(ToolCallRaw {
+                    label: Some(label),
+                    outcome: Some(returned),
+                    ..
+                }) = out.raw
+                else {
+                    continue;
+                };
+                let (Some(origin), Some(raw)) = (returned.origin, returned.raw) else {
+                    continue;
+                };
+                let value = match raw {
+                    Content::Inline(value) => value,
+                    Content::File(file) => {
+                        if file.media_type.as_deref() != Some("application/json") {
+                            continue;
+                        }
+                        let bytes = store.read_file(session, &file.digest).map_err(file_fault)?;
+                        let Ok(value) = serde_json::from_slice(&bytes) else {
+                            continue;
+                        };
+                        value
+                    }
+                };
+                if visitor(crate::Observation {
+                    tool: &out.record.tool,
+                    shown: &view,
+                    label: &label,
+                    origin: &origin,
+                    raw: &value,
+                }) {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Files for CallFiles<'_> {

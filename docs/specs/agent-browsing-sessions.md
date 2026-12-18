@@ -105,7 +105,9 @@ gains a source that a declassifier reports as missing today.
   never a typed value.
 - **Passage reference.** An opaque token the harness mints for at most 500
   characters of page text a subagent selected (CFC BD34), at most 50 in an
-  answer. Only the person's display reads the text.
+  answer. In the run, only the person's display reads the text. After it, a
+  later job of the same person reads it where its ceiling admits the
+  passage's label (CFC BD35).
 - **URL reference.** An opaque token that the Weaver mints for an address. The
   holder of a URL reference sees the address's site and never the address.
   A URL reference minted by a read-only session may open a session of
@@ -361,8 +363,9 @@ gains a source that a declassifier reports as missing today.
    came from. A typed answer carries the labels of everything its subagent
    read. Whatever the runner stores of what an agent wrote is stored with its
    label, clause by clause (§13.13.19.14): a job's result with the label of all
-   the run read (`report.resultLabel`), the text and the tool steps of each
-   turn with the label of the model context they were written in, and each receipt with the label of
+   the run read (`report.resultLabel` and `report.resultLabelAssumed`), the
+   text and the tool steps of each turn with the label of the model context
+   they were written in, and each receipt with the label of
    what decided it and of the main agent's context. Whatever reads them again
    gets the label with them: the job API's views and events, and a follow-up
    job, which goes on from the run only where its read ceiling admits the label.
@@ -1550,9 +1553,69 @@ with a run of text, at most 500 characters, at most 50 in an answer
 (§13.13.19.13, BD34). The text must appear, white space aside, in what a read
 of a page's content (a snapshot, or a `get` of its text or title) showed the
 agent, on a page of one site with no frame of another; the harness finds the
-latest such read and mints a passage reference holding the text, that page's
-site, and the label of what the agent had read joined with that read's. Text
-no such read showed it, such as a script's result or an address, is refused.
+latest such read and mints a passage reference holding the text as that read
+showed it, line breaks included, that page's site, and the label of what the
+agent had read joined with that read's. Where the read's white space would take
+the text past 500 characters, it holds the text as compared, each run of white
+space one space. Text no such read showed it, such as
+a script's result or an address, is refused.
+
+From its record of that read, and never from a model, the harness also gives
+the passage the integrity atom that CFC BD34 names, `BrowserObserved` with
+`view: "passage"`: `viewDigest`, which is `sha256:` and the 64 lowercase hex
+digits of the SHA-256 of the UTF-8 text with each run of white space one
+space; the site; whether the session was locked-down (`credentialed`);
+`secure: true` where the host reported that the page loaded over https with a
+certificate it accepted, which it reports for a locked-down session's page
+only; `observedAt`, when the harness recorded the read, from the run's clock;
+and `harness`, the `Builtin` `browser-passage-v1`. Each is that of the read
+the text was found in. The atom says that this text was in what that read
+showed, which the harness may have shortened, of a document of that site at
+that time. It names neither the page's address nor a digest of it, which a
+guess at an address could match. It does not say who wrote the text, that it
+is true, that the run did not send it to the site, or that the site is an
+authority on it, and the text does not carry `NetworkProvenance`. The atom is
+bound to the whole text by its digest, so a value that repeats part of a
+passage does not carry it.
+
+The harness gives no atom to a passage read in a session that an agent of
+the run may have put text into before the read: one it ran `evaluate` in,
+gave input with `fill`, `type`, `select` or `press`, or handed to the
+person, and a locked-down session the run took over from an earlier job.
+The harness marks a session before dispatch. It keeps the mark for the
+session's lifetime because a page can bring back what was entered from its history or from the
+session's storage. A run that needs a read the atom can vouch for opens a
+new session. Such a passage keeps its text, label and site, but a reader
+must not present the site as where the text came from.
+
+A passage read by an agent whose context holds an assumed label (CFC
+§14.2.2) is marked `labelAssumed`: its label is then only what is known of
+the label. A browsing run a job's agent starts, a checker given the asker's
+`context`, and a reading run each start with the starting agent's mark,
+since what they are given is labeled by what that agent knows of its own
+label. The runner stores each passage, and each result's label, with
+whether it is assumed, `true` or `false`; a record without the field was
+stored before it, when nothing marked an assumed label, and a reader takes
+its label as assumed.
+
+The passage also keeps the page's address, without its fragment or any user
+name or password, labeled
+with the passage's label and the `url-address` clause of the site (CFC BD24),
+since an address can hold an account's identifier or a signed query. The
+person's display admits that clause, so it can link to the page; no other
+reader does. It is the address the host reported, which a page's script can
+set by `history.pushState`. Where the host reported only the page's origin,
+as it does for a document opened from a handle's value, or where the harness
+cannot parse the address, the passage keeps no address.
+In the [Rust provider](../../runtime/core/harness/browsing/README.md), a
+role calls `browser_passage` with just the text. The loop considers the role's
+admitted text, DOM and title views, newest first. The provider keeps each
+selection in the private tool outcome. Its `label_assumed` field covers both
+the text and its address. A fresh connection starts a separate session.
+The trusted host reports interventions on other surfaces before the next
+read. The signed export's `cited_passages` projection resolves references
+from the run and its children and keeps each result's assumption mark.
+
 The main agent asks for one with a `{ "type": "passage" }` leaf. The main agent holds the token and never the text: its
 own label takes the presence of the token, as with any typed answer.
 
@@ -1561,13 +1624,23 @@ it is written `[[passage-<id>]]`. Each of the main agent's browsing tools
 refuses an input that names one, in any case and spacing, so a passage goes
 into no question, action, need, address or search. When the run completes,
 the runner keeps the passages the answer cites, once each, in the order first
-cited and at most 50 of them, as `passage` events `{ ref, site, text, label }`,
-and the job's record lists them as `passages`. A browsing run's answer is its
+cited and at most 50 of them, as `passage` events
+`{ ref, site, text, label, labelAssumed, address }`, where `label.integrity` holds the
+`BrowserObserved` atom where the passage has one and `address` is
+`{ url, label }` where it has one, and the job's record lists them as
+`passages`, so the address is kept at rest with the job's record under its
+label. No later job reads stored passages in this runtime. A passage
+without `label.integrity` is read
+by its label alone, with no claim of where it came from. A browsing run's answer is its
 text, since such a run has no result schema.
 CFS's `agent.job-status` passes the list through, and the Weaver shows each
-cited passage as plain quoted text beside its site, with fixed words saying
-that the page wrote it; a token with no entry shows a fixed placeholder. A
-later job that reads the answer sees the bare token.
+cited passage as plain quoted text beside its site, with a description of the observation where the atom is present,
+without attributing authorship to the site; a token with no entry shows a fixed placeholder. A
+later job of the same person that reads the answer may read a passage's text
+and its `BrowserObserved` where its ceiling and observation policy admit the
+passage's label, which keeps the page's two caveats; reading takes the label
+(CFC BD35). It does not read the address, which the atom does not name.
+Otherwise it sees the bare token.
 
 #### Receipts
 

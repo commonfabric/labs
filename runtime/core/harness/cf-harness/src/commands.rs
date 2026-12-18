@@ -20,10 +20,10 @@ usage: cf-harness COMMAND [--home DIRECTORY] [OPTION...]
   describe [--profile NAME | --profile-file PATH]
       Prints the capability description. With a profile, it also says what a
       session of the profile would be offered. It sends no model request.
-  run (--profile NAME | --profile-file PATH) [--keep-open] [--json] PROMPT
+  run (--profile NAME | --profile-file PATH) [--run-manifest PATH] [--keep-open] [--json] PROMPT
       Opens a session, runs one turn, prints the result, and closes the
       session. A PROMPT of `-` is read from standard input.
-  run --session SESSION [--json] [PROMPT]
+  run --session SESSION [--run-manifest PATH] [--json] [PROMPT]
       Resumes the session's run, or starts its next turn.
   serve [--requests] [--socket PATH] [--console] | serve --stdio [--requests]
       Serves the control protocol on a Unix socket, `serve.sock` of the home
@@ -233,7 +233,8 @@ fn command(mut given: Vec<String>) -> Result<u8, End> {
             describe(Arguments::read(given, &values, &[])?)
         }
         "run" => {
-            let values = with_faults(&["--profile", "--profile-file", "--session"]);
+            let values =
+                with_faults(&["--profile", "--profile-file", "--session", "--run-manifest"]);
             let flags = ["--keep-open", "--json"];
             run(Arguments::read(given, &values, &flags)?)
         }
@@ -305,6 +306,51 @@ fn describe(mut arguments: Arguments) -> Result<u8, End> {
     }
 }
 
+/// A runner may declare prompt confidentiality. Credential selection,
+/// enforcement and the read ceiling stay with the configured profile.
+fn manifest(path: String) -> Result<harness_records::PromptDeclaration, End> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Manifest {
+        r#type: String,
+        version: u32,
+        source: String,
+        #[serde(default)]
+        cfc: harness_records::PromptDeclaration,
+    }
+    let path = std::path::Path::new(&path);
+    let bytes = crate::private::read(path, crate::private::Exposure::Read)
+        .map_err(End::Arguments)?
+        .ok_or_else(|| End::Arguments("The run manifest is missing.".into()))?;
+    let fields: serde_json::Value = crate::home::parse(path, &bytes).map_err(End::Arguments)?;
+    if !fields.is_object()
+        || fields.get("cfc").is_some_and(|c| {
+            c.as_object()
+                .is_none_or(|o| o.keys().any(|k| k != "promptConfidentiality"))
+        })
+    {
+        return Err(End::Arguments(
+            "A runner can declare only cfc.promptConfidentiality.".into(),
+        ));
+    }
+    let value: Manifest = crate::home::parse(path, &bytes).map_err(End::Arguments)?;
+    // The caller's namespace in the type tag carries no authority.
+    let namespace = value
+        .r#type
+        .strip_prefix("cf-harness.")
+        .and_then(|s| s.strip_suffix("-run-manifest"));
+    if !namespace
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'))
+        || value.source != "agent-runner"
+        || value.version != 1
+    {
+        return Err(End::Arguments(
+            "Expected an agent-runner manifest at version 1.".into(),
+        ));
+    }
+    Ok(value.cfc)
+}
+
 fn run(mut arguments: Arguments) -> Result<u8, End> {
     let injected = arguments.injected()?;
     let profile = arguments.profile()?;
@@ -328,7 +374,12 @@ fn run(mut arguments: Arguments) -> Result<u8, End> {
             ));
         }
     }
+    let declaration = arguments
+        .value("--run-manifest")?
+        .map(manifest)
+        .transpose()?;
     let options = run::Options {
+        declaration,
         profile,
         session,
         prompt,

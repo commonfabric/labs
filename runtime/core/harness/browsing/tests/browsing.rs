@@ -207,6 +207,7 @@ impl Reader {
     async fn read(&self, kind: &str) -> ToolOutcome {
         self.provider
             .invoke(Call {
+                observations: None,
                 ifc: None,
                 context: &self.context,
                 tool: &ToolName::new("browser_observe").unwrap(),
@@ -430,4 +431,34 @@ async fn a_page_requires_both_bounds_and_keeps_the_first_input_across_public_cal
     assert_eq!(reader.read("text").await.disposition, Disposition::Ok);
     assert_eq!(reader.provider.retained_inputs(), Some(private));
     assert_eq!(host.recorded().len(), 2);
+}
+
+#[tokio::test]
+async fn the_host_records_script_input_handoff_and_takeover_for_the_connection() {
+    for action in [
+        "evaluate", "fill", "type", "select", "press", "handoff", "takeover", "click",
+    ] {
+        let host = BrowserHost::start(SITE, move |r| {
+            let mut page = Reply::page(
+                "https://me:secret@bread.test/news#fragment",
+                json!({"kind":"text","text":"Rye","title":"List"}),
+            );
+            if r.connection == 0 {
+                page.body["actions"] = json!([action]);
+            }
+            Some(page)
+        })
+        .unwrap();
+        let reader = Reader::open(&host, 0).await;
+        let result = reader.read("text").await;
+        assert_eq!(result.disposition, Disposition::Ok, "{action}");
+        let raw = json!(result.raw);
+        assert_eq!(raw["inline"]["written"], action != "click");
+        assert_eq!(raw["inline"]["url"], "https://bread.test/news");
+        let fresh = Reader::open(&host, 0).await;
+        assert_eq!(
+            json!(fresh.read("text").await.raw)["inline"]["written"],
+            false
+        );
+    }
 }

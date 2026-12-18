@@ -4515,8 +4515,10 @@ async fn a_context_write_requires_a_known_input_that_fits_the_declared_sink() {
     ] {
         let mut profile = profile();
         profile.enforcement = mode;
+        profile.ceiling = secret("ada");
         profile.prompt_confidentiality = prompt.then(|| sink(secret("ada")).confidentiality);
         let world = World::new(profile, vec![change()]);
+        world.script.support.lock().unwrap().service = secret("ada");
         if let Some(label) = target {
             world
                 .kit

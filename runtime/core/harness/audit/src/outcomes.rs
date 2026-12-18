@@ -157,8 +157,26 @@ impl Records {
                 .iter()
                 .find(|p| p.name == *provider)
                 .ok_or("AGENT-29: unknown provider")?;
+            let selection = matches!(&entry.source,ProviderSource::BuiltIn {provider,..} if provider=="browsing")
+                && record.tool == "browser_passage";
+            if selection {
+                require(
+                    returned.origin.is_none()
+                        && raw.label.as_ref().is_some_and(|label| {
+                            label.0.integrity.is_empty()
+                                && commonfabric_core_kernel::within_ceiling(
+                                    &conversation.0,
+                                    &label.0,
+                                )
+                        }),
+                    "BD34: inconsistent reference label",
+                )?;
+            }
             require(
-                !checked || entry.destination.is_none() || find(Check::Destination).is_some(),
+                !checked
+                    || selection
+                    || entry.destination.is_none()
+                    || find(Check::Destination).is_some(),
                 "AGENT-56: missing destination check",
             )?;
             let mut input_assumed = false;

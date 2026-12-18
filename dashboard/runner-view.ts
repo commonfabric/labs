@@ -773,20 +773,26 @@ export class RunnersView {
       context.lineWidth = 0.5;
       context.stroke();
     }
-    // A machine whose runners are all out of service is striped across.
+    // A machine whose runners are all out of service is striped across at 45
+    // degrees by every stripe that reaches into its box, including a stripe
+    // that starts past the box's right side and covers its bottom corner.
+    // At that slant, a stripe's square ends reach the box's edges at the
+    // stripe's full width. The box clips the stripes to its outline.
+    const stripe = 15;
     for (const box of layout.outOfService) {
       context.save();
+      context.lineCap = "square";
+      context.lineWidth = stripe;
       context.beginPath();
       context.roundRect(box.x, box.y, box.width, box.height, 7);
       context.clip();
       context.beginPath();
-      for (let x = box.x - box.height; x < box.x + box.width; x += 42) {
+      for (let x = box.x - box.height; x < box.x + box.width + stripe; x += 42) {
         context.moveTo(x, box.y + box.height);
         context.lineTo(x + box.height, box.y);
       }
       context.globalAlpha = 0.06;
       context.strokeStyle = text;
-      context.lineWidth = 15;
       context.stroke();
       context.restore();
     }

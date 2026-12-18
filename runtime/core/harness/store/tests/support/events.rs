@@ -7,6 +7,7 @@ use std::fs;
 
 pub fn snapshot(id: &str, key: Option<&str>) -> Snapshot {
     Snapshot {
+        prompt_from_request: false,
         schema: Stamp::current(),
         session: id.into(),
         opened: Timestamp(1),

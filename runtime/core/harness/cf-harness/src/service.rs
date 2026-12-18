@@ -930,7 +930,14 @@ impl Service {
             agent: field(supplied.agent),
             service: field(supplied.service),
         };
+        if params.prompt_confidentiality.is_some() && !grant.inline_profiles {
+            return Err(caller(
+                Class::authority(),
+                "This connection cannot declare a prompt label.",
+            ));
+        }
         Ok(OpenRequest {
+            prompt_confidentiality: params.prompt_confidentiality,
             session,
             profile: params.profile,
             idempotency_key: params.idempotency_key,
@@ -957,11 +964,6 @@ impl Service {
         grant: &Grant,
         params: SessionOpenParams,
     ) -> Refused<SessionId> {
-        if let Some(key) = &params.idempotency_key
-            && let Some(session) = self.session_of_key(key)?
-        {
-            return Ok(session);
-        }
         let request = self.request(grant, Self::mint()?, params)?;
         let session = request.session.clone();
         let sent = Sent {
@@ -1190,6 +1192,30 @@ impl Service {
         Ok(())
     }
 
+    pub(crate) fn check_prompt(
+        &self,
+        session: &SessionId,
+        declared: &Option<harness_records::Confidentiality>,
+    ) -> Refused<()> {
+        let stored = self.stored(session)?;
+        // A named deployment profile declares its fixed label for every
+        // turn. A submitter's declaration must instead accompany each turn.
+        if declared.is_none()
+            && !stored.snapshot.prompt_from_request
+            && stored.snapshot.profile_name.is_some()
+        {
+            return Ok(());
+        }
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/132
+        if !harness_loop::same_prompt(&stored.snapshot.profile.prompt_confidentiality, declared) {
+            return Err(configuration_at(
+                "prompt_confidentiality",
+                "prompt_label_mismatch: the declaration differs from the session's.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Starts a turn, and carries its run in a task of its own (RUN-3).
     pub(crate) async fn start_turn(
         self: &Arc<Self>,
@@ -1214,7 +1240,9 @@ impl Service {
         params: TurnStartParams,
         lease: Option<Arc<Lease>>,
     ) -> Refused<TurnResult> {
+        self.check_prompt(&params.session, &params.prompt_confidentiality)?;
         let TurnStartParams {
+            prompt_confidentiality: _,
             session,
             parts,
             idempotency_key,
@@ -1299,7 +1327,8 @@ impl Service {
         grant: &Grant,
         params: TurnMessageParams,
     ) -> Refused<TurnResult> {
-        let TurnMessageParams { session, parts } = params;
+        self.check_prompt(&params.session, &params.prompt_confidentiality)?;
+        let TurnMessageParams { session, parts, .. } = params;
         let slot = self.slot(&session);
         let _lifecycle = slot.lifecycle.lock().await;
         self.used(&session, &slot);

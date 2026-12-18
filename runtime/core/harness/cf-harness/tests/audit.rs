@@ -836,3 +836,67 @@ fn audit_accepts_a_repeated_prompt_binding_only_in_its_own_turn() {
         );
     }
 }
+
+#[test]
+fn a_declared_prompt_and_a_later_read_both_constrain_the_sink() {
+    let label = json!([[{"user":"baker"}]]);
+    let secret =
+        json!({"confidentiality":[[{"user":"baker"}],[{"service":"health"}]],"integrity":[]});
+    let mut script = bakery();
+    script.tools[1].sink = Some(serde_json::from_value(json!({"confidentiality":label})).unwrap());
+    script.calls[0].outcome.label = Some(serde_json::from_value(secret.clone()).unwrap());
+    script.calls.swap(0, 1);
+    let write = || calls("place_order", json!({"loaves":1}));
+    let mut world = World::with_endpoint(
+        vec![
+            write(),
+            calls("list_flavors", json!({})),
+            write(),
+            says("Done."),
+        ],
+        script,
+        0,
+    );
+    world.profile.enforcement = harness_records::EnforcementMode::EnforceExplicit;
+    world.profile.ceiling = serde_json::from_value(secret.clone()).unwrap();
+    world.configure(&json!({"gateways":{"kit":{"service":secret}}}));
+    world.write_profiles();
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let open = client.raw(
+        "open",
+        "session.open",
+        json!({"profile":{"name":"main"},"promptConfidentiality":label}),
+    );
+    let id =
+        harness_records::SessionId::from(open["result"]["session"]["session"].as_str().unwrap());
+    let reply=client.raw("start","turn.start",json!({"session":id,"promptConfidentiality":label,"parts":[{"role":"context","text":"Order."}]}));
+    assert!(reply["result"].is_object(), "{reply}");
+    client.after_runs(&id, 1);
+    let path = world.export_directory("declared");
+    let files = client.export(&id, &path);
+    let events = event_lines(&files["events.jsonl"]);
+    let gates: Vec<_> = events
+        .iter()
+        .filter(|e| e["body"]["check"] == "gate")
+        .filter_map(|e| e["body"]["reason"].as_str())
+        .collect();
+    assert_eq!(
+        gates,
+        [
+            harness_records::write_reason::FITS,
+            harness_records::write_reason::EXCEEDS
+        ]
+    );
+    let endpoint = world.endpoint.as_ref().unwrap();
+    assert_eq!(endpoint.calls().len(), 2);
+    let posted = endpoint
+        .received()
+        .iter()
+        .find_map(|hit| hit.call())
+        .unwrap()
+        .ifc
+        .unwrap();
+    assert_eq!(json!(posted.label)["confidentiality"], label);
+    harness_audit::audit(&path, None).unwrap();
+}

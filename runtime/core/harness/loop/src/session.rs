@@ -54,6 +54,8 @@ pub(crate) fn enforcing(mode: EnforcementMode) -> bool {
 /// A request to open a session.
 #[derive(Clone, Debug)]
 pub struct OpenRequest {
+    /// The host's declaration for a profile with no fixed prompt label.
+    pub prompt_confidentiality: Option<harness_records::Confidentiality>,
     /// The identifier the session takes. The caller of the loop makes it,
     /// and one that would name a path is refused (AGENT-52).
     pub session: SessionId,
@@ -342,6 +344,57 @@ impl Harness {
         &self.shared.setup
     }
 
+    fn request_profile(
+        &self,
+        request: &OpenRequest,
+    ) -> Result<(Option<harness_records::ProfileName>, Profile), Failure> {
+        let setup = self.setup();
+        let (profile_name, mut profile) = match &request.profile {
+            ProfileChoice::Name(name) => {
+                let profile = setup.profiles.profile(name).ok_or_else(|| {
+                    configuration_at(
+                        "profile",
+                        "The configuration holds no profile of that name.",
+                    )
+                })?;
+                (Some(name.clone()), profile)
+            }
+            ProfileChoice::Inline(profile) => (None, (**profile).clone()),
+        };
+        if let Some(label) = &request.prompt_confidentiality {
+            if profile.prompt_confidentiality.is_some()
+                && !labels::same_prompt(
+                    &profile.prompt_confidentiality,
+                    &request.prompt_confidentiality,
+                )
+            {
+                return Err(prompt_mismatch());
+            }
+            profile.prompt_confidentiality = Some(label.clone());
+        }
+        Ok((profile_name, profile))
+    }
+
+    fn retry(
+        &self,
+        session: SessionId,
+        prompt: &Option<harness_records::Confidentiality>,
+    ) -> Result<Opened, Failure> {
+        let stored = self
+            .setup()
+            .store
+            .session(&session)
+            .map_err(failure::store)?
+            .ok_or_else(|| failure::corrupt("The keyed session is missing."))?;
+        if !labels::same_prompt(&stored.snapshot.profile.prompt_confidentiality, prompt) {
+            return Err(prompt_mismatch());
+        }
+        Ok(Opened {
+            session,
+            existing: true,
+        })
+    }
+
     /// Opens a session: selects its gateway, opens its providers, and
     /// stores its snapshot. The session is durable when this returns
     /// (AGENT-7). A configuration with no gateway or no model for the
@@ -362,10 +415,8 @@ impl Harness {
                 .session_by_key(key)
                 .map_err(failure::store)?
         {
-            return Ok(Opened {
-                session,
-                existing: true,
-            });
+            let (_, profile) = self.request_profile(&request)?;
+            return self.retry(session, &profile.prompt_confidentiality);
         }
         let draft = self.draft(request, parent.as_ref()).await?;
         self.commit(draft, parent).await
@@ -388,18 +439,7 @@ impl Harness {
                 "The session's identifier is not one.",
             ));
         }
-        let (profile_name, profile) = match &request.profile {
-            ProfileChoice::Name(name) => {
-                let profile = setup.profiles.profile(name).ok_or_else(|| {
-                    configuration_at(
-                        "profile",
-                        "The configuration holds no profile of that name.",
-                    )
-                })?;
-                (Some(name.clone()), profile)
-            }
-            ProfileChoice::Inline(profile) => (None, (**profile).clone()),
-        };
+        let (profile_name, profile) = self.request_profile(&request)?;
         if let Some(refusal) = unlabeled_entry(&profile) {
             return Err(refusal);
         }
@@ -503,6 +543,7 @@ impl Harness {
             reduced_assurance.push(ReducedAssurance::GeneralNetwork);
         }
         let snapshot = Snapshot {
+            prompt_from_request: request.prompt_confidentiality.is_some(),
             schema: Stamp::current(),
             session: request.session.clone(),
             opened: now,
@@ -588,10 +629,7 @@ impl Harness {
             Ok(Created::New(_)) => setup.store.session(&live.id),
             Ok(Created::Existing(session)) => {
                 live.close_providers().await;
-                return Ok(Opened {
-                    session,
-                    existing: true,
-                });
+                return self.retry(session, &live.snapshot.profile.prompt_confidentiality);
             }
             Err(error) => Err(error),
         };
@@ -808,11 +846,16 @@ impl Harness {
             (Some(name), _) => setup.profiles.profile(name),
             (None, inline) => inline,
         };
-        let Some(profile) = profile else {
+        let Some(mut profile) = profile else {
             // The configuration no longer holds the profile, or the session
             // was opened from one of its own that the restore was not given.
             return Err(self.refuse_restore(session, "profile").await);
         };
+        if snapshot.prompt_from_request && profile.prompt_confidentiality.is_none() {
+            profile
+                .prompt_confidentiality
+                .clone_from(&snapshot.profile.prompt_confidentiality);
+        }
         let current = digests(&profile);
         if let Some(field) = differing(&current, &snapshot.profile) {
             return Err(self.refuse_restore(session, field).await);
@@ -1167,10 +1210,13 @@ impl Harness {
         let mut decisions = Vec::new();
         let mut refused = false;
         for (index, part) in parts.into_iter().enumerate() {
-            let label = match &part.label {
+            let mut label = match &part.label {
                 Some(stated) => labels::join(stated, default),
                 None => default.clone(),
             };
+            if let Some(prompt) = &live.profile().prompt_confidentiality {
+                labels::include_prompt(&mut label, prompt);
+            }
             if mode != EnforcementMode::Disabled && !labels::within(&label, ceiling) {
                 refused |= enforcing(mode);
                 decisions.push(Decision {
@@ -1745,6 +1791,13 @@ fn same_tools(
         })
 }
 
+fn prompt_mismatch() -> Failure {
+    configuration_at(
+        "prompt_confidentiality",
+        "The declared prompt label differs from the session's.",
+    )
+}
+
 /// The first field in which the parts of two profiles that bear authority
 /// differ: the mounts, the policy, the model, and each provider's entry
 /// (RUN-5).
@@ -1755,7 +1808,11 @@ fn differing(current: &SnapshotProfile, snapshot: &SnapshotProfile) -> Option<&'
         ("enforcement", current.enforcement == snapshot.enforcement),
         (
             "prompt_confidentiality",
-            current.prompt_confidentiality == snapshot.prompt_confidentiality,
+            // SPEC-PENDING https://github.com/commonfabric/specs/pull/132
+            labels::same_prompt(
+                &current.prompt_confidentiality,
+                &snapshot.prompt_confidentiality,
+            ),
         ),
         ("mounts", current.mounts == snapshot.mounts),
         (

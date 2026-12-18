@@ -104,9 +104,31 @@ pub struct Reference {
     pub held: Option<HeldValue>,
 }
 
+/// The run's clock and the views this provider has shown in this run.
+/// A provider may select evidence only from a view the loop admitted.
+pub trait Observations: Send + Sync {
+    fn now(&self) -> harness_records::Timestamp;
+    fn label_assumed(&self) -> bool;
+
+    /// Visits this provider's successful views newest first, stopping
+    /// when the visitor returns true.
+    fn visit(&self, visitor: &mut dyn FnMut(Observation<'_>) -> bool) -> Result<(), Fault>;
+}
+
+/// A view and its private source record.
+pub struct Observation<'a> {
+    pub tool: &'a str,
+    pub shown: &'a harness_records::ShownView,
+    pub label: &'a harness_records::Label,
+    pub origin: &'a harness_records::StatedOrigin,
+    pub raw: &'a Value,
+}
+
 /// One call of a tool.
 #[derive(Clone, Copy)]
 pub struct Call<'a> {
+    /// Present for a provider running inside the loop.
+    pub observations: Option<&'a dyn Observations>,
     /// The call's context: its identifier, the session's and the run's, the
     /// ceiling, the conversation's label as it stood at the response that
     /// made the call, the evidence of the turn's direct commands, and a
@@ -137,6 +159,12 @@ pub struct Call<'a> {
 /// Every method takes `&self`: the loop calls `invoke` for several reads at
 /// the same time (AGENT-13).
 pub trait Provider: Send + Sync {
+    /// A local selection from this provider's admitted observations makes
+    /// no host request. Its reference inherits the conversation's label.
+    fn selects_observation(&self, _tool: &ToolName) -> bool {
+        false
+    }
+
     /// Opens the provider for a session and returns the tools it describes.
     /// It is called once when the session is accepted, and again when the
     /// session's providers are opened for a later turn or for a resume

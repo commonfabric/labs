@@ -534,6 +534,7 @@ impl Run {
             () = clock.at(first) => false,
         };
         let mut outcome = provider.outcome(Call {
+            observations: Some(&files),
             ifc: prepared.ifc.as_ref(),
             context: &context,
             tool: &tool.descriptor.name,
@@ -806,7 +807,11 @@ impl Run {
                     .refuse(prepared, Shown::refused(LoopClass::Ceiling.into(), NO_FLOW))
                     .await;
             }
-            if let Some(destination) = &entry.destination {
+            if let Some(destination) = &entry.destination
+                && !self.live.providers[*place]
+                    .provider
+                    .selects_observation(&descriptor.name)
+            {
                 let mut sent = head.conversation.clone();
                 if let Some(input) = &prepared.ifc {
                     labels::include_inputs(&mut sent, &input.label);
@@ -928,6 +933,7 @@ impl Run {
         let progress = self.progress(prepared);
         let files = self.call_files(place, prepared);
         let call = Call {
+            observations: Some(&files),
             ifc: prepared.ifc.as_ref(),
             context: &context,
             tool: &tool.descriptor.name,
@@ -971,6 +977,15 @@ impl Run {
             })
             .collect();
         CallFiles {
+            selects: prepared.tool.as_ref().is_some_and(|t| {
+                self.live.providers[place]
+                    .provider
+                    .selects_observation(&t.descriptor.name)
+            }),
+            clock: &*self.h.setup().clock,
+            assumed: self.live.assumed(),
+            provider: &self.live.providers[place].name,
+            run: &self.flight.run,
             files: &self.files,
             passed,
             stored: &self.live.providers[place].stored,
@@ -995,6 +1010,7 @@ impl Run {
         let progress = self.progress(prepared);
         let files = self.call_files(*place, prepared);
         let call = Call {
+            observations: Some(&files),
             ifc: prepared.ifc.as_ref(),
             context: &context,
             tool: &tool.descriptor.name,
@@ -1320,7 +1336,20 @@ impl Run {
                 {
                     labels::include_inputs(minimum.get_or_insert_default(), &inputs);
                 }
-                let assigned = assign(entry.trust, &returned, minimum.as_ref(), &passed);
+                let assigned = if prepared.tool.as_ref().is_some_and(|t| {
+                    self.live.providers[place]
+                        .provider
+                        .selects_observation(&t.descriptor.name)
+                }) {
+                    let mut label = Label::default();
+                    labels::include_inputs(&mut label, &head.conversation);
+                    if let Some(source) = &returned.label {
+                        labels::include_inputs(&mut label, source);
+                    }
+                    Some(label)
+                } else {
+                    assign(entry.trust, &returned, minimum.as_ref(), &passed)
+                };
                 // The raw record keeps the outcome whole, as the provider
                 // returned it.
                 let outcome = *returned;

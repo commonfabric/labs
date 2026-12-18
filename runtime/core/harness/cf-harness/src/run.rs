@@ -28,6 +28,7 @@ use crate::{
 /// What the command line of `run` states.
 #[derive(Debug, Default)]
 pub(crate) struct Options {
+    pub(crate) declaration: Option<harness_records::PromptDeclaration>,
     pub(crate) profile: Option<ProfileChoice>,
     pub(crate) session: Option<SessionId>,
     pub(crate) prompt: Option<String>,
@@ -145,7 +146,7 @@ impl Client {
                         return Err(Stopped::Interrupted);
                     }
                     canceled = true;
-                    let cancel = Call::TurnCancel(SessionParams { session: session.clone() });
+                    let cancel = Call::TurnCancel(SessionParams { resume:None, session: session.clone() });
                     self.send(&cancel).await?;
                     continue;
                 }
@@ -212,6 +213,11 @@ async fn connected(
     let service = Service::open(home, configuration, &options.injected)?;
     service.retain().await?;
     if let Some(session) = &options.session {
+        if options.prompt.is_some() || options.declaration.is_some() {
+            service
+                .check_prompt(session, &options.prompt_label())
+                .map_err(Stopped::Refused)?;
+        }
         service.resume(Some(session)).await?;
     }
     let (near, far) = tokio::io::duplex(64 * 1024);
@@ -282,7 +288,7 @@ async fn one_turn(
             return Err(Stopped::Interrupted);
         }
     };
-    let turn = turn(client, &state, options.prompt.as_deref(), line, interrupts).await;
+    let turn = turn(client, &state, options, line, interrupts).await;
     if closes {
         let closed = close(client, state.session).await;
         // What became of the turn is said first.
@@ -296,7 +302,10 @@ async fn one_turn(
 /// Closes the session the command opened. A harness that does not respond
 /// within the bound is not waited for.
 async fn close(client: &mut Client, session: SessionId) -> Result<(), Stopped> {
-    let close = Call::SessionClose(SessionParams { session });
+    let close = Call::SessionClose(SessionParams {
+        resume: None,
+        session,
+    });
     let closed = client.request::<SessionResult>(&close);
     match tokio::time::timeout(CLOSE_WAIT, closed).await {
         Ok(closed) => closed.map(|_| ()),
@@ -306,9 +315,18 @@ async fn close(client: &mut Client, session: SessionId) -> Result<(), Stopped> {
     }
 }
 
+impl Options {
+    fn prompt_label(&self) -> Option<harness_records::Confidentiality> {
+        self.declaration
+            .as_ref()
+            .and_then(|cfc| cfc.prompt_confidentiality.clone())
+    }
+}
+
 async fn session(client: &mut Client, options: &Options) -> Result<SessionState, Stopped> {
     if let Some(session) = &options.session {
         let get = Call::SessionGet(SessionParams {
+            resume: options.declaration.clone(),
             session: session.clone(),
         });
         return Ok(client.request::<SessionResult>(&get).await?.session);
@@ -318,6 +336,7 @@ async fn session(client: &mut Client, options: &Options) -> Result<SessionState,
         .clone()
         .ok_or_else(|| "A session needs a profile.".to_owned())?;
     let open = Call::SessionOpen(SessionOpenParams {
+        prompt_confidentiality: options.prompt_label(),
         profile,
         child_profiles: Default::default(),
         idempotency_key: None,
@@ -331,7 +350,7 @@ async fn session(client: &mut Client, options: &Options) -> Result<SessionState,
 async fn turn(
     client: &mut Client,
     state: &SessionState,
-    prompt: Option<&str>,
+    options: &Options,
     line: Option<&CommandLine>,
     interrupts: &mut Signal,
 ) -> Result<SentReport, Stopped> {
@@ -344,7 +363,7 @@ async fn turn(
     let followed = client.request::<EventsFollowResult>(&follow);
     unless_interrupted(interrupts, followed).await?;
 
-    let run = match (in_flight(state), prompt) {
+    let run = match (in_flight(state), options.prompt.as_deref()) {
         // The session's run was in flight when its process ended, and the
         // service has resumed it (RUN-25).
         (Some(run), None) => run,
@@ -361,7 +380,14 @@ async fn turn(
                     data: None,
                 },
             };
+            let prompt_confidentiality = match (&options.declaration, &options.profile) {
+                (None, Some(ProfileChoice::Inline(profile))) => {
+                    profile.prompt_confidentiality.clone()
+                }
+                _ => options.prompt_label(),
+            };
             let start = Call::TurnStart(TurnStartParams {
+                prompt_confidentiality,
                 session: session.clone(),
                 parts: vec![part],
                 idempotency_key: None,

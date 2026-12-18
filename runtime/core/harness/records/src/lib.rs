@@ -121,8 +121,8 @@ macro_rules! records {
 
 records!(
     // The control protocol.
-    Message = 4,
-    Request = 4,
+    Message = 5,
+    Request = 5,
     Response = 2,
     EventFrame = 3,
     NoticeFrame = 1,
@@ -130,13 +130,13 @@ records!(
     ConnectResult = 1,
     DescribeParams = 4,
     CapabilityDescription = 2,
-    SessionOpenParams = 3,
-    SessionParams = 1,
+    SessionOpenParams = 4,
+    SessionParams = 2,
     SessionListParams = 1,
     SessionResult = 2,
     SessionListResult = 1,
-    TurnStartParams = 3,
-    TurnMessageParams = 3,
+    TurnStartParams = 4,
+    TurnMessageParams = 4,
     TurnResult = 1,
     EventsReadParams = 1,
     EventsReadResult = 3,
@@ -151,7 +151,7 @@ records!(
     SentEvent = 3,
     Notice = 1,
     // The records of a session.
-    Snapshot = 3,
+    Snapshot = 4,
     TerminalReport = 2,
     Failure = 2,
     HandleTable = 2,

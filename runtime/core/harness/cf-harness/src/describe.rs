@@ -93,6 +93,7 @@ async fn offer(
     child_profiles: &BTreeMap<ProfileName, Profile>,
 ) -> Result<Offer, ProtocolError> {
     let params = SessionOpenParams {
+        prompt_confidentiality: None,
         profile,
         child_profiles: child_profiles.clone(),
         idempotency_key: None,
