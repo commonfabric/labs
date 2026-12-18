@@ -176,7 +176,12 @@ async fn compare_world(dir: &Path, app: &Inbox, shared: bool) -> Vec<Vec<u8>> {
 #[tokio::test]
 async fn t_conn_14() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Binary::launch(dir.path(), json!({}));
+    let server = Binary::launch(
+        dir.path(),
+        json!({"creators":{(did(&id(1))):3,(did(&id(2))):1}}),
+    );
+    // The issuer of the control delegation needs a local revocation authority.
+    create(&mut server.socket(2).await, &genesis(2, 2, 7)).await;
     let mut owner = server.socket(1).await;
     let space = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let app = Inbox::install(&mut owner, space).await;
@@ -292,7 +297,12 @@ async fn bounded_reads_allow_public_events_and_outcomes() {
 #[tokio::test]
 async fn t_ident_14() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Binary::launch(dir.path(), json!({}));
+    let server = Binary::launch(
+        dir.path(),
+        json!({"creators":{(did(&id(1))):3,(did(&id(2))):1}}),
+    );
+    // The issuer of the control delegation needs a local revocation authority.
+    create(&mut server.socket(2).await, &genesis(2, 2, 7)).await;
     let mut owner = server.socket(1).await;
     let home = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
     let app = Inbox::install(&mut owner, home).await;

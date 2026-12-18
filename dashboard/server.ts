@@ -61,6 +61,7 @@ import {
 } from "./types.ts";
 import { livePages } from "./live-page.ts";
 import { tilePageRoute } from "./tile-page.ts";
+import { dashboardRunnerController, type RunnerController } from "./runner-controller.ts";
 import { dashboardRunnersGitHub, RunnersFeed } from "./runners-feed.ts";
 import { runnersPage } from "./runners-page.ts";
 import {
@@ -95,7 +96,14 @@ const RUNNERS_FILES = {
   recent: dashboardCacheFile("fabric-wall-runners-recent.json"),
   labels: dashboardCacheFile("fabric-wall-runners-labels.json"),
 };
-let runnersFeed = new RunnersFeed(dashboardRunnersGitHub(), githubWebhooks, SERVING_VERSION, RUNNERS_FILES);
+const runnerController = dashboardRunnerController();
+let runnersFeed = new RunnersFeed(
+  dashboardRunnersGitHub(),
+  githubWebhooks,
+  SERVING_VERSION,
+  RUNNERS_FILES,
+  runnerController,
+);
 const views = new Map<string, TileView>();
 const lastRun = new Map<string, number>();
 const activityBadges = new Map<string, string>();
@@ -944,21 +952,22 @@ export async function serveTick(
 }
 
 // The side effects: serve, collect once, keep collecting, and follow the
-// GitHub webhook relay. Running the file starts them; importing it does not.
-// Serving comes first, so a port that cannot be bound stops the dashboard
-// before it reaches any source. A relay connection that cannot be opened is
-// tried again on each tick.
+// GitHub webhook relay and the CI runner controller. Running the file starts
+// them; importing it does not. Serving comes first, so a port that cannot be
+// bound stops the dashboard before it reaches any source. A connection to the
+// relay or the controller that cannot be opened is tried again on each tick.
 export function start(
   serve: typeof Deno.serve = Deno.serve,
   collect: () => void | Promise<void> = tick,
   webhooks: GitHubWebhooks = githubWebhooks,
+  controller: RunnerController = runnerController,
 ) {
   const server = serve({
     port: PORT,
     onListen: () => console.log(`\n  Dashboard LIVE:  http://localhost:${PORT}\n  ${TILES.length} tiles registered.\n`),
   }, handle);
-  if (webhooks !== githubWebhooks) {
-    runnersFeed = new RunnersFeed(dashboardRunnersGitHub(), webhooks, SERVING_VERSION, RUNNERS_FILES);
+  if (webhooks !== githubWebhooks || controller !== runnerController) {
+    runnersFeed = new RunnersFeed(dashboardRunnersGitHub(), webhooks, SERVING_VERSION, RUNNERS_FILES, controller);
   }
   // Taken in once every other listener, the run lists among them, has taken
   // the delivery in.
@@ -971,10 +980,12 @@ export function start(
     })
   );
   void webhooks.connect();
+  void controller.connect();
   collect();
   // Returned so a caller can run one turn of the clock on demand.
   const onTick = () => {
     void webhooks.connect();
+    void controller.connect();
     runnersFeed.tick().catch((error) =>
       console.error("runners page: keeping it current failed:", error)
     );

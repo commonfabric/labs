@@ -1,6 +1,6 @@
 # Queries, views, and rules
 
-Module 07 of [the compiled row runtime](README.md). It says what each query
+Module 07 of [the runtime](README.md). It says what each query
 operator means, how a query is answered at size, when work is kept between
 reads and when it is dropped, how a subscriber is told of a change, how
 viewers share work, and how a rule fires. Review it with knowledge of query
@@ -1052,6 +1052,23 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
 
 ## Open questions
 
+- **An index that a reader needs and the owner did not declare.**
+  PLAN-101 declares a relation's indexes from the plan that owns the
+  relation. A pattern that reads another pattern's collection, through a
+  binding made after both were installed or through a reference it is
+  given at run time, has its query built when the binding is made, from
+  its own shape and the owner's columns (DATA-46, DATA-48). A filter or an
+  order on a field that none of the owner's views selects or orders on
+  then has no index, and the read walks the owner's relation. No compiler
+  can report this as VIEW-11 requires, because neither plan names the
+  other when it is compiled. For an invented example, a delivery pattern
+  installed after the bakery's order pattern lists the orders by delivery
+  date, which none of the bakery's views orders on. A query the owner
+  exports (DATA-52) is served by the owner's indexes, and so serves only
+  the readers the owner expected. Whether a binding may declare indexes
+  on the owner's relation, as VIEW-77 does for an interface relation,
+  which partition pays for them, when they are dropped, and how their cost
+  is reported when the binding is made, is not decided.
 - **When the compiler declares a derived relation.** VIEW-19 needs a rule
   an author can predict. The candidates are a declared bound on a
   relation's size, and a default that every window over a computed value

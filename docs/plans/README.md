@@ -10,15 +10,20 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
-- [The compiled row runtime](compiled-row-runtime/README.md) builds the
-  runtime that [its specification](../specs/compiled-row-runtime/README.md)
-  describes: a rewrite of most of the runtime, in which a pattern compiles
+- [The runtime plan](compiled-row-runtime/README.md) implements
+  [the specification](../specs/compiled-row-runtime/README.md). A pattern compiles
   to a verified plan and one Rust core runs plans on the server and in the
   browser. The plan is one file per milestone, each with work packages a
   coordinating agent delegates to subagents and a gate a person decides.
   Milestones 0 to 6 measure today's runtime, build the core, and hold every
   single-server latency target on hand-written plans before a compiler is
   written.
+- [Improving pattern creation with an evaluation loop](pattern-creation-eval/README.md)
+  splits pattern creation at a framework-agnostic spec seam into two evaluation
+  pipelines sharing one calibrated judge: one that improves spec generation and
+  research from invented situations, and one that starts from fixed curriculum
+  specs to improve the runtime's builder prompt, documentation,
+  examples, compiler error messages, harness, and pattern language.
 - [Sending a pattern's navigation to the document that raised it](navigate-to-the-raising-document.md)
   carries the document an event came from through to the navigation, in
   process and through a served intent's root event id, so that when several

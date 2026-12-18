@@ -108,6 +108,34 @@ pub(super) struct Edits {
 }
 
 impl Edits {
+    /// Stages a defaulted singleton on its first edit. The history writer
+    /// needs the same predecessor and labels that the viewer received.
+    pub(super) fn seed_text(
+        tx: &Transaction,
+        plan: &ExecutablePlan,
+        projection: &world::Projection,
+        input: InputId,
+        result: &mut EventOverlay,
+    ) -> HostResult<()> {
+        let (row, _) = projection
+            .world
+            .inputs
+            .get(&input)
+            .ok_or("Missing editor input")?;
+        if tx
+            .overlay
+            .get(key(plan, row.relation), row.id.as_bytes())?
+            .is_none()
+        {
+            Self {
+                edited: [row.clone()].into(),
+                ..Default::default()
+            }
+            .persist(tx, plan, projection, result)?;
+        }
+        Ok(())
+    }
+
     pub fn apply(
         &mut self,
         world: &mut commonfabric_core_exec::World,

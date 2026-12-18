@@ -148,7 +148,7 @@ impl<'a> Lower<'a, '_> {
             f.block.exit = Exit::Return {
                 value: Some(check.id),
             };
-            let params = compact_block(&mut f.block, Some(item.id))?;
+            let params = compact_block(&self.plan.functions, &mut f.block, Some(item.id))?;
             let mut inputs = vec![];
             let mut arguments = vec![];
             let mut eligible = true;

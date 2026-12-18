@@ -364,7 +364,12 @@ impl Live {
                             return Ok(None);
                         }
                         crate::exec_core::install::initial_state(
-                            store, instance, actor, bindings, initial,
+                            store,
+                            instance,
+                            actor,
+                            bindings,
+                            lock.as_deref().ok_or_else(invalid)?,
+                            initial,
                         )
                         .map(Some)
                         .map_err(|_| invalid())

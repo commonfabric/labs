@@ -1,4 +1,4 @@
-# Home fidelity on Compiled Row Runtime v2
+# Home fidelity on the runtime
 
 ## Wave 30 polymorphism and fidelity scorecard
 

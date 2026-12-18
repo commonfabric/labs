@@ -381,16 +381,71 @@ fn has_nested_return(body: &Block) -> bool {
     false
 }
 
+/// The ambient space boundary at an outside destination (SPACE-21).
+/// A missing or fenced member relation grants no public access.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkAudience {
+    everyone_reads: bool,
+    withheld_by_selector: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LinkAudience {
+    pub fn new(members: &commonfabric_core_store::members::Members) -> Self {
+        use commonfabric_core_store::members::Subject;
+        Self {
+            withheld_by_selector: false,
+            everyone_reads: members
+                .get(Subject::Everyone)
+                .is_some_and(|m| m.role.can_read()),
+        }
+    }
+
+    /// A mounted destination also reveals the queries that selected its ancestors.
+    pub fn for_mount(self, plan: &ExecutablePlan, path: impl IntoIterator<Item = ViewId>) -> Self {
+        Self {
+            withheld_by_selector: self.withheld_by_selector
+                || path.into_iter().any(|view| !self.permits(plan, view)),
+            ..self
+        }
+    }
+
+    // Local membership reads rely on the space boundary during evaluation.
+    // At public egress the row must also fit that boundary. Check the
+    // producing query so unrelated views keep their own release decisions.
+    fn permits(self, plan: &ExecutablePlan, view: ViewId) -> bool {
+        if self.withheld_by_selector {
+            return false;
+        }
+        if self.everyone_reads {
+            return true;
+        }
+        let (_, mut seen) = plan.queries[&plan.views[&view].query].dependencies(plan);
+        let mut pending: Vec<_> = seen.iter().copied().collect();
+        while let Some(id) = pending.pop() {
+            let function = &plan.functions[id.0 as usize];
+            if function.body.reads_viewer_role() || function.body.reads_space_members() {
+                return false;
+            }
+            pending.extend(function.calls.iter().copied().filter(|id| seen.insert(*id)));
+        }
+        true
+    }
+}
+
 /// Replaces link columns with the checked display values before diffing.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn release_links(
     plan: &ExecutablePlan,
+    audience: LinkAudience,
     image: &mut Image,
     mut address: impl FnMut([u8; 32]) -> Option<String>,
     valid: impl Fn(&str) -> bool,
 ) {
     for (&(view, _), output) in image {
         let mut released = PlanSet::new();
+        let mut permits_outside = None;
         for hole in plan
             .templates
             .values()
@@ -410,12 +465,13 @@ pub fn release_links(
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
                     (SinkClass::OutsideLink, Some(Stored::Text(bytes)))
-                        if commonfabric_core_kernel::links::can_release(
-                            &output.existence,
-                            &row.label,
-                            &field.labels,
-                            constant,
-                        ) =>
+                        if *permits_outside.get_or_insert_with(|| audience.permits(plan, view))
+                            && commonfabric_core_kernel::links::can_release(
+                                &output.existence,
+                                &row.label,
+                                &field.labels,
+                                constant,
+                            ) =>
                     {
                         std::str::from_utf8(bytes)
                             .ok()
@@ -655,8 +711,20 @@ fn application_support(
     Ok(support)
 }
 
-// Applications follow shared rows. Member views select bound fields from the
-// provider's own partition. Both clearances must admit the whole selection.
+/// Packs the requested columns of a delivered row in the session's partition.
+/// Both session and display clearances must admit the entire selection.
+pub fn pack_reference(
+    evaluator: &Evaluator,
+    display: &Clearance,
+    key: &RowKey,
+    labels: &mut LabelDictionary,
+    selected: &PlanKeys<FieldUse>,
+) -> Result<Row, Refusal> {
+    support_row(evaluator, display, key, labels, Some(selected))
+}
+
+// Application references can follow only shared rows. Member views and
+// direct exports select columns in the session's own partition.
 pub(super) fn support_row(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -693,21 +761,26 @@ pub(super) fn support_row(
         }
     }
     let mut fields = PlanTable::new();
-    for (&field, value) in &target.fields {
-        if selected.is_some_and(|s| {
-            !s.contains(&FieldUse {
-                relation: key.relation,
-                field,
-            })
-        }) {
+    // Absence is observable and carries the same declared floor as a value.
+    for (&field, column) in &plan.relations[&key.relation].fields {
+        let address = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if selected.is_some_and(|s| !s.contains(&address)) {
             continue;
         }
-        let ty = &plan.relations[&key.relation].fields[&field].ty;
+        if plan.interface.field_scopes.contains_key(&address)
+            && !evaluator.world.scoped_fields.contains(&address)
+        {
+            return Err(Refusal::Refused);
+        }
+        let ty = &column.ty;
         let value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
-            Some(value),
+            target.fields.get(&field),
             labels,
         )?;
         for c in clearances {

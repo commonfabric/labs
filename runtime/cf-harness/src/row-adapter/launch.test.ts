@@ -35,93 +35,97 @@ async function withRun(
     ) => Promise<{ code: number; stderr: string; stdout: string }>;
   }) => Promise<void>,
 ) {
-  await withDeployment(async ({ key, space, identity, withDirectory }) => {
-    const dir = await Deno.makeTempDir();
-    try {
-      const seed = crypto.getRandomValues(new Uint8Array(32));
-      const agent = new SigningKey(seed);
-      const middle = new SigningKey();
-      const grant = {
-        kind: "acts-for",
-        scope: {
-          ...fullScope,
-          spaces: [didFromDigest(Uint8Array.fromHex(space))],
-        },
-        notBefore: BigInt(Date.now() - 1000),
-        expires: BigInt(Date.now() + 60000),
-      } as const;
-      await Deno.writeFile(join(dir, "agent.key"), seed);
-      const legacy = await crypto.subtle.generateKey("Ed25519", true, [
-        "sign",
-        "verify",
-      ]);
-      await Deno.writeFile(
-        join(dir, "legacy.key"),
-        new Uint8Array(
-          await crypto.subtle.exportKey("pkcs8", legacy.privateKey),
-        ),
-      );
-      for (
-        const [name, from, to] of [
-          ["direct", key, agent],
-          ["first", key, middle],
-          ["last", middle, agent],
-        ] as const
-      ) {
+  const middle = new SigningKey();
+  await withDeployment(
+    async ({ key, space, identity, withDirectory }) => {
+      const dir = await Deno.makeTempDir();
+      try {
+        const seed = crypto.getRandomValues(new Uint8Array(32));
+        const agent = new SigningKey(seed);
+        const grant = {
+          kind: "acts-for",
+          scope: {
+            ...fullScope,
+            spaces: [didFromDigest(Uint8Array.fromHex(space))],
+          },
+          notBefore: BigInt(Date.now() - 1000),
+          expires: BigInt(Date.now() + 60000),
+        } as const;
+        await Deno.writeFile(join(dir, "agent.key"), seed);
+        const legacy = await crypto.subtle.generateKey("Ed25519", true, [
+          "sign",
+          "verify",
+        ]);
         await Deno.writeFile(
-          join(dir, name),
-          encodeDelegation(
-            issueDelegation(from, { ...grant, delegate: to.did }),
+          join(dir, "legacy.key"),
+          new Uint8Array(
+            await crypto.subtle.exportKey("pkcs8", legacy.privateKey),
           ),
         );
-      }
-      await withDirectory(async (url) => {
-        const address = "cf://" + new URL(url).host + "/" +
-          grant.scope.spaces[0] + "/~space";
-        await check({
-          dir,
-          address,
-          deployment: identity,
-          issuer: key.did,
-          async invoke(flags, complete, env) {
-            let stderr = "", stdout = "";
-            const code = await runCfHarnessCli([
-              "--",
-              "--model-provider",
-              "openai-codex",
-              "--prompt",
-              "Inspect this space.",
-              "--no-skill-catalog",
-              "--no-docs-corpus",
-              ...flags,
-            ], {
-              cwd: dir,
-              env: { CF_HARNESS_HOME: dir, ...env },
-              io: {
-                stdout: (text) => {
-                  stdout += text;
+        for (
+          const [name, from, to] of [
+            ["direct", key, agent],
+            ["first", key, middle],
+            ["last", middle, agent],
+          ] as const
+        ) {
+          await Deno.writeFile(
+            join(dir, name),
+            encodeDelegation(
+              issueDelegation(from, { ...grant, delegate: to.did }),
+            ),
+          );
+        }
+        await withDirectory(async (url) => {
+          const address = "cf://" + new URL(url).host + "/" +
+            grant.scope.spaces[0] + "/~space";
+          await check({
+            dir,
+            address,
+            deployment: identity,
+            issuer: key.did,
+            async invoke(flags, complete, env) {
+              let stderr = "", stdout = "";
+              const code = await runCfHarnessCli([
+                "--",
+                "--model-provider",
+                "openai-codex",
+                "--prompt",
+                "Inspect this space.",
+                "--no-skill-catalog",
+                "--no-docs-corpus",
+                ...flags,
+              ], {
+                cwd: dir,
+                env: { CF_HARNESS_HOME: dir, ...env },
+                io: {
+                  stdout: (text) => {
+                    stdout += text;
+                  },
+                  stderr: (text) => {
+                    stderr += text;
+                  },
                 },
-                stderr: (text) => {
-                  stderr += text;
+                createModelClient({ credentialOwner }) {
+                  if (!complete) throw new Error("Unexpected model startup");
+                  return {
+                    providerId: "openai-codex",
+                    credentialOwner,
+                    complete,
+                  };
                 },
-              },
-              createModelClient({ credentialOwner }) {
-                if (!complete) throw new Error("Unexpected model startup");
-                return {
-                  providerId: "openai-codex",
-                  credentialOwner,
-                  complete,
-                };
-              },
-            });
-            return { code, stderr, stdout };
-          },
+              });
+              return { code, stderr, stdout };
+            },
+          });
         });
-      });
-    } finally {
-      await Deno.remove(dir, { recursive: true });
-    }
-  });
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    },
+    undefined,
+    [middle],
+  );
 }
 
 describe("delegated row prompts", () => {

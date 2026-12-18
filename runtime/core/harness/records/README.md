@@ -70,8 +70,30 @@ profile and `Owed` in a failure and a tool descriptor, and `Limits`,
 `NetworkPosture`, and `ContextReplacement` in a profile and `DescribedLimits`,
 `DescribedNetwork`, and `DescribedContextReplacement` in the capability
 description. The profile's type refuses an unknown member and the other skips
-it. A test fails when a schema outside a profile and a label closes any other
-object.
+it. The schema test permits closed objects only in profiles, labels and command
+sinks.
+
+A provider can declare a `sink` on a `change` tool in `GET /tools`. The reader
+also accepts `write` for this effect. A malformed sink, or one on another
+effect, leaves the tool listed without a sink. The snapshot binds the sink
+separately from the descriptor the model receives. A changed sink withdraws the
+offer. See [the catalog example](examples/ToolList.notes.json).
+
+The profile's `prompt_confidentiality` is fixed across resumes. An empty array
+declares public text. An omitted declaration or an observation with
+`label_assumed` leaves the input label incomplete. The harness carries this
+uncertainty across turns and through delegation. When the harness replaces a
+view with a withholding notice, the assumption stays on the held value. A write
+that references its handle has an incomplete label. A provider's own `withheld`
+disposition still lets its view enter the conversation.
+
+For a tool with a sink, the [call request](examples/CallRequest.note.json)
+carries the known label in `ifc`. A complete label includes the verified prompt
+slots' influence in `integrity`. Only a direct command supplies command
+authority. An incomplete label has `complete: false` and no integrity evidence.
+The
+[conformance statement](../../../../docs/specs/compiled-row-runtime/conformance-statement.md#deviations-and-retirement)
+describes the host's obligations and the provisional gate.
 
 A profile holds the secret of a tool endpoint, written `{"value": "..."}`. A
 snapshot holds the profile it was opened from with the digest of each secret,

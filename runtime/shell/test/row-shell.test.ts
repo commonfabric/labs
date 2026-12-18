@@ -471,6 +471,10 @@ describe("Row shell browser", () => {
     expect(result.handler).toBe(action.verbId);
     expect(result.createdAtMs).toBe(1234);
     await lease.driver.invokeReviewed(result);
+    expect(() => result.arguments).toThrow("disposed");
+    await expect(lease.driver.invokeReviewed(result)).rejects.toThrow(
+      "disposed",
+    );
     const signed = await lease.signed();
     expect(signed.createdAtMs).toBe(1234n);
     expect(signed.arguments.toHex()).toBe("030405");

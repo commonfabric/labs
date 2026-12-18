@@ -1,4 +1,4 @@
-# Topics on Compiled Row Runtime v2
+# Topics on the runtime
 
 The [fidelity board](main.tsx) uses the native Rust compiler. Its selected
 topic, search, drafts and reading position stay private to the session. The

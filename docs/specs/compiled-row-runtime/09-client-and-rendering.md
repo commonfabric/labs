@@ -1,6 +1,6 @@
 # Client and rendering
 
-Module 09 of [the compiled row runtime](README.md). It says what runs in a
+Module 09 of [the runtime](README.md). It says what runs in a
 browser: the browser host and the core beside it, the messages between a
 client and a server, how a template becomes elements and how deltas change
 them, how a person's own gesture shows before the server answers, how a first
@@ -83,16 +83,17 @@ dedicated worker.
   value and only the inner field differs. It delivers one event for one
   gesture, for a component that today sends both its own event and a native
   one.
-- **CLIENT-12.** The size of the WebAssembly build on the wire, and the time
-  from fetching it to its first entry, are budgets. CORE-17 enforces the size
-  as a ceiling in continuous integration from the client milestone on, and
-  reports it before then. The ceiling is not raised to make a change
-  pass. The JavaScript a client loads before its first screen,
-  the kept components included, has a ceiling in bytes of its own,
-  compressed and not, enforced the same way. The build is loaded with the
-  shell, compiled while it
-  streams, and cached under its hash. Fault codes are static identifiers, and
-  the build carries no formatting code for faults or for debugging output.
+- **CLIENT-12.** The first screen has a combined budget of 470,000 gzip
+  bytes for WebAssembly and client JavaScript (CORE-17). Gzip each executable
+  separately and sum the sizes. JavaScript includes the shell, browser host,
+  components and worker. Count the worker once. Report the combined decoded
+  size alongside the compressed total and the actual network transfer.
+  WebAssembly has its own limit of 250,000 gzip bytes. JavaScript has limits
+  of 220,000 gzip bytes and 750,000 decoded bytes. The time from fetching
+  WebAssembly to first entry has a separate budget. The build is loaded
+  with the shell, compiled while it streams, and cached under its hash.
+  Fault codes are static identifiers, and the build carries no formatting
+  code for faults or for debugging output.
 - **CLIENT-13.** Any page that ships with the runtime, a demonstration
   included, opens its session and authenticates the way the product does.
 
@@ -599,7 +600,8 @@ require.
 - **CLIENT-61.** Of the 200 ms the cold-open budget leaves, the client's
   share, from the first byte of the response to an interactive screen, is
   proposed as 60 ms at the median and 150 ms at the 95th percentile, measured
-  in a browser.
+  in a browser. Record the combined WebAssembly and client JavaScript sizes
+  and the individual sizes of CLIENT-12 with these timings.
 
 Which side does what at open is a measured choice among four options:
 
@@ -1480,7 +1482,8 @@ process, with the registered `cf-*` components.
   the runtime, runs as the session's principal or is refused.
 - **T-CLIENT-15. Size and start.** The check fails when the WebAssembly
   build's compressed size or its time to first entry exceeds its budget, or
-  when the JavaScript loaded before the first screen exceeds its ceiling.
+  when the JavaScript loaded before the first screen exceeds either ceiling.
+  It also fails when their combined gzip size exceeds the CLIENT-12 total.
   A component bundled for the client pulls in no package of today's
   runtime.
   T-CORE-16 holds the size.
@@ -1802,12 +1805,10 @@ Three items remain open in that table.
 
 - **The budget for the WebAssembly build.** The core holds the verifier, the
   executor, the kernel, and the operation library, so it is larger than an
-  interpreter alone. Its size is reported from the first build on, and the
-  ceiling on its compressed size is set in
-  [M8](../../plans/compiled-row-runtime/m8-client.md) from the cold-open
-  target (CORE-17). A core that does not fit is a result for the owner, and
-  the ceiling is not raised to fit it. The budget for the time to the first
-  entry is fixed after M1 measures it.
+  interpreter alone. [M8](../../plans/compiled-row-runtime/m8-client.md)
+  checks the build against both its own limit and the combined first-screen
+  limit (CORE-17). A core that does not fit is a result for the owner.
+  M1 measures the time to first entry to set its budget.
 - **How many handlers can be predicted.** CLIENT-49 and CLIENT-50 predict a
   handler from the rows a client holds. How many handlers in the pattern
   corpus that covers, and how large their support rows are, is counted by the

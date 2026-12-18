@@ -133,9 +133,9 @@ async function browserRuntime(
     );
     localStorage.removeItem(statementKey);
   }
-  const device = await login.authenticate(async (_verb, bytes) => {
+  const device = await login.authenticate(server, async (_verb, bytes) => {
     await statements.write(statementKey, bytes);
-  }, server.now);
+  });
   const principal = device.principal;
   if (route === "personal") {
     history.replaceState(

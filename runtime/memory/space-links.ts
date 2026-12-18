@@ -20,18 +20,18 @@
  * stop requiring.
  */
 
-import type { DIDKey } from "@commonfabric/identity/did";
+import type { PrincipalDID } from "@commonfabric/identity/did";
 import {
   INVITE_LINK_SCHEME,
   inviteHostOrigin,
-  isInviteDIDKey,
+  isInvitePrincipalDID,
   isSchemeAction,
 } from "./space-invites.ts";
 
 /** A space and the service that holds it. */
 export interface SpaceLink {
   host: string;
-  space: DIDKey;
+  space: PrincipalDID;
 }
 
 /**
@@ -65,7 +65,9 @@ function serviceOrigin(host: string): string {
  */
 export function buildSpaceLink(shell: string, link: SpaceLink): URL {
   const host = serviceOrigin(link.host);
-  if (!isInviteDIDKey(link.space)) throw new SpaceLinkError("invalid-link");
+  if (!isInvitePrincipalDID(link.space)) {
+    throw new SpaceLinkError("invalid-link");
+  }
   const url = new URL("/space", serviceOrigin(shell));
   url.search = new URLSearchParams({ host, space: link.space }).toString();
   return url;
@@ -119,7 +121,7 @@ export function parseSpaceLink(link: string | URL): SpaceLink | undefined {
   const spaces = url.searchParams.getAll("space");
   if (
     url.username || url.password || hosts.length !== 1 || !hosts[0] ||
-    spaces.length !== 1 || !isInviteDIDKey(spaces[0])
+    spaces.length !== 1 || !isInvitePrincipalDID(spaces[0])
   ) throw new SpaceLinkError("invalid-link");
   return { host: serviceOrigin(hosts[0]), space: spaces[0] };
 }

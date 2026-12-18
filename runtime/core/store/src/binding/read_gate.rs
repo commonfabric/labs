@@ -21,6 +21,16 @@ struct State {
     running: usize,
     #[cfg(feature = "test-support")]
     waiter: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(feature = "test-support")]
+    pause_timeout: Option<Duration>,
+}
+
+#[cfg(feature = "test-support")]
+impl super::Reader {
+    /// Sets the time this space's checkpointer gives active reads to drain.
+    pub fn set_checkpoint_timeout_for_test(&self, timeout: Duration) {
+        self.gate.state.lock().expect("read gate").pause_timeout = Some(timeout);
+    }
 }
 
 pub(super) struct Request<'a>(&'a ReadGate);
@@ -65,9 +75,12 @@ impl ReadGate {
         #[cfg(test)]
         self.changed.notify_all();
         let pause = Pause(self);
+        let timeout = Duration::from_secs(30);
+        #[cfg(feature = "test-support")]
+        let timeout = state.pause_timeout.unwrap_or(timeout);
         let (state, _) = self
             .changed
-            .wait_timeout_while(state, Duration::from_secs(30), |state| state.running != 0)
+            .wait_timeout_while(state, timeout, |state| state.running != 0)
             .expect("read gate");
         let busy = state.running != 0;
         drop(state);

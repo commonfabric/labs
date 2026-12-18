@@ -108,6 +108,10 @@ pub struct ToolCallOutcome {
 /// its name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolDescribed {
+    /// A provider that changes its opening sink loses the offer for the
+    /// rest of this session, including after a restore.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sink_changed: bool,
     /// The provider.
     pub provider: ProviderName,
     /// The tool's descriptor from now on.
@@ -285,6 +289,9 @@ impl EventBody {
 /// The labels the store keeps with an event (RUN-10, AGENT-28).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EventLabels {
+    /// The model has seen a view whose confidentiality was assumed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub label_assumed: bool,
     /// The event's label: that of the prompt part or of the model view the
     /// event holds. An event that holds neither has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

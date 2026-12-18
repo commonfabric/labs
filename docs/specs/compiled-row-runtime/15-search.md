@@ -1,6 +1,6 @@
 # Search
 
-Module 15 of [the compiled row runtime](README.md). It says how a pattern
+Module 15 of [the runtime](README.md). It says how a pattern
 finds rows by the words in their text and by what their text means:
 full-text search ranked by relevance, and nearest neighbors among embedding
 vectors. Both are kept in the space's SQLite file, the first through

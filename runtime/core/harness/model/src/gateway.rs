@@ -835,41 +835,48 @@ impl ModelGateway {
                 || render::affinity_key(request.session),
                 render::affinity_key_str,
             );
-        let (path, body, reading) = match (format, compaction) {
-            (_, true) => {
-                let (body, sent) = responses::compaction_body(&request)?;
-                (COMPACTION_PATH, body, Reading::Compaction(sent))
-            }
-            (WireFormat::Responses, _) => (
-                format.path(),
-                responses::body(&request, Dialect::Gateway, &self.model, stream, &affinity)?,
-                Reading::Responses(Dialect::Gateway),
-            ),
-            (WireFormat::CodexResponses, _) => (
-                format.path(),
-                responses::body(&request, Dialect::Codex, &self.model, stream, &affinity)?,
-                Reading::Responses(Dialect::Codex),
-            ),
-            (WireFormat::ChatCompletions, _) => (
-                format.path(),
-                chat::body(&request, &self.model, stream)?,
-                Reading::Chat,
-            ),
-        };
-        let (headers, secrets, guard) = self.headers(&request, stream, &affinity, wait).await?;
         // Leave room for the envelope so a large prompt need not be
         // copied again as the serializer writes the closing fields.
-        let prompt_bytes: usize = request
+        let context_bytes: usize = request
             .context
             .iter()
             .map(|item| match item {
-                ContextItem::Prompt { text, .. } => text.len(),
-                _ => 0,
+                ContextItem::Prompt { text, .. } | ContextItem::Summary { text } => text.len(),
+                ContextItem::Model { text, .. } => text.as_ref().map_or(0, String::len),
+                ContextItem::Outcome { outcome, .. } => {
+                    outcome.view.as_ref().map_or(0, |v| v.text.len())
+                }
             })
             .sum();
-        let mut encoded = Vec::with_capacity(prompt_bytes + 4096);
-        serde_json::to_writer(&mut encoded, &body).expect("a JSON value serializes");
-        drop(body);
+        let mut encoded = Vec::with_capacity(context_bytes + 4096);
+        let (path, reading) = match (format, compaction) {
+            (_, true) => {
+                let (body, sent) = responses::compaction_body(&request)?;
+                render::encode(&body, &mut encoded);
+                (COMPACTION_PATH, Reading::Compaction(sent))
+            }
+            (WireFormat::Responses | WireFormat::CodexResponses, _) => {
+                let dialect = if format == WireFormat::Responses {
+                    Dialect::Gateway
+                } else {
+                    Dialect::Codex
+                };
+                responses::body(
+                    &request,
+                    dialect,
+                    &self.model,
+                    stream,
+                    &affinity,
+                    &mut encoded,
+                )?;
+                (format.path(), Reading::Responses(dialect))
+            }
+            (WireFormat::ChatCompletions, _) => {
+                render::encode(&chat::body(&request, &self.model, stream)?, &mut encoded);
+                (format.path(), Reading::Chat)
+            }
+        };
+        let (headers, secrets, guard) = self.headers(&request, stream, &affinity, wait).await?;
         let sent = secrets.first().cloned();
         *redactor = Redactor::new(secrets);
         let pricing = self.pricing();

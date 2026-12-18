@@ -179,6 +179,11 @@ impl Server {
         let mut stderr = BufReader::new(process.0.stderr.take().unwrap());
         let mut line = String::new();
         stderr.read_line(&mut line).unwrap();
+        while line.starts_with("Damaged space ") {
+            eprint!("{line}");
+            line.clear();
+            stderr.read_line(&mut line).unwrap();
+        }
         let Some(addr) = line
             .trim()
             .strip_prefix("Compiled-row server listening on ")
@@ -3840,24 +3845,35 @@ fn loom_instance_arguments_use_local_addresses_and_another_spaces_root() {
         ]);
     }
     let panels = s.ok(&["read", &format!("{app}/panels")]);
-    for label in ["Local", "Short", "Hex", "Other", "Root"] {
-        assert!(panels["edits"].to_string().contains(label), "{panels}");
-    }
-    // The second viewer owns none of the panels, so only the open flag
-    // can be true in each projected panel.
-    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
-    let open = || {
-        let view = s.run(2, &["read", &format!("{app}/panels")], 0);
-        scalar(&view)
-            .as_array()
-            .unwrap()
+    // The record fields in a scalar export are numbered in name order:
+    // addedBy, label, mine, open, piece. A foreign instance has a stable
+    // handle in the Loom's space even before the viewer may open it.
+    let foreign = &scalar(&panels)[3]["4"];
+    assert!(foreign.as_str().unwrap().starts_with("cf://"));
+    assert_ne!(foreign, note);
+    let check = |view: &Value, mine: bool, foreign_open: bool| {
+        let rows = scalar(view);
+        assert_eq!(rows.as_array().unwrap().len(), 5);
+        for (i, label) in ["Local", "Short", "Hex", "Other", "Root"]
             .iter()
-            .filter(|panel| panel.as_object().unwrap().values().any(|v| v == true))
-            .count()
+            .enumerate()
+        {
+            assert_eq!(rows[i]["1"], *label);
+            assert_eq!(rows[i]["2"], mine);
+            assert_eq!(rows[i]["3"], i < 3 || foreign_open);
+            if i < 3 {
+                assert_eq!(rows[i]["4"], note);
+            } else {
+                assert_eq!(&rows[i]["4"], foreign);
+            }
+        }
     };
-    assert_eq!(open(), 3);
+    check(&panels, true, true);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let read = || s.run(2, &["read", &format!("{app}/panels")], 0);
+    check(&read(), false, false);
     s.ok(&["grant", other, &did(2), "reader", "--confirm-stdin"]);
-    assert_eq!(open(), 5);
+    check(&read(), false, true);
     for piece in ["cfrow1:abc", &format!("{note}/title"), "bad address"] {
         assert_eq!(
             s.run(
@@ -3871,6 +3887,40 @@ fn loom_instance_arguments_use_local_addresses_and_another_spaces_root() {
             )["status"],
             "usage"
         );
+    }
+}
+
+#[test]
+fn loom_accepts_a_panel_without_a_title() {
+    let s = Server::start();
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/system/loom");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let instantiate = |file: &str, args: &str| {
+        let saved = s.ok(&["save", space, path.join(file).to_str().unwrap(), "--first"]);
+        s.ok(&[
+            "instantiate",
+            space,
+            saved["lineage"].as_str().unwrap(),
+            "--bindings",
+            args,
+        ])
+    };
+    let loom = instantiate("main.tsx", "{}");
+    let app = loom["instance"].as_str().unwrap();
+    let named = instantiate("named.fixture.tsx", r#"{"name":"List"}"#);
+    let piece = named["instance"].as_str().unwrap();
+    s.ok(&[
+        "call",
+        &format!("{app}/addPanel"),
+        &json!({"label":"Tasks","piece":piece}).to_string(),
+    ]);
+    let panels = s.ok(&["read", &format!("{app}/panels")]);
+    s.ok(&["grant", space, &did(2), "reader", "--confirm-stdin"]);
+    let joined = s.run(2, &["read", &format!("{app}/panels")], 0);
+    for view in [&panels, &joined] {
+        assert_eq!(scalar(view)[0]["1"], "Tasks");
+        assert_eq!(scalar(view)[0]["4"], piece);
     }
 }
 
@@ -3905,4 +3955,245 @@ export default pattern((s: PatternState<State>) => ({announcement:s.note}));"#).
     ]);
     let path = format!("{}/announcement", installed["instance"].as_str().unwrap());
     assert_eq!(scalar(&s.ok(&["read", &path])), "news");
+}
+
+#[test]
+fn regression_home_per_user_call() {
+    let s = Server::start();
+    fs::write(s.dir.path().join("preference.tsx"), r#"import { type Default, handler, pattern, type PatternState, type PerUser } from "@commonfabric/pattern-language";
+type State = { preference: PerUser<Default<string, "">> };
+const change = handler<{text:string}, State>(({text}, s) => { s.preference = text; });
+export default pattern((s: PatternState<State>) => ({ change: change(s), preference: s.preference }));"#).unwrap();
+    let mut apps = vec![];
+    for created in [s.ok(&["create"]), s.ok(&["home", "create"])] {
+        let space = created["address"].as_str().unwrap();
+        let saved = s.ok(&[
+            "save",
+            space,
+            "preference.tsx",
+            "--first",
+            "--lock",
+            "pref.lock",
+        ]);
+        for _ in 0..2 {
+            let instance = s.ok(&["instantiate", space, saved["lineage"].as_str().unwrap()]);
+            let app = instance["instance"].as_str().unwrap();
+            change(&s, app, "plum");
+            apps.push(app.to_owned());
+        }
+    }
+    // Wake the Home root with independent instances that already own rows.
+    let host = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    let s = Server::launch(s.dir, 9);
+    for app in apps {
+        let app = app.replace(&host, &s.origin.replace("ws://", "cf://"));
+        change(&s, &app, "fig");
+    }
+
+    fn change(s: &Server, app: &str, text: &str) {
+        let reply = s.ok(&[
+            "call",
+            &format!("{app}/change"),
+            &json!({"text":text}).to_string(),
+        ]);
+        assert_eq!(reply["status"], "committed");
+        assert_eq!(scalar(&s.ok(&["read", &format!("{app}/preference")])), text);
+    }
+}
+
+#[test]
+fn regression_corrupt_space_is_isolated_at_restart() {
+    let s = Server::start();
+    let broken = s.ok(&["create"]);
+    let healthy = s.ok(&["create"]);
+    let space = broken["address"].as_str().unwrap();
+    let file = s.database(space);
+    let host = s.origin.replace("ws://", "cf://");
+    s.ok(&["members", space]);
+    drop(s._process);
+    drop(commonfabric_core_store::binding::Store::open(&file).unwrap());
+    fs::write(file, b"corrupt space").unwrap();
+    let s = Server::launch(s.dir, 9);
+    let local = |address: &str| address.replace(&host, &s.origin.replace("ws://", "cf://"));
+    let good = local(healthy["address"].as_str().unwrap());
+    s.ok(&["members", &good]);
+    s.run(1, &["members", &local(space)], 11);
+    s.ok(&["members", &good]);
+}
+
+#[test]
+fn retained_binding_refuses_a_followed_release_on_a_branch() {
+    use commonfabric_core_ir::{
+        identity::Id,
+        plan::{PlanHash, RefKind, TypeDef, decode_executable},
+    };
+    use commonfabric_core_store::{
+        binding::Store,
+        instances::{Binding, Instance, InstanceSource, Source},
+        space::AdminChange,
+    };
+    let s = Server::configured(9, json!({"operators":[did(1)]}));
+    let publisher = s.ok(&["create"]);
+    let source = publisher["address"].as_str().unwrap();
+    let list = MAIN
+        .replace("./api", "@commonfabric/pattern-language")
+        .replace("pattern,handler", "pattern,handler,UI")
+        .replace(
+            "count:s.items.length",
+            "count:s.items.length,[UI]:<span>List</span>",
+        );
+    fs::write(s.dir.path().join("main.tsx"), &list).unwrap();
+    let first = s.ok(&["save", source, "main.tsx", "--first"]);
+    fs::write(s.dir.path().join("lock"), first["lock"].as_str().unwrap()).unwrap();
+    let lineage = first["lineage"].as_str().unwrap();
+    s.ok(&["publish", source, lineage, "--audience", "everyone"]);
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    s.ok(&[
+        "follow",
+        space,
+        lineage,
+        "--source",
+        source,
+        "--publisher",
+        &did(1),
+        "--mode",
+        "review",
+        "--hold-ms",
+        "0",
+    ]);
+    s.ok(&["apply", space, lineage, "1"]);
+    let app = s.ok(&["instantiate", space, lineage]);
+    fs::write(
+        s.dir.path().join("reader.ts"),
+        r#"
+import {pattern,type PatternState,type InstanceRef} from '@commonfabric/pattern-language';
+interface List {count:number}
+export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s.list.count}));
+"#,
+    )
+    .unwrap();
+    let saved = s.ok(&["save", space, "reader.ts", "--first"]);
+    fs::write(
+        s.dir.path().join("main.tsx"),
+        list.replace("count:s.items.length", "count:s.items.length > 0"),
+    )
+    .unwrap();
+    let second = s.ok(&[
+        "save",
+        source,
+        "main.tsx",
+        "--lock",
+        "lock",
+        "--update-lock",
+        "--revision",
+        "1",
+    ]);
+    assert_ne!(first["plan_hash"], second["plan_hash"]);
+    s.ok(&["publish", source, lineage, "--base", "1"]);
+    let path = s.database(space);
+    let origin = s.origin.replace("ws://", "cf://");
+    drop(s._process);
+    // The CLI accepts scalar and array bindings. Install the instance handle
+    // with both endpoints pinned before reopening the directory.
+    let bound_at = {
+        let mut store = Store::open(path).unwrap();
+        let batch = store.read(|s| Ok(s.image_positions()?.batch)).unwrap();
+        let (actor, provider) = store
+            .admin_changes(0)
+            .unwrap()
+            .into_iter()
+            .find_map(|(_, actor, change)| match change {
+                AdminChange::Instantiate { id, .. } => Some((actor, id)),
+                _ => None,
+            })
+            .unwrap();
+        let hash = PlanHash(
+            hex::decode(saved["plan_hash"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        let (bytes, target) = store
+            .read(|db| {
+                Ok((
+                    db.plan_bytes(hash)?.unwrap(),
+                    db.instance(Id::from_bytes(provider))?.unwrap(),
+                ))
+            })
+            .unwrap();
+        let reader = decode_executable(&bytes).unwrap();
+        let (input, interface) = reader
+            .inputs
+            .iter()
+            .find_map(|(&input, slot)| match reader.types[slot.ty.0 as usize] {
+                TypeDef::Reference {
+                    kind: RefKind::Instance { interface },
+                } => Some((input, interface)),
+                _ => None,
+            })
+            .unwrap();
+        let instance = Instance {
+            id: Id::from_bytes([71; 32]),
+            lineage: reader.header.lineage,
+            owner: None,
+            plan: hash,
+        };
+        let binding = Binding {
+            source: Source::Instance(InstanceSource {
+                instance: provider,
+                provider: target.plan.0,
+                consumer: hash.0,
+                input: input.0,
+                interface: interface.0,
+                label: 0,
+            }),
+            fields: Default::default(),
+            allow_skip: false,
+        };
+        store
+            .write(|w| {
+                w.create_instance(instance, &[(input, binding)].into())?;
+                w.record_admin(
+                    batch,
+                    actor,
+                    AdminChange::Instantiate {
+                        id: *instance.id.as_bytes(),
+                        lineage: instance.lineage.0,
+                        root: false,
+                        delegate: None,
+                    },
+                )
+            })
+            .unwrap();
+        batch.to_string()
+    };
+    let s = Server::launch(s.dir, 9);
+    let local = |address: &str| address.replace(&origin, &s.origin.replace("ws://", "cf://"));
+    let space = local(space);
+    s.ok(&["wake-followers", &local(source), lineage]);
+    let unbound = s.ok(&["branch", &space, &app["position"].to_string()]);
+    s.ok(&[
+        "apply",
+        &space,
+        lineage,
+        "2",
+        "--branch",
+        &unbound["branch"].to_string(),
+    ]);
+    let branch = s.ok(&["branch", &space, &bound_at]);
+    let id = branch["branch"].to_string();
+    let read = || s.ok(&["read", &format!("{space}/~space/lineages"), "--branch", &id]);
+    let before = read();
+    assert!(
+        before
+            .to_string()
+            .contains(first["plan_hash"].as_str().unwrap())
+    );
+    assert_eq!(
+        s.run(1, &["apply", &space, lineage, "2", "--branch", &id], 26)["class"],
+        "guard"
+    );
+    assert_eq!(read()["edits"], before["edits"]);
 }

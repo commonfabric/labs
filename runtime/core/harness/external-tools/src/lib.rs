@@ -270,6 +270,7 @@ impl ExternalTools {
             return Ok(refused);
         }
         let request = CallRequest {
+            ifc: call.ifc.cloned(),
             context: call.context.clone(),
             tool: call.tool.clone(),
             input: call.input.clone(),

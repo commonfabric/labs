@@ -345,7 +345,18 @@ impl SpaceInstance {
             None
         };
         let mut links = projection::load(&self.store, RELEASE_LINKS)?;
-        let prior = self.running(lineage).map_or([0; 32], |s| s.plan_hash.0);
+        // The final directory turn holds the writer through settlement.
+        let prior = match (self.running(lineage), offer.previous) {
+            (None, None) => [0; 32],
+            (Some(saved), Some(previous))
+                if saved.plan_hash == previous.hash()
+                    && crate::upgrade::broken_binding(&self.store, previous, offer.plan)?
+                        .is_none() =>
+            {
+                saved.plan_hash.0
+            }
+            _ => return self.refuse_follow(&call, ReasonClass::Guard),
+        };
         let mut batch = None;
         let result = self.settle(call, |tx| {
             if let (Some(mut rows), Some(bytes)) = (maps.take(), offer.replacement) {

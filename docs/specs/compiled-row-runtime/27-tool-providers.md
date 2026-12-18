@@ -1,6 +1,6 @@
 # Tool providers
 
-Module 27 of [the compiled row runtime](README.md). It specifies how
+Module 27 of [the runtime](README.md). It specifies how
 [the agent harness](26-agent-harness.md) is supplied with tools: the
 interface every tool is behind, who vouches for the label of a result, the
 tool providers built into the binary, and the protocol by which a program

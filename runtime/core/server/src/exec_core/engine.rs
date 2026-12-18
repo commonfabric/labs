@@ -572,7 +572,12 @@ impl ExecSpaceCore {
         {
             return Ok(());
         }
-        let assets = match PlanAssets::from_store(store, root.plan) {
+        let assets = if descriptor.is_some() {
+            PlanAssets::directory(core, Some(root))
+        } else {
+            PlanAssets::from_store(store, root.plan)
+        };
+        let assets = match assets {
             Ok(assets) => assets,
             Err(error) => {
                 use commonfabric_core_verify::PlanRejection;
@@ -597,6 +602,7 @@ impl ExecSpaceCore {
                 assets.entries[&root.plan].installed.verified().executable(),
             )?;
             self.configure_directory(assets, vec![PrincipalId(space)], seed);
+            self.bind_directory_instances(core)?;
             self.bindings.preflight(store)?;
             self.image = self.bindings.load(store)?;
         } else {

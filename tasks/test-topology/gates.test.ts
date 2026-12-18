@@ -244,6 +244,7 @@ describe("the repository's gate suites", () => {
       "check-conflict-markers",
       "check-control-characters",
       "check-dependency-direction",
+      "check-key-creation",
       "check-package-cycles",
       "check-skill-facts",
       "check-test-shuffle",

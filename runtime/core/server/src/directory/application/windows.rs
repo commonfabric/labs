@@ -20,6 +20,7 @@ pub(super) struct Windows {
     pub origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub mounts: Vec<views::Mount>,
+    pub reads_membership: bool,
     pub plans: BTreeMap<PlanHash, Vec<u8>>,
     pub dependencies: std::collections::BTreeSet<[u8; 32]>,
     pub providers: BTreeMap<[u8; 32], PlanHash>,
@@ -48,7 +49,7 @@ impl Windows {
         Some(assets)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn collect(
+    pub fn collect<'a>(
         &mut self,
         live: &Live,
         peer: &Peer,
@@ -59,6 +60,8 @@ impl Windows {
         labels: &mut LabelDictionary,
         parent: u32,
         depth: usize,
+        audience: views::LinkAudience,
+        with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
     ) -> Option<()> {
         let mut host = DirectoryWindows {
             live,
@@ -66,7 +69,16 @@ impl Windows {
             windows: self,
         };
         mounts::collect(
-            &mut host, eval, request, display, image, labels, parent, depth,
+            &mut host,
+            eval,
+            request,
+            display,
+            image,
+            labels,
+            parent,
+            depth,
+            audience,
+            with_members,
         )
     }
 }
@@ -138,11 +150,26 @@ impl mounts::Source for DirectoryWindows<'_> {
         self.windows.dependencies.insert(id);
     }
 
-    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image) {
-        self.live
-            .release_links(self.peer, plan, image, &mut self.windows.dependencies);
+    fn membership(&mut self) {
+        self.windows.reads_membership = true;
     }
-
+    fn release(
+        &mut self,
+        plan: &ExecutablePlan,
+        audience: views::LinkAudience,
+        image: &mut views::Image,
+    ) {
+        views::release_links(
+            plan,
+            audience,
+            image,
+            |id| {
+                self.live
+                    .link_address(self.peer, id, &mut self.windows.dependencies)
+            },
+            outside_url,
+        );
+    }
     fn deliver(
         &mut self,
         assets: &PlanAssets,
@@ -188,7 +215,8 @@ fn review_slot(plan: &ExecutablePlan, root: ViewId, target: TemplateId) -> Optio
     review_path(plan, root, target).map(|p| p.0)
 }
 
-fn review_path(
+/// Returns the unique window and all views that can select its template.
+pub(crate) fn review_path(
     plan: &ExecutablePlan,
     root: ViewId,
     target: TemplateId,
@@ -198,18 +226,25 @@ fn review_path(
         0,
         std::collections::BTreeSet::from([root]),
     )];
-    let mut seen = std::collections::BTreeSet::new();
+    let mut paths = BTreeMap::new();
     let mut found = None;
     while let Some((id, slot, mut path)) = work.pop() {
-        if !seen.insert((id, slot)) {
-            continue;
-        }
         let template = plan.templates.get(&id)?;
         path.insert(template.view);
+        // A shared list can inherit additional selectors after its first
+        // visit. Propagate each new dependency through its descendants.
+        let selectors = paths
+            .entry((id, slot))
+            .or_insert_with(std::collections::BTreeSet::new);
+        if path.is_subset(selectors) {
+            continue;
+        }
+        selectors.extend(path);
         if id == target {
-            if found.replace(((template.view, slot), path)).is_some() {
+            if found.is_some_and(|other| other != slot) {
                 return None;
             }
+            found = Some(slot);
             continue;
         }
         let mut nodes = vec![&template.root];
@@ -218,19 +253,25 @@ fn review_path(
                 TemplateNode::Element { children, .. }
                 | TemplateNode::Component { children, .. }
                 | TemplateNode::Fragment { children } => nodes.extend(children),
-                TemplateNode::List { window, item, .. } => {
-                    work.push((*item, views::window_id(plan, window).ok()?, path.clone()))
-                }
+                TemplateNode::List { window, item, .. } => work.push((
+                    *item,
+                    views::window_id(plan, window).ok()?,
+                    selectors.clone(),
+                )),
                 TemplateNode::Region { arms, default, .. } => work.extend(
                     arms.values()
                         .chain(default)
-                        .map(|id| (*id, slot, path.clone())),
+                        .map(|id| (*id, slot, selectors.clone())),
                 ),
                 _ => {}
             }
         }
     }
-    found
+    let slot = found?;
+    Some((
+        (plan.templates[&target].view, slot),
+        paths.remove(&(target, slot))?,
+    ))
 }
 
 impl Live {

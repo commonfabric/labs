@@ -8,6 +8,7 @@ import { renderTile } from "./tile-render.ts";
 import {
   BOTTOM_CHART_RULES,
   DASHBOARD_GRID_RULE,
+  EVENT_ROW_RULES,
   TILE_BOX_RULE,
   tileContentRules,
 } from "./chart-layout.ts";
@@ -405,6 +406,72 @@ test("a linked bottom-chart tile keeps its flex layout", async () => {
     const tile = fixture.querySelector<HTMLElement>(".tile");
     assertExists(tile);
     assertEquals(getComputedStyle(tile).display, "flex");
+  } finally {
+    fixture.remove();
+  }
+});
+
+test("a list of rows shows its wide columns only when it is wide enough for them", async () => {
+  const fixture = document.createElement("div");
+  const list = (width: number) =>
+    `<div style="width:${width}px"><div class="evlist"><div class="ev"><span class="evtxt">title</span><span class="evwide evsize"></span><span class="evwide evopen">3h</span><span class="evdur">1m</span></div></div></div>`;
+  fixture.innerHTML = `<style>${EVENT_ROW_RULES}</style>${list(759)}${list(760)}`;
+  document.body.append(fixture);
+
+  try {
+    await new Promise(requestAnimationFrame);
+    const [narrow, wide] = [...fixture.querySelectorAll<HTMLElement>(".evlist")];
+    for (const column of narrow.querySelectorAll(".evwide")) {
+      assertEquals(getComputedStyle(column).display, "none");
+    }
+    for (const column of wide.querySelectorAll(".evwide")) {
+      assertEquals(getComputedStyle(column).display, "flex");
+    }
+    assertEquals(getComputedStyle(narrow.querySelector(".evdur")!).display, "block");
+  } finally {
+    fixture.remove();
+  }
+});
+
+test("a wide list's age bars start at the same place down the list, whatever the time beside them says", async () => {
+  const fixture = document.createElement("div");
+  const row = (time: string, share: number) =>
+    `<div class="ev"><span class="evtxt">title</span><span class="evwide evsize"></span><span class="evwide evopen"><span class="evagetext">${time}</span><span class="evtrack"><span class="evage" style="width:${share}%"></span></span></span><span class="evdur">1m</span></div>`;
+  fixture.innerHTML = `<style>${EVENT_ROW_RULES}</style><div style="width:900px"><div class="evlist">${
+    row("3h", 25)
+  }${row("13d", 75)}</div></div>`;
+  document.body.append(fixture);
+
+  try {
+    await new Promise(requestAnimationFrame);
+    const [short, long] = [...fixture.querySelectorAll<HTMLElement>(".evage")]
+      .map((bar) => bar.getBoundingClientRect());
+    assert(short.width > 0, "the bars are drawn");
+    assertEquals(long.width, short.width * 3, "a bar is as long as its share");
+    assertEquals(short.left, long.left);
+  } finally {
+    fixture.remove();
+  }
+});
+
+test("a bar of the fewest lines is a sliver, a bar of more lines is as long as its share, and the narrowest bar that carries a sign holds it whole", async () => {
+  const fixture = document.createElement("div");
+  fixture.innerHTML = `<style>${EVENT_ROW_RULES}</style><div style="width:900px"><div class="evlist"><div class="ev"><span class="evwide evsize"><span class="evbars"><span class="evhalf"><span class="evbar del" style="width:0.0%"></span></span><span class="evhalf"><span class="evbar add" style="width:50.0%">+</span></span></span><span class="evbars"><span class="evhalf"><span class="evbar signed" style="width:20.0%">−</span></span><span class="evhalf"><span class="evbar signed" style="width:20.0%">+</span></span></span></span></div></div></div>`;
+  document.body.append(fixture);
+
+  try {
+    await new Promise(requestAnimationFrame);
+    const width = (selector: string) =>
+      fixture.querySelector<HTMLElement>(selector)!.getBoundingClientRect().width;
+    assertEquals(width(".evbar.del"), 1);
+    const added = fixture.querySelector<HTMLElement>(".evbar.add")!;
+    assertEquals(
+      added.getBoundingClientRect().width,
+      added.parentElement!.getBoundingClientRect().width / 2,
+    );
+    for (const signed of fixture.querySelectorAll<HTMLElement>(".evbar.signed")) {
+      assert(signed.scrollWidth <= signed.clientWidth, `${signed.textContent} fits`);
+    }
   } finally {
     fixture.remove();
   }

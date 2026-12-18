@@ -139,3 +139,31 @@ test("PassKey.createRootKey() returns the identity whose seed is the PRF output"
     expect((await passKey.createRootKey()).did()).toBe(expected);
   }
 });
+
+test("PassKey.get() asks for the ML-DSA-65 seed's PRF output beside the root key's, and createRootKey() binds its ML-DSA-65 key", async () => {
+  const mldsa65Seed = new Uint8Array(32).fill(5);
+  const { host, got } = hostAnswering({
+    id: "cred-3",
+    prf: { results: { first: SEED.buffer, second: mldsa65Seed.buffer } },
+  });
+  const passKey = await PassKey.get({}, host);
+  const prfEval = got[0]?.publicKey?.extensions?.prf?.eval;
+  expect(new TextDecoder().decode(prfEval?.second as Uint8Array)).toBe(
+    "commonfabric/identity/mldsa65-seed",
+  );
+
+  const root = await passKey.createRootKey();
+  expect(root.did()).toBe((await Identity.fromRaw(SEED)).did());
+  expect(root.mldsa65Did).toBe(
+    Identity.fromMldsa65Seed(mldsa65Seed).did(),
+  );
+});
+
+test("PassKey.createRootKey() binds no ML-DSA-65 key when the authenticator returns one PRF output", async () => {
+  const { host } = hostAnswering({
+    id: "cred-4",
+    prf: { results: { first: SEED.buffer } },
+  });
+  expect((await (await PassKey.get({}, host)).createRootKey()).mldsa65Did)
+    .toBeUndefined();
+});

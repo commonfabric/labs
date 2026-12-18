@@ -1,7 +1,10 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { expect } from "@std/expect";
-import { describe, it, test } from "@commonfabric/test-support/test";
+
 import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
+import { describe, it, test } from "@commonfabric/test-support/test";
+
+import { webFetchCaveatLabel } from "../src/cfc-web-fetch.ts";
 import {
   PreviewService,
   publicServiceObservation,
@@ -75,7 +78,8 @@ test("pattern preview serializes fragmented replies and withholds every reply af
     },
   );
   write('{"ready":true}\n');
-  const request = (s: string) => service.run((send) => send(s));
+  const request = (s: string) =>
+    service.run(async (send) => (await send({ text: s })).text);
   assertEquals(await Promise.all([request("one"), request("two")]), [
     "reply-one",
     "reply-two",
@@ -107,7 +111,7 @@ test("closing during preview startup wakes the first caller and releases the wor
   );
   const call = service.run((send) => {
     waiting.resolve();
-    return send("first");
+    return send({ text: "first" });
   });
   await waiting.promise;
   const denied = assertRejects(() => call, Error, "preview unavailable");
@@ -124,7 +128,7 @@ test("a rejected preview handshake leaves the worker unavailable", async () => {
   );
   assertEquals(await service.ready, false);
   await assertRejects(
-    () => service.run((send) => send("fixture")),
+    () => service.run((send) => send({ text: "fixture" })),
     Error,
     "preview unavailable",
   );
@@ -134,6 +138,28 @@ test("a rejected preview handshake leaves the worker unavailable", async () => {
 describe("preview-service", () => {
   const frameLimit = 64 * 1024 * 1024;
   const utf8 = new TextEncoder();
+
+  it("retains the caveats of earlier requests only within the worker that received them", async () => {
+    const worker = () =>
+      new PreviewService(
+        new WritableStream(),
+        ReadableStream.from([utf8.encode('{"ready":true}\none\ntwo\n')]),
+        () => Promise.resolve(true),
+        () => Promise.resolve(),
+      );
+    const first = worker();
+    const other = worker();
+    const label = webFetchCaveatLabel(["https://example.org/"]);
+    try {
+      await first.run((send) => send({ text: "deploy", label }));
+      const read = (service: PreviewService) =>
+        service.run((send) => send({ text: "owner page" }));
+      expect((await read(first)).label).toEqual(label);
+      expect((await read(other)).label).toBeUndefined();
+    } finally {
+      await Promise.all([first.close(), other.close()]);
+    }
+  });
 
   it("reports ready for a handshake frame at the size limit, and unavailable for one a byte over", async () => {
     const handshake = '{"ready":true}';
@@ -182,7 +208,8 @@ describe("preview-service", () => {
       },
     );
     output.enqueue(utf8.encode('{"ready":true}\n'));
-    const request = (s: string) => service.run((send) => send(s));
+    const request = (s: string) =>
+      service.run(async (send) => (await send({ text: s })).text);
     await expect(request("one\ntwo")).rejects.toThrow(
       "invalid preview request",
     );

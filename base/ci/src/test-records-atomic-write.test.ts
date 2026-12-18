@@ -48,6 +48,19 @@ describe("test-records-atomic-write", () => {
       expect((await Deno.stat(path)).mode! & 0o777).toBe(0o600);
     });
 
+    it("makes a secret its owner's alone, whatever was there", async () => {
+      const path = join(dir, "open.txt");
+      await Deno.writeTextFile(path, "before\n");
+      await Deno.chmod(path, 0o644);
+
+      await replaceFile(path, "after\n", { secret: true });
+      expect((await Deno.stat(path)).mode! & 0o777).toBe(0o600);
+
+      await Deno.chmod(path, 0o644);
+      await replaceFile(path, "again\n");
+      expect((await Deno.stat(path)).mode! & 0o777).toBe(0o644);
+    });
+
     it("writes through a link rather than over it", async () => {
       const real = join(dir, "real.txt");
       const link = join(dir, "link.txt");

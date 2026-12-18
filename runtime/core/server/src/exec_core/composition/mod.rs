@@ -860,33 +860,42 @@ impl Frame {
         {
             return Err("Incompatible verb".into());
         }
-        if let (TypeDef::Row { fields }, Value::Record(values)) = (
+        let mut event = commonfabric_core_exec::members::member_argument(
+            &provider.plan,
+            export.argument_row_type,
+            event,
+        )
+        .map_err(|_| "Invalid verb argument")?;
+        let (TypeDef::Row { fields }, Value::Record(values)) = (
             &provider.plan.types[export.argument_row_type.0 as usize],
             &*event.value,
-        ) {
-            for (field, ty) in fields {
-                if let TypeDef::Reference {
-                    kind: RefKind::PatternRef { interface },
-                } = provider.plan.types[ty.ty.0 as usize]
-                {
-                    let value = values.get(&field.0).ok_or("Missing configured reference")?;
-                    let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
-                        return Err("Expected pattern".into());
-                    };
-                    if !matches!(
-                        source.plan.sub_plans.get(use_id).map(|s| &s.target),
-                        Some(SubPlanTarget::Plan { .. })
-                    ) || provider.plan.sub_plans.contains_key(use_id)
-                    {
-                        return Err("Unknown pattern import".into());
-                    }
-                    self.world
-                        .configured
-                        .insert((interface, *use_id), value.clone());
+        ) else {
+            return Err("Invalid verb argument".into());
+        };
+        for (field, ty) in fields {
+            if let TypeDef::Reference {
+                kind: RefKind::PatternRef { interface },
+            } = provider.plan.types[ty.ty.0 as usize]
+            {
+                let value = values.get(&field.0).ok_or("Missing configured reference")?;
+                if ty.optional && matches!(*value.value, Value::Undefined) {
+                    continue;
                 }
+                let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
+                    return Err("Expected pattern".into());
+                };
+                if !matches!(
+                    source.plan.sub_plans.get(use_id).map(|s| &s.target),
+                    Some(SubPlanTarget::Plan { .. })
+                ) || provider.plan.sub_plans.contains_key(use_id)
+                {
+                    return Err("Unknown pattern import".into());
+                }
+                self.world
+                    .configured
+                    .insert((interface, *use_id), value.clone());
             }
         }
-        let mut event = event.clone();
         let selection = labels.join_ids(&entry.label, &target.label)?;
         event.label = labels.join_ids(&event.label, &selection)?;
         Ok((export.handler, event))
@@ -895,21 +904,13 @@ impl Frame {
 
 impl Declaration<'_> {
     fn accepts_event(&self, local: TypeId, source: &Declaration, remote: TypeId) -> bool {
-        let (TypeDef::Row { fields: to }, TypeDef::Row { fields: from }) = (
-            &self.plan.types[local.0 as usize],
-            &source.plan.types[remote.0 as usize],
-        ) else {
-            return false;
-        };
-        to.len() == from.len()
-            && to.iter().all(|(id, field)| {
-                let Some(other) = from.get(id) else {
-                    return false;
-                };
-                if field.optional != other.optional
-                    || field.requires_integrity.is_some()
-                    || other.requires_integrity.is_some()
-                {
+        commonfabric_core_verify::upgrade::accepts_arguments_with(
+            &source.plan,
+            remote,
+            &self.plan,
+            local,
+            |field, other| {
+                if field.requires_integrity.is_some() || other.requires_integrity.is_some() {
                     return false;
                 }
                 match (
@@ -938,7 +939,8 @@ impl Declaration<'_> {
                     }),
                     _ => self.plan.accepts_export(field.ty, &source.plan, other.ty),
                 }
-            })
+            },
+        )
     }
 }
 
@@ -953,9 +955,6 @@ impl State {
         editor: (TemplateId, HoleId),
         submission: (u64, Vec<commonfabric_core_ir::collaborative::Change>),
     ) -> HostResult<u64> {
-        use commonfabric_core_exec::runtime::collaborative::TextWrite;
-        use commonfabric_core_ir::collaborative::Edit;
-        let (base, changes) = submission;
         let input = *decl
             .plan
             .interface
@@ -975,29 +974,6 @@ impl State {
             return Err("Editor unavailable".into());
         }
         let address = &frame.world.inputs[&input];
-        let Value::Text(previous) = &*frame.world.rows[&address.0].fields[&address.1].value else {
-            return Err("Expected text".into());
-        };
-        let history = frame
-            .world
-            .text
-            .get(address)
-            .ok_or("Missing text history")?;
-        let prior = history
-            .edits
-            .get(base.checked_sub(history.floor).ok_or("Stale version")? as usize..)
-            .ok_or("Future version")?;
-        let len = prior
-            .first()
-            .map_or_else(|| previous.to_utf16().len() as u32, Edit::input_len);
-        let edit = Edit::new(len, changes)
-            .and_then(|e| prior.iter().try_fold(e, |e, p| e.map(p, false)))
-            .map_err(|_| "Invalid edit")?;
-        let next = Text::from_utf16(
-            &edit
-                .apply(&previous.to_utf16())
-                .map_err(|_| "Mapping failed")?,
-        );
         let bindings = Default::default();
         let authority = Default::default();
         let evaluator = Evaluator::new(
@@ -1008,10 +984,10 @@ impl State {
             &bindings,
             &authority,
         );
-        let mut entry = checked(evaluator.admit_text(input, next, labels))?;
-        entry.text = Some(TextWrite::Edit(edit));
+        let (run, _) = mapped_edit(&evaluator, labels, input, submission)
+            .map_err(|_| "Invalid editor submission")?;
         self.revision += 1;
-        apply_rows(&mut self.base, &[entry], &[]);
+        apply_rows(&mut self.base, &run.changes, &[]);
         Ok(self.base.text[address].version())
     }
 }
@@ -1023,3 +999,37 @@ mod setter;
 pub use setter::{Setter, WriterGrant};
 mod collection;
 pub use collection::Collection;
+
+/// Maps the submitted offsets at the checked field's durable version.
+pub(crate) fn mapped_edit(
+    evaluator: &Evaluator,
+    labels: &mut LabelDictionary,
+    input: InputId,
+    (base, changes): (u64, Vec<commonfabric_core_ir::collaborative::Change>),
+) -> Result<(Run, u64), crate::protocol::ReasonClass> {
+    use crate::protocol::ReasonClass;
+    use commonfabric_core_exec::runtime::collaborative::TextWrite;
+    use commonfabric_core_ir::collaborative::Edit;
+    let world = evaluator.world;
+    let address = world.inputs.get(&input).ok_or(ReasonClass::NotFound)?;
+    let Value::Text(previous) = &*world.rows[&address.0].fields[&address.1].value else {
+        return Err(ReasonClass::Invalid);
+    };
+    let history = world.text.get(address).ok_or(ReasonClass::Invalid)?;
+    let prior = history
+        .edits
+        .get(
+            base.checked_sub(history.floor)
+                .ok_or(ReasonClass::Expired)? as usize..,
+        )
+        .ok_or(ReasonClass::Invalid)?;
+    let units = previous.to_utf16();
+    let len = prior.first().map_or(units.len() as u32, Edit::input_len);
+    let edit = Edit::new(len, changes)
+        .and_then(|e| prior.iter().try_fold(e, |e, p| e.map(p, false)))
+        .map_err(|_| ReasonClass::Invalid)?;
+    let next = Text::from_utf16(&edit.apply(&units).map_err(|_| ReasonClass::Invalid)?);
+    let mut run = evaluator.text_run(input, next, labels)?;
+    run.changes[0].text = Some(TextWrite::Edit(edit));
+    Ok((run, history.version() + 1))
+}

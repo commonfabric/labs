@@ -8,7 +8,6 @@ import { parse } from "@std/yaml";
 
 import { z } from "zod";
 
-import { commandWords } from "./ci-workflow.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const stepSchema = z.object({
@@ -100,6 +99,53 @@ async function runStep(
   }
 }
 
+/**
+ * Runs a step that calls the bastion with an `ssh` double, which answers with
+ * a receipt, and returns the script the bastion's shell would read. The step
+ * fails when the call does.
+ */
+async function bastionCall(step: Step, env: Record<string, string>) {
+  const ssh = [
+    'printf "%s\\n" "$*" > "$CALLS"',
+    'cat >> "$CALLS"',
+    'printf "noise\\nRAPIDS_RECEIPT:proof\\n"',
+    'exit "$SSH_EXIT"',
+  ].join("\n");
+  const run = (SSH_EXIT: string) =>
+    runStep(step, { ...env, SSH_EXIT, GITHUB_OUTPUT: "/dev/stdout" }, { ssh });
+  expect((await run("255")).code).not.toBe(0);
+  const result = await run("0");
+  expect(result.code).toBe(0);
+  const [command, ...script] = result.calls.split("\n");
+  expect(command).toMatch(/^-F \S+\/bastion\/config bastion bash -s$/);
+  return { script: script.join("\n"), stdout: result.stdout };
+}
+
+/**
+ * Runs the script a step sends the bastion's shell, with a double in place of
+ * the wrapper, where each variable `sent` names holds another value. Returns
+ * the wrapper's arguments followed by the values it saw for those variables.
+ */
+async function wrapperCall(
+  script: string,
+  wrapper: string,
+  sent: Record<string, string>,
+) {
+  expect(script.split(wrapper)).toHaveLength(2);
+  const names = Object.keys(sent);
+  const result = await runStep(
+    { run: script.replace(wrapper, "wrapper"), env: {}, with: {} },
+    Object.fromEntries(names.map((name) => [name, "unsent"])),
+    {
+      wrapper: `printf "%s\\n" "$@" ${
+        names.map((name) => `"$${name}"`).join(" ")
+      } > "$CALLS"`,
+    },
+  );
+  expect(result.code).toBe(0);
+  return result.calls.split("\n");
+}
+
 const infraSha = "1234567890abcdef1234567890abcdef12345678";
 const readerToken = "${{ steps.reader.outputs.token }}";
 
@@ -174,10 +220,44 @@ describe("rapids-workflows", () => {
     const { steps } =
       (await workflow("deploy-production.yml")).jobs["deploy-estuary"];
     const remote = oneStep(steps, (step) => step.id === "evidence");
-    expect(remote.with.capture_stdout).toBe(true);
-    expect(remote.with.envs).toBe("DEPLOY_SHA");
-    const script = z.string().parse(remote.with.script);
-    expect(script).toContain("deploy@estuary.saga-castor.ts.net python3 -");
+    expect(remote.env).toEqual({
+      DEPLOY_SHA: "${{ steps.resolve.outputs.sha }}",
+    });
+    const script = z.string().parse(remote.run);
+    // The step hands the SHA to the bastion's shell, which hands it to
+    // Estuary's Python, and keeps the bastion's standard output as `stdout`.
+    // The double for the bastion runs the remote command as sshd does: its
+    // words joined with spaces and parsed again by a shell.
+    const relayed = await runStep(remote, {
+      DEPLOY_SHA: infraSha,
+      GITHUB_OUTPUT: "/dev/stdout",
+    }, {
+      ssh: [
+        'if [ "$3" = bastion ]; then shift 3; exec bash -c "$*"; fi',
+        'printf "%s\\n" "$*" >> "$CALLS"',
+        "cat > /dev/null",
+        'echo "ESTUARY_RECEIPT:proof"',
+        'exit "${ESTUARY_EXIT:-0}"',
+      ].join("\n"),
+    });
+    expect(relayed.code).toBe(0);
+    expect(relayed.calls).toBe(
+      "-o BatchMode=yes " +
+        `deploy@estuary.saga-castor.ts.net python3 - ${infraSha}`,
+    );
+    expect(relayed.stdout).toMatch(
+      /^ESTUARY_RECEIPT:proof\nstdout<<([0-9a-f]{32})\nESTUARY_RECEIPT:proof\n\1\n$/,
+    );
+    expect(
+      (await runStep(remote, {
+        DEPLOY_SHA: infraSha,
+        GITHUB_OUTPUT: "/dev/stdout",
+        ESTUARY_EXIT: "1",
+      }, {
+        ssh:
+          'if [ "$3" = bastion ]; then shift 3; exec bash -c "$*"; fi\nexit "$ESTUARY_EXIT"',
+      })).code,
+    ).not.toBe(0);
     const python = script.split("<<'PY'\n")[1].split("\nPY")[0];
     // The script reads the marker infra writes on the host; `undefined` stands
     // for a host that has none.
@@ -346,6 +426,148 @@ describe("rapids-workflows", () => {
     }
   });
 
+  it("reaches the bastion only with its host keys pinned and a hybrid post-quantum key exchange", async () => {
+    // Every job that reaches the bastion first runs the same step, which
+    // writes the runner's OpenSSH a configuration of its own.
+    const setups: Step[] = [];
+    for (
+      const name of [
+        "deploy-production.yml",
+        "rapids-release.yml",
+        "estuary-replica-service.yml",
+      ]
+    ) {
+      for (const { steps } of Object.values((await workflow(name)).jobs)) {
+        const calls = steps.filter((step) => step.run?.includes("/opt/cf/"));
+        if (calls.length === 0) continue;
+        const setup = oneStep(steps, (step) => step.id === "bastion");
+        setups.push(setup);
+        for (const step of calls) {
+          expect(steps.indexOf(step)).toBeGreaterThan(steps.indexOf(setup));
+          expect(step.run).toContain(
+            'ssh -F "$RUNNER_TEMP/bastion/config" bastion ',
+          );
+        }
+        for (const step of steps) {
+          expect(step.uses ?? "").not.toContain("ssh-action");
+        }
+      }
+    }
+    expect(setups).toHaveLength(3);
+    for (const setup of setups) expect(setup).toEqual(setups[0]);
+    const setup = setups[0]!;
+    expect(setup.env).toEqual({
+      BASTION_HOST: "${{ secrets.BASTION_HOST }}",
+      BASTION_HOST_KEYS: "${{ vars.BASTION_HOST_KEYS }}",
+      BASTION_SSH_PRIVATE_KEY: "${{ secrets.BASTION_SSH_PRIVATE_KEY }}",
+    });
+
+    // The double answers `-Q kex` as the runner's OpenSSH does, and in place
+    // of connecting, resolves the configuration with the real `ssh -G` and
+    // keeps the files the step wrote.
+    const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+    const realSsh = decode(
+      (await new Deno.Command("bash", { args: ["-c", "command -v ssh"] })
+        .output()).stdout,
+    ).trim();
+    const offered = decode(
+      (await new Deno.Command(realSsh, { args: ["-Q", "kex"] }).output())
+        .stdout,
+    );
+    const hybrid = [
+      "mlkem768x25519-sha256",
+      "sntrup761x25519-sha512",
+      "sntrup761x25519-sha512@openssh.com",
+    ].filter((method) => offered.split("\n").includes(method));
+    expect(hybrid).not.toEqual([]);
+    const hostKeys = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHost\n" +
+      "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQ=";
+    const kept = await Deno.makeTempDir({ prefix: "bastion-setup-" });
+    try {
+      const pin = (env: Record<string, string>) =>
+        runStep(setup, {
+          BASTION_HOST: "bastion.example",
+          BASTION_HOST_KEYS: hostKeys,
+          BASTION_SSH_PRIVATE_KEY: "private key",
+          OFFERED: offered,
+          REAL_SSH: realSsh,
+          KEPT: kept,
+          PROBE_EXIT: "0",
+          ...env,
+        }, {
+          ssh: [
+            'if [ "$1" = -Q ]; then printf "%s\\n" "$OFFERED"; exit; fi',
+            'printf "%s\\n" "$*" > "$CALLS"',
+            'cp -R "$(dirname "$2")/." "$KEPT"',
+            '"$REAL_SSH" -G "$@" >> "$CALLS"',
+            'printf "debug1: Connecting to bastion.example\\n" >&2',
+            `printf "debug1: kex: algorithm: ${hybrid[0]}\\n" >&2`,
+            'printf "debug1: kex: host key algorithm: ssh-ed25519\\n" >&2',
+            'printf "debug1: Server host key: ssh-ed25519 SHA256:pinned\\n" >&2',
+            'exit "$PROBE_EXIT"',
+          ].join("\n"),
+        });
+      const pinned = await pin({});
+      expect(pinned.code).toBe(0);
+      const [probe, ...resolved] = pinned.calls.split("\n");
+      expect(probe).toMatch(/^-F \S+\/bastion\/config -v bastion true$/);
+      const config = new Map(
+        resolved.map((line) => [line.split(" ")[0], line.split(" ")[1]]),
+      );
+      expect(Object.fromEntries(
+        [
+          "hostname",
+          "user",
+          "hostkeyalias",
+          "stricthostkeychecking",
+          "batchmode",
+          "identitiesonly",
+          "globalknownhostsfile",
+          "updatehostkeys",
+          "kexalgorithms",
+        ].map((key) => [key, config.get(key)]),
+      )).toEqual({
+        hostname: "bastion.example",
+        user: "bastion",
+        hostkeyalias: "bastion",
+        stricthostkeychecking: "true",
+        batchmode: "yes",
+        identitiesonly: "yes",
+        globalknownhostsfile: "/dev/null",
+        updatehostkeys: "false",
+        kexalgorithms: hybrid.join(","),
+      });
+      expect(await Deno.readTextFile(`${kept}/known_hosts`)).toBe(
+        hostKeys.split("\n").map((key) => `bastion ${key}\n`).join(""),
+      );
+      expect(await Deno.readTextFile(`${kept}/key`)).toBe("private key\n");
+      expect(((await Deno.stat(`${kept}/key`)).mode ?? 0o777) & 0o077).toBe(0);
+      // The log shows the negotiated key exchange and host key, and nothing
+      // else the connection logged.
+      expect(pinned.stdout).toBe(
+        `debug1: kex: algorithm: ${hybrid[0]}\n` +
+          "debug1: kex: host key algorithm: ssh-ed25519\n" +
+          "debug1: Server host key: ssh-ed25519 SHA256:pinned\n",
+      );
+
+      const failed = await pin({ PROBE_EXIT: "255" });
+      expect(failed.code).not.toBe(0);
+      expect(failed.stdout).toContain("debug1: Connecting to bastion.example");
+      const refusals: Record<string, string>[] = [
+        { OFFERED: "curve25519-sha256\necdh-sha2-nistp256" },
+        { BASTION_HOST_KEYS: "" },
+      ];
+      for (const env of refusals) {
+        const refused = await pin(env);
+        expect(refused.code).not.toBe(0);
+        expect(refused.stdout).toContain("::error::");
+        expect(refused.calls).toBe("");
+      }
+    } finally {
+      await Deno.remove(kept, { recursive: true });
+    }
+  });
+
   it("accepts only an infra revision on main and serializes deployments", async () => {
     const release = await workflow("rapids-release.yml");
     expect(release.name).toBe("Deploy Rapids release");
@@ -460,27 +682,22 @@ describe("rapids-workflows", () => {
       "permission-actions": "read",
     });
     const deploy = oneStep(steps, (step) => step.id === "deploy");
-    expect(deploy.uses).toBe(
-      "appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2",
-    );
     expect(deploy.env).toEqual({ GH_TOKEN: readerToken });
-    expect(deploy.with.host).toBe("${{ secrets.BASTION_HOST }}");
-    expect(deploy.with.key).toBe("${{ secrets.BASTION_SSH_PRIVATE_KEY }}");
-    expect(deploy.with.username).toBe("bastion");
-    expect(deploy.with.command_timeout).toBe("45m");
-    expect(commandWords(z.string().parse(deploy.with.script))).toEqual([
-      "/opt/cf/deploy-rapids.sh",
-      '"$INFRA_SHA"',
-    ]);
-    expect(z.string().parse(deploy.with.envs).split(",")).toEqual([
-      "GH_TOKEN",
-      "INFRA_SHA",
-      "GITHUB_SHA",
-      "GITHUB_REPOSITORY",
-      "GITHUB_RUN_ID",
-      "GITHUB_RUN_ATTEMPT",
-    ]);
-    expect(deploy.with.capture_stdout).toBe(true);
+    const sent = {
+      GH_TOKEN: `to ken'"$(exit 1)`,
+      INFRA_SHA: infraSha,
+      GITHUB_SHA: "f".repeat(40),
+      GITHUB_REPOSITORY: "commonfabric/labs",
+      GITHUB_RUN_ID: "123",
+      GITHUB_RUN_ATTEMPT: "2",
+    };
+    const { script, stdout } = await bastionCall(deploy, sent);
+    expect(stdout).toMatch(
+      /^noise\nRAPIDS_RECEIPT:proof\nstdout<<([0-9a-f]{32})\nnoise\nRAPIDS_RECEIPT:proof\n\1\n$/,
+    );
+    expect(await wrapperCall(script, "/opt/cf/deploy-rapids.sh", sent)).toEqual(
+      [infraSha, ...Object.values(sent)],
+    );
   });
 
   it("installs Estuary's replica service only from an infra commit on main", async () => {
@@ -523,6 +740,7 @@ describe("rapids-workflows", () => {
       "reader",
       "validate-ancestry",
       "validate-selection",
+      "bastion",
       "deploy",
     ]);
     // The runner executes no code from any repository.
@@ -640,23 +858,14 @@ describe("rapids-workflows", () => {
       "permission-contents": "read",
     });
     const deploy = oneStep(steps, (step) => step.id === "deploy");
-    expect(deploy.uses).toBe(
-      "appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2",
-    );
     expect(deploy.env).toEqual({ GH_TOKEN: readerToken });
-    expect(deploy.with.host).toBe("${{ secrets.BASTION_HOST }}");
-    expect(deploy.with.key).toBe("${{ secrets.BASTION_SSH_PRIVATE_KEY }}");
-    expect(deploy.with.username).toBe("bastion");
-    expect(deploy.with.command_timeout).toBe("30m");
     // The wrapper takes one full infra SHA and nothing else.
-    expect(commandWords(z.string().parse(deploy.with.script))).toEqual([
-      "/opt/cf/deploy-replica-service.sh",
-      '"$INFRA_SHA"',
-    ]);
-    expect(z.string().parse(deploy.with.envs).split(",")).toEqual([
-      "GH_TOKEN",
-      "INFRA_SHA",
-    ]);
+    const sent = { GH_TOKEN: `to ken'"$(exit 1)`, INFRA_SHA: infraSha };
+    const { script, stdout } = await bastionCall(deploy, sent);
+    expect(stdout).toBe("noise\nRAPIDS_RECEIPT:proof\n");
+    expect(
+      await wrapperCall(script, "/opt/cf/deploy-replica-service.sh", sent),
+    ).toEqual([infraSha, ...Object.values(sent)]);
     // Nothing else the repository holds reaches this workflow: no vault
     // password exists for it to take.
     const text = await Deno.readTextFile(

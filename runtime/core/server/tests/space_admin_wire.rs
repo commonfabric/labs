@@ -5,6 +5,8 @@
 #[allow(dead_code)]
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
+#[path = "support/release_cli.rs"]
+mod release_cli;
 #[allow(dead_code)]
 #[path = "support/socket.rs"]
 mod socket;
@@ -1873,6 +1875,270 @@ export const Page = pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
+async fn outside_link_in_a_role_view_requires_public_read_access() {
+    let source = r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{}>) => ({
+    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
+}));
+"#;
+    check_role_link(source, false).await;
+}
+
+#[tokio::test]
+async fn mounted_role_link_tracks_public_read_access_through_its_parent() {
+    check_role_link(
+        r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{}>) => ({
+    [UI]:<div><a href="https://example.com">Site</a>{myRole()==="owner"?"Owner":"Writer"}</div>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}));
+"#,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mounted_constant_link_in_a_role_region_tracks_public_read_access() {
+    check_role_link(
+        r#"
+import {myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Badge = pattern((s: PatternState<{}>) => ({
+    [UI]:<a href="https://example.com">Site</a>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Badge/></section>}));
+const Gate = pattern((s: PatternState<{}>) => ({
+    [UI]:<div>{myRole()==="writer"?"Writer":"Other"}{myRole()==="writer" && <Panel/>}</div>
+}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Gate/></div>}));
+"#,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mounted_members_follow_grants_and_revocations_through_a_plain_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {members,myRole,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+const Roster = pattern((s: PatternState<{}>) => ({
+    [UI]:<div>{myRole()==="writer"?"Writer":"Other"} {members().length}
+        {members().map(m=><p>{m.role==="reader"?"Guest":"Member"}</p>)}</div>
+}));
+const Panel = pattern((s: PatternState<{}>) => ({[UI]:<section><Roster/></section>}));
+export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut writer, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    let rows = &first.dictionaries.identifiers;
+    assert_value(rows, Value::text(&"Writer".into()));
+    assert_value(rows, Value::Number(2.0_f64.to_bits()));
+    assert_value(rows, Value::text(&"Member".into()));
+    for (nonce, change, count) in [
+        (11, SpaceVerb::Grant(person(3), Role::Reader), 3.0_f64),
+        (12, SpaceVerb::Revoke(person(3)), 2.0),
+    ] {
+        commit(&mut owner, target, nonce, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        let rows = &frame.dictionaries.identifiers;
+        assert_value(rows, Value::text(&"Writer".into()));
+        assert_value(rows, Value::Number(count.to_bits()));
+        assert_eq!(
+            contains_value(rows, Value::text(&"Guest".into())),
+            count == 3.0
+        );
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn live_presence_survives_mounted_membership_changes() {
+    use commonfabric_core_abi::session::CoreSupport;
+    use commonfabric_core_protocol::{
+        payload::{evidence::Binary, server::values},
+        presence::{Channel, FEATURE, Owner, Presence, PresenceLimits, Present, Room, Update},
+        wire::Writer,
+    };
+
+    let mut config = SessionConfig {
+        presence: Some(PresenceLimits {
+            max_presence_bytes: 64,
+            max_presence_rate_per_sec: 30,
+            max_room_entries: 8,
+            max_principal_room_entries: 2,
+            presence_flush_interval_ms: 16,
+        }),
+        ..Default::default()
+    };
+    config.features.offers.push(FEATURE.into());
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start_with(dir.path(), 99, config).await;
+    let source = r#"
+import {handler,members,pattern,present,UI,type PatternState,type Presence} from "@commonfabric/pattern-language";
+type State = {pointer:Presence<number>};
+const move = handler<void,State>((_,s)=>{s.pointer=3;});
+const Roster = pattern((s: PatternState<{}>) => ({[UI]:<p>{members().length}</p>}));
+export const Page = pattern((s: PatternState<State>) => ({
+    [UI]:<div><button onClick={move(s)}>Move</button><Roster/>
+        {present(s.pointer).map(e=><span>{e.value}</span>)}</div>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let relation = lock.relations.active["entry#Page/Presence"];
+    let room = Room {
+        space: target.0,
+        owner: Owner::Instance(instance.as_slice().try_into().unwrap()),
+        field: lock.fields[&relation].active["pointer"],
+        channel: Channel::Field,
+    };
+    let join = |signer| async move {
+        let (browser, _) = socket::open_with_features(
+            format!("ws://{}/ws", server.addr),
+            signer,
+            ClientKind::Engine(CoreSupport {
+                formats: vec![1],
+                profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+            }),
+            None,
+            vec!["base".into(), FEATURE.into()],
+        )
+        .await;
+        let (mut tab, first) =
+            socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+        assert_value(&first.dictionaries.identifiers, Value::number(2.));
+        let initial = Presence::decode(&receive(&mut tab).await).unwrap();
+        assert_eq!(initial.room, room);
+        assert_eq!(
+            initial.update,
+            Update::Delta {
+                changed: vec![],
+                removed: vec![]
+            }
+        );
+        tab
+    };
+    let mut owner = join(1).await;
+    let mut writer = join(2).await;
+    for (n, change, count) in [
+        (11, SpaceVerb::Grant(person(3), Role::Reader), 3.),
+        (12, SpaceVerb::Revoke(person(3)), 2.),
+    ] {
+        commit(&mut owner, target, n, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        assert_value(&frame.dictionaries.identifiers, Value::number(count));
+
+        let mut label = Writer::payload();
+        commonfabric_core_kernel::Label::default()
+            .write(&mut label)
+            .unwrap();
+        let mut value = Writer::payload();
+        values(&mut value, &Value::number(f64::from(n)), 0).unwrap();
+        let publication = Present {
+            room,
+            sub_id: 1,
+            label: label.finish(),
+            value: Some(value.finish()),
+        };
+        owner
+            .send(Message::Binary(publication.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let presence = Presence::decode(&receive(&mut writer).await).unwrap();
+        assert_eq!(presence.room, room);
+        let Update::Delta { changed, removed } = presence.update else {
+            panic!("{presence:?}")
+        };
+        assert!(removed.is_empty());
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].principal, id(1));
+        assert_eq!(changed[0].value, publication.value.unwrap());
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+async fn check_role_link(source: &str, mounted: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let view = lock.views.active["entry#Page.[UI]"];
+    let mut owner = server.connect(1).await;
+    let url = b"https://example.com";
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (mut writer, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    // The browser policy carries child window edits in the identifier table.
+    let rows = if mounted {
+        &first.dictionaries.identifiers
+    } else {
+        &first.rows
+    };
+    assert_value(rows, Value::text(&"Writer".into()));
+    assert_value(rows, Value::Opaque(vec![]));
+    assert!(!rows.windows(url.len()).any(|bytes| bytes == url));
+
+    // The writer's own role stays the same across both changes.
+    for (nonce, change, expected) in [
+        (
+            11,
+            SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+            url.to_vec(),
+        ),
+        (12, SpaceVerb::Revoke(Subject::Everyone), vec![]),
+    ] {
+        commit(&mut owner, target, nonce, change).await;
+        let (frame, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+        assert!(ended.is_empty());
+        let rows = if mounted {
+            &frame.dictionaries.identifiers
+        } else {
+            &frame.deltas[0].delta
+        };
+        assert_eq!(
+            rows.windows(url.len()).any(|bytes| bytes == url),
+            !expected.is_empty()
+        );
+        assert_value(rows, Value::Opaque(expected));
+    }
+    drop((writer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_label_42_branch_and_main_withhold_a_composed_url_from_browser_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
@@ -2346,13 +2612,14 @@ impl Inbox {
     }
 }
 
-fn assert_value(rows: &[u8], value: Value) {
+fn contains_value(rows: &[u8], value: Value) -> bool {
     // Skip the single-field argument count and ID to match the typed value.
     let encoded = arguments(&[(1, value)].into()).unwrap();
-    assert!(
-        rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..]),
-        "{rows:?}"
-    );
+    rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
+}
+
+fn assert_value(rows: &[u8], value: Value) {
+    assert!(contains_value(rows, value), "{rows:?}");
 }
 
 #[tokio::test]
@@ -3278,7 +3545,7 @@ async fn t_conn_13_one_form() {
     let config = json!({"listen":"127.0.0.1:0","static_dir":public,"data_dir":data});
     fs::write(
         data.join("creation.json"),
-        json!({"creators":{(did(&id(1))):3},"invitation_lifetime_ms":60000}).to_string(),
+        json!({"creators":{(did(&id(1))):4},"invitation_lifetime_ms":60000}).to_string(),
     )
     .unwrap();
     let command = || {
@@ -3349,6 +3616,7 @@ async fn t_conn_13_one_form() {
             .result,
         CreateResult::Refused
     ));
+    create(&mut owner, &genesis(1, 1, 7)).await;
     let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
     let invitation = [7; 16];
     let gift = SpaceVerb::Invite(core::Invite {
@@ -4550,11 +4818,23 @@ async fn instance_arguments_check_each_provider_as_the_current_reader() {
         .await
         .unwrap();
     assert_eq!(reply["status"], "committed", "{reply}");
+    // Loom panels accept any readable instance regardless of its exports.
     let reply = ada
         .call(&add, panel(&profile), [22; 32], &mut confirm)
         .await
         .unwrap();
-    assert_eq!(reply["class"], "not-found", "{reply}");
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let join = verb(&app, "join");
+    let reply = ada
+        .call(
+            &join,
+            json!({"displayName":"Copy","profile":&local}),
+            [26; 32],
+            &mut confirm,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["class"], "handler", "{reply}");
     let reply = ada
         .call(
             &verb(&profile, "publish"),
@@ -4565,7 +4845,6 @@ async fn instance_arguments_check_each_provider_as_the_current_reader() {
         .await
         .unwrap();
     assert_eq!(reply["status"], "committed", "{reply}");
-    let join = verb(&app, "join");
     let args = json!({"displayName":"Copy","profile":profile});
     // SPACE-10: checking the private profile controls the public append.
     let denied = ada
@@ -5208,3 +5487,334 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
 
 #[path = "support/instance_bindings.rs"]
 mod instance_bindings;
+
+#[tokio::test]
+async fn retained_verb_dispatches_after_the_provider_adds_an_optional_argument() {
+    use commonfabric_core_compiler::PlanLock;
+    let provider = r#"
+import {pattern,handler,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {title:Default<string,"initial">};
+const set = handler<{},State>((_,s)=>{s.title="first";});
+export const Note = pattern((s:PatternState<State>)=>({set:set(s),title:s.title,[UI]:<span>Note</span>}));
+"#;
+    let caller = r#"
+import {pattern,handler,type PatternState,type InstanceRef,type Verb} from '@commonfabric/pattern-language';
+interface Note { set:Verb<{}> }
+type State = {note:InstanceRef<Note>};
+const send = handler<{},State>((_,s)=>{s.note.set({});});
+export const Caller = pattern((s:PatternState<State>)=>({send:send(s)}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", provider)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let note = (target.0, instance.as_slice().try_into().unwrap());
+    let title = lock.views.active["entry#Note.title"];
+    let mut owner = server.connect(1).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        caller,
+        None,
+        options(4, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock: caller_lock, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let caller_lock = PlanLock::parse(std::str::from_utf8(&caller_lock).unwrap()).unwrap();
+    let input = caller_lock.exports.active["input:entry#Caller.note"];
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(caller_lock.lineage).unwrap())),
+            (2, Value::Record([(input, Value::Ref(note.1))].into())),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let created = invoke(
+        &mut owner,
+        event(target, 5, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    let Value::Bytes(instance) = result(&created) else {
+        panic!("{created:?}")
+    };
+    let sender = (target.0, instance.as_slice().try_into().unwrap());
+    invoke_unit(&mut owner, sender, "send", 6).await;
+    assert_value(
+        &rows(&mut owner, note, title, None).await,
+        Value::text(&"first".into()),
+    );
+    let next = provider.replace(
+        "handler<{},State>((_,s)=>{s.title=\"first\"",
+        "handler<{name?:string},State>(({name},s)=>{s.title=name ?? \"absent\"",
+    );
+    let msg = SourceMessage::SavePattern {
+        request_id: 7,
+        space: target.0.to_vec(),
+        expected_plan_hash: None,
+        lock_mode: LockMode::Update,
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), next)].into(),
+            lock: Some(lock.to_json().unwrap().into_bytes()),
+        },
+    };
+    let (updated, _) =
+        save_message(&mut owner, msg, options(7, Condition::ExpectedRevision(1))).await;
+    assert!(
+        matches!(updated, SaveResult::Accepted { .. }),
+        "{updated:?}"
+    );
+    invoke_unit(&mut owner, sender, "send", 8).await;
+    assert_value(
+        &rows(&mut owner, note, title, None).await,
+        Value::text(&"absent".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn branch_rehearsals_resolve_private_followed_imports_after_reopen() {
+    use commonfabric_core_client::{Entity, parse_lenient};
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, PlanLock, compile_in_process,
+    };
+    use release_cli::{Server, did};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = release_cli::setup(root);
+    let s = Server::start(root, &cli);
+    let publisher = s.call(1, &["create"]);
+    let source = publisher["address"].as_str().unwrap();
+    let destination = s.call(1, &["create"]);
+    let space = destination["address"].as_str().unwrap();
+    let list = r#"
+import {pattern,handler,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
+type Item = {title:string};
+type State = {items:Default<Item[],[]>};
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({
+    add:append(s), count:s.items.length, [UI]:<section>List</section>
+}));
+"#;
+    let reader = r#"
+import {pattern,type PatternState,type InstanceRef} from '@commonfabric/pattern-language';
+interface List {count:number}
+export const Reader=pattern((s:PatternState<{list:InstanceRef<List>}>)=>({size:s.list.count}));
+"#;
+    fs::write(root.join("list.tsx"), list).unwrap();
+    fs::write(root.join("reader.ts"), reader).unwrap();
+    let first = s.call(1, &["save", space, "list.tsx", "--first"]);
+    let lineage = first["lineage"].as_str().unwrap();
+    let app = s.call(1, &["instantiate", space, lineage]);
+    let saved = s.call(1, &["save", space, "reader.ts", "--first"]);
+    let consumer = saved["lineage"].as_str().unwrap();
+    let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+    let row = |value: &serde_json::Value| {
+        let address = parse_lenient(value.as_str().unwrap(), None).unwrap();
+        let Some(Entity::Row(id)) = address.entity() else {
+            panic!("{address}")
+        };
+        (commonfabric_core_client::space(&address).unwrap(), *id)
+    };
+    let target = row(&destination["space_instance"]);
+    let mut socket = socket::authenticate_url(format!("{}/ws", s.origin), 1).await;
+    let binding = [(
+        lock.exports.active["input:entry#Reader.list"],
+        Value::Ref(row(&app["instance"]).1),
+    )]
+    .into();
+    let frame = invoke(&mut socket, instantiate(target, &lock, binding)).await;
+    assert!(matches!(result(&frame), Value::Bytes(_)));
+    drop(socket);
+
+    fs::write(root.join("list.lock"), first["lock"].as_str().unwrap()).unwrap();
+    fs::write(root.join("reader.lock"), saved["lock"].as_str().unwrap()).unwrap();
+    fs::write(
+        root.join("heading.tsx"),
+        r#"
+import {pattern,type PatternState,UI} from '@commonfabric/pattern-language';
+export interface Item { title:string }
+export const Heading = pattern((s:PatternState<{item:Item}>)=>({[UI]:<h1>{s.item.title}</h1>}));
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("list.tsx"),
+        format!(
+            "import {{type Item, Heading}} from './heading';\n{}",
+            list.replace("type Item = {title:string};", "")
+                .replace(
+                    "count:s.items.length",
+                    "count:s.items.length,total:s.items.length"
+                )
+                .replace(">List<", ">{s.items.map(item => <Heading item={item}/>)}<")
+        ),
+    )
+    .unwrap();
+    let next = s.call(
+        1,
+        &[
+            "save",
+            source,
+            "list.tsx",
+            "--first",
+            "--lock",
+            "list.lock",
+            "--update-lock",
+        ],
+    );
+    assert_ne!(first["sub_plans"], next["sub_plans"]);
+    s.call(1, &["publish", source, lineage, "--audience", "everyone"]);
+    let follow = |s: &Server<'_>, space: &str, source: &str, lineage: &str| {
+        s.call(
+            1,
+            &[
+                "follow",
+                space,
+                lineage,
+                "--source",
+                source,
+                "--publisher",
+                &did(1),
+                "--mode",
+                "review",
+                "--hold-ms",
+                "0",
+            ],
+        )
+    };
+    let start = follow(&s, space, source, lineage);
+    s.call(1, &["wake-followers", source, lineage]);
+    let branch = |s: &Server<'_>, space: &str, start: &serde_json::Value| {
+        let id =
+            s.call(1, &["branch", space, &start["position"].to_string()])["branch"].to_string();
+        s.call(1, &["apply", space, lineage, "1", "--branch", &id]);
+        id
+    };
+    let save_branch = branch(&s, space, &start);
+    drop(s);
+    {
+        let path = release_cli::database(root, space);
+        let store = commonfabric_core_store::binding::Store::open(path).unwrap();
+        let [import] = next["sub_plans"].as_array().unwrap().as_slice() else {
+            panic!()
+        };
+        let hash = commonfabric_core_ir::plan::PlanHash(
+            hex::decode(import.as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert!(store.read(|db| db.plan_bytes(hash)).unwrap().is_none());
+        assert!(
+            core::following::release_bytes(&store, hash)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    let s = Server::start(root, &cli);
+    let space = s.address(space);
+    let source = s.address(source);
+    let reader = reader
+        .replace("count:number", "count:number;total:number")
+        .replace("size:s.list.count", "size:s.list.total");
+    fs::write(root.join("reader.ts"), &reader).unwrap();
+
+    // A change to the interface shape changes its lock key. Keep the
+    // original input identity when adding the required output.
+    let compiled = compile_in_process(&CompileRequest {
+        entry: "reader.ts".into(),
+        modules: [("reader.ts".into(), reader)].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: commonfabric_core_compiler::LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}")
+    };
+    fn interface(lock: &PlanLock) -> &str {
+        lock.exports
+            .active
+            .keys()
+            .find(|k| k.starts_with("interface:"))
+            .unwrap()
+    }
+    let rename = format!(
+        "exports:{}={}",
+        interface(&lock),
+        interface(&plan.updated_lock)
+    );
+
+    // Only the branch provider exports total. The same edit on main
+    // would break the reader's binding.
+    let save = [
+        "save",
+        &space,
+        "reader.ts",
+        "--revision",
+        "1",
+        "--lock",
+        "reader.lock",
+        "--update-lock",
+        "--rename",
+        &rename,
+    ];
+    let refused = s.command(1, &save).output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(report["class"], "incompatible", "{report}");
+    let rehearsed = s.call(1, &[&save[..], &["--branch", &save_branch]].concat());
+    assert_eq!(rehearsed["revision"], 2, "{rehearsed}");
+    s.call(
+        1,
+        &[
+            "save",
+            &source,
+            "reader.ts",
+            "--first",
+            "--lock",
+            "reader.lock",
+            "--update-lock",
+        ],
+    );
+    s.call(1, &["publish", &source, consumer, "--audience", "everyone"]);
+    let start = follow(&s, &space, &source, consumer);
+    let apply_branch = branch(&s, &space, &start);
+    drop(s);
+
+    let s = Server::start(root, &cli);
+    let space = s.address(&space);
+    s.call(1, &["wake-followers", &s.address(&source), consumer]);
+    s.call(
+        1,
+        &["apply", &space, consumer, "1", "--branch", &apply_branch],
+    );
+    assert!(
+        s.call(1, &["lineages", &space])
+            .to_string()
+            .contains(first["plan_hash"].as_str().unwrap())
+    );
+}

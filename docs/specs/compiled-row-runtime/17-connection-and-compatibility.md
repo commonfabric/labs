@@ -1,6 +1,6 @@
 # Connection and compatibility
 
-Module 17 of [the compiled row runtime](README.md). It specifies how a
+Module 17 of [the runtime](README.md). It specifies how a
 client finds out what a deployment is and what it supports, how a session
 opens, is kept, and ends, how a client and a server that were built at
 different times decide whether they can work together, and what a client

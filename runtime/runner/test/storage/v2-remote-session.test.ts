@@ -251,6 +251,8 @@ describe("v2-remote-session", () => {
       const failure = new Error("signer refused");
       const signer: Signer = {
         did: () => owner.did(),
+        signatureKind: owner.signatureKind,
+        namedSecret: (label: string) => owner.namedSecret(label),
         sign: () => Promise.resolve({ error: failure }),
         verifier: owner.verifier,
       };

@@ -332,8 +332,8 @@ has parts that need different providers, each package names its part.
 
 ### H.15 Targets, the statement, and removal
 
-- [ ] **Goal.** The figures of HTEST-2 to HTEST-4, the conformance
-      statement, and the removal of what is replaced.
+- [x] **Goal.** The figures of HTEST-2 to HTEST-4, the conformance
+      statement, and the list of removals for M12.5.
 - **Read first.** Harness targets and conformance: "The gate".
   [M12](m12-cutover.md).
 - **Files owned.** The record of figures, the conformance statement, and
@@ -395,7 +395,8 @@ CFS changes at the cutover, and this lane gives it what to change against
 
 ## The gate
 
-**Gate H.** The conditions of
+**Gate H.** [Decision and H.0 figures](../../history/development/performance/2026-12-18-watershed-harness-floors.md).
+The conditions of
 [the gate of module 29](../../specs/compiled-row-runtime/29-harness-targets-and-conformance.md#the-gate)
 hold, the result is recorded, and a person decides. M12.5 of
 [the cutover](m12-cutover.md) waits on this gate and does not remove

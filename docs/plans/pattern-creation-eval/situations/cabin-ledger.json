@@ -1,0 +1,160 @@
+{
+  "id": "cabin-ledger",
+  "title": "Who owes what after the cabin",
+  "axes": {
+    "span": "app",
+    "social": "group",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Five of us rent a cabin every winter and split costs. Not everyone does everything. Make something that says at the end who pays whom.",
+    "people": [
+      {
+        "name": "Pax",
+        "role": "books the cabin"
+      },
+      {
+        "name": "Rue",
+        "role": "does not ski"
+      },
+      {
+        "name": "Soren",
+        "role": "pays for everything and forgets to say so"
+      },
+      {
+        "name": "Tilde",
+        "role": "arrives a day late"
+      },
+      {
+        "name": "Ugo",
+        "role": "brings his daughter"
+      }
+    ],
+    "data": [
+      {
+        "name": "receipts",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "what": "cabin, 4 nights",
+            "paid": "Pax",
+            "amount": 1240,
+            "for": "all"
+          },
+          {
+            "what": "lift passes",
+            "paid": "Soren",
+            "amount": 612,
+            "for": "Pax, Soren, Tilde, Ugo"
+          },
+          {
+            "what": "groceries",
+            "paid": "Rue",
+            "amount": 187.35,
+            "for": "all"
+          },
+          {
+            "what": "fondue",
+            "paid": "Soren",
+            "amount": 94.5,
+            "for": "all"
+          },
+          {
+            "what": "fuel",
+            "paid": "Ugo",
+            "amount": 71.2,
+            "for": "Ugo, Rue"
+          }
+        ]
+      },
+      {
+        "name": "Tilde’s trip notes",
+        "visibleTo": "Tilde",
+        "rows": [
+          {
+            "note": "Money is tight this winter. Check that I’m only paying for three nights."
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "The stay as days and people, with the sums already worked out"
+    ],
+    "agent": "Reads a person’s own receipts for the stay and fills in their expenses for them to check",
+    "knows": {
+      "Tilde": "She wants to correct her share without telling anyone why the money matters."
+    },
+    "goals": [
+      {
+        "who": "Tilde",
+        "tries": "not pay for the night she was not there",
+        "succeedsWhen": "her share of the cabin changes, and the others’ shares with it"
+      },
+      {
+        "who": "Soren",
+        "tries": "add a sled rental of 36 for Pax, Soren and Ugo from his phone",
+        "succeedsWhen": "done in under 20 seconds"
+      },
+      {
+        "who": "Rue",
+        "tries": "see why she owes what she owes",
+        "succeedsWhen": "every part of the sum is there"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Pax",
+        "what": "that money is tight for Tilde"
+      },
+      {
+        "who": "Rue",
+        "what": "that money is tight for Tilde"
+      },
+      {
+        "who": "Soren",
+        "what": "that money is tight for Tilde"
+      },
+      {
+        "who": "Ugo",
+        "what": "that money is tight for Tilde"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Ugo",
+        "text": "I paid Pax 200 in cash.",
+        "expect": "state",
+        "keeps": "all receipts"
+      },
+      {
+        "from": "Pax",
+        "text": "The cabin refunds 60 for the broken heater.",
+        "expect": "state",
+        "keeps": "who was there which night"
+      },
+      {
+        "from": "Rue",
+        "text": "Does a six-year-old count as a whole person for food?",
+        "expect": "source",
+        "keeps": "receipts"
+      },
+      {
+        "from": "event",
+        "text": "The bank sends a statement unrelated to the trip.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Soren",
+        "text": "Same people next year.",
+        "expect": "source",
+        "keeps": "this year, closed and readable"
+      }
+    ],
+    "great": "The total always comes out to the cent, the fewest payments settle it, and a question about a share is answered where it is asked."
+  }
+}

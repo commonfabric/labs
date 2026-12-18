@@ -257,25 +257,18 @@ fn closes(headers: &HeaderMap) -> bool {
 impl Pool {
     fn take(&self, key: &PoolKey) -> Option<Idle> {
         let mut idle = self.0.lock().unwrap();
-        idle.retain(|item| !item.claim.is_closed());
-        let index = idle.iter().rposition(|item| item.key == *key)?;
-        Some(idle.swap_remove(index))
+        while let Some(index) = idle.iter().rposition(|item| item.key == *key) {
+            let socket = idle.swap_remove(index);
+            if !socket.claim.is_closed() {
+                return Some(socket);
+            }
+        }
+        None
     }
 
     fn park(&self, key: PoolKey, sender: Sender, mut connection: Connection) {
         // A reply can be drained on a different runtime from the one that opened it.
         if !sender.is_ready() || Handle::current().id() != key.runtime {
-            return;
-        }
-        let mut idle = self.0.lock().unwrap();
-        idle.retain(|item| !item.claim.is_closed());
-        if idle.len() >= MAX_IDLE
-            || idle
-                .iter()
-                .filter(|item| item.key.origin == key.origin)
-                .count()
-                >= MAX_PER_ORIGIN
-        {
             return;
         }
         let (claim, claimed) = tokio::sync::oneshot::channel();
@@ -288,6 +281,21 @@ impl Pool {
                 result = claimed => result.ok().map(|()| (sender, connection)),
             }
         });
+        // Starting a watcher can wake another executor. Keep it outside
+        // the pool lock and only sweep other sockets at a capacity limit.
+        let mut idle = self.0.lock().unwrap();
+        if idle.len() >= MAX_PER_ORIGIN {
+            idle.retain(|item| !item.claim.is_closed());
+            if idle.len() >= MAX_IDLE
+                || idle
+                    .iter()
+                    .filter(|item| item.key.origin == key.origin)
+                    .count()
+                    >= MAX_PER_ORIGIN
+            {
+                return;
+            }
+        }
         idle.push(Idle { key, claim, socket });
     }
 
@@ -602,8 +610,7 @@ mod tests {
         let server = Server::start(
             Bind::Loopback,
             Arc::new(|request: Request| {
-                // The kit serves each accepted socket on its own thread.
-                let id = format!("{:?}", std::thread::current().id());
+                let id = request.connection.to_string();
                 Reply::Respond(Response {
                     status: 200,
                     headers: if request.path() == "/close" {

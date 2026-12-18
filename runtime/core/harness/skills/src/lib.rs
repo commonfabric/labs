@@ -80,6 +80,7 @@ fn descriptor(name: &ToolName) -> Option<DescribedTool> {
         _ => return None,
     };
     Some(DescribedTool {
+        sink: None,
         label: Some(Label::default()),
         descriptor: ToolDescriptor {
             name: name.clone(),

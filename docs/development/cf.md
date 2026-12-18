@@ -212,7 +212,9 @@ cf read "$app/count"
 - Both commands write JSON to stdout. A revision mismatch returns class
   `guard` (exit 26) with the installed `revision` when present. An upgrade
   that fails compatibility checks or requires a migration returns class
-  `incompatible` (exit 4). In both cases the installed source and local
+  `incompatible` (exit 4). This includes a malformed stored binding or a
+  candidate that drops a bound row reference, changes its type, or requires
+  writes through a read-only link. In both cases the installed source and local
   lock stay unchanged. Use `--json` to omit the additional refusal summary
   on stderr.
 - When an update removes and adds names in the same section, `PLAN-11`
@@ -392,12 +394,14 @@ which principal reads it.
   `relation` and `address`. An instance field takes an address string. Use a full instance
   address on this deployment, a space address for its designated root, or
   a local `cfrow1:` ID or 64 hex digits. For example,
-  `addPanel` takes a `piece` address for an instance that exports a title.
-  The caller must be able to read the piece. Other viewers need their own
-  access to open it. Across spaces, an export carries the source space's
-  reader restrictions. A handler that branches on a private export cannot
-  write the result to a public row. A sender can call an admitted verb
-  using its full instance ID even when the target cannot be resolved by name.
+  Loom's `addPanel` takes a `piece` address and a separate `label`. The
+  instance can have any exports. The caller must be able to read the piece.
+  Each entry in `panels` includes the piece reference. Other viewers need
+  their own access to open it, which the `open` field reports. Across spaces,
+  an export carries the source space's reader restrictions. A handler that
+  branches on a private export cannot write the result to a public row.
+  A sender can call an admitted verb using its full instance ID even when
+  the target cannot be resolved by name.
   Each call starts with the session defaults. Draft resets stay
   local to that call. The response includes `client_event_id` and `outcome_target`.
 

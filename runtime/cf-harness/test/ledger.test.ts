@@ -116,13 +116,22 @@ const stubClient = (
       ),
     );
   };
+  const kept = new Map<string, string>();
   const client = new PatternIndexClient({
     baseUrl: "https://index.test",
     fetchFn,
     signer,
+    dataFileStore: {
+      keepDataFile: (hash, contents) => {
+        kept.set(hash, contents);
+        return Promise.resolve();
+      },
+      readDataFile: (hash) => Promise.resolve(kept.get(hash)),
+    },
   });
   return {
     calls,
+    kept,
     getClient: () => Promise.resolve(client),
     settled(fn: string, count: number): Promise<void> {
       if ((answered[fn] ?? 0) >= count) return Promise.resolve();
@@ -218,6 +227,12 @@ describe("pattern index ledger", () => {
           call.body.keepPrivate,
         ]),
       ).toEqual([["notes", true], ["guest", undefined], ["plain", undefined]]);
+      // The data file went as its hash, kept here; the interface file whole.
+      const [notes, guest] = publishes(calls).map((call) =>
+        (call.body.program as { files: Record<string, unknown>[] }).files[1]
+      );
+      expect(Object.keys(notes)).toEqual(["name", "sha256"]);
+      expect(guest).toEqual({ name: "/guest.html", contents: "" });
     });
 
     it("offers search the last of a capability's iterations and records the rest", async () => {

@@ -5,7 +5,13 @@ import { expect } from "@std/expect";
 import { fromFileUrl, join, resolve } from "@std/path";
 
 import { binaryRecords } from "@commonfabric/row-client/host";
-import { DeviceIdentity, RowSession } from "@commonfabric/lib-shell/row";
+import {
+  connectDevice,
+  DeviceIdentity,
+  registerHome,
+  RowDriver,
+  RowSession,
+} from "@commonfabric/lib-shell/row";
 import { deriveProtocolEventId } from "@commonfabric/pattern-language/home-steps";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
@@ -57,6 +63,7 @@ import {
 import {
   acceptRowOffer,
   bootRowShell,
+  directoryFor,
   type InvitationClient,
   joinRowSpace,
   leaveRowSpace,
@@ -101,11 +108,22 @@ function storage() {
   };
 }
 
-async function link(disk: ReturnType<typeof storage>, seed: Bytes) {
+async function link(
+  disk: ReturnType<typeof storage>,
+  seed: Bytes,
+  home?: Deployment,
+) {
+  const root = new SigningKey(seed);
+  if (home) {
+    await registerHome(
+      { base: new URL(home.url), identity: home.identity },
+      root,
+    );
+  }
   const records: Bytes[] = [];
   const device = await DeviceIdentity.link(
     disk,
-    () => Promise.resolve(new SigningKey(seed)),
+    () => Promise.resolve(root),
     BigInt(Date.now() + 120000),
     (verb, bytes) => {
       expect(verb).toBe("record-delegation");
@@ -140,6 +158,7 @@ async function joinPage(
   url: URL,
   disk: ReturnType<typeof storage>,
   redeem: InvitationClient["join"],
+  expectedRequests = ["fetch", "socket", "socket"],
 ) {
   type Button = {
     textContent: string;
@@ -214,7 +233,7 @@ async function joinPage(
     if (failure) throw failure;
     // A linked device resolves the public invitation coordinates on a
     // direct session. Only the represented session redeems the invitation.
-    expect(requests).toEqual(["fetch", "socket", "socket"]);
+    expect(requests).toEqual(expectedRequests);
   } finally {
     restore();
   }
@@ -706,17 +725,18 @@ async function openPersonal(
 async function openTarget(
   d: Deployment,
   target: Instance,
-  device: DeviceIdentity,
+  root: SigningKey,
 ) {
   const connection = await connect(d);
   const { socket } = connection;
-  const principal = device.principal;
-  expect(await open(socket, d.identity, device, null)).toMatchObject({
-    kind: "welcome",
-    principal,
-  });
+  const principal = root.did;
   const did = didFromDigest(Uint8Array.fromHex(target.space));
-  const driver = device.driver(socket, did);
+  const driver = await RowDriver.authenticate(
+    socket,
+    target.space,
+    root,
+    d.identity,
+  );
   const authority = new URL(d.url).host;
   const room = membershipTarget(
     driver,
@@ -821,9 +841,16 @@ describe("row-shell-live", () => {
         );
         const { device, delegate } = await newDevice(seed);
         firstDelegate = delegate;
+        // The room server has no lease on the personal server's revocations.
+        await using foreign = await connect(a);
+        expect(await open(foreign.socket, a.identity, device, null))
+          .toMatchObject({
+            kind: "refused",
+            reason: "authentication",
+          });
         await using session = await openPersonal(b, home, device, lock);
         const { personal } = session;
-        await using remote = await openTarget(a, target, device);
+        await using remote = await openTarget(a, target, principal);
         const { room } = remote;
         old = (await room.me())!.membershipId;
         await joinRowSpace(room, personal);
@@ -836,7 +863,7 @@ describe("row-shell-live", () => {
         await using wrong = await openTarget(
           a,
           { ...target, instance: "00".repeat(32) },
-          device,
+          principal,
         );
         await expect(wrong.room.me()).rejects.toThrow(
           "Target instance unconfirmed",
@@ -886,7 +913,7 @@ describe("row-shell-live", () => {
         }
         await using session = await openPersonal(b, home, device, lock);
         const { personal } = session;
-        await using remote = await openTarget(a, target, device);
+        await using remote = await openTarget(a, target, principal);
         const { room } = remote;
         expect(await room.me()).toBeUndefined();
         if (access === "private") {
@@ -930,7 +957,7 @@ describe("row-shell-live", () => {
         await using secondTarget = await openTarget(
           a,
           target,
-          third.device,
+          principal,
         );
         const next = (await secondTarget.room.me())!.membershipId;
         expect(next).not.toBe(old);
@@ -974,7 +1001,7 @@ describe("row-shell-live", () => {
         await using fresh = await openTarget(
           a,
           target,
-          third.device,
+          principal,
         );
         await joinRowSpace(
           fresh.room,
@@ -1007,6 +1034,72 @@ describe("row-shell-live", () => {
   it("recovers a leave on another device after both native servers restart", () =>
     recoverLeave("everyone"));
 
+  it("opens the first delegated session for a new principal and a second device", async () => {
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const principal = new SigningKey(seed).did;
+    await withDirectory(new SigningKey(), principal, async (deployment) => {
+      for (const disk of [storage(), storage()]) {
+        const device = await link(disk, seed.slice(), deployment);
+        await using guest = await connect(deployment);
+        expect(await open(guest.socket, deployment.identity, device, null))
+          .toMatchObject({ kind: "welcome", principal });
+      }
+    });
+  });
+
+  it("records an invitation in a fresh principal's Home on the same server", async () => {
+    const owner = new SigningKey();
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const principal = new SigningKey(seed).did;
+    await withDirectory(owner, principal, async (deployment) => {
+      const url = await invite(deployment, owner);
+      const disk = storage();
+      const device = await link(disk, seed, deployment);
+      const server = {
+        base: new URL(deployment.url),
+        identity: deployment.identity,
+      };
+      await joinPage(url, disk, async (request) => {
+        const { space } = parseAddressStrict(request.address);
+        if (!space || !request.instance) {
+          throw new Error("Missing invitation target");
+        }
+        await using sessions = new AsyncDisposableStack();
+        const connect = async (did: string) => {
+          const connection = await connectDevice(
+            server,
+            device,
+            did,
+            () => Promise.resolve(),
+          );
+          sessions.defer(() => connection.driver.close());
+          return connection;
+        };
+        const remote = await connect(space);
+        const personal = await directoryFor(connect, principal);
+        const target = membershipTarget(
+          remote.driver,
+          principal,
+          location.host,
+          space,
+          request.instance,
+        );
+        const { invitationId, secret } = request.arguments;
+        expect(await joinRowSpace(target, personal, invitationId, secret)).toBe(
+          "complete",
+        );
+        const membership = await target.me();
+        expect(membership?.role).toBe("writer");
+        expect(await personal.spaces()).toMatchObject([{
+          did: space,
+          role: "writer",
+          membershipId: membership?.membershipId,
+        }]);
+        expect(await personal.pending()).toEqual([]);
+      }, ["fetch", "socket", "fetch", "socket", "socket"]);
+    });
+  });
+
   it("joins by fragment with a linked device and recovers three gestures across a required update", async () => {
     const owner = new SigningKey();
     const seed = crypto.getRandomValues(new Uint8Array(32));
@@ -1014,7 +1107,7 @@ describe("row-shell-live", () => {
     await withDirectory(owner, principal, async (deployment, manifest) => {
       const url = await invite(deployment, owner);
       const disk = storage();
-      const device = await link(disk, seed);
+      const device = await link(disk, seed.slice(), deployment);
       let consumed: Bytes | undefined;
       let target: Target | undefined;
       await joinPage(url, disk, async (request) => {

@@ -79,6 +79,7 @@ impl Read<'_> {
     pub(super) fn release_links(
         &self,
         plan: &ExecutablePlan,
+        audience: views::LinkAudience,
         image: &mut views::Image,
         links: &mut links::LinkWindow,
         targets: &mut BTreeSet<Target>,
@@ -87,6 +88,7 @@ impl Read<'_> {
             links.release_checked(
                 plan,
                 self.actor,
+                audience,
                 Some((
                     |handle| resolver.inside(self.store, handle),
                     |url: &str| resolver.outside(url),
@@ -98,7 +100,14 @@ impl Read<'_> {
                 *links = Default::default();
             }
         } else {
-            links.release(plan, self.actor, self.host.links.as_deref(), image, targets);
+            links.release(
+                plan,
+                self.actor,
+                audience,
+                self.host.links.as_deref(),
+                image,
+                targets,
+            );
         }
     }
 
@@ -554,7 +563,26 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
+            let audience = views::LinkAudience::new(self.store.members());
             let mounts = if demand.project_children {
+                // A mounted reader shares one authorized snapshot per projection.
+                // The parent browser policy receives only its own inputs.
+                let roster = std::cell::OnceCell::new();
+                let with_members = |labels: &LabelDictionary| {
+                    roster
+                        .get_or_init(|| {
+                            let auth = self.roots.sessions.get(&self.actor.id)?;
+                            if !auth.cap().can_read() || auth.live(crate::lifecycle::now()).is_err()
+                            {
+                                return None;
+                            }
+                            let mut mounted = self.policy.clone();
+                            mounted.space_members =
+                                self.roots.roles.participants(self.actor.principal)?;
+                            Some(mounted.session(self.session, 0, labels).ok()?.0)
+                        })
+                        .as_ref()
+                };
                 let mut children = mounts::Windows {
                     read: self,
                     demand,
@@ -571,6 +599,8 @@ impl Read<'_> {
                     dictionary,
                     0,
                     0,
+                    audience,
+                    &with_members,
                 )
                 .ok_or("Child projection unavailable")?;
                 Some(children.mounts)
@@ -586,6 +616,7 @@ impl Read<'_> {
                 .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
             self.release_links(
                 plan,
+                audience,
                 &mut result,
                 &mut demand.links,
                 &mut demand.targets_read,
@@ -810,6 +841,7 @@ impl ExecSpaceCore {
         if collaborative::enabled(plan)
             || host.has_instances(policy.instance)
             || plan.reads_membership()
+            || demand.project_children
             || !host.installations[&policy.instance].members.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())
             || !plan.interface.field_scopes.is_empty()

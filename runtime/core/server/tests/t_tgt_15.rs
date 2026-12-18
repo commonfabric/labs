@@ -308,7 +308,7 @@ fn reviewed_with_card(
             Stored::text(&"Ada".into()),
             Stored::text(&card.into()),
             Stored::text(&"Owner".into()),
-            Stored::Opaque(b"https://example.com".to_vec()),
+            Stored::Opaque(vec![]),
         ] {
             assert!(fields.contains(&&Some(v)));
         }

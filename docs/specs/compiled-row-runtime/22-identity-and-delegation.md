@@ -1,6 +1,6 @@
 # Identity and delegation
 
-Module 22 of [the compiled row runtime](README.md). It specifies what a
+Module 22 of [the runtime](README.md). It specifies what a
 principal is, how a device, a profile, an agent, and a service each come to
 act, what a delegation states, which principal a delegated session acts as,
 and how a delegation ends. Review it with knowledge of the identity

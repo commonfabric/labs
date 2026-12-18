@@ -31,19 +31,28 @@ impl Records {
                 .iter()
                 .find(|p| &p.name == provider)
                 .and_then(|p| p.tools.iter().find(|t| t.name.as_str() == record.tool));
-            let descriptor = self.events[..event.position as usize]
+            // A provider can return a new description with this very
+            // outcome. Its withdrawal applies to subsequent calls.
+            let before = self.events[..event.position as usize]
                 .iter()
                 .rev()
-                .find_map(|event| match &event.body {
-                    EventBody::ToolDescribed(t)
-                        if &t.provider == provider && t.descriptor.name.as_str() == record.tool =>
-                    {
-                        Some(&t.descriptor)
-                    }
-                    _ => None,
-                })
-                .or(initial)
-                .ok_or("AGENT-29: unknown tool")?;
+                .skip_while(|e| {
+                    !matches!(
+                        e.body,
+                        EventBody::ToolCallOutcome(_) | EventBody::ModelMessage(_)
+                    )
+                });
+            let mut descriptor = None;
+            for previous in before {
+                if let EventBody::ToolDescribed(tool) = &previous.body
+                    && &tool.provider == provider
+                    && tool.descriptor.name.as_str() == record.tool
+                {
+                    require(!tool.sink_changed, "AUD-3: invoked a withdrawn command")?;
+                    descriptor.get_or_insert(&tool.descriptor);
+                }
+            }
+            let descriptor = descriptor.or(initial).ok_or("AGENT-29: unknown tool")?;
             require(
                 record.effect.is_some_and(|effect| {
                     descriptor.effect == ToolEffect::ByInput || descriptor.effect.widest() == effect
@@ -70,6 +79,8 @@ impl Records {
                         && d.subject == shown.subject
                         && d.verdict == shown.verdict
                         && d.class == shown.class
+                        && d.reason == shown.reason
+                        && d.warning == shown.warning
                         && !matches!(&d.subject,Subject::Call(id) if id!=&record.call)
                 }),
             "AGENT-34: decision projection",
@@ -82,7 +93,27 @@ impl Records {
                 .find(|d| d.check == check && matches!(d.subject, Subject::Call(_)))
         };
         if checked && record.effect.is_some_and(|e| e != EffectClass::Read) {
-            require(find(Check::Gate).is_some(), "AUD-3: missing gate")?;
+            let gate = find(Check::Gate).ok_or("AUD-3: missing gate")?;
+            if matches!(
+                gate.reason.as_deref(),
+                Some(write_reason::FITS | write_reason::OBSERVED)
+            ) {
+                let sent =
+                    compared(gate, LabelRole::Conversation).ok_or("AUD-3: missing input label")?;
+                require(
+                    record.effect == Some(EffectClass::Change)
+                        && passed.iter().all(|e| {
+                            e.held
+                                .as_ref()
+                                .map(|h| &h.label)
+                                .or(e.referent.label.as_ref())
+                                .is_some_and(|l| {
+                                    commonfabric_core_kernel::within_ceiling(&l.0, &sent.0)
+                                })
+                        }),
+                    "AUD-3: unaccounted write input",
+                )?;
+            }
         }
         if let Some(d) = find(Check::Destination) {
             require(
@@ -117,6 +148,7 @@ impl Records {
                 "AGENT-28: synthetic result label",
             );
         };
+        let mut assumed = false;
         if let Some(provider) = &record.provider {
             let entry = self
                 .snapshot
@@ -129,16 +161,26 @@ impl Records {
                 !checked || entry.destination.is_none() || find(Check::Destination).is_some(),
                 "AGENT-56: missing destination check",
             )?;
+            let mut input_assumed = false;
             if entry.trust != TrustKind::Mediator
                 && let Some(label) = &raw.label
             {
                 for held in passed.iter().filter_map(|e| e.held.as_ref()) {
+                    input_assumed |= held.label_assumed;
                     require(
                         commonfabric_core_kernel::within_ceiling(&held.label.0, &label.0),
                         "AGENT-38: missing held label",
                     )?;
                 }
             }
+            // Revision 3 predates the marker. A resumed session can mix
+            // old events with new ones, so check each writer's revision.
+            assumed = returned.view.is_some()
+                && (returned.label_assumed
+                    || input_assumed
+                    || (event.schema.revision >= 4
+                        && (raw.label.is_none()
+                            || (entry.trust == TrustKind::Unvouched && returned.label.is_none()))));
             if entry.trust == TrustKind::Unvouched {
                 for minimum in entry.default_label.iter().chain(&returned.label) {
                     require(
@@ -174,6 +216,10 @@ impl Records {
                     "AH-CFC-19: withheld handle",
                 )?;
                 if let Some(value) = held.and_then(|e| e.held.as_ref()) {
+                    require(
+                        value.label_assumed == assumed,
+                        "AUD-8: held label assumption",
+                    )?;
                     let kept = self.value(&value.content)?;
                     // A large view is replaced in the event by an empty
                     // text span. Its uncut value remains behind the handle.
@@ -195,6 +241,10 @@ impl Records {
                 );
             }
         }
+        require(
+            !assumed || event.labels.as_ref().is_some_and(|l| l.label_assumed),
+            "AUD-8: missing assumed label",
+        )?;
         require(
             shown.disposition == returned.disposition
                 && shown.view.is_some() == returned.view.is_some()
@@ -263,16 +313,18 @@ impl Records {
                         if out.record.call != *call {
                             return false;
                         }
+                        let withheld =
+                            out.record.decisions.iter().any(|d| {
+                                d.check == Check::Ceiling && d.verdict == Verdict::Withheld
+                            });
                         if entry.held.is_some() {
-                            return matches!(
-                                out.record.outcome.disposition,
-                                Disposition::Withheld { .. }
-                            ) && entry.referent.identity == HeldValue::identity(call);
+                            return withheld
+                                && entry.referent.identity == HeldValue::identity(call);
                         }
                         let Some(value) = out.raw.as_ref().and_then(|r| r.outcome.as_ref()) else {
                             return false;
                         };
-                        !matches!(out.record.outcome.disposition, Disposition::Withheld { .. })
+                        !withheld
                             && value.referents.iter().any(|r| {
                                 r.identity == entry.referent.identity
                                     && r.kind == entry.referent.kind
@@ -307,10 +359,10 @@ impl Records {
                             .as_ref()
                             .is_some_and(|p| p.call == *call)
                             && parent.is_none_or(|p| {
-                                p.handles
-                                    .entries
-                                    .iter()
-                                    .any(|held| held.referent.identity == entry.referent.identity)
+                                p.handles.entries.iter().any(|held| {
+                                    held.referent.identity == entry.referent.identity
+                                        && held.held == entry.held
+                                })
                             }),
                         "AGENT-40: inherited handle",
                     )?;

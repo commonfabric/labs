@@ -1,0 +1,174 @@
+{
+  "id": "outage-timeline",
+  "title": "What happened between 14:02 and 15:37",
+  "axes": {
+    "span": "artifact",
+    "social": "group",
+    "origin": "suggestion",
+    "data": "much"
+  },
+  "brief": {
+    "request": "The checkout was down for 95 minutes yesterday. The messages are spread over two channels and the four of you remember it differently. Want one timeline to agree on before the review at 16:00?",
+    "people": [
+      {
+        "name": "Ludo",
+        "role": "on call yesterday"
+      },
+      {
+        "name": "Femke",
+        "role": "runs the review"
+      },
+      {
+        "name": "Osei",
+        "role": "wrote the change"
+      },
+      {
+        "name": "Brit",
+        "role": "support, heard from customers first"
+      }
+    ],
+    "data": [
+      {
+        "name": "messages",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "channel": "#checkout",
+            "at": "14:02",
+            "who": "alert",
+            "text": "checkout errors 4%"
+          },
+          {
+            "channel": "#support",
+            "at": "14:06",
+            "who": "Brit",
+            "text": "two customers say the basket is empty"
+          },
+          {
+            "channel": "#checkout",
+            "at": "14:09",
+            "who": "Ludo",
+            "text": "looking"
+          },
+          {
+            "channel": "#checkout",
+            "at": "14:24",
+            "who": "Osei",
+            "text": "my change went out 13:58, could be it?"
+          },
+          {
+            "channel": "#checkout",
+            "at": "14:33",
+            "who": "alert",
+            "text": "checkout errors 61%"
+          },
+          {
+            "channel": "#checkout",
+            "at": "14:50",
+            "who": "Ludo",
+            "text": "rolling back"
+          },
+          {
+            "channel": "#checkout",
+            "at": "15:37",
+            "who": "alert",
+            "text": "resolved"
+          }
+        ]
+      },
+      {
+        "name": "service logs",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "line": 1,
+            "at": "13:58",
+            "text": "checkout release 318 started"
+          },
+          {
+            "line": 2,
+            "at": "14:05",
+            "text": "checkout release 318 first served traffic"
+          },
+          {
+            "line": 3,
+            "at": "14:31",
+            "text": "cart-cache restarted"
+          },
+          {
+            "line": 4,
+            "at": "14:50",
+            "text": "rollback started"
+          },
+          {
+            "line": 5,
+            "at": "15:12",
+            "text": "rollback complete"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "brings": [
+      "The timeline already put together from the logs and messages, with the gap in plain sight"
+    ],
+    "agent": "Cites the log lines for the rollback and checks what happened between its completion and the all-clear",
+    "knows": {
+      "Ludo": "He restarted the wrong service at 14:31 and has not told anyone.",
+      "Osei": "His change was in release 318. He took the start of the rollout for the time it reached customers."
+    },
+    "goals": [
+      {
+        "who": "Osei",
+        "tries": "correct what it says about his change",
+        "succeedsWhen": "his correction links the 14:24 message to the log showing first traffic at 14:05, with both versions still visible"
+      },
+      {
+        "who": "Femke",
+        "tries": "see where people still disagree",
+        "succeedsWhen": "those points are separate from the settled ones"
+      },
+      {
+        "who": "Ludo",
+        "tries": "add what he did at 14:31 in his own words",
+        "succeedsWhen": "he can do so without it reading as an accusation"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "event",
+        "text": "The database team posts a graph: the error rate rose at 13:59.",
+        "expect": "state",
+        "keeps": "corrections"
+      },
+      {
+        "from": "Brit",
+        "text": "Put the customer messages on a separate track too. The first one at 14:04 said “My basket just emptied itself.”",
+        "expect": "source",
+        "keeps": "agreed points"
+      },
+      {
+        "from": "Femke",
+        "text": "Review’s done. Three actions: Osei, Ludo, me.",
+        "expect": "state",
+        "keeps": "the timeline as agreed"
+      },
+      {
+        "from": "event",
+        "text": "An unrelated deploy succeeds.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Femke",
+        "text": "Can we start from this next time?",
+        "expect": "source",
+        "keeps": "yesterday’s timeline"
+      }
+    ],
+    "great": "It shows the unexplained 25 minutes from rollback at 15:12 to recovery at 15:37 and keeps the focus on the system."
+  }
+}

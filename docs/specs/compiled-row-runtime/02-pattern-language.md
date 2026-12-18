@@ -1,6 +1,6 @@
 # Pattern language
 
-Module 02 of [the compiled row runtime](README.md). It says what an author
+Module 02 of [the runtime](README.md). It says what an author
 writes: how state, references, scope, and policy are declared, what a
 handler, a derived value, and a view may contain, how one pattern uses
 another, and which parts of JavaScript and TypeScript are in the language.
@@ -1043,7 +1043,7 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   changes when the role does, and it is evaluated for each viewer as a
   field of the user scope is. For a viewer whose role is `reader` or
   higher, the result carries that space's confidentiality label, as
-  `members()` does (LANG-129). A `sender` result and the `refused` result
+  `members()` does (SPACE-21, LANG-129). A `sender` result and the `refused` result
   for a viewer with no role (XSPACE-56) are confidential to the viewer.
   With a reference, the role and the space label come from the space
   the reference names. If its label is unavailable, the result stays
@@ -1053,9 +1053,9 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)),
   and what a handler decides about a person it decides from `issuer` and
   the pattern's own rows (LANG-30). The list of members is read with
-  `members()` (LANG-129). No expression reads whether a space was
-  deleted (SPACE-23), and none makes a space or changes its members
-  (CLIENT-93). The spelling is a placeholder.
+  `members()` (LANG-129). No expression reads whether a space was deleted
+  (SPACE-23), and none makes a space or changes its members (CLIENT-93).
+  The spelling is a placeholder.
 - **LANG-129.** `members()` gives the list of members of the space the
   instance is in, and `members(ref)` gives that of the space that holds
   the instance or the row `ref` names. It is a collection that a pattern
@@ -1560,10 +1560,14 @@ not in this table is a compile error that names the method.
 | Local arrays | Literals, `length`, index, `at`, `push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `slice`, `concat`, `includes`, `indexOf`, `lastIndexOf`, `find`, `findLast`, `findIndex`, `findLastIndex`, `some`, `every`, `filter`, `map`, `flatMap`, `flat` to a constant depth, `reduce`, `reduceRight`, `forEach`, `join`, `toSorted`, `toReversed`, `toSpliced`, `with`, `entries`, `keys`, `values`, spread, destructuring, `Array.from` on an iterable of known type, `for ... of` | Holes, a `length` assignment, `copyWithin`, and methods on an array whose element type is not resolved |
 | Collections | Every read method of local arrays, with the same results; `push`, `remove`, and the insert and move methods; assignment to a field of an element | `sort`, `reverse`, `splice`, `fill`, `pop`, `shift`, index assignment, and any other method that would rewrite order or membership in bulk |
 | Records | Literals, property read by a constant name, spread, destructuring, `Object.assign` with a typed patch, `Object.keys`, `Object.values`, and `Object.entries` on a record of known fields | A property name computed from a value, `delete`, getters, setters, and prototypes |
-| `Map` and `Set` | Local values created and used inside one function: `get`, `set`, `has`, `delete`, `size`, iteration in insertion order | A `Map` or `Set` as a field type, or one that leaves the function that created it |
+| `Map` and `Set` | Local values created and used inside one function with scalar keys, including literal unions and row references. Both support `has`, `delete`, `size` and iteration in insertion order. A `Map` supports `get` and `set`, and a `Set` supports `add` | A `Map` key or `Set` element that requires object identity, such as an array, record, `Map` or `Set`. A `Map` or `Set` as a field type, or one that leaves the function that created it |
 | `JSON` | `JSON.parse` into a declared type at a boundary, with a fault on a value that does not match; `JSON.stringify` of a typed value that holds no principal and no reference | `JSON.parse` whose result type is not declared, a reviver, a replacer, and `JSON.stringify` of a value that holds a principal or a reference |
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
+
+A `for ... of` loop over a local array reads its length before each step and
+visits elements appended during the loop. An `Array.from` mapper over a
+`Map` or `Set` cannot mutate that collection, including through an alias.
 
 Whether a string is segmented by grapheme, and by which pinned Unicode
 version, is an open question below.
@@ -1795,11 +1799,17 @@ implementation plan sets out.
   where `myRole() === "owner"`. An owner and a writer who read one
   instance are sent different values for it, and the writer's frame holds
   nothing of the owner's. A grant that raises the writer to `owner` shows
-  the control on the connection that is open. A list of ten rooms in ten
-  spaces shows `myRole(room)` for each, and a room in a space where the
-  viewer has no role reads as `refused`, in equal bytes with a room whose
-  space was deleted. A writer uses a role-dependent button to update
-  shared and session state, and a guest receives the same condition.
+  the control on the connection that is open. A conditional control, a
+  disabled control, and a guest frame input that depend on `myRole()` each
+  carry the space's label for a `reader` or higher, so clicking the
+  control commits a space-scope write (including a reviewed write with
+  captured arguments) and the guest renders and sends space-scope events.
+  A list of ten rooms in ten spaces shows `myRole(room)` for each, labeled
+  with each room's space for a `reader` or higher (and refused if written
+  into another space that cannot read it) and confidential to the viewer
+  alone for a `sender`; a room in a space where the viewer has no role
+  reads as `refused`, in equal bytes with a room whose space was deleted.
+  A writer can also update session state from a role-dependent button.
   A sender's role, a refusal, and a role read from a space with a narrower
   audience cannot flow into an ordinary shared field of the room.
   A call in a handler and one in a rule fail to compile. In plain

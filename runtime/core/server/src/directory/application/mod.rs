@@ -19,6 +19,7 @@ pub(super) use reads::projected_windows;
 mod ui;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
+pub(crate) use windows::review_path;
 
 pub(super) use ui::{Ui, append_delta, combine_deliveries, outside_url};
 
@@ -276,6 +277,7 @@ impl Worker {
         &mut self,
         core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<Option<super::restore::Passive>> {
+        core.maintain_text_indexes()?;
         if self.low_ingress() {
             self.admission = Some(core.reserve_application(admission_config())?);
             #[cfg(feature = "measure")]
@@ -302,6 +304,7 @@ impl Worker {
 
     pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
         let core = Self::engine(policy)?;
+        store.schedule_text_maintenance();
         let mut receipts = Receipts::detached(store, &core)?;
         receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);
         let mut labels = LabelStore::open(store)?;
@@ -385,6 +388,7 @@ struct HistoricalRender {
 }
 
 struct Projection {
+    mount_members: Option<commonfabric_core_store::members::Members>,
     preview_rows: Option<read::PreviewRows>,
     historical: Option<Box<HistoricalRender>>,
     provider_rows: Option<Vec<ConfirmedRow>>,
@@ -1107,6 +1111,7 @@ impl Execution<'_> {
             position: store.position(),
             ..Default::default()
         };
+        let mut mount_members = None;
         // Current authority gates the read. Only the signed display uses
         // the role and ordered entries from the render batch.
         if policy.viewer_role.is_some_and(|role| role.can_read())
@@ -1122,9 +1127,12 @@ impl Execution<'_> {
                 }
                 policy.viewer_role = Some(role);
             }
+            let members = prior.unwrap_or(self.core?.store().members());
             if plan.reads_space_members() {
-                let members = prior.unwrap_or(self.core?.store().members());
                 policy.space_members = members.snapshot()?.into_iter().map(Into::into).collect();
+            } else {
+                // Keep the authorized relation local until a selected child needs it.
+                mount_members = Some(members.clone());
             }
         }
         let clearance = crate::describe::clearance_at(actor, &store, time);
@@ -1759,6 +1767,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
+            mount_members,
             preview_rows,
             historical,
             member_branch,

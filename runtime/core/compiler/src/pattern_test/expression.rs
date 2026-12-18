@@ -156,6 +156,17 @@ impl Context<'_> {
         {
             return Ok(Expr::Instance(index));
         }
+        // A partial expectation can name just the fields of one tagged case.
+        if partial
+            && matches!(e, Expression::ObjectExpression(_))
+            && let S::Union(cases) = want
+        {
+            return cases
+                .iter()
+                .filter(|case| matches!(case, S::Record(_)))
+                .find_map(|case| self.check(e, case, partial, &mut env.clone()).ok())
+                .ok_or_else(|| m.error(e.span(), "expected fields from one union case"));
+        }
         if let (Expression::ObjectExpression(o), S::Record(fields)) = (e, want) {
             let mut values = Map::new();
             for p in &o.properties {

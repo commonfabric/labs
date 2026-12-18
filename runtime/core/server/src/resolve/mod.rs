@@ -11,7 +11,10 @@ use crate::{
 };
 use commonfabric_core_abi::resolve::{ExportKind, Kind, Resolved};
 use commonfabric_core_address::{Address, Authority, Entity, parse_strict};
-use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
+use commonfabric_core_exec::{
+    roles::{Role, SpaceRoles, role},
+    space_instance::{SPACE_LINEAGE, reserved_instance},
+};
 use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
@@ -397,7 +400,6 @@ fn state(identity: &SpaceIdentity, owner: Id, key: RelationKey, partition: Parti
 pub const NAME: u32 = 17;
 pub const UNNAME: u32 = 18;
 pub const NAMES: u32 = 12;
-const SPACE_LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
 
 fn space_plan() -> PlanHash {
     PlanHash(Sha256::digest(b"commonfabric-space:1=name,2=unname,3=names").into())
@@ -405,12 +407,7 @@ fn space_plan() -> PlanHash {
 
 /// A genesis application site reserved for the fixed space interface.
 pub fn space_instance(store: &Store) -> HostResult<Id> {
-    Ok(mint_instance(
-        &store.space_identity()?,
-        0,
-        SiteId(SPACE_LINEAGE.0),
-        1,
-    ))
+    Ok(reserved_instance(store)?)
 }
 
 pub(crate) fn instance_kind(

@@ -1057,6 +1057,16 @@ impl BrowserCore {
             },
         );
 
+        if session_local && let EventBindingTarget::Handler { handler } = binding.target {
+            image::bind_unused(
+                &mut world,
+                &policy,
+                &verified,
+                &verified.handlers[&handler],
+                &self.labels.public(),
+            )
+            .map_err(|_| Refusal::Refused)?;
+        }
         let evaluator = Evaluator::new(
             &verified, &world, &session, &identity, &bindings, &authority,
         );
@@ -2083,7 +2093,7 @@ fn writes_session(plan: &ExecutablePlan, def: &HandlerDef, world: &World) -> boo
 
 /// CLIENT-50 leaves durable reads to the server. A committed receipt can
 /// retire an older local edit only if the submitted event proves the handler
-/// ends by restoring that session field's literal default.
+/// leaves that session field at its literal default.
 fn session_reset(
     plan: &ExecutablePlan,
     id: HandlerId,
@@ -2093,7 +2103,41 @@ fn session_reset(
 ) -> Option<(crate::RowKey, FieldId)> {
     let handler = &plan.handlers[&id];
     let body = &plan.functions[handler.function.0 as usize].body;
-    let (reference, constant) = terminal_assignment(body, fields, public)?;
+    // A draft can be cleared before the handler increments a durable counter
+    // and appends a row. Ignore only straight-line operations that cannot
+    // overwrite a session field. A call or branch ends this proof.
+    let last = body.instructions.iter().rposition(|i| match i.operation {
+        Operation::Constant { .. }
+        | Operation::RowGet { .. }
+        | Operation::FieldGet { .. }
+        | Operation::NumberArithmetic { .. }
+        | Operation::Library { .. }
+        | Operation::RecordNew { .. } => false,
+        Operation::RowCreate { relation, .. } => {
+            plan.relations[&relation].scope == Scope::PerSession
+        }
+        Operation::FieldSet { reference, .. } => {
+            let Some(ty) = body.parameters.get(reference.0 as usize) else {
+                return true;
+            };
+            let TypeDef::Reference {
+                kind: RefKind::Writable { row_type, .. },
+            } = plan.types[ty.0 as usize]
+            else {
+                return true;
+            };
+            plan.relations
+                .values()
+                .any(|r| r.row_type == row_type && r.scope == Scope::PerSession)
+        }
+        _ => true,
+    })?;
+    let (reference, constant) = terminal_assignment(
+        body.parameters.len(),
+        &body.instructions[..=last],
+        fields,
+        public,
+    )?;
     let input = handler.state.get(&reference)?;
     let (key, field) = world.inputs.get(input)?;
     let relation = &plan.relations[&key.relation];
@@ -2105,7 +2149,8 @@ fn session_reset(
 /// unknown condition can hide an early return, so check both branches and
 /// never use either branch's conditional write as proof of a reset.
 fn terminal_assignment(
-    body: &Block,
+    arity: usize,
+    instructions: &[Instruction],
     fields: &PlanTable<u32, Datum>,
     public: &TimedLabel,
 ) -> Option<(ParameterId, ConstantId)> {
@@ -2119,13 +2164,13 @@ fn terminal_assignment(
     type Assignment = (ParameterId, ConstantId);
 
     fn visit(
-        block: &Block,
+        instructions: &[Instruction],
         mut values: Vec<Source>,
         fields: &PlanTable<u32, Datum>,
         public: &TimedLabel,
     ) -> Result<Option<Assignment>, ()> {
         let mut last = None;
-        for i in &block.instructions {
+        for i in instructions {
             last = None;
             let source = |id: ValueId| values[id.0 as usize];
             let branch = |arm: &Arm| {
@@ -2133,7 +2178,7 @@ fn terminal_assignment(
                     return Err(());
                 }
                 let args = arm.arguments.iter().copied().map(source).collect();
-                visit(&arm.body, args, fields, public)
+                visit(&arm.body.instructions, args, fields, public)
             };
             let mut result = Source::Unknown;
             match &i.operation {
@@ -2170,7 +2215,7 @@ fn terminal_assignment(
                     }
                     // A back edge can replace any loop argument.
                     visit(
-                        body,
+                        &body.instructions,
                         vec![Source::Unknown; body.parameters.len()],
                         fields,
                         public,
@@ -2192,10 +2237,12 @@ fn terminal_assignment(
         Ok(last)
     }
 
-    let parameters = (0..body.parameters.len())
+    let parameters = (0..arity)
         .map(|i| Source::Parameter(ParameterId(i as u32)))
         .collect();
-    visit(body, parameters, fields, public).ok().flatten()
+    visit(instructions, parameters, fields, public)
+        .ok()
+        .flatten()
 }
 
 /// Resolves session fields read directly or through a bound state parameter.
@@ -2435,7 +2482,7 @@ mod tests {
                 (0, Datum::new(Value::Bool(erase), label)),
                 (1, Datum::new(Value::Bool(thread), public.clone())),
             ]);
-            terminal_assignment(&body, &event, &public)
+            terminal_assignment(body.parameters.len(), &body.instructions, &event, &public)
         };
         assert_eq!(
             run(false, false, public.clone()),

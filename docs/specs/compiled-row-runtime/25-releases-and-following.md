@@ -1,6 +1,6 @@
 # Releases and following
 
-Module 25 of [the compiled row runtime](README.md). It specifies how a new
+Module 25 of [the runtime](README.md). It specifies how a new
 version of a pattern reaches the spaces that run it: how a version is
 published as a release, how a space follows a publisher's releases, which
 event applies a release and which principal it acts as, what a release

@@ -1,6 +1,6 @@
 # Lifecycle and migration
 
-Module 13 of [the compiled row runtime](README.md). It specifies what
+Module 13 of [the runtime](README.md). It specifies what
 happens to a space over time: how a schema and a plan change on a space that
 holds data, undo, branches, and recovery, the one transition from today's
 runtime, what a rewritten pattern has to pass, and how the command line, the

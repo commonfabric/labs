@@ -1,6 +1,6 @@
 # Sharing and invitations
 
-Module 23 of [the compiled row runtime](README.md). It specifies how a
+Module 23 of [the runtime](README.md). It specifies how a
 principal who is not yet a member of a space becomes one, how a principal
 who is not a member sends something into a space, and which parts of
 sharing the engine provides and which a product builds. Review it with

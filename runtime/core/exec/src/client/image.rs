@@ -445,7 +445,7 @@ pub fn session_key(instance: [u8; 32], relation: RelationId, partition: u32) -> 
 pub(super) fn bind_write_only(
     world: &mut World,
     policy: &super::BrowserPolicy,
-    plan: &ExecutablePlan,
+    plan: &crate::VerifiedPlan,
     handler: &HandlerDef,
     public: &TimedLabel,
 ) -> Result<(), Refusal> {
@@ -465,12 +465,43 @@ pub(super) fn bind_write_only(
     {
         return Err(Refusal::Missing);
     }
+    bind_missing(world, policy, plan, handler, public, Missing::WriteOnly)
+}
+
+/// A state parameter occupies an argument slot even when no instruction
+/// uses it. Only verified unused slots may stand in for omitted defaults.
+pub(super) fn bind_unused(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &crate::VerifiedPlan,
+    handler: &HandlerDef,
+    public: &TimedLabel,
+) -> Result<(), Refusal> {
+    bind_missing(world, policy, plan, handler, public, Missing::Unused)
+}
+
+enum Missing {
+    WriteOnly,
+    Unused,
+}
+
+fn bind_missing(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &crate::VerifiedPlan,
+    handler: &HandlerDef,
+    public: &TimedLabel,
+    mode: Missing,
+) -> Result<(), Refusal> {
     let mut scratch = PlanSet::new();
-    for &id in handler.state.values() {
+    for (&param, &id) in &handler.state {
         if world.inputs.contains_key(&id) {
             continue;
         }
         let input = &plan.inputs[&id];
+        if matches!(mode, Missing::Unused) && input.default.is_some() && input.wish.is_none() {
+            continue;
+        }
         let TypeDef::Reference {
             kind: RefKind::Writable { row_type, field },
         } = plan.types[input.ty.0 as usize]
@@ -483,7 +514,10 @@ pub(super) fn bind_write_only(
             .filter(|(_, r)| r.row_type == row_type);
         let (&relation, def) = matches.next().ok_or(Refusal::Missing)?;
         let column = def.fields.get(&field).ok_or(Refusal::Missing)?;
-        if matches.next().is_some()
+        if matches!(mode, Missing::Unused)
+            && (plan.reads_parameter(handler.function, param)
+                || (column.default.is_none() && !column.ty.optional))
+            || matches.next().is_some()
             || def.scope != Scope::PerSpace
             || def.source != RelationSource::Stored
             || def.policies != RelationPolicies::default()

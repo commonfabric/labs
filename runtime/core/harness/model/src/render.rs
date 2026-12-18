@@ -486,3 +486,80 @@ mod tests {
         assert_eq!(arguments(&json!("12"), None), "\"12\"");
     }
 }
+
+/// A long text with no escapes can be copied in one piece. Check eight
+/// bytes at a time for controls, quotes and backslashes. A borrow into a
+/// neighboring byte can only cause a fallback to the standard encoder.
+fn plain(text: &str) -> bool {
+    let (words, tail) = text.as_bytes().as_chunks::<8>();
+    const ONES: u64 = 0x0101010101010101;
+    let low = |word: u64, bound| word.wrapping_sub(ONES * bound) & !word;
+    words.iter().all(|word| {
+        let x = u64::from_ne_bytes(*word);
+        (low(x, 32) | low(x ^ (ONES * 34), 1) | low(x ^ (ONES * 92), 1)) & (ONES * 128) == 0
+    }) && tail.iter().all(|&b| b >= 32 && b != 34 && b != 92)
+}
+
+/// Encodes a borrowed string with the same escaping as a JSON value.
+pub(crate) fn encode_text(text: &str, out: &mut Vec<u8>) {
+    if text.len() >= 1024 && plain(text) {
+        out.push(b'"');
+        out.extend_from_slice(text.as_bytes());
+        out.push(b'"');
+    } else {
+        serde_json::to_writer(out, text).expect("a string serializes");
+    }
+}
+
+/// Writes an object's members in map order, allowing a request to
+/// serialize a field directly from its borrowed context.
+pub(crate) fn encode_object(
+    fields: &serde_json::Map<String, Value>,
+    out: &mut Vec<u8>,
+    write: impl Fn(&str, &Value, &mut Vec<u8>),
+) {
+    out.push(b'{');
+    for (i, (key, item)) in fields.iter().enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        serde_json::to_writer(&mut *out, key).expect("a key serializes");
+        out.push(b':');
+        write(key, item, out);
+    }
+    out.push(b'}');
+}
+
+/// Writes an array in order, including items that borrow their text.
+pub(crate) fn encode_array<T>(items: &[T], out: &mut Vec<u8>, write: impl Fn(&T, &mut Vec<u8>)) {
+    out.push(b'[');
+    for (i, item) in items.iter().enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        write(item, out);
+    }
+    out.push(b']');
+}
+
+/// Emit the same compact JSON as serde_json, preserving object order.
+pub(crate) fn encode(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::String(text) => encode_text(text, out),
+        Value::Array(items) => encode_array(items, out, encode),
+        Value::Object(fields) => encode_object(fields, out, |_, item, out| encode(item, out)),
+        _ => serde_json::to_writer(out, value).expect("a JSON value serializes"),
+    }
+}
+
+#[test]
+fn large_strings_match_the_wire_encoder_in_every_byte_lane() {
+    for i in 0..16 {
+        for ch in (0..=127).map(char::from).chain(['世', '🦀']) {
+            let value = serde_json::json!({"payload":[format!("{}{}{}", "x".repeat(1024+i),ch,"a".repeat(15-i)),null,3.5]});
+            let mut encoded = Vec::new();
+            encode(&value, &mut encoded);
+            assert_eq!(encoded, serde_json::to_vec(&value).unwrap());
+        }
+    }
+}

@@ -16,7 +16,7 @@ remains the best description of the shipped subsystem, and a decision record
 whose decision still governs current behavior (archive it only when the
 decision is reversed or superseded).
 
-## Compiled row runtime
+## Runtime
 
 [The runtime specification](compiled-row-runtime/README.md) defines how the
 compiler turns patterns into plans, how the engine executes them, and how
@@ -28,6 +28,12 @@ work for each module.
   session partitions that module 05 uses.
 - [Static assets for iframe guests](iframe-static-assets.md) describes what
   a pattern supplies to a guest under module 09.
+
+- [Post-quantum identities](hybrid-identity.md) (active): ML-DSA-65 keys, their
+  `did:peer:3` identifiers, principal signatures, and the binding that moves an
+  Ed25519 principal onto an ML-DSA-65 key
+- [Private pattern data files](pattern-index-private-data-files.md) describes
+  local storage for private versions in the pattern index.
 
 The [historical index](../history/INDEX.md#runtime-specifications-superseded-at-cutover)
 lists the cell runtime, Memory v2, server execution, transformer, schema

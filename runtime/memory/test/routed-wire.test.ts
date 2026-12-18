@@ -4,9 +4,12 @@ import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 import {
   readRoutedBase64,
+  readRoutedStatement,
+  routedSignatureLength,
   routedStatementPayload,
   RoutedWriter,
   verifyRoutedProof,
+  verifyRoutedRecord,
 } from "../v2/routed-wire.ts";
 const router = await Identity.fromRaw(new Uint8Array(32).fill(71));
 const other = await Identity.fromRaw(new Uint8Array(32).fill(72));
@@ -155,5 +158,64 @@ describe("readRoutedBase64()", () => {
     expect(() => readRoutedBase64("AQIDB")).toThrow(
       "Routed memory request denied",
     );
+  });
+});
+
+const mldsa65Router = Identity.fromMldsa65Seed(
+  new Uint8Array(32).fill(74),
+);
+const boundPrincipal = await Identity.fromRaw(new Uint8Array(32).fill(75), {
+  ed25519Signing: "mldsa65",
+  mldsa65Seed: new Uint8Array(32).fill(99),
+});
+
+describe("hybrid signers", () => {
+  it("reads an ML-DSA-65 signer's 5,261-byte signature off the end of its record", async () => {
+    const record = await new RoutedWriter("mrc1").text(deployment).text(
+      mldsa65Router.did(),
+    ).sign(mldsa65Router);
+    expect(routedSignatureLength(mldsa65Router.did(), record.length)).toBe(
+      5261,
+    );
+    const payload = await verifyRoutedRecord(record, mldsa65Router.did());
+    expect(payload.length).toBe(record.length - 5261);
+  });
+
+  it("reads a bound Ed25519 signer's 5,325-byte signature off a record longer than 4,096 bytes", async () => {
+    const statement = await routedStatementPayload({
+      principal: boundPrincipal.did(),
+      router: mldsa65Router.did(),
+      deployment,
+      challenge: value,
+      iat: now,
+      exp: now + 600,
+    }).sign(boundPrincipal);
+    expect(statement.length).toBeGreaterThan(4096);
+    expect((await readRoutedStatement(statement)).principal).toBe(
+      boundPrincipal.did(),
+    );
+  });
+
+  it("reads 64 bytes for an Ed25519 signer's record of 4,096 bytes or fewer, and 5,325 for a longer one", () => {
+    expect(routedSignatureLength(principal.did(), 4096)).toBe(64);
+    expect(routedSignatureLength(principal.did(), 4097)).toBe(5325);
+  });
+
+  it("throws the routed denial for a record shorter than its signer's signature", async () => {
+    await expect(
+      verifyRoutedRecord(new Uint8Array(100), mldsa65Router.did()),
+    ).rejects.toThrow("Routed memory request denied");
+  });
+
+  it("throws the routed denial for an ML-DSA-65 record verified as another signer", async () => {
+    const record = await new RoutedWriter("mrc1").text(deployment).sign(
+      mldsa65Router,
+    );
+    await expect(
+      verifyRoutedRecord(
+        record,
+        Identity.fromMldsa65Seed(new Uint8Array(32).fill(76)).did(),
+      ),
+    ).rejects.toThrow();
   });
 });

@@ -1,5 +1,39 @@
 //! Source-order checking with one flow environment per function.
 use super::*;
+
+impl Ty {
+    fn contains_local_collection(&self) -> bool {
+        match self {
+            T::Map(..) | T::Set(_) => true,
+            T::Record(fields) | T::Row(_, fields) => fields
+                .values()
+                .any(|field| field.ty.contains_local_collection()),
+            T::Tuple(items) | T::Union(items) | T::AnyOf(items) => {
+                items.iter().any(T::contains_local_collection)
+            }
+            T::Array(item, _)
+            | T::Optional(item)
+            | T::Nullable(item)
+            | T::Writable(item)
+            | T::Available(item)
+            | T::Vector(item)
+            | T::Verb(item)
+            | T::AdmitsSender(item)
+            | T::RequiresOwner(item)
+            | T::Instance(item)
+            | T::Guest(_, item)
+            | T::Method(item, _) => item.contains_local_collection(),
+            T::Function(args, result, _) => {
+                args.iter().any(T::contains_local_collection) || result.contains_local_collection()
+            }
+            T::Handler(a, b) | T::Pattern(a, b) => {
+                a.contains_local_collection() || b.contains_local_collection()
+            }
+            _ => false,
+        }
+    }
+}
+
 impl<'a> Checker<'a, '_> {
     pub(super) fn identifier(&mut self, id: &IdentifierReference) -> Result<Ty> {
         let s = id.span;
@@ -342,7 +376,13 @@ impl<'a> Checker<'a, '_> {
             }
             t
         };
-        if matches!(result, T::Set(_) | T::Map(..)) {
+        // An inline reducer returns its accumulator to the next iteration
+        // within the same function.
+        if result.contains_local_collection()
+            && !self
+                .inline_reducer
+                .is_some_and(|reducer| std::ptr::eq(reducer, body))
+        {
             return Err(self.error(body.span, "Map and Set must stay in the function"));
         }
         Ok((

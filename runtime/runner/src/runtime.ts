@@ -14,7 +14,7 @@ import {
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { internSchema } from "@commonfabric/data-model-schema";
 import { legacySpaceDid } from "@commonfabric/identity";
-import { isDID, isDIDKey } from "@commonfabric/identity/did";
+import { hasPrincipalMethod, isDID } from "@commonfabric/identity/did";
 import { aclDocId } from "@commonfabric/memory/acl";
 import {
   acquireServerExecutionEnabler,
@@ -5243,9 +5243,9 @@ export class Runtime {
         "This storage manager cannot create a space that owns itself",
       );
     }
-    if (!isDIDKey(owner)) {
+    if (!hasPrincipalMethod(owner)) {
       throw new Error(
-        debugStr`A delegation names a did:key, and ${owner} is not one`,
+        debugStr`A delegation names a principal's DID, and ${owner} is not one`,
       );
     }
     const created = await this.storageManager.createSelfOwnedSpace({

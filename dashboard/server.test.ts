@@ -51,6 +51,8 @@ import {
 } from "./types.ts";
 import { DASHBOARD_MESSAGE_LIFETIME_MS } from "./dashboard-message.ts";
 import { GitHubWebhooks } from "./github-webhooks.ts";
+import { RunnerController } from "./runner-controller.ts";
+import { FakeController } from "./test/runner-controller.ts";
 import { FakeRelay, workflowRunPayload } from "./test/webhook-relay.ts";
 import { dashboardCacheFile } from "./history-files.ts";
 import { SERVING_VERSION, VERSION_HEADER } from "./version.ts";
@@ -2332,7 +2334,7 @@ boardTest("start: serves the handler on the configured port and keeps collecting
       return undefined;
     }) as unknown as typeof Deno.serve, () => {
       collections++;
-    }, new GitHubWebhooks()).timer;
+    }, new GitHubWebhooks(), new RunnerController()).timer;
   } finally {
     clearInterval(timer);
     console.log = log;
@@ -2366,6 +2368,7 @@ boardTest("start: the work it schedules on its clock both heartbeats and collect
         collections++;
       },
       new GitHubWebhooks(),
+      new RunnerController(),
     ));
   } finally {
     clearInterval(timer);
@@ -2399,6 +2402,7 @@ boardTest("start: collects through its collector when a relay delivery changes a
         if (++collections === 2) collected.resolve();
       },
       relay.webhooks,
+      new RunnerController(),
     ));
   } finally {
     clearInterval(timer);
@@ -2443,6 +2447,7 @@ boardTest("start: connects to the relay, and connects again on its clock once th
       }) as unknown as typeof Deno.serve,
       () => {},
       relay.webhooks,
+      new RunnerController(),
     ));
   } finally {
     clearInterval(timer);
@@ -2472,6 +2477,7 @@ boardTest("start: binds the runners page's feed to the relay it is given", async
       }) as unknown as typeof Deno.serve,
       () => {},
       relay.webhooks,
+      new RunnerController(),
     ));
   } finally {
     clearInterval(timer);
@@ -2481,6 +2487,35 @@ boardTest("start: binds the runners page's feed to the relay it is given", async
   const after = await key();
   assert(after !== before, "a feed of its own serves a key of its own");
   assertEquals(await key(), after);
+});
+
+boardTest("start: connects to the controller, and connects again on its clock once the connection ends", async () => {
+  const log = console.log;
+  console.log = () => {};
+  const fake = new FakeController();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let onTick = () => Promise.resolve();
+  try {
+    ({ timer, onTick } = start(
+      ((opts: Deno.ServeTcpOptions) => {
+        opts.onListen?.({ transport: "tcp", hostname: "localhost", port: PORT });
+        return undefined;
+      }) as unknown as typeof Deno.serve,
+      () => {},
+      new GitHubWebhooks(),
+      fake.controller,
+    ));
+  } finally {
+    clearInterval(timer);
+    console.log = log;
+  }
+  assertEquals(fake.connections, 1);
+  await onTick();
+  assertEquals(fake.connections, 1, "an open connection is kept");
+
+  await fake.end();
+  await onTick();
+  assertEquals(fake.connections, 2);
 });
 
 // Runs `deno run` in this package as the Dockerfile does, but with no network

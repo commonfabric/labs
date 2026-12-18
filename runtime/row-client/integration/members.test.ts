@@ -35,13 +35,15 @@ describe("installed members", { ignore: unitOnly }, () => {
       const wasm = await WebAssembly.compile(await Deno.readFile(wasmPath));
       {
         await using resources = new AsyncDisposableStack();
+        let providerId = "";
         const { child, ids, signers } = await provision(
           resources,
           [{ dir }],
           dir,
           server,
           async (db) => {
-            await run(fixture, [dir, db]);
+            const bytes = JSON.parse(await run(fixture, [dir, db]));
+            providerId = new Uint8Array(bytes).toHex();
           },
         );
         const origin = child.native + "/spaces/" + ids[0];
@@ -85,7 +87,7 @@ describe("installed members", { ignore: unitOnly }, () => {
               throw new Error("Expected delivery");
             }
             expect(message.identifiers.slice(-64).toHex()).toBe(
-              "2a".repeat(32) + provider,
+              providerId + provider,
             );
             browserCoreCodec.decodeDelivery(
               readCoreReply(await core.deliver(bytes)),

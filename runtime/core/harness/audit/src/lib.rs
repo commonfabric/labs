@@ -115,8 +115,8 @@ fn session(
     let reports = files::lines::<TerminalReport>(&take("reports.jsonl")?)?;
     let usage: UsageLedger = files::decode(&take("usage.json")?)?;
     require(
-        snapshot.schema == Stamp::current()
-            && handles.schema == Stamp::current()
+        matches!(snapshot.schema.revision, 2 | 3)
+            && matches!(handles.schema.revision, 1 | 2)
             && usage.schema == Stamp::current()
             && handles.session == snapshot.session
             && usage.session == snapshot.session
@@ -150,7 +150,7 @@ fn session(
         outputs.insert(digest, content);
     }
     let grant = match (&snapshot.parent, parent) {
-        (Some(link), Some(parent)) => Some(parent.authority(&link.call)?),
+        (Some(link), Some(parent)) => Some(parent.bindings(&link.call)?),
         _ => None,
     };
     let records = Records {

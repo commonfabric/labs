@@ -73,6 +73,8 @@ async function withOwner(
       dir,
       "--listen",
       "127.0.0.1:" + port,
+      "--any-creator-limit",
+      "1",
       "--creator-key",
       key,
     ]);

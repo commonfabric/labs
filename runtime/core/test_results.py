@@ -319,7 +319,7 @@ class ResultsTest(unittest.TestCase):
                         self.assertIn(expected, error.getvalue())
                         self.assertEqual(output.getvalue(), "")
                     else:
-                        self.assertIn("Compiled row runtime results", output.getvalue())
+                        self.assertIn("Runtime results", output.getvalue())
 
     def test_publication_rejects_dirty_unstamped_and_stale_evidence(self):
         floors, controls = fixture()
@@ -360,7 +360,7 @@ class ResultsTest(unittest.TestCase):
                         self.assertIn(expected, error.getvalue())
                         self.assertEqual(output.getvalue(), "")
                     else:
-                        self.assertIn("Compiled row runtime results", output.getvalue())
+                        self.assertIn("Runtime results", output.getvalue())
             records[0] = first | {"revision": None, "dirty": True}
             floor_path.write_text(json.dumps([records[0]]))
             with contextlib.redirect_stdout(io.StringIO()) as output:

@@ -493,6 +493,16 @@ async fn upload_receipt_commits_and_fetches_exact_file_bytes() {
     server.stop().await;
 }
 
+async fn create_home(server: &Server, dir: &Path, signer: u8) {
+    let mut client = server
+        .connect(Journal(dir.join(format!("home-{signer}"))), signer)
+        .await;
+    assert_eq!(
+        client.create(true, None, [90; 32]).await.unwrap()["status"],
+        "committed"
+    );
+}
+
 fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Provenance) {
     use commonfabric_core_identity::{Delegation, Kind, Scope};
     use commonfabric_core_store::{events::PrincipalId, space::Provenance};
@@ -542,6 +552,8 @@ async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
         .await
         .unwrap();
     let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    create_home(&server, dir.path(), 1).await;
+    create_home(&server, dir.path(), 2).await;
     let (auth, expected) = delegated_writer();
     let mut writer = Client::connect(
         &format!("ws://{}", server.addr),
@@ -685,6 +697,7 @@ export const List = pattern((s:PatternState<State>)=>({
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64;
+    create_home(&server, dir.path(), 1).await;
     let device = Delegation::issue(
         &key(1),
         key(3).did().clone(),
@@ -890,6 +903,8 @@ async fn merge_save_and_removal(delegated: bool) {
         .unwrap();
     let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
     let (auth, expected) = if delegated {
+        create_home(&server, dir.path(), 1).await;
+        create_home(&server, dir.path(), 2).await;
         let (auth, proof) = delegated_writer();
         (auth, Some(proof))
     } else {

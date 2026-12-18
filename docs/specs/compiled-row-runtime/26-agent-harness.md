@@ -1,6 +1,6 @@
 # The agent harness
 
-Module 26 of [the compiled row runtime](README.md). It specifies the agent
+Module 26 of [the runtime](README.md). It specifies the agent
 harness as a program in Rust: its layers, the loop that runs a model and its
 tools, access to models, how labels bound what a model is shown and what it
 causes, handles, child runs, and what a run leaves on disk. Review it with

@@ -164,11 +164,11 @@
   "records": [
     {
       "name": "Message",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "Request",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "Response",
@@ -176,7 +176,7 @@
     },
     {
       "name": "EventFrame",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "NoticeFrame",
@@ -192,7 +192,7 @@
     },
     {
       "name": "DescribeParams",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "CapabilityDescription",
@@ -200,7 +200,7 @@
     },
     {
       "name": "SessionOpenParams",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "SessionParams",
@@ -236,7 +236,7 @@
     },
     {
       "name": "EventsReadResult",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "EventsFollowParams",
@@ -264,11 +264,11 @@
     },
     {
       "name": "Event",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "SentEvent",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "Notice",
@@ -276,7 +276,7 @@
     },
     {
       "name": "Snapshot",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "TerminalReport",
@@ -288,7 +288,7 @@
     },
     {
       "name": "HandleTable",
-      "revision": 1
+      "revision": 2
     },
     {
       "name": "UsageLedger",
@@ -308,11 +308,11 @@
     },
     {
       "name": "Profile",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "ProfileSet",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "ToolDescriptor",
@@ -324,7 +324,7 @@
     },
     {
       "name": "ToolOutcome",
-      "revision": 3
+      "revision": 4
     },
     {
       "name": "Health",
@@ -332,11 +332,11 @@
     },
     {
       "name": "ToolList",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "CallRequest",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "EndpointError",

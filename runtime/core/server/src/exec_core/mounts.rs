@@ -24,7 +24,13 @@ pub(crate) trait Source {
     fn member(&mut self, id: Id, labels: &mut LabelDictionary, depth: usize) -> Option<Member>;
     fn program(&mut self, id: [u8; 32], site: SubPlanUseId) -> Option<([u8; 32], Program)>;
     fn observe(&mut self, id: [u8; 32]);
-    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image);
+    fn membership(&mut self) {}
+    fn release(
+        &mut self,
+        plan: &ExecutablePlan,
+        audience: views::LinkAudience,
+        image: &mut views::Image,
+    );
     fn deliver(
         &mut self,
         assets: &PlanAssets,
@@ -36,7 +42,7 @@ pub(crate) trait Source {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn collect(
+pub(crate) fn collect<'a>(
     source: &mut impl Source,
     eval: &Evaluator,
     request: &BrowserSubscription,
@@ -45,6 +51,8 @@ pub(crate) fn collect(
     labels: &mut LabelDictionary,
     parent: u32,
     depth: usize,
+    audience: views::LinkAudience,
+    with_members: &impl Fn(&LabelDictionary) -> Option<&'a commonfabric_core_exec::cfc::Session>,
 ) -> Option<()> {
     let host = eval.plan();
     if !host
@@ -58,7 +66,15 @@ pub(crate) fn collect(
         return None;
     }
     let owners = projected::owners(eval, request, display.clone(), image, labels).ok()?;
+    let mut audiences = BTreeMap::new();
     for (template, row) in owners {
+        let selected = *audiences.entry(template).or_insert_with(|| {
+            let path = crate::directory::application::review_path(host, request.view, template);
+            audience.for_mount(
+                host,
+                path.map_or_else(|| image.keys().map(|k| k.0).collect(), |(_, views)| views),
+            )
+        });
         let def = &host.templates[&template];
         for (slot, node) in projected::sites(&def.root).into_iter().enumerate() {
             let mut context = None;
@@ -208,6 +224,14 @@ pub(crate) fn collect(
                 None => (&mut *labels, eval.session, display),
             };
             let verified = assets.entries.get(&hash)?.installed.verified();
+            if verified.reads_membership() {
+                source.membership();
+            }
+            let session = if verified.reads_space_members() {
+                with_members(labels)?
+            } else {
+                session
+            };
             let bindings = Default::default();
             let authority = Default::default();
             let mut child = Evaluator::new(
@@ -241,7 +265,7 @@ pub(crate) fn collect(
                 Err(_) if dynamic => continue,
                 Err(_) => return None,
             };
-            source.release(&verified, &mut image);
+            source.release(&verified, selected, &mut image);
             if member || dynamic {
                 source.deliver(&assets, instance, hash, member)?;
             }
@@ -271,6 +295,8 @@ pub(crate) fn collect(
                 labels,
                 ordinal,
                 depth + 1,
+                selected,
+                with_members,
             )?;
         }
     }
@@ -560,10 +586,16 @@ impl Source for Windows<'_, '_> {
         self.demand.targets_read.insert(Target::Handle(id));
     }
 
-    fn release(&mut self, plan: &ExecutablePlan, image: &mut views::Image) {
+    fn release(
+        &mut self,
+        plan: &ExecutablePlan,
+        audience: views::LinkAudience,
+        image: &mut views::Image,
+    ) {
         // Different child plans can use identical view and field numbers.
         self.read.release_links(
             plan,
+            audience,
             image,
             &mut links::LinkWindow::default(),
             &mut self.demand.targets_read,

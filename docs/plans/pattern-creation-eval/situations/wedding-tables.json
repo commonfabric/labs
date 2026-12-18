@@ -1,0 +1,400 @@
+{
+  "id": "wedding-tables",
+  "title": "Seating 64 people without a war",
+  "axes": {
+    "span": "tailored",
+    "social": "household",
+    "origin": "person",
+    "data": "much"
+  },
+  "brief": {
+    "request": "We’re getting married in three weeks. We’ve got 64 guests and eight round tables of eight, in two rows of four. We’ve been moving paper slips for two evenings. Help.",
+    "people": [
+      {
+        "name": "Imre",
+        "role": "getting married"
+      },
+      {
+        "name": "Katalin",
+        "role": "getting married"
+      },
+      {
+        "name": "Bence",
+        "role": "best man, will run the room"
+      }
+    ],
+    "data": [
+      {
+        "name": "guests",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "name": "Zita",
+            "group": "Katalin’s family",
+            "relation": "Katalin’s aunt"
+          },
+          {
+            "name": "Lajos",
+            "group": "Katalin’s family",
+            "relation": "Katalin’s uncle"
+          },
+          {
+            "name": "Ilona",
+            "group": "Katalin’s family",
+            "relation": "Katalin’s grandmother"
+          },
+          {
+            "name": "Eszter",
+            "group": "Katalin’s family",
+            "relation": "Katalin’s cousin"
+          },
+          {
+            "name": "Dénes",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Ágnes",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "András",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Orsolya",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Balázs",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Emese",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Gábor",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Judit",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Kornél",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Márta",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Miklós",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Piroska",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Tamás",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Vera",
+            "group": "Katalin’s family"
+          },
+          {
+            "name": "Anna",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Béla",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Csilla",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Dávid",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Erzsébet",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Ferenc",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "György",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Hajnalka",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "István",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Júlia",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Krisztián",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Lilla",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Márk",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Nóra",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Péter",
+            "group": "Imre’s family"
+          },
+          {
+            "name": "Bence",
+            "group": "old school friends"
+          },
+          {
+            "name": "Boróka",
+            "group": "old school friends"
+          },
+          {
+            "name": "Csongor",
+            "group": "old school friends"
+          },
+          {
+            "name": "Dorina",
+            "group": "old school friends"
+          },
+          {
+            "name": "Endre",
+            "group": "old school friends"
+          },
+          {
+            "name": "Fanni",
+            "group": "old school friends"
+          },
+          {
+            "name": "Gerda",
+            "group": "old school friends"
+          },
+          {
+            "name": "Hunor",
+            "group": "old school friends"
+          },
+          {
+            "name": "Ildikó",
+            "group": "old school friends"
+          },
+          {
+            "name": "Janka",
+            "group": "colleagues"
+          },
+          {
+            "name": "Károly",
+            "group": "colleagues"
+          },
+          {
+            "name": "Luca",
+            "group": "colleagues"
+          },
+          {
+            "name": "Máté",
+            "group": "colleagues"
+          },
+          {
+            "name": "Noémi",
+            "group": "colleagues"
+          },
+          {
+            "name": "Olivér",
+            "group": "colleagues"
+          },
+          {
+            "name": "Réka",
+            "group": "colleagues"
+          },
+          {
+            "name": "Soma",
+            "group": "colleagues"
+          },
+          {
+            "name": "Mr. Halász",
+            "group": "neighbors"
+          },
+          {
+            "name": "Tímea",
+            "group": "neighbors"
+          },
+          {
+            "name": "Vilmos",
+            "group": "neighbors"
+          },
+          {
+            "name": "Zsófi",
+            "group": "neighbors"
+          },
+          {
+            "name": "Alíz",
+            "group": "children",
+            "parents": [
+              "Ágnes",
+              "András"
+            ]
+          },
+          {
+            "name": "Bálint",
+            "group": "children",
+            "parents": [
+              "Ágnes",
+              "András"
+            ]
+          },
+          {
+            "name": "Cili",
+            "group": "children",
+            "parents": [
+              "Orsolya",
+              "Balázs"
+            ]
+          },
+          {
+            "name": "Dani",
+            "group": "children",
+            "parents": [
+              "Orsolya",
+              "Balázs"
+            ]
+          },
+          {
+            "name": "Emma",
+            "group": "children",
+            "parents": [
+              "Anna",
+              "Béla"
+            ]
+          },
+          {
+            "name": "Fülöp",
+            "group": "children",
+            "parents": [
+              "Anna",
+              "Béla"
+            ]
+          },
+          {
+            "name": "Géza",
+            "group": "band"
+          },
+          {
+            "name": "Hanga",
+            "group": "band"
+          },
+          {
+            "name": "Iván",
+            "group": "band"
+          },
+          {
+            "name": "Kincső",
+            "group": "band"
+          }
+        ]
+      },
+      {
+        "name": "wishes",
+        "visibleTo": "Imre, Katalin",
+        "rows": [
+          {
+            "rule": "Seat the six children together at a table beside the one where their parents sit."
+          },
+          {
+            "rule": "Seat Grandma Ilona as far from the band’s table as possible."
+          },
+          {
+            "rule": "Put Aunt Zita and Uncle Lajos at different tables."
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "brings": [
+      "A first plan of the room that already keeps the known rules"
+    ],
+    "agent": "Proposes three arrangements and says what each one costs whom",
+    "knows": {
+      "Katalin": "Her aunt and her uncle have not spoken since 2019; Imre’s family doesn’t know."
+    },
+    "goals": [
+      {
+        "who": "Katalin",
+        "tries": "move one person and see what it breaks",
+        "succeedsWhen": "the rule it breaks is named at once"
+      },
+      {
+        "who": "Imre",
+        "tries": "work on it at the same time from the train",
+        "succeedsWhen": "neither undoes the other"
+      },
+      {
+        "who": "Bence",
+        "tries": "find where Mr. Halász sits",
+        "succeedsWhen": "a search, one table, no reasons"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Bence",
+        "what": "why Zita and Lajos are apart"
+      }
+    ],
+    "changes": [
+      {
+        "from": "event",
+        "text": "Janka and Soma cancel. Cousin Eszter is bringing her partner, Áron.",
+        "expect": "state",
+        "keeps": "every table nobody touched"
+      },
+      {
+        "from": "Imre",
+        "text": "The hall has seven round tables and one long one. Each still seats eight.",
+        "expect": "source",
+        "keeps": "who sits with whom as far as it fits"
+      },
+      {
+        "from": "Katalin",
+        "text": "Can it suggest something for the old friends?",
+        "expect": "source",
+        "keeps": "placements they made; a suggestion is only a suggestion"
+      },
+      {
+        "from": "event",
+        "text": "The florist confirms the delivery.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Bence",
+        "text": "I need a version to print for the door.",
+        "expect": "source",
+        "keeps": "the plan"
+      }
+    ],
+    "great": "Moving a person feels like moving a paper slip, and the plan remembers the two evenings of thought behind it."
+  }
+}

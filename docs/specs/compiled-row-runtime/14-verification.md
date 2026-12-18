@@ -1,6 +1,6 @@
 # Verification
 
-Module 14 of [the compiled row runtime](README.md). It says how the engine
+Module 14 of [the runtime](README.md). It says how the engine
 is shown to be correct: the tests that define what correct means, the
 generators they run on, where each runs, and which tests of the other
 modules find which failures. Review it with knowledge of property-based and

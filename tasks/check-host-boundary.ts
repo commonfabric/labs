@@ -1,5 +1,5 @@
 /**
- * Checks the compiled row runtime's production sources for application names
+ * Checks the runtime's production sources for application names
  * (SERVER-6) and host adapters for signs of interpreting executable plans.
  * The rules match source text, including comments and string literals.
  */

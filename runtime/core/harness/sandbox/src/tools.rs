@@ -62,6 +62,7 @@ pub(super) fn describe(name: &ToolName, network: bool, terminals: bool) -> Optio
         _ => return None,
     };
     Some(DescribedTool {
+        sink: None,
         label: Some(Label::default()),
         descriptor: ToolDescriptor {
             name: name.clone(),

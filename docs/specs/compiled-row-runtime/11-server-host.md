@@ -1,6 +1,6 @@
 # Server host
 
-Module 11 of [the compiled row runtime](README.md). It specifies the server
+Module 11 of [the runtime](README.md). It specifies the server
 process around the native build of the core: its threads, its transport, how
 a session is bound to a principal, how events queue for a space's sequencer,
 how parked spaces are found and woken, what a fault does, and where work is

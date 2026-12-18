@@ -1,0 +1,125 @@
+{
+  "id": "garden-birds",
+  "title": "Counting birds with class 3b",
+  "axes": {
+    "span": "app",
+    "social": "group",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Class 3b counts birds at the window for ten minutes every morning, all winter. 22 children, one tablet. I’d like them to see something grow.",
+    "people": [
+      {
+        "name": "Ms. Okafor",
+        "role": "teacher"
+      },
+      {
+        "name": "Leontien",
+        "role": "8, knows all the birds"
+      },
+      {
+        "name": "Ravi",
+        "role": "8, new, learning the language"
+      }
+    ],
+    "data": [
+      {
+        "name": "so far",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "day": "12-01",
+            "blackbird": 2,
+            "great tit": 5,
+            "robin": 1,
+            "magpie": 0
+          },
+          {
+            "day": "12-02",
+            "blackbird": 1,
+            "great tit": 7,
+            "robin": 1,
+            "magpie": 2
+          },
+          {
+            "day": "12-03",
+            "blackbird": 3,
+            "great tit": 4,
+            "robin": 0,
+            "magpie": 2
+          },
+          {
+            "day": "12-04",
+            "blackbird": 2,
+            "great tit": 6,
+            "robin": 1,
+            "magpie": 1
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "brings": [
+      "Each bird drawn so that a child can tell it apart, with its song",
+      "What each does in winter and what brings it to the window"
+    ],
+    "agent": "Finds out about a bird the class does not know from how a child describes it",
+    "knows": {
+      "Ravi": "He knows the birds’ names in another language."
+    },
+    "goals": [
+      {
+        "who": "Ravi",
+        "tries": "count a bird whose name he can’t say",
+        "succeedsWhen": "pictures are enough"
+      },
+      {
+        "who": "Leontien",
+        "tries": "two children tap at the same time",
+        "succeedsWhen": "no bird is lost"
+      },
+      {
+        "who": "Ms. Okafor",
+        "tries": "ask the class which bird comes when it is cold",
+        "succeedsWhen": "the page lets them look, and doesn’t tell them"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "event",
+        "text": "It snowed last night.",
+        "expect": "state",
+        "keeps": "every earlier day"
+      },
+      {
+        "from": "Leontien",
+        "text": "There was a woodpecker!!",
+        "expect": "state",
+        "keeps": "the four birds and their counts"
+      },
+      {
+        "from": "Ravi",
+        "text": "Can my word for it be there too?",
+        "expect": "source",
+        "keeps": "counts"
+      },
+      {
+        "from": "event",
+        "text": "School holidays start.",
+        "expect": "nothing",
+        "keeps": "an empty fortnight is not shown as zero birds"
+      },
+      {
+        "from": "Ms. Okafor",
+        "text": "3a wants to count as well, and compare.",
+        "expect": "source",
+        "keeps": "3b’s winter"
+      }
+    ],
+    "great": "What grows is the children’s own drawing of the winter, and a missed day is honest."
+  }
+}

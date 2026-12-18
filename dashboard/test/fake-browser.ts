@@ -62,8 +62,8 @@ export type Mark =
     readonly color: string;
     readonly alpha: number;
     readonly lineWidth: number;
-    /** Whether the line was dashed, for a stroke. */
-    readonly dashed: boolean;
+    /** The lengths of the line's dashes and gaps, for a stroke; empty for a solid line. */
+    readonly dash: readonly number[];
     /** The path the mark was clipped to, or `null`. */
     readonly clip: readonly Shape[] | null;
   }
@@ -427,7 +427,7 @@ class Fake2D implements Recorded2D {
       color,
       alpha: this.globalAlpha,
       lineWidth: this.lineWidth,
-      dashed: this.#dash.length > 0,
+      dash: this.#dash,
       clip: this.#clip,
     });
   }

@@ -1,6 +1,6 @@
 # Spaces and membership
 
-Module 21 of [the compiled row runtime](README.md). It specifies how a space
+Module 21 of [the runtime](README.md). It specifies how a space
 comes to exist, who its members are, what each role admits, what "the owner"
 means in every other module, how membership changes, and how a space ends.
 Review it with knowledge of access control, of the products that create
@@ -306,15 +306,17 @@ struct MembershipChange {
   members, the rows of the `members` view, as the reader of each use
   ([LANG-129](02-pattern-language.md)). A principal whose role is below
   `reader` is refused the list, and in a space whose `everyone` entry is
-  `reader` or higher every principal reads it. What is read is labeled
-  with the space, as data written with no label is, so a pattern passes
-  the list on only where the space's data may go. A plan reads no other
-  view that the space instance gives owners: not `changes`, and not
-  `invitations` or `redemptions`. What a pattern keeps about a member,
-  such as a profile or a name, is rows of its own with its own labels. A
-  pattern's view asks the person to make a space or to change a space's
-  members through the space control, and the acts are the person's own
-  ([CLIENT-93](09-client-and-rendering.md#trusted-actions)).
+  `reader` or higher every principal reads it. What `members()` reads, and
+  what `myRole()` reads for a principal whose role in that space is
+  `reader` or higher, is labeled with the space, as data written with no
+  label is, so a pattern passes it on only where the space's data may go;
+  for a `sender`, `myRole(ref)` is confidential to that principal alone. A
+  plan reads no other view that the space instance gives owners: not
+  `changes`, and not `invitations` or `redemptions`. What a pattern keeps
+  about a member, such as a profile or a name, is rows of its own with its
+  own labels. A pattern's view asks the person to make a space or to change
+  a space's members through the space control, and the acts are the
+  person's own ([CLIENT-93](09-client-and-rendering.md#trusted-actions)).
 
 ### The end of a space
 
@@ -499,9 +501,12 @@ built as this module proposes behind a marker that names the requirement.
 | A deleted space | SPACE-23 makes it equal to a missing one for every principal | Not stated |
 | A home space's members | SPACE-13 fixes its owner and admits no reader or writer | The specification says a personal space has fixed membership and also that it can be converted |
 
-The owner has ruled on who reads the member list: a principal whose role
-is `reader` or higher reads it, and a pattern reads it as its reader
-(SPACE-16, SPACE-21). The record of changes stays with owners.
+The owner has ruled on who reads the member list and on the label of
+`myRole()`: a principal whose role is `reader` or higher reads `members`,
+and a pattern reads both `members()` and `myRole()` as its reader, labeled
+with the space (SPACE-16, SPACE-21, LANG-125, LANG-129), while `myRole(ref)`
+for a `sender` stays confidential to that principal alone. The record of
+changes stays with owners.
 
 ## Open questions
 

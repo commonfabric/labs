@@ -1,21 +1,26 @@
 /** Validates the deciding service's frozen binding records before use. */
 
 import { join } from "@std/path";
-// deno-lint-ignore no-import-prefix no-external-import -- Uses the Ed25519 implementation pinned by identity.
-import { Point } from "npm:@noble/ed25519@^3.1.0";
 
 import { sha256 } from "@commonfabric/content-hash";
 import {
+  bindingStatement,
   decodeDelegation,
   isCanonicalEd25519DID,
+  isMldsa65Did,
   verifyDelegation,
+  verifySignatureSync,
 } from "@commonfabric/identity";
 
-import { didToBytes } from "../../../base/identity/src/ed25519/utils.ts";
 import {
   createProfile,
   decodeDelegation as decodeControl,
   didFromPublicKey,
+  encodeDelegation,
+  fullScope,
+  issueDelegation,
+  parseDid,
+  SigningKey,
   verifyControl,
 } from "../../row-client/src/identity/mod.ts";
 
@@ -47,39 +52,22 @@ export type TransitionIdentity =
       | "invalid-profile";
   };
 
-/** Requires canonical non-small-order points before native Ed25519 verification. */
-async function verifyBinding(record: Binding) {
+/** Verifies the frozen Ed25519 statement for the supplied ML-DSA-65 key. */
+function verifyBinding(record: Binding) {
   const { legacy, publicKey, mldsa65Did, signature } = record;
   if (
     !isCanonicalEd25519DID(legacy) || signature.length !== 128 ||
     publicKey.length !== 3904
   ) return;
   const did = didFromPublicKey(Uint8Array.fromHex(publicKey));
-  if (did !== mldsa65Did) return;
-  const message = new TextEncoder().encode(
-    "commonfabric/identity/binding\n" + legacy + "\n" + did,
-  );
+  if (did !== mldsa65Did || !isMldsa65Did(did)) return;
+  const message = bindingStatement(legacy, did);
   if (record.bytes !== undefined && record.bytes !== message.toHex()) return;
   const proof = Uint8Array.fromHex(signature);
-  const commitment = Point.fromBytes(proof.subarray(0, 32));
-  if (
-    commitment.isSmallOrder() ||
-    commitment.toBytes().toHex() !== signature.slice(0, 64)
-  ) return;
-  const key = await crypto.subtle.importKey(
-    "raw",
-    didToBytes(legacy).slice(),
-    "Ed25519",
-    false,
-    ["verify"],
-  );
-  if (await crypto.subtle.verify("Ed25519", key, proof, message)) return did;
+  if (verifySignatureSync(legacy, message, proof)) return did;
 }
 
-/**
- * A random profile key lives only inside createProfile. Retries reuse the
- * recorded public statement for this verified root and controller.
- */
+/** Reuses the public statement for a standalone identity lookup. */
 async function profileControl(
   directory: string,
   root: string,
@@ -104,10 +92,19 @@ async function profileControl(
     );
     bytes = await Deno.readFile(file);
   }
+  return checkedControl(bytes, controller);
+}
+
+/** Checks the persisted control against its controller and any known issuer. */
+function checkedControl(
+  bytes: Uint8Array<ArrayBuffer>,
+  controller: string,
+  issuer?: string,
+) {
   const statement = decodeControl(bytes);
   if (
     statement.delegate !== controller ||
-    !verifyControl(statement, statement.issuer, 0n)
+    !verifyControl(statement, issuer ?? statement.issuer, 0n)
   ) throw new Error("Invalid stored profile control");
   return { did: statement.issuer, control: bytes.toHex() };
 }
@@ -117,6 +114,59 @@ export async function transitionIdentities(
   records: Records,
   principals: Iterable<string> = [],
   { readOnly = false } = {},
+) {
+  return await resolveIdentities(
+    records,
+    principals,
+    (directory, root, did) => profileControl(directory, root, did, readOnly),
+  );
+}
+
+/**
+ * Creates a profile for each verified root in a new deployment. Its key
+ * must sign both the control and its Home genesis before disposal (IDENT-11).
+ */
+export async function deploymentIdentities(
+  records: Records,
+  principals: Iterable<string>,
+) {
+  const profiles: SigningKey[] = [];
+  const identities = await resolveIdentities(
+    records,
+    principals,
+    async (directory, _root, controller) => {
+      const key = new SigningKey();
+      const file = join(directory, parseDid(key.did)!.toHex() + ".control");
+      const statement = issueDelegation(key, {
+        delegate: controller,
+        kind: "represents",
+        scope: fullScope,
+        notBefore: 0n,
+      });
+      const bytes = encodeDelegation(statement);
+      await Deno.writeFile(file, bytes, { createNew: true, mode: 0o600 });
+      const stored = await Deno.readFile(file);
+      if (
+        stored.length !== bytes.length ||
+        !stored.every((byte, index) => byte === bytes[index])
+      ) throw new Error("Stored profile control differs from the signed bytes");
+      const control = checkedControl(stored, controller, key.did);
+      profiles.push(key);
+      return control;
+    },
+  );
+  return { identities, profiles };
+}
+
+/** Issues controls only after checking the root and its controller's binding. */
+async function resolveIdentities(
+  records: Records,
+  principals: Iterable<string>,
+  control: (
+    directory: string,
+    root: string,
+    controller: string,
+  ) => Promise<{ did: string; control: string }>,
 ) {
   const result = new Map<string, TransitionIdentity>();
   const profiles = records.profiles ?? [];
@@ -133,7 +183,7 @@ export async function transitionIdentities(
     if (result.has(legacy)) continue;
     let did;
     try {
-      did = await verifyBinding(binding);
+      did = verifyBinding(binding);
     } catch { /* Malformed key or point. */ }
     result.set(
       legacy,
@@ -171,7 +221,7 @@ export async function transitionIdentities(
     }
     result.set(legacy, {
       legacy,
-      ...await profileControl(records.controls, root, controller.did, readOnly),
+      ...await control(records.controls, root, controller.did),
     });
   }
   for (const legacy of principals) {

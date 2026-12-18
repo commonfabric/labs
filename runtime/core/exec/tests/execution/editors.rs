@@ -527,7 +527,20 @@ mod outside_links {
         labels: &mut LabelDictionary,
     ) -> views::Output {
         let verified = verify_plan(plan).unwrap();
-        let viewer = session(labels, "owner", 1);
+        let (viewer, _) = BrowserPolicy {
+            viewer_role: Some(commonfabric_core_store::schema::Role::Owner),
+            partition: 1,
+            ..Default::default()
+        }
+        .session(
+            &BrowserSession {
+                principal: "owner".into(),
+                id: vec![],
+            },
+            0,
+            labels,
+        )
+        .unwrap();
         let identity = SpaceIdentity::new(&[6; 32]);
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
@@ -546,7 +559,13 @@ mod outside_links {
 
     fn check_release(plan: &ExecutablePlan, output: views::Output, expected: &str) {
         let mut image = views::Image::from([((VIEW, 0), output)]);
-        views::release_links(plan, &mut image, |_| unreachable!(), |_| true);
+        views::release_links(
+            plan,
+            Default::default(),
+            &mut image,
+            |_| unreachable!(),
+            |_| true,
+        );
         assert_eq!(
             image[&(VIEW, 0)].rows[0].fields[&KEY.0].value,
             Some(Stored::Opaque(expected.as_bytes().to_vec()))
@@ -573,6 +592,80 @@ mod outside_links {
         assert_eq!(output.existence, Label::default());
         assert_eq!(output.rows[0].label, Label::default());
         check_release(&plan, output, expected);
+    }
+
+    #[test]
+    fn a_role_read_through_pure_helpers_withholds_a_constant_url() {
+        let mut plan = projection(Projection::Constant);
+        let principal = plan_type(&mut plan, TypeDef::Principal);
+        let role = plan_type(&mut plan, viewer_role_type());
+        let mut helper = PureBody::new(vec![principal]);
+        let value = helper.add(
+            role,
+            Operation::MyRole {
+                viewer: ValueId(0),
+                reference: None,
+            },
+        );
+        let leaf = helper.finish(&mut plan, role, value);
+        let mut helper = PureBody::new(vec![principal]);
+        let value = helper.add(
+            role,
+            Operation::Call {
+                function: leaf,
+                arguments: vec![ValueId(0)],
+            },
+        );
+        let caller = helper.finish(&mut plan, role, value);
+        plan.functions[caller.0 as usize].calls.insert(leaf);
+
+        let text = plan.templates[&TemplateId(0)].holes[&HoleId(0)].ty;
+        let row = plan.views[&VIEW].row_type;
+        let rows = plan_type(&mut plan, TypeDef::Array { element: row });
+        let mut body = PureBody::new(vec![principal]);
+        body.add(
+            role,
+            Operation::Call {
+                function: caller,
+                arguments: vec![ValueId(0)],
+            },
+        );
+        let url = body.constant(
+            text,
+            plan_constant(
+                &mut plan,
+                text,
+                Literal::String {
+                    value: FIXED.into(),
+                },
+            ),
+        );
+        let record = body.record(row, &[url]);
+        let result = body.add(
+            rows,
+            Operation::ArrayNew {
+                elements: vec![record],
+            },
+        );
+        let function = body.finish(&mut plan, rows, result);
+        plan.functions[function.0 as usize].calls.insert(caller);
+        let view = plan.views.get_mut(&VIEW).unwrap();
+        view.inputs.insert(ViewInput::Viewer);
+        let query = plan.queries.get_mut(&view.query).unwrap();
+        query.inputs.insert(ViewInput::Viewer);
+        query.viewer_dependent = true;
+        query.parameters[0].ty = principal;
+        query.parameters[0].source = ParameterSource::Viewer;
+        let Operator::ApplyWithArguments { function: root, .. } = &mut query.nodes[0].operator
+        else {
+            unreachable!()
+        };
+        *root = function;
+        let mut labels = LabelDictionary::new();
+        let output = packed(&plan, &world(&labels), &[], &mut labels);
+        assert_eq!(output.rows[0].label, Label::default());
+        assert_eq!(output.existence, Label::default());
+        check_release(&plan, output, "");
     }
 
     #[test]

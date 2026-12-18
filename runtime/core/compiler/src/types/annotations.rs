@@ -644,8 +644,10 @@ impl<'a> Checker<'a, '_> {
         Ok(match (n, args) {
             ("Uint8Array" | "Bytes", []) => T::Bytes,
             ("Array", [t]) => t.clone().array(),
-            ("Map", [k, v]) => T::Map(k.clone().into(), v.clone().into()),
-            ("Set", [t]) => T::Set(t.clone().into()),
+            ("Map", [k, v]) => {
+                self.checked_collection(T::Map(k.clone().into(), v.clone().into()), s)?
+            }
+            ("Set", [t]) => self.checked_collection(T::Set(t.clone().into()), s)?,
             ("Partial" | "Required" | "Readonly", [t]) | ("Pick" | "Omit", [t, _]) => {
                 let mut fs = t
                     .fields()
@@ -1063,6 +1065,9 @@ impl<'a> Checker<'a, '_> {
                     T::Row(..) | T::Record(_) | T::Instance(_) | T::Union(_)
                 )
             {
+                if let T::Row(key, _) = &**x {
+                    self.state_rows.insert(key.clone());
+                }
                 *m = Mode::Collection
             }
         }

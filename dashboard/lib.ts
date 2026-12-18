@@ -943,7 +943,7 @@ export function runDurationMs(run: Run): number | undefined {
 
 // A completed run's dot color: only genuine failures are red.
 export function concDot(conclusion: string | null, attempt: number): string {
-  if (conclusion === "success") return attempt > 1 ? "gray" : "green";
+  if (conclusion === "success") return attempt > 1 ? "amber" : "green";
   if (conclusion === "failure" || conclusion === "timed_out" || conclusion === "startup_failure") return "red";
   return "gray";
 }

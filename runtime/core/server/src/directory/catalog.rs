@@ -256,9 +256,10 @@ impl Catalog {
         Ok(())
     }
 
-    pub fn provider(
+    pub(super) fn provider(
         self: &Arc<Self>,
         external: Arc<dyn Revocations>,
+        directory: std::sync::Weak<super::create::Shared>,
     ) -> HostResult<Arc<dyn Revocations>> {
         let db = self.db();
         let mut query = db.prepare("SELECT issuer,target FROM revocations")?;
@@ -269,6 +270,7 @@ impl Catalog {
             catalog: self.clone(),
             local: RwLock::new(local),
             external,
+            directory,
         }))
     }
 
@@ -444,6 +446,7 @@ fn entries(tree: &Path) -> HostResult<Vec<SpaceId>> {
 /// The two target domains have distinct widths (16-byte delegation ID or
 /// 32-byte delegate digest). Queries also check the deployment provider.
 struct IndexedRevocations {
+    directory: std::sync::Weak<super::create::Shared>,
     local: RwLock<BTreeSet<(SpaceId, Vec<u8>)>>,
     catalog: Arc<Catalog>,
     external: Arc<dyn Revocations>,
@@ -463,6 +466,11 @@ impl Revocations for IndexedRevocations {
             Some(true)
         } else {
             drop(local);
+            // IDENT-21. A local index miss says nothing about a foreign issuer.
+            if self.external.local_only() && !self.directory.upgrade()?.hosts_home(issuer.digest())
+            {
+                return None;
+            }
             self.external.revoked(issuer, id, delegate)
         }
     }

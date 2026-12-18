@@ -822,7 +822,11 @@ impl Machine<'_, '_, '_> {
             .flatten();
         for (field, definition) in &definition.fields {
             self.charge(1)?;
-            let mut value = match (fields.get(&field.0), definition.default) {
+            // LANG-19 treats undefined as omission after observing the record's labels.
+            let initial = fields
+                .get(&field.0)
+                .filter(|v| *v.value != Value::Undefined);
+            let mut value = match (initial, definition.default) {
                 _ if owner == Some(*field) => {
                     Datum::new(Value::Principal(self.principal()?), self.operation_label()?)
                 }

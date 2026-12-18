@@ -7,7 +7,7 @@ pub(crate) mod demand;
 mod editor;
 mod engine;
 use commonfabric_core_abi::collaborative::{EDIT, Submission};
-pub(crate) use editor::Cursor;
+pub(crate) use editor::{Cursor, Stream};
 pub use engine::{
     HeadReader, LoadedInstance, PublishedExport, PublishedSpaceHead, SpaceEngine, Target,
 };
@@ -163,6 +163,7 @@ struct Peer {
 pub struct BrowserBindings {
     directory_image: Option<MemoryImage>,
     opening_actor: Option<PrincipalId>,
+    directory_lineages: BTreeSet<LineageId>,
     directory_instances: Option<BTreeSet<Id>>,
     programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
@@ -411,6 +412,7 @@ impl BrowserBindings {
             seed,
             directory_image: None,
             opening_actor: None,
+            directory_lineages: Default::default(),
             directory_instances: None,
             programs: Default::default(),
             reference_consumers: Default::default(),
@@ -1169,6 +1171,21 @@ impl BrowserBindings {
                 return decline(ReasonClass::Policy);
             }
             let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            dispatch::Edits::seed_text(
+                &dispatch::Transaction {
+                    host: self,
+                    request,
+                    labels,
+                    overlay,
+                    allocations: &Default::default(),
+                },
+                plan,
+                projection,
+                input,
+                &mut result,
+            )?;
+            let dictionary = &mut projection.dictionary;
+            let world = &projection.world;
             let version = match dispatch::edit_text(
                 &Evaluator::new(
                     &verified,
@@ -1488,7 +1505,7 @@ impl BrowserBindings {
                 .verified();
             policy.inputs.retain(|id, f| {
                 plan.relations[&f.relation].scope == Scope::PerSession
-                    || demand.user_editors.contains_key(id)
+                    || demand.projected_editors.contains_key(id)
                         && rows.iter().any(|row| {
                             row.relation == f.relation && row.row.fields.contains_key(&f.field.0)
                         })
@@ -1953,7 +1970,7 @@ impl BrowserBindings {
                     }
                 }
                 let role_changed = demand.viewer_role != policy.viewer_role
-                    || (plan.reads_membership()
+                    || ((plan.reads_membership() || demand.project_children)
                         && demand.role_revision != self.publication.role_revision);
                 if demand.targets_read.iter().any(|target| matches!(target, Target::Handle(handle) if changed.iter().any(|(_,id)|id==handle))) {
                     demand.links = Default::default();
@@ -2039,7 +2056,7 @@ impl BrowserBindings {
                         self.bind_slots(&mut policy, demand, &applied, &rows)?;
                     }
                     applied_updates.push((sub, applied));
-                    if !demand.prediction.is_empty() || !demand.user_editors.is_empty() {
+                    if !demand.prediction.is_empty() || !demand.projected_editors.is_empty() {
                         let mut removed = peer
                             .recipient
                             .confirmed_rows(sub)
@@ -3613,6 +3630,11 @@ impl ExecSpaceCore {
         &mut self,
         space: &commonfabric_core_exec::space_instance::SpaceInstance,
     ) -> HostResult<()> {
+        self.bindings.directory_lineages = space
+            .rule_instances()
+            .filter(|i| !i.is_root)
+            .map(|i| i.lineage)
+            .collect();
         self.bindings.directory_instances =
             Some(space.rule_instances().map(|i| i.instance_id).collect());
         self.bindings.directory_states(space)?;

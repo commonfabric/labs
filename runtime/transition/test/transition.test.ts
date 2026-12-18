@@ -9,6 +9,7 @@ import { sha256 } from "@commonfabric/content-hash";
 import { type FabricValue, taggedHashStringOf } from "@commonfabric/data-model";
 import { jsonFromFabricValue } from "@commonfabric/data-model/codecs";
 import {
+  ED25519_SIGNATURE_LENGTH,
   Identity,
   isCanonicalEd25519DID,
   issueDelegation,
@@ -274,19 +275,19 @@ async function setup(
     const person = vectors.seeds[1];
     const signer = await Identity.fromRaw(
       Uint8Array.fromHex(person.ed25519Seed),
+      {
+        mldsa65Seed: Uint8Array.fromHex(person.seed),
+        ed25519Signing: "mldsa65",
+      },
     );
-    const proof = await signer.sign(
-      new TextEncoder().encode(
-        "commonfabric/identity/binding\n" + person.ed25519Did + "\n" +
-          member.did,
-      ),
-    );
+    // The bound proof ends with the identity's own binding signature.
+    const proof = await signer.sign(new Uint8Array());
     if (proof.error) throw proof.error;
     const second = {
       legacy: person.ed25519Did,
       publicKey: person.publicKey,
       mldsa65Did: member.did,
-      signature: proof.ok.toHex(),
+      signature: proof.ok.slice(-ED25519_SIGNATURE_LENGTH).toHex(),
     };
     database(join(source, "first.sqlite"), "decision", {
       ...binding,
@@ -349,16 +350,19 @@ async function setup(
   }
 }
 
-/** Reads the array projection produced by a viewer filter. */
-function visible(rows: Map<string, ReadonlyMap<number, ResultValue>>) {
-  const [row] = rows.values();
-  const [list] = row.values();
-  if (list?.kind !== "array") throw new Error("Expected personal view");
-  return list.items.map((item) =>
-    item?.kind === "record"
-      ? [...item.fields.values()].map((v) => "value" in v ? v.value : null)
-      : []
-  );
+/** Reads each viewer-filtered record in column order. */
+function visible(
+  rows: Map<string, ReadonlyMap<number, ResultValue>>,
+  width: number,
+) {
+  return Array.from(rows.values(), (row) => {
+    expect(row.size).toBe(width);
+    return Array.from({ length: width }, (_, column) => {
+      const field = row.get(column);
+      if (field?.kind !== "text") throw new Error("Expected a text column");
+      return field.value;
+    });
+  });
 }
 
 /** Starts the completed deployment with its persisted membership. */
@@ -552,6 +556,16 @@ describe("runTransition()", () => {
         true,
       );
       expect(statement.delegate).toBe(owner.did);
+      const profileId = parseDid(statement.issuer)!.toHex();
+      const profileHome = inspect(options.target, profileId, decoder);
+      expect(profileHome.members.map((m) => m.subject)).toEqual([profileId]);
+      expect(profileHome.memberChanges).toEqual([
+        expect.objectContaining({
+          cause: "Genesis",
+          by: profileId,
+          subject: profileId,
+        }),
+      ]);
       expect(
         board.grants.some((g) =>
           g.did === statement.issuer && g.role === "WRITE"
@@ -561,6 +575,7 @@ describe("runTransition()", () => {
         (e) => e.isFile,
       );
       expect(controls).toHaveLength(1);
+      expect(controls[0].name).toBe(profileId + ".control");
       expect(
         Deno.readFileSync(join(options.controls!, controls[0].name)).toHex(),
       ).toBe(control.control);
@@ -640,6 +655,7 @@ describe("runTransition()", () => {
             }
             const addresses = visible(
               await readView(client, index.created!.space, listing),
+              1,
             ).flat().sort();
             const spaces = person === owner
               ? [board, privateSpace]
@@ -668,9 +684,12 @@ describe("runTransition()", () => {
             } else {
               const messages = visible(
                 await readView(client, board.created!.space, notes),
+                2,
               );
-              expect(messages.flat().sort()).toEqual(
-                person === owner ? ["A draft", "Only Pat", "Pat", "Pat"] : [],
+              expect(messages.sort()).toEqual(
+                person === owner
+                  ? [["Pat", "A draft"], ["Pat", "Only Pat"]]
+                  : [],
               );
             }
           } finally {
@@ -1296,7 +1315,7 @@ describe("runTransition()", () => {
               view: "spaces",
             });
             expect(
-              visible(await readView(client, index.created!.space, listing))
+              visible(await readView(client, index.created!.space, listing), 1)
                 .flat().sort(),
             ).toEqual(
               [board.address, board.additionalBoards[0].address].sort(),

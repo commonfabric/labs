@@ -1,6 +1,7 @@
 import { test } from "@commonfabric/pattern-language/test";
 
 import { Loom } from "./main.tsx";
+import { Named } from "./named.fixture.tsx";
 import { Note } from "./note.tsx";
 
 export const existingPanel = test("a writer adds an existing note", (t) => {
@@ -17,6 +18,8 @@ export const existingPanel = test("a writer adds an existing note", (t) => {
     cy.sends(loom.addPanel, { label: "Denied", piece: note }).refused("policy"),
     ben.sends(loom.addPanel, { label: "Ideas", piece: note }),
     ada.sees(loom.panels, [{ label: "Ideas", open: true, mine: false }]),
+    ada.sends(loom.addPanel, { label: "Again", piece: note }),
+    cy.sees(loom.panels, (rows) => rows[0].piece === rows[1].piece),
   ];
 });
 
@@ -87,5 +90,19 @@ export const membership =
         subject: read(loom.people)[0].principal,
         role: "writer",
       })),
+    ];
+  });
+
+export const namedPanel =
+  test("a reader sees a panel without a title export", (t) => {
+    const ada = t.owner("Ada");
+    const cy = t.reader("Cy");
+    const loom = Loom({});
+    const named = Named({ name: "List" });
+    return [
+      ada.sends(loom.addPanel, { label: "Tasks", piece: named }),
+      cy.sees(loom.panels, [{ label: "Tasks", open: true }]),
+      ada.sends(loom.newPanel, { label: "Ideas" }),
+      ada.sees(loom.panels, (rows) => rows[0].piece !== rows[1].piece),
     ];
   });

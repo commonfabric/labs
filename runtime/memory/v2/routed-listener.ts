@@ -6,6 +6,7 @@ import { createServer, type Server } from "node:https";
 import { WebSocketServer } from "ws";
 
 import type { RoutedMemoryHost } from "./routed-host.ts";
+import { MAX_ROUTED_FRAME_BYTES } from "./routed-wire.ts";
 import { ROUTER_CHUNK_BYTES } from "./router-protocol.ts";
 
 /** Tracked private endpoint settings; key bytes come from managed credentials. */
@@ -47,7 +48,7 @@ export async function listenRoutedMemory(
   const sockets = new WebSocketServer(framingOptions);
   const linkFramingOptions = {
     ...framingOptions,
-    maxPayload: 4096,
+    maxPayload: MAX_ROUTED_FRAME_BYTES,
     maxFragments: 64,
   };
   const links = new WebSocketServer(linkFramingOptions);

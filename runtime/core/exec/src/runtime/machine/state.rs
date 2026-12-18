@@ -1453,7 +1453,12 @@ impl Machine<'_, '_, '_> {
         };
         for (field, definition) in &definition.fields {
             self.charge(1)?;
-            let mut value = match (fields.get(&field.0), definition.default) {
+            // LANG-19 treats undefined as omission on creation. prepare_write
+            // has already observed its label, even when no field is written.
+            let initial = fields
+                .get(&field.0)
+                .filter(|v| *v.value != Value::Undefined);
+            let mut value = match (initial, definition.default) {
                 _ if issuer == Some(*field) => {
                     Datum::new(Value::Principal(self.principal()?), self.operation_label()?)
                 }

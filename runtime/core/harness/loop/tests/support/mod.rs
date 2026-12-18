@@ -280,6 +280,7 @@ pub fn descriptor(name: &str, effect: ToolEffect) -> ToolDescriptor {
 /// An outcome with a text view and a label.
 pub fn outcome(text: &str, label: Option<Label>) -> ToolOutcome {
     ToolOutcome {
+        label_assumed: false,
         disposition: Disposition::Ok,
         view: Some(ModelView {
             text: vec![Span::Text(text.into())],
@@ -326,6 +327,7 @@ pub fn tool_with(
 /// One invocation the kit's provider received.
 #[derive(Clone, Debug)]
 pub struct Invoked {
+    pub ifc: Option<harness_records::WriteLabel>,
     pub tool: String,
     pub input: Value,
     pub context: CallContext,
@@ -340,6 +342,7 @@ pub struct Invoked {
 /// shares, as a tool endpoint outside the harness would hold it.
 #[derive(Default)]
 pub struct Kit {
+    pub sinks: Mutex<HashMap<String, harness_records::Sink>>,
     pub tools: Mutex<Vec<KitTool>>,
     pub invoked: Mutex<Vec<Invoked>>,
     /// The calls the provider received, whether or not they ended.
@@ -426,6 +429,13 @@ impl Provider for KitInstance {
                 .unwrap()
                 .iter()
                 .map(|tool| DescribedTool {
+                    sink: self
+                        .0
+                        .sinks
+                        .lock()
+                        .unwrap()
+                        .get(tool.descriptor.name.as_str())
+                        .cloned(),
                     descriptor: tool.descriptor.clone(),
                     label: tool.label.clone(),
                 })
@@ -509,6 +519,7 @@ impl Provider for KitInstance {
             kit.in_flight.fetch_sub(1, Ordering::SeqCst);
             let ended = kit.order.fetch_add(1, Ordering::SeqCst);
             kit.invoked.lock().unwrap().push(Invoked {
+                ifc: call.ifc.cloned(),
                 tool: call.tool.to_string(),
                 input: call.input.clone(),
                 context: call.context.clone(),
@@ -729,6 +740,7 @@ impl Notices for Collected {
 /// A profile with one provider, `kit`, and the tool `finish`.
 pub fn profile() -> Profile {
     Profile {
+        prompt_confidentiality: None,
         instructions: Some("The instructions of the profile.".into()),
         model: ModelChoice {
             gateway: "gateway".into(),

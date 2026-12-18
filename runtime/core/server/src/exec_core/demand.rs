@@ -17,7 +17,7 @@ pub(super) struct Demand {
     pub applied: BTreeMap<Id, PlanHash>,
     pub member_interfaces: BTreeSet<InterfaceId>,
     pub slots: BTreeSet<views::Slot>,
-    pub user_editors: BTreeMap<InputId, UserEditor>,
+    pub projected_editors: BTreeMap<InputId, ProjectedEditor>,
     pub display_views: BTreeSet<ViewId>,
     pub session_inputs: BTreeSet<[u8; 32]>,
     pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
@@ -40,12 +40,12 @@ pub(super) struct Demand {
     >,
 }
 
-pub(super) struct UserEditor {
+pub(super) struct ProjectedEditor {
     field: FieldUse,
     copies: BTreeSet<(ViewId, FieldId)>,
 }
 
-impl UserEditor {
+impl ProjectedEditor {
     fn shown(&self, image: &views::Image, value: &Stored) -> bool {
         image.iter().any(|((view, _), output)| {
             output.rows.iter().any(|row| {
@@ -98,11 +98,11 @@ impl Demand {
         policy: &BrowserPolicy,
         image: &views::Image,
     ) -> HostResult<Vec<ConfirmedRow>> {
-        if self.user_editors.is_empty() || policy.inputs.is_empty() {
+        if self.projected_editors.is_empty() || policy.inputs.is_empty() {
             return Ok(vec![]);
         }
         let relations = self
-            .user_editors
+            .projected_editors
             .values()
             .map(|editor| editor.field.relation)
             .collect::<BTreeSet<_>>();
@@ -111,11 +111,14 @@ impl Demand {
             directory.bind(plan, policy, &mut rows)?;
         }
         rows.retain_mut(|entry| {
+            // The checked hole identifies the shared editor. Its content
+            // is released only through the versioned stream.
+            self.mask_editor(plan, &policy.inputs, entry);
             let row = &mut entry.row;
             // A sibling write must not change the browser's editor version.
             row.version = 0;
             row.fields.retain(|id, value| {
-                self.user_editors.values().any(|editor| {
+                self.projected_editors.values().any(|editor| {
                     editor.field.relation == entry.relation
                         && editor.field.field.0 == *id
                         && editor.shown(image, value)
@@ -205,7 +208,7 @@ impl Demand {
         let mut slots = BTreeSet::from([(subscription.view, 0)]);
         let mut mounted = BTreeSet::from([subscription.view]);
         let mut member_interfaces = BTreeSet::new();
-        let mut user_editors = BTreeMap::new();
+        let mut projected_editors = BTreeMap::new();
         let mut display_views = BTreeSet::new();
         let mut session_editors = BTreeMap::<ViewId, BTreeMap<FieldId, FieldUse>>::new();
         let mut text_properties = BTreeMap::<ViewId, BTreeMap<FieldId, SinkClass>>::new();
@@ -233,15 +236,31 @@ impl Demand {
                 ) {
                     display_views.insert(template.view);
                 }
+                if let Some(input) = plan
+                    .interface
+                    .text_editors
+                    .get(&template.view)
+                    .and_then(|map| map.get(&hole_id))
+                    && let Some(field) = policy.inputs.get(input)
+                {
+                    projected_editors
+                        .entry(*input)
+                        .or_insert_with(|| ProjectedEditor {
+                            field: field.clone(),
+                            copies: Default::default(),
+                        })
+                        .copies
+                        .insert((template.view, hole.field));
+                }
                 if let Some(editor) = verified.text_editor(id, hole_id) {
                     if let Some(field) = policy.inputs.get(&editor.input)
                         && field.field == editor.field
                     {
                         match plan.relations[&field.relation].scope {
                             Scope::PerUser => {
-                                user_editors
+                                projected_editors
                                     .entry(editor.input)
-                                    .or_insert_with(|| UserEditor {
+                                    .or_insert_with(|| ProjectedEditor {
                                         field: field.clone(),
                                         copies: BTreeSet::new(),
                                     })
@@ -404,7 +423,9 @@ impl Demand {
         let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
             || children_plans.iter().chain(&providers).any(|hash| {
                 let child = assets.entries[hash].installed.verified();
-                !child.interface.opened_handlers.is_empty() || checked_destinations(&child)
+                child.reads_membership()
+                    || !child.interface.opened_handlers.is_empty()
+                    || checked_destinations(&child)
             });
         let projected_only = project_children
             || directory
@@ -417,7 +438,7 @@ impl Demand {
             remote.extend(&mounted);
             targets.clear();
         } else {
-            user_editors.clear();
+            projected_editors.clear();
         }
         if mounted
             .iter()
@@ -456,7 +477,7 @@ impl Demand {
             slots,
             mounted,
             targets,
-            user_editors,
+            projected_editors,
             display_views,
             session_inputs: policy
                 .inputs

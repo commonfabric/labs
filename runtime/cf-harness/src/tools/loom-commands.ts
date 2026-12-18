@@ -20,6 +20,7 @@
 import {
   type IFCLabel,
   joinCfcObservedConfidentiality,
+  meetCfcObservationCeilings,
 } from "@commonfabric/runner/cfc";
 import type { JSONObject, JSONValue } from "@commonfabric/api";
 import {
@@ -62,7 +63,11 @@ import {
   measureLoomRows,
   readLoomRowLabel,
 } from "./loom-retrieval.ts";
-import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
+import type {
+  HarnessToolContext,
+  HarnessToolDefinition,
+  HarnessToolSink,
+} from "./types.ts";
 import {
   heldPatternInstance,
   InvalidPatternReference,
@@ -442,6 +447,8 @@ export type RunCommandCallOutput =
       version: 1;
       observedLabel?: IFCLabel;
       reads?: HarnessCfcModelContextRead[];
+      /** Present when the answer was labeled by its query alone. */
+      labelAssumed?: true;
     };
   }
   | {
@@ -472,6 +479,8 @@ export interface RunCommandBatchOutput {
     version: 1;
     observedLabel?: IFCLabel;
     reads?: HarnessCfcModelContextRead[];
+    /** Present when an executed call's answer was labeled by its query. */
+    labelAssumed?: true;
   };
 }
 
@@ -918,9 +927,32 @@ const sendCall = async (
       "The turn was cancelled before the command.",
     );
   }
+  // A command that declares a sink is sent the label of what the call
+  // writes, so the host can check it against the place it really writes
+  // and store it there (`LoomCommandEntry.sink`), or, where the run cannot
+  // know the whole label, the part it knows marked incomplete, whichever
+  // slot asked for the call.
   const answered = await runLoomCommand(config, {
     ...invocation,
     args: resolved,
+    ...(entry?.sink !== undefined
+      ? {
+        ifc: context.cfcLabelKnown?.() === true
+          ? {
+            confidentiality: [
+              ...(context.toolInputCfcLabel?.confidentiality ?? []),
+            ],
+            integrity: [...(context.toolInputCfcLabel?.integrity ?? [])],
+          }
+          : {
+            confidentiality: [
+              ...(context.toolInputCfcLabel?.confidentiality ?? []),
+            ],
+            integrity: [] as [],
+            complete: false as const,
+          },
+      }
+      : {}),
   }, context.signal);
   if (answered.status === "error") {
     return {
@@ -1045,6 +1077,7 @@ const measureAnswer = async (
       ...(Array.isArray(reads) && entry?.status === "admitted"
         ? { reads }
         : {}),
+      ...(measured.assumed ? { labelAssumed: true as const } : {}),
     },
   };
 };
@@ -1137,6 +1170,39 @@ export const runCommandTool: HarnessToolDefinition<
       if (entry?.effect !== "read") effect = "write";
     }
     return effect;
+  },
+  // The sink of a batch is the meet of its calls' sinks: the confidentiality
+  // every one of those places admits, and every integrity any one requires.
+  // A call that only reads writes nowhere and adds nothing; a call to any
+  // other command that declares no sink leaves the batch with none.
+  async sinkOf(input, context) {
+    const source = catalogSourceOf(context);
+    if (source === undefined) return undefined;
+    const listed = await unlessCancelled(
+      () => source.current(),
+      context.signal,
+    );
+    if (listed === "cancelled" || listed.status !== "ok") return undefined;
+    const calls = Array.isArray(input.calls) ? input.calls : [input];
+    if (calls.length === 0) return undefined;
+    let sink: HarnessToolSink | undefined;
+    for (const call of calls) {
+      if (!isObjectNotArray(call)) return undefined;
+      const entry = listed.catalog.entries.find((row) =>
+        row.name === call.command
+      );
+      if (entry?.effect === "read") continue;
+      const declared = entry?.sink;
+      if (declared === undefined) return undefined;
+      sink = sink === undefined ? declared : {
+        confidentiality: meetCfcObservationCeilings(
+          sink.confidentiality,
+          declared.confidentiality,
+        ) ?? [],
+        integrity: [...sink.integrity, ...declared.integrity],
+      };
+    }
+    return sink;
   },
   async invoke(context, input) {
     const outputId = context.nextOutputId("run_command");
@@ -1351,6 +1417,9 @@ const measureBatch = async (
       ...(declaring.length > 0
         ? { reads: declaring.flatMap((result) => result.cfc.reads ?? []) }
         : {}),
+      ...(executed.some((result) => result.cfc.labelAssumed === true)
+        ? { labelAssumed: true as const }
+        : {}),
     },
   };
 };
@@ -1358,22 +1427,33 @@ const measureBatch = async (
 /**
  * The model-context observation a command's answer contributes: its label
  * over the output channel and the reads it declared, marked truncated when
- * the answer was bounded, or nothing when the answer was withheld or never
- * arrived. A batch contributes one observation, the join of its executed
- * calls' labels and their reads in the calls' order.
+ * the answer was bounded. A batch contributes one observation, the join of
+ * its executed calls' labels and their reads in the calls' order. An answer
+ * measured public, or withheld by the ceiling, is observed with an empty
+ * label, as is a call that never ran or whose answer never arrived: what the
+ * model sees of it the harness wrote. So none of them is taken for an
+ * unlabelled output (`unobservedOutputObservations` in the prompt loop).
  */
 export const loomCommandModelContextObservation = (
   output: unknown,
   resultRef: Pick<ToolResultRef, "toolId" | "outputId">,
   toolCallId: string,
 ): HarnessCfcModelContextObservationInput | undefined => {
+  if (!isRecord(output)) return undefined;
   if (
-    !isRecord(output) ||
     (output.status !== "executed" && output.status !== "batch") ||
-    !isRecord(output.cfc) ||
-    (output.cfc.observedLabel === undefined && output.cfc.reads === undefined)
+    !isRecord(output.cfc)
   ) {
-    return undefined;
+    // a refusal or a lost answer: text the harness wrote, with no label
+    return output.status === "failed_to_deliver" || output.status === "error"
+      ? {
+        toolCallId,
+        toolId: resultRef.toolId,
+        outputId: resultRef.outputId,
+        channels: ["output"],
+        label: { confidentiality: [] },
+      }
+      : undefined;
   }
   const { observedLabel } = output.cfc;
   const reads = output.cfc.reads === undefined
@@ -1392,6 +1472,9 @@ export const loomCommandModelContextObservation = (
     label: (observedLabel ?? { confidentiality: [] }) as IFCLabel,
     ...(output.truncated === true ? { truncated: true } : {}),
     ...(reads !== undefined ? { reads } : {}),
+    ...(output.cfc.labelAssumed === true
+      ? { labelAssumed: true as const }
+      : {}),
   };
 };
 
