@@ -15,11 +15,12 @@ mod socket;
 use commonfabric_core_abi::{Core, session::*};
 use commonfabric_core_exec::roles::{Role, SpaceRoles};
 use commonfabric_core_identity::{
-    Covered, Delegation, DelegationId, Kind, MlDsa65Did, PUBLIC_KEY_LEN, Revocation,
-    Role as Ceiling, Scope, SigningKey, Target, verify_principal_signature,
+    Covered, Delegation, DelegationId, Kind, MlDsa65Did, Revocation, Role as Ceiling, Scope,
+    SigningKey, Target, verify_principal_signature,
 };
 use commonfabric_core_ir::plan::executable_hash;
 use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_protocol::cose;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL},
@@ -104,7 +105,7 @@ fn open(signer: u8, links: &[Delegation], scope: Option<Scope>, challenge: &[u8]
             .into_iter()
             .collect(),
         signing_key: key(signer).public_key().to_vec(),
-        signature: key(signer).try_sign(challenge).unwrap()[1952..].to_vec(),
+        signature: commonfabric_core_server::lifecycle::sign_open(&key(signer), challenge).unwrap(),
         chain: links
             .iter()
             .map(|link| link.encode_detached().unwrap())
@@ -162,7 +163,7 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
     request.scope = Some(vec![1]);
     refused(&request, 10);
     request.scope = None;
-    for size in [64, 5325, 5261] {
+    for size in [64, 5325, 5261, 3309] {
         request.signature = vec![0; size];
         refused(&request, 10);
     }
@@ -184,9 +185,11 @@ fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
     let signer = SigningKey::from_seed(&bytes(&v["seed"]).try_into().unwrap());
 
     let valid = open(&v["valid"]);
-    let proof = signer.try_sign_deterministic(&challenge).unwrap();
-    assert_eq!(valid.signing_key, proof[..PUBLIC_KEY_LEN]);
-    assert_eq!(valid.signature, proof[PUBLIC_KEY_LEN..]);
+    let signature = signer
+        .try_sign_bare_deterministic(&cose::to_be_signed(&challenge))
+        .unwrap();
+    assert_eq!(valid.signing_key, signer.public_key());
+    assert_eq!(valid.signature, cose::sign1(&signature));
     assert_eq!(
         Control::Open(valid.clone()).encode().unwrap(),
         bytes(&v["valid"])
@@ -194,12 +197,20 @@ fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
     let session = verify_open(&key(99), &valid, &challenge, None, 0).unwrap();
     assert_eq!(session.principal().as_str(), text("signer"));
 
-    for case in v["wrongLength"].as_array().unwrap() {
-        assert!(
-            Control::decode(&bytes(&case["hex"])).is_none(),
-            "{}",
-            case["name"]
-        );
+    for case in v["refused"].as_array().unwrap() {
+        let name = &case["name"];
+        let decodes = case["decodes"].as_bool().unwrap();
+        match Control::decode(&bytes(&case["hex"])) {
+            Some(Control::Open(m)) => {
+                assert!(decodes, "{name}");
+                assert!(
+                    verify_open(&key(99), &m, &challenge, None, 0).is_err(),
+                    "{name}"
+                );
+            }
+            None => assert!(!decodes, "{name}"),
+            _ => panic!("Expected open"),
+        }
     }
     let mut short = valid.clone();
     short.signing_key.pop();
@@ -207,11 +218,6 @@ fn t_conn_4_open_carries_the_key_and_the_signature_in_separate_fields() {
     let mut long = valid.clone();
     long.signature.push(0);
     assert!(verify_open(&key(99), &long, &challenge, None, 0).is_err());
-
-    let other = open(&v["otherKey"]);
-    assert_eq!(other.signature, valid.signature);
-    assert_ne!(other.signing_key, valid.signing_key);
-    assert!(verify_open(&key(99), &other, &challenge, None, 0).is_err());
 
     let policy = policy();
     let time = v["time"].as_u64().unwrap();
@@ -245,7 +251,7 @@ fn t_conn_14_a_connection_presents_each_key_once() {
     let mut keys = Keys::default();
     assert!(verify(&further, &mut keys).is_err());
     let mut forged = first.clone();
-    forged.signature[0] ^= 1;
+    *forged.signature.last_mut().unwrap() ^= 1;
     assert!(verify(&forged, &mut keys).is_err());
     assert!(verify(&further, &mut keys).is_err());
 

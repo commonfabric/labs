@@ -13,7 +13,7 @@ use commonfabric_core_abi::source::{LockMode, SourceBundle, SourceMessage};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_server::{
     auth::PROTOCOL,
-    lifecycle::{open_bytes, welcome_bytes},
+    lifecycle::{open_proof, welcome_bytes},
     protocol::{
         ClientMessage, DecodeError, EventMessage, Outcome, Positions, ServerMessage,
         SubscribeMessage, UnsubscribeMessage, ViewWindow, WindowMessage,
@@ -111,10 +111,7 @@ impl RowDriver {
             client_nonce,
             keys: vec![],
             signing_key: key.public_key().to_vec(),
-            signature: key
-                .try_sign(&open_bytes(&nonce, server, &addr.to_string()))
-                .unwrap()[1952..]
-                .to_vec(),
+            signature: open_proof(key, &nonce, server, &addr.to_string()).unwrap(),
             chain: vec![],
             scope: None,
             client: None,

@@ -49,7 +49,7 @@ fn standalone_projection_requires_the_deployment_key_and_matches_a_verified_sess
         client_nonce: [1; 16],
         keys: vec![],
         signing_key: viewer.public_key().to_vec(),
-        signature: viewer.try_sign(b"challenge").unwrap()[1952..].to_vec(),
+        signature: crate::lifecycle::sign_open(&viewer, b"challenge").unwrap(),
         chain: vec![],
         scope: None,
         client: None,

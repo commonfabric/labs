@@ -199,12 +199,14 @@ fn open(socket: &mut WebSocket<TcpStream>, authority: &str) -> Control {
         panic!("Expected a challenge")
     };
     let key = SigningKey::from_seed(&[1; 32]);
-    let bytes = commonfabric_core_server::lifecycle::open_bytes(&nonce, &identity, authority);
     let open = Control::Open(Open {
         kind: ClientKind::Row,
         keys: vec![],
         signing_key: key.public_key().to_vec(),
-        signature: key.try_sign(&bytes).unwrap()[1952..].to_vec(),
+        signature: commonfabric_core_server::lifecycle::open_proof(
+            &key, &nonce, &identity, authority,
+        )
+        .unwrap(),
         understands: vec!["base".into()],
         requires: vec![],
         chain: vec![],

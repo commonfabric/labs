@@ -1591,7 +1591,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
 
 async fn signed_socket(addr: std::net::SocketAddr, signer: u8) -> socket::Socket {
     use commonfabric_core_abi::session::{ClientKind, Control, Open};
-    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_bytes};
+    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_proof};
     use futures_util::{SinkExt, StreamExt};
     use socket::{Socket, key};
     use tokio_tungstenite::tungstenite::Message;
@@ -1621,10 +1621,7 @@ async fn signed_socket(addr: std::net::SocketAddr, signer: u8) -> socket::Socket
         client_nonce: [8; 16],
         keys: vec![],
         signing_key: key(signer).public_key().to_vec(),
-        signature: key(signer)
-            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()[1952..]
-            .to_vec(),
+        signature: open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap(),
         chain: vec![],
         scope: None,
         client: None,

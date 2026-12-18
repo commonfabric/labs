@@ -3,7 +3,7 @@
 use commonfabric_core_identity::{
     IdentityError, MlDsa65Did, PRINCIPAL_SIGNATURE_LEN, PUBLIC_KEY_LEN, SigningKey,
     derive_child_seed, derive_secret, derive_xi, did_peer2, parse_mldsa65_did,
-    sign_as_principal_deterministic, verify_principal_signature,
+    sign_as_principal_deterministic, verify_hybrid_signature, verify_principal_signature,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -129,14 +129,28 @@ fn accepts_only_the_mldsa65_proof_and_reproduces_it_byte_for_byte() {
     let key = signer(&corpus.seeds[0]);
     assert_eq!(corpus.cf1_proof_kind, "mldsa65");
     let mut accepted = 0;
+    let mut accepted_empty = 0;
     for case in corpus.signatures {
         let payload = hex::decode(case.payload).unwrap();
         let proof = hex::decode(case.signature).unwrap();
-        let result = verify_principal_signature(&case.principal, &payload, &proof);
+        // The specification signs in the context of the signer's DID. This
+        // runtime signs its own statements under the empty context, so it
+        // accepts the one proof the specification lists as made that way.
+        let result = verify_hybrid_signature(&case.principal, &payload, &proof);
+        let own = proof == sign_as_principal_deterministic(&key, &payload);
+        assert_eq!(
+            verify_principal_signature(&case.principal, &payload, &proof).is_ok(),
+            own,
+            "{}",
+            case.comment
+        );
+        accepted_empty += usize::from(own);
         if case.proof.as_deref() == Some(&corpus.cf1_proof_kind) {
             assert_eq!(result, Ok(*key.public_key()), "{}", case.comment);
             assert_eq!(
-                sign_as_principal_deterministic(&key, &payload).as_slice(),
+                key.try_sign_hybrid_deterministic(&payload)
+                    .unwrap()
+                    .as_slice(),
                 proof
             );
             accepted += 1;
@@ -171,7 +185,7 @@ fn accepts_only_the_mldsa65_proof_and_reproduces_it_byte_for_byte() {
             }
         }
     }
-    assert_eq!(accepted, 1);
+    assert_eq!((accepted, accepted_empty), (1, 1));
 }
 
 #[test]

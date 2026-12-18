@@ -60,6 +60,14 @@ are none. Where the connection has presented the signing key, open tag 5 holds
 the 57-byte text of its identifier in place of the key. A refusal ends only the
 pending handshake.
 
+Open tag 6 holds a `COSE_Sign1`: the twelve bytes
+`d2 84 44 a1 01 38 30 a0 f6 59
+0c ed` and the 3,309-byte signature. The
+signature covers `84 6a`, the ASCII text `Signature1`, `44 a1 01 38 30`, `40`,
+and the statement as a byte string whose head takes its shortest form, under the
+empty ML-DSA context. The statement is `cf-row/open`, a zero byte, the
+challenge's nonce, the deployment's identity and the authority.
+
 Tag 13 carries the connection-local session number as a four-byte little-endian
 u32. The first session uses no tag. A further welcome assigns a nonzero number.
 Each session message repeats its number, including renewals, closings and

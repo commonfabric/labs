@@ -219,7 +219,10 @@ impl Index {
         let mut payload =
             format!("commonfabric/pattern-index/v1\nPOST\n{}\n", self.url).into_bytes();
         payload.extend_from_slice(&body);
-        let proof = self.key.try_sign(&payload).map_err(|_| Class::fault())?;
+        let proof = self
+            .key
+            .try_sign_hybrid(&payload)
+            .map_err(|_| Class::fault())?;
         let request = Request::post(self.url.path())
             .header("host", self.url.authority().unwrap().as_str())
             .header("content-type", "application/json")

@@ -6,6 +6,7 @@
 use super::*;
 use crate::{DID_LEN, PRINCIPAL_SIGNATURE_LEN, SIGNATURE_LEN};
 
+/// The purpose of the signed bytes of a delegation.
 const DELEGATION: &[u8] = b"cf-row/delegation\0";
 const REVOCATION: &[u8] = b"cf-row/revocation\0";
 const SCOPE: &[u8] = b"cf-row/scope\0";

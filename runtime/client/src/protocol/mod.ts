@@ -66,6 +66,7 @@ export type {
   ResultValue,
   Shown,
 } from "./outcome.ts";
+export { coseSign1, coseToBeSigned, readCoseSign1 } from "./cose.ts";
 export {
   type Challenge,
   type Control,

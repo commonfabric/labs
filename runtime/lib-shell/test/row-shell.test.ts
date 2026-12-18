@@ -6,6 +6,7 @@ import { expect } from "@std/expect";
 import { sha256 } from "@commonfabric/content-hash";
 import {
   type Bytes,
+  coseToBeSigned,
   decodeClientMessage,
   decodeControl,
   encodeControl,
@@ -13,6 +14,7 @@ import {
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
+  readCoseSign1,
 } from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -29,6 +31,7 @@ import {
   encodeDelegation,
   fullScope,
   issueDelegation,
+  openStatement,
   SigningKey,
   verifyChain,
   verifyRevocation,
@@ -475,12 +478,8 @@ describe("Compiled-row shell", () => {
     expect(
       verifySignature(
         open.signingKey,
-        Uint8Array.of(
-          ...encoder.encode("cf-row/open\0"),
-          ...nonce,
-          ...encoder.encode(server.did + origin.host),
-        ),
-        open.signature,
+        coseToBeSigned(openStatement(nonce, server.did, origin.host)),
+        readCoseSign1(open.signature),
       ),
     ).toBe(device.did);
     const welcome = {

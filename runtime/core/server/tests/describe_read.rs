@@ -24,7 +24,7 @@ use commonfabric_core_kernel::{Atom, Label};
 use commonfabric_core_server::{
     auth::{Auth, PROTOCOL, did},
     http::serve_directory,
-    lifecycle::open_bytes,
+    lifecycle::open_proof,
     protocol::{
         ClientMessage, Positions, ReadOptions, ServerMessage, SubscribeMessage, UnsubscribeMessage,
         ViewWindow, WindowMessage,
@@ -404,10 +404,8 @@ impl Server {
         else {
             panic!()
         };
-        let signature = key(signer)
-            .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))
-            .unwrap()[1952..]
-            .to_vec();
+        let signature =
+            open_proof(&key(signer), &nonce, &identity, &self.addr.to_string()).unwrap();
         let open = Control::Open(Open {
             kind,
             understands: requires,

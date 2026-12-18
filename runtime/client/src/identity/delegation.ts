@@ -20,6 +20,7 @@ import {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+/** The purpose of the signed bytes of a delegation. */
 const delegationDomain = encoder.encode("cf-row/delegation\0");
 const scopeDomain = encoder.encode("cf-row/scope\0");
 const revocationDomain = encoder.encode("cf-row/revocation\0");
@@ -376,11 +377,10 @@ export function issueDelegation(
     issuer: key.did,
     id: crypto.getRandomValues(new Uint8Array(16)),
   };
-  const proof = key.sign(delegationBytes(link));
   return {
     ...link,
-    issuerKey: proof.slice(0, PUBLIC_KEY_LENGTH),
-    signature: proof.slice(PUBLIC_KEY_LENGTH),
+    issuerKey: key.publicKey,
+    signature: key.signBare(delegationBytes(link)),
   };
 }
 
@@ -419,6 +419,8 @@ export function createProfile(
 export function verifyDelegation(link: Delegation, time: bigint) {
   return link.notBefore <= time &&
     (link.expires === undefined || time < link.expires) &&
+    // The key travels apart from the signed bytes, so it has to be the one
+    // the issuer's identifier is derived from.
     verifySignature(link.issuerKey, delegationBytes(link), link.signature) ===
       link.issuer;
 }

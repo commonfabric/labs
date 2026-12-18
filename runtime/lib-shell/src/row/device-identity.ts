@@ -30,6 +30,7 @@ import {
   fullScope,
   issueDelegation,
   parseDid,
+  proveOpen,
   type Scope,
   SigningKey,
   signRevocation,
@@ -324,6 +325,7 @@ export class DeviceIdentity {
     const serverTime = challenge.time;
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
     const link = detachDelegation(this.#statement);
+    const proof = proveOpen(this.#key, challenge, server.host);
     const message: Open = {
       kind: "open",
       ...(core
@@ -332,9 +334,7 @@ export class DeviceIdentity {
       ...interactionFeatures(understands),
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.publicKey,
-      signature: this.#key.sign(
-        challengeBytes("open", challenge.nonce, identity + server.host),
-      ).subarray(1952),
+      signature: proof,
       chain: [link.statement],
       keys: [link.issuerKey],
     };

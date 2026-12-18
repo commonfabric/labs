@@ -414,14 +414,13 @@ async fn authenticated_diagnostics_and_quotas_are_private_and_leave_spaces_parke
             kind: ClientKind::Row,
             keys: vec![],
             signing_key: key(n).public_key().to_vec(),
-            signature: key(n)
-                .try_sign(&commonfabric_core_server::lifecycle::open_bytes(
-                    &nonce,
-                    &identity,
-                    &addr.to_string(),
-                ))
-                .unwrap()[1952..]
-                .to_vec(),
+            signature: commonfabric_core_server::lifecycle::open_proof(
+                &key(n),
+                &nonce,
+                &identity,
+                &addr.to_string(),
+            )
+            .unwrap(),
             understands: vec!["base".into()],
             requires: vec![],
             chain: vec![],

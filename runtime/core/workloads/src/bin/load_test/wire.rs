@@ -4,7 +4,7 @@ use commonfabric_core_client::{Id, Result, now, random};
 use commonfabric_core_identity::{SigningKey, verify_principal_signature};
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
-    lifecycle::{PROTOCOL, open_bytes, welcome_bytes},
+    lifecycle::{PROTOCOL, open_proof, welcome_bytes},
     protocol::{ClientMessage, EventMessage, ServerMessage, SubscribeMessage, ViewWindow},
     session::{ClientKind, Control, Open},
 };
@@ -50,9 +50,7 @@ pub async fn login(url: &str, key: SigningKey) -> Result<Socket> {
         client_nonce,
         keys: vec![],
         signing_key: key.public_key().to_vec(),
-        signature: key.try_sign(&open_bytes(&nonce, &identity, &authority))?
-            [commonfabric_core_identity::PUBLIC_KEY_LEN..]
-            .to_vec(),
+        signature: open_proof(&key, &nonce, &identity, &authority)?,
         chain: vec![],
         scope: None,
         client: None,

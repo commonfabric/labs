@@ -525,7 +525,7 @@ fn verify_compiled(path: &Path, site: &commonfabric_core_exec::outbox::derived::
 }
 async fn signed_socket(addr: SocketAddr, signer: u8) -> Socket {
     use commonfabric_core_abi::session::{ClientKind, Control, Open};
-    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_bytes};
+    use commonfabric_core_server::{auth::PROTOCOL, lifecycle::open_proof};
     use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
 
     let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
@@ -552,10 +552,7 @@ async fn signed_socket(addr: SocketAddr, signer: u8) -> Socket {
         client_nonce: [8; 16],
         keys: vec![],
         signing_key: key(signer).public_key().to_vec(),
-        signature: key(signer)
-            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()[1952..]
-            .to_vec(),
+        signature: open_proof(&key(signer), &nonce, &identity, &addr.to_string()).unwrap(),
         chain: vec![],
         scope: None,
         client: None,

@@ -10,7 +10,7 @@ use commonfabric_core_server::{
     compile::{CompileConfig, CompileMode},
     directory::Directory,
     http::serve,
-    lifecycle::{SessionConfig, open_bytes, welcome_bytes},
+    lifecycle::{SessionConfig, open_proof, welcome_bytes},
     queue::Limits,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -106,10 +106,7 @@ impl Server {
             client_nonce,
             keys: vec![],
             signing_key: key.public_key().to_vec(),
-            signature: key
-                .try_sign(&open_bytes(&nonce, &identity, &self.address.to_string()))
-                .unwrap()[1952..]
-                .to_vec(),
+            signature: open_proof(key, &nonce, &identity, &self.address.to_string()).unwrap(),
             chain: vec![],
             scope: None,
             client: None,
