@@ -107,6 +107,7 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
             tag,
             channel,
             parent,
+            brand,
         } => {
             let key = keys::signer(cli.key.as_deref())?;
             let lock_bytes = fs::read(lock)?;
@@ -114,10 +115,7 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
                 .map_err(|_| usage("Invalid pattern lock"))?
                 .lineage;
             let source = bundle(entry, root.as_deref(), Some(lock_bytes.clone()))?;
-            let root = root
-                .clone()
-                .unwrap_or_else(|| entry.parent().unwrap_or(Path::new(".")).to_owned())
-                .canonicalize()?;
+            let root = bundle_root(entry, root.as_deref())?;
             let mut parents = Provenance::load(&log)?.parents_for(&root, &lineage);
             for text in parent {
                 let parent = Parent::parse(text)?;
@@ -131,7 +129,10 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
                 &source.modules,
                 &lock_bytes,
                 json!({"name":name,"description":description,"hashtags":tag}),
-                *channel,
+                Offer {
+                    channel: *channel,
+                    brand: brand.as_deref(),
+                },
                 &parents,
             )?;
             let reply = index.call(&key, "publishPattern", &body).await?;
@@ -150,6 +151,19 @@ pub async fn run(cli: &Cli, args: &IndexArgs) -> Result<Value> {
             Ok(json!({"status":"found","dir":dir,"fetches":fetches}))
         }
     }
+}
+
+/// The directory provenance is recorded against: the bundle root, which
+/// defaults to the entry's directory as `bundle` resolves it.
+fn bundle_root(entry: &Path, root: Option<&Path>) -> Result<PathBuf> {
+    Ok(match root {
+        Some(root) => root.canonicalize()?,
+        None => entry
+            .canonicalize()?
+            .parent()
+            .ok_or("Missing entry directory")?
+            .to_owned(),
+    })
 }
 
 fn existing_dir(path: &Path) -> Result<PathBuf> {
@@ -224,6 +238,13 @@ async fn fetch(index: &Index, key: &SigningKey, reference: &str) -> Result<Fetch
     })
 }
 
+/// How a shared version is offered: its channel, and the brand an admin
+/// shares it for.
+pub struct Offer<'a> {
+    pub channel: Option<Channel>,
+    pub brand: Option<&'a str>,
+}
+
 /// The share request. Text files travel as text and other files as base64,
 /// each exactly as hashed, so the index can recompute the PLAN-92 identity.
 pub fn share_body(
@@ -232,7 +253,7 @@ pub fn share_body(
     sources: &BTreeMap<String, String>,
     lock: &[u8],
     meta: Value,
-    channel: Option<Channel>,
+    offer: Offer<'_>,
     parents: &[Parent],
 ) -> Result<Value> {
     let invalid = |_| usage("Invalid source bundle");
@@ -267,11 +288,14 @@ pub fn share_body(
         "meta":meta,
         "parents":parents,
     });
-    if let Some(channel) = channel {
+    if let Some(channel) = offer.channel {
         body["channel"] = json!(match channel {
             Channel::Beta => "beta",
             Channel::Stable => "stable",
         });
+    }
+    if let Some(brand) = offer.brand {
+        body["brand"] = json!(brand);
     }
     Ok(body)
 }
@@ -642,6 +666,21 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_entry_records_provenance_against_its_directory() {
+        // Tests run in the package directory.
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(bundle_root(Path::new("Cargo.toml"), None).unwrap(), here);
+        assert_eq!(
+            bundle_root(Path::new("src/main.rs"), None).unwrap(),
+            here.join("src")
+        );
+        assert_eq!(
+            bundle_root(Path::new("src/main.rs"), Some(Path::new("."))).unwrap(),
+            here
+        );
+    }
+
+    #[test]
     fn a_non_default_port_is_part_of_the_signed_authority() {
         let url: Uri = "http://127.0.0.1:5001/x".parse().unwrap();
         assert_eq!(authority(&url).unwrap(), "127.0.0.1:5001");
@@ -671,7 +710,10 @@ mod tests {
             &sources,
             lock,
             json!({"description":"d","name":null,"hashtags":[]}),
-            Some(Channel::Beta),
+            Offer {
+                channel: Some(Channel::Beta),
+                brand: Some("common-fabric"),
+            },
             &parents,
         )
         .unwrap();
@@ -687,6 +729,7 @@ mod tests {
         assert_eq!(body["meta"], json!({"description":"d"}));
         assert_eq!(body["parents"], json!([{"ref":"quiet-fox@2"}]));
         assert_eq!(body["channel"], "beta");
+        assert_eq!(body["brand"], "common-fabric");
         // Recomputed from the wire form, as the index would.
         let mut files = BTreeMap::new();
         files.insert("main.tsx".to_owned(), b"export default 1;\n".to_vec());

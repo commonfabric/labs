@@ -359,8 +359,9 @@ no space session. `--index URL` or `CF_INDEX_URL` selects another index.
 - `index read REF [--into DIR]` prints a shared version's files.
 - `index share ENTRY --lock FILE --description TEXT [--root DIR]
   [--name TEXT] [--tag TAG] [--channel beta|stable] [--parent
-  PSEUDONYM@NUMBER]` shares one bundle: the entry, its imports and guest
-  files, and the lock a `save` wrote, which names the lineage.
+  PSEUDONYM@NUMBER] [--brand ID]` shares one bundle: the entry, its
+  imports and guest files, and the lock a `save` wrote, which names the
+  lineage. An index admin shares for a brand with `--brand`.
 - `index parents [DIR]` lists the versions recorded for a bundle directory.
 
 Where a shared pattern came from is recorded by default. `take` and `read`

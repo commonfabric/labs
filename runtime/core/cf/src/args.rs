@@ -321,6 +321,9 @@ pub enum IndexCommand {
         /// A further parent as PSEUDONYM@NUMBER (repeatable)
         #[arg(long)]
         parent: Vec<String>,
+        /// Share for a brand, as an index admin
+        #[arg(long)]
+        brand: Option<String>,
     },
     /// List the versions recorded as parents of a bundle directory
     Parents { dir: Option<PathBuf> },
