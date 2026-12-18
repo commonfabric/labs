@@ -67,7 +67,7 @@ pub struct Journal(pub PathBuf);
 
 // Allow one full request frame and as much space for arguments and metadata.
 const MAX_JOURNAL_BYTES: usize = 2 * MAX_FRAME_BYTES;
-const MAX_INSTANCES: usize = 1024;
+pub(super) const MAX_INSTANCES: usize = 1024;
 
 #[derive(Debug, PartialEq)]
 struct Entry {

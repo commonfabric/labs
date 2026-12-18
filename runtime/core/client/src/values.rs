@@ -442,6 +442,9 @@ fn binding(v: &Json, base: Option<&Address>, references: &mut Vec<Address>) -> R
             if base.space() != target.space() {
                 return Err("Expected same-space instance".into());
             }
+            if references.len() >= crate::journal::MAX_INSTANCES {
+                return Err(usage("Too many instance bindings for the journal").into());
+            }
             references.push(target.clone());
             Value::Ref(*id)
         }
@@ -546,6 +549,17 @@ mod tests {
             ])
         );
         assert!(binding(&json!([{"unknown":1}]), None, &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn nested_instance_bindings_stop_at_the_journal_limit() {
+        let space = MlDsa65Did::from_digest([6; 32]);
+        let base = crate::parse_lenient(&format!("cf://example.com/{space}"), None).unwrap();
+        let item = json!([[{"instance": hex::encode([7; 32])}]]);
+        let mut references = vec![base.clone(); crate::journal::MAX_INSTANCES - 1];
+        binding(&item, Some(&base), &mut references).unwrap();
+        assert!(binding(&item, Some(&base), &mut references).is_err());
+        assert_eq!(references.len(), crate::journal::MAX_INSTANCES);
     }
 
     #[test]

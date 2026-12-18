@@ -97,6 +97,10 @@ def register(grant, alias, catalog):
             )
         if advertised:
             require(
+                isinstance(advertised, dict) and target in slots and slots[target] in advertised,
+                f"Missing provider announcement for {target}",
+            )
+            require(
                 advertised[slots[target]] == call("describe", grant["address"])["lineage"],
                 "Untrusted announcement",
             )

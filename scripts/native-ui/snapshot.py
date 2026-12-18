@@ -31,7 +31,7 @@ def replay(board, rows):
         size = 0
         for item in items:
             row = dict(enumerate(item))
-            cost = len(json.dumps(row, ensure_ascii=False).encode("utf-16le"))
+            cost = len(json.dumps(row, ensure_ascii=False).encode("utf-16le", errors="surrogatepass"))
             if batch and (len(batch) == 40 or size + cost > 360000):
                 dispatch(board + "/" + verb, {"rows": batch})
                 batch = []

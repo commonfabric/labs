@@ -39,9 +39,9 @@ def author(person):
 
 def split(body):
     chunks = []
-    while len(body) > 30000 or len(body.encode("utf-16le")) > 65000:
+    while len(body) > 30000 or len(body.encode("utf-16le", errors="surrogatepass")) > 65000:
         offset = 30000
-        while len(body[:offset].encode("utf-16le")) > 65000:
+        while len(body[:offset].encode("utf-16le", errors="surrogatepass")) > 65000:
             offset -= 1024
         chunks.append(body[:offset])
         body = body[offset:]
@@ -80,7 +80,7 @@ def emit(verb, rows):
     batch = []
     size = 0
     for row in rows:
-        cost = len(json.dumps(row, ensure_ascii=False).encode("utf-16le"))
+        cost = len(json.dumps(row, ensure_ascii=False).encode("utf-16le", errors="surrogatepass"))
         if batch and (
             len(batch) >= {"file": 80, "comment": 60, "link": 50, "mention": 4}[verb]
             or size + cost > 360000
