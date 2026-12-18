@@ -187,6 +187,21 @@ impl Mounted {
             let Ok(turn) = host.available(id) else {
                 return Ok(false);
             };
+            // The worker reads every input's files: pin each for the slice,
+            // as the turn pins the output, so that a space the gate refuses
+            // is read no more once its writes drain. A job that reads one
+            // the gate refuses ends, closing its reads.
+            let mut pins = Vec::new();
+            for &source in self.inputs.get(&id).into_iter().flatten() {
+                match host.admit_local(source) {
+                    Ok(pin) => pins.push(pin),
+                    Err(_) => {
+                        let pending = hub.lock().unwrap().pending.take();
+                        drop(pending);
+                        return Ok(false);
+                    }
+                }
+            }
             let mut hub = hub.lock().unwrap();
             if turn.slot.live.is_some() {
                 hub.pending = None;
@@ -206,8 +221,22 @@ impl Mounted {
             if !matches!(result, Ok(None)) {
                 hub.pending = None;
             }
+            drop((turn, pins));
             Ok(result?.is_some())
         })
+    }
+
+    /// Ends the background jobs whose projection is `space` or reads it:
+    /// each is interrupted at its next checkpoint and joined, closing every
+    /// file it reads. The worker takes no lock of the directory's.
+    pub(in crate::directory) fn end_jobs(&self, space: SpaceId) {
+        let jobs: Vec<Pending> = self
+            .hubs
+            .iter()
+            .filter(|(id, _)| **id == space || self.inputs[*id].contains(&space))
+            .filter_map(|(_, hub)| hub.lock().unwrap().pending.take())
+            .collect();
+        drop(jobs);
     }
 }
 

@@ -1270,11 +1270,16 @@ impl super::Directory {
                 .map(TryInto::try_into)
                 .transpose()?,
         };
+        // The lookup reads the space's files, even parked, so it holds the
+        // gate's permit as a write would: a space the gate refuses is not
+        // read, and one being evicted is not drained until it is done.
+        let permit = self.shared.admit_local(space)?;
         // Both the live lane and the parked fallback can block. In
         // particular, WAL maintenance pauses admission to new snapshots.
         let shared = self.shared.clone();
         let prior = prior.to_vec();
         pool.lookup(move || -> HostResult<bool> {
+            let _permit = permit;
             if let Some(readers) = shared.readers(space)
                 && let Some(lane) = readers.lock().unwrap().as_mut()
             {
