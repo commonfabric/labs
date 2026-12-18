@@ -15,7 +15,7 @@ export type DashboardThemeMode = DashboardTheme | "system";
 
 const THEME_STORAGE_KEY = "fabricWallTheme";
 
-const DARK_COLORS = {
+export const DARK_THEME_COLORS = {
   page: "#0d0e11",
   text: "#e7e9ee",
   "text-strong": "#ffffff",
@@ -36,9 +36,14 @@ const DARK_COLORS = {
   running: "#6ea8fe",
   "chart-line": "#727882",
   "chart-highlight": "#c7ccd4",
+  // The lines a change removed and added: a red and a green less saturated
+  // than the status colors, so a list of changes reads less like a list of
+  // failures, and light enough to carry accent-contrast text.
+  "lines-removed": "#cf6f69",
+  "lines-added": "#5bae94",
 } as const;
 
-type ThemeColors = { [Key in keyof typeof DARK_COLORS]: string };
+type ThemeColors = { [Key in keyof typeof DARK_THEME_COLORS]: string };
 
 export const LIGHT_THEME_COLORS: ThemeColors = {
   page: "#f5f7fa",
@@ -61,6 +66,8 @@ export const LIGHT_THEME_COLORS: ThemeColors = {
   running: "#3979c9",
   "chart-line": "#6b7280",
   "chart-highlight": "#374151",
+  "lines-removed": "#a8545a",
+  "lines-added": "#3a7a66",
 };
 
 /** A transparent status color layer painted from the active theme. */
@@ -89,7 +96,7 @@ function variables(
 }
 
 const DARK_VARIABLES = variables(
-  DARK_COLORS,
+  DARK_THEME_COLORS,
   STATUS_TEXT,
   STATUS_COLOR,
 );

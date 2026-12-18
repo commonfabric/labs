@@ -14,6 +14,39 @@ export const BOTTOM_CHART_RULES =
   `.tile.bottom-chart{display:flex;flex-direction:column}
   a.tile.link.bottom-chart{display:flex}
   .tile.bottom-chart .chart{margin-top:auto}`;
+/** The rows of a list of events in a tile, such as the recent commits. */
+export const EVENT_ROW_RULES = `.ev{display:flex;align-items:center;gap:11px;padding:6px 0;font-size:13px}.ev+.ev{border-top:1px solid var(--divider)}
+  .ev .t{color:var(--text-muted);min-width:54px;flex:none}
+  .evtxt{flex:1;min-width:0;overflow:clip;overflow-clip-margin:3px;text-overflow:ellipsis;white-space:nowrap}
+  .evtxt a{color:inherit;text-decoration:none;transition:color .1s}.evtxt:has(:focus-visible){white-space:normal}.evtxt a:hover{color:var(--text-strong)}.evtxt a.pr{color:var(--accent)}.evtxt a.pr:hover{text-decoration:underline}
+  .evdur{color:var(--text-muted);text-decoration:none;text-align:right;min-width:64px;flex:none;font-variant-numeric:tabular-nums}
+  a.evdur:hover{color:var(--accent)}
+  .evarrow{color:var(--icon-subtle);text-decoration:none;flex:none;font-size:11px;transition:color .1s}
+  .evarrow:hover{color:var(--text-subtle)}
+  /* A list of rows wide enough to have room for them shows the columns marked
+     evwide as well: how many lines the pull request that landed a row's
+     commit removed and added, as red and green bars reaching left and right
+     from a line in the middle, and how long it was open, as the time written
+     out, aligned right, and a bar reaching right from a line. Both are on
+     logarithmic scales, and both start at the same place in every row so
+     their bars line up down the list. The sign at a bar's tip contrasts with
+     the theme's red and green for lines in both themes. A bar of lines, and an
+     age bar, is never narrower than a sliver, so the smallest changes and the
+     quickest pull requests still show. */
+  .evlist{container-type:inline-size}
+  .evwide{display:none;flex:none;align-items:center;gap:6px;color:var(--text-muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+  @container (min-width:760px){.evwide{display:flex}}
+  .evsize,.evbars{width:120px}
+  .evbars{display:flex}
+  .evhalf{flex:1;display:flex;height:11px}
+  .evhalf:first-child{justify-content:flex-end;border-right:1px solid var(--text-faint)}
+  .evbar{min-width:1px;height:100%;font-size:9px;line-height:11px;font-weight:700;color:var(--accent-contrast);overflow:hidden}
+  .evbar.del{background:var(--lines-removed);border-radius:2px 0 0 2px;text-align:left}
+  .evbar.add{background:var(--lines-added);border-radius:0 2px 2px 0;text-align:right}
+  .evopen{width:85px}
+  .evagetext{width:34px;text-align:right}
+  .evtrack{display:flex;align-items:center;width:44px;height:11px;flex:none;border-left:1px solid var(--text-faint)}
+  .evage{min-width:2px;height:5px;border-radius:0 2px 2px 0;background:var(--text-muted)}`;
 export const TILE_LABEL_RULE =
   `.lbl{font-size:11px;line-height:15px;letter-spacing:.06em;text-transform:uppercase;color:var(--text-muted);margin:0 0 7px;display:flex;align-items:center;gap:7px;white-space:nowrap}`;
 

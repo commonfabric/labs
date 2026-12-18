@@ -36,3 +36,11 @@ test("tile page: a note is markup at the foot, after the tile, and no note is no
   const plain = await rendered({ path: "/listed", title: "Listed", icon: "≡" });
   assert(!plain.includes(`class="note"`), "a page with no note has no foot");
 });
+
+test("tile page: the tile takes the whole width of the window", async () => {
+  const html = await rendered({ path: "/listed", title: "Listed", icon: "≡" });
+  // The page's own rule comes after the frame's width limit, and so wins.
+  const limit = html.indexOf("max-width:1100px");
+  assert(limit >= 0, "the frame limits the width of other pages");
+  assert(limit < html.indexOf("body{max-width:none}"));
+});
