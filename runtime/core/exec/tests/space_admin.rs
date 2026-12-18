@@ -11,7 +11,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::{
     binding::{Row, SourceFiles, SourcePlan, Store},
-    instances::{Binding, Labeled, Link, Source},
+    instances::{Binding, Instance, Labeled, Link, Source},
     log::{EventOutcome, RefusalReason},
     schema::{
         Index, RelationKey, Value,
@@ -1200,7 +1200,6 @@ fn undo_targets_the_senders_event_and_history_starts_at_the_retained_floor() {
 
 #[test]
 fn configured_genesis_is_listed_once_and_removed_ids_stay_retired() {
-    use commonfabric_core_store::instances::Instance;
     let f = Fixture::new("configured");
     let mut store = f.store();
     let p = plan();
@@ -1500,9 +1499,15 @@ fn retained_handles_follow_both_endpoints() {
     handle_upgrade(None);
 }
 
-fn handle_upgrade(drop_input: Option<InputId>) {
+fn captured_handles() -> (
+    Fixture,
+    SpaceInstance,
+    ExecutablePlan,
+    ExecutablePlan,
+    Instance,
+) {
     use commonfabric_core_ir::identity::Id;
-    use commonfabric_core_store::instances::{Instance, InstanceSource, VerbSource};
+    use commonfabric_core_store::instances::{InstanceSource, VerbSource};
     let f = Fixture::new("handles");
     let mut s = f.create();
     let mut provider = handler(0);
@@ -1568,37 +1573,47 @@ fn handle_upgrade(drop_input: Option<InputId>) {
         session: vec![1],
     };
     let mut store = s.into_store().unwrap();
-    store
-        .write(|w| {
-            w.create_instance(
-                child,
-                &[
-                    (
-                        INPUT,
-                        Binding {
-                            source: Source::Instance(target(INPUT, 8)),
-                            ..binding(0)
-                        },
-                    ),
-                    (
-                        verb,
-                        Binding {
-                            source: Source::Verb(Box::new(capture)),
-                            ..binding(0)
-                        },
-                    ),
-                ]
-                .into(),
-            )
-        })
+    let bindings = [
+        (
+            INPUT,
+            Binding {
+                source: Source::Instance(target(INPUT, 8)),
+                ..binding(0)
+            },
+        ),
+        (
+            verb,
+            Binding {
+                source: Source::Verb(Box::new(capture)),
+                ..binding(0)
+            },
+        ),
+    ]
+    .into();
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(100, OWNER)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+            },
+            BatchOptions {
+                coarse_time_ms: 110,
+                write_plane: Some(Box::new(|w, _| w.create_instance(child, &bindings))),
+                ..Default::default()
+            },
+        )
         .unwrap();
-    let mut s = SpaceInstance::open(store, false).unwrap();
-    if let Some(id) = drop_input {
-        let mut dropped = reader.clone();
-        dropped.inputs.remove(&id);
-        assert_incompatible(&mut s, &dropped);
-        return;
-    }
+    (
+        f,
+        SpaceInstance::open(store, false).unwrap(),
+        reader,
+        provider,
+        child,
+    )
+}
+
+fn renumber_signature(reader: &mut ExecutablePlan) {
     // A signature number is local to the consumer's type table.
     reader.types.push(reader.types[4].clone());
     reader.types[4] = TypeDef::String;
@@ -1607,6 +1622,40 @@ fn handle_upgrade(drop_input: Option<InputId>) {
             signature: TypeId(6),
         },
     };
+}
+
+#[test]
+fn branch_provider_save_checks_a_privately_renumbered_capture() {
+    let (_fixture, mut s, mut reader, mut provider, _) = captured_handles();
+    let owner = session(OWNER);
+    let base = s.history(OWNER).unwrap().last().unwrap().position;
+    let branch = s.branch(owner, base).unwrap();
+    renumber_signature(&mut reader);
+    provider.types.push(TypeDef::String);
+    for (key, plan) in [(3, reader), (4, provider)] {
+        let key = [key; 16];
+        let req = SaveRequest {
+            branch: Some(branch),
+            ..request(&key, SaveCondition::Revision(1))
+        };
+        let result = save(&mut s, owner, req, &plan, "change");
+        assert!(
+            matches!(result, Ok(SaveResult::Rehearsed(..))),
+            "{result:?}"
+        );
+    }
+}
+
+fn handle_upgrade(drop_input: Option<InputId>) {
+    let (_fixture, mut s, mut reader, mut provider, child) = captured_handles();
+    let verb = InputId(5);
+    if let Some(id) = drop_input {
+        let mut dropped = reader.clone();
+        dropped.inputs.remove(&id);
+        assert_incompatible(&mut s, &dropped);
+        return;
+    }
+    renumber_signature(&mut reader);
     let next = install(&mut s, 3, &reader, "reader2");
     provider.types.push(TypeDef::String);
     let next_provider = install(&mut s, 4, &provider, "provider2");
@@ -1729,4 +1778,171 @@ fn rehearsal_checks_the_provider_bound_at_the_fork_after_main_rebinds() {
         save(&mut s, owner, req, &incompatible, "unbound"),
         Ok(SaveResult::Rehearsed(..))
     ));
+}
+
+#[test]
+fn branch_save_preserves_row_owned_handles_at_the_fork() {
+    let (_fixture, mut s, reader, _, _) = captured_handles();
+    let owner = session(OWNER);
+    let base = s.history(OWNER).unwrap().last().unwrap().position;
+    let branch = s.branch(owner, base).unwrap();
+    for id in [INPUT, InputId(5)] {
+        let mut dropped = reader.clone();
+        dropped.inputs.remove(&id);
+        let key = [id.0 as u8; 16];
+        let req = SaveRequest {
+            branch: Some(branch),
+            ..request(&key, SaveCondition::Revision(1))
+        };
+        let result = save(&mut s, owner, req, &dropped, "drop");
+        assert!(
+            matches!(
+                result,
+                Err(AdminError::Save(SaveRefusal::Upgrade(
+                    UpgradeRejection::ConsumerContractBroken(LINEAGE)
+                )))
+            ),
+            "{result:?}"
+        );
+    }
+    assert_eq!(s.branches(OWNER).unwrap()[0].event_count, 0);
+}
+
+#[test]
+fn branch_save_ignores_row_owned_handles_created_after_the_fork() {
+    let (_fixture, mut s, mut reader, _, _) = captured_handles();
+    let owner = session(OWNER);
+    let created = s.history(OWNER).unwrap().last().unwrap().position;
+    let branch = s.branch(owner, created - 1).unwrap();
+    reader.inputs.clear();
+    let req = SaveRequest {
+        branch: Some(branch),
+        ..request(&[6; 16], SaveCondition::Revision(1))
+    };
+    let result = save(&mut s, owner, req, &reader, "drop");
+    assert!(
+        matches!(result, Ok(SaveResult::Rehearsed(..))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn rehearsal_refuses_row_owned_handles_when_the_base_is_trimmed() {
+    use commonfabric_core_exec::upgrade::rehearsal_bindings_fit;
+    use commonfabric_core_verify::{
+        upgrade::{LockUpgradeInput, UpgradeCheckInput},
+        verify_plan,
+    };
+    let (_fixture, mut s, reader, _, _) = captured_handles();
+    let base = s.history(OWNER).unwrap().last().unwrap().position;
+    s.branch(session(OWNER), base).unwrap();
+    let mut store = s.into_store().unwrap();
+    while commonfabric_core_store::log::trim_batch_log(&mut store, base + 1).unwrap() < base + 1 {}
+    let s = SpaceInstance::open(store, false).unwrap();
+    let plan = verify_plan(&reader).unwrap();
+    let locks = lock(LINEAGE);
+    let input = UpgradeCheckInput::new(
+        &plan,
+        &plan,
+        LockUpgradeInput {
+            current: &locks,
+            candidate: &locks,
+        },
+    );
+    assert!(!rehearsal_bindings_fit(&s, base, &[], &input, |_| None).unwrap());
+}
+
+#[test]
+fn branch_save_reads_a_previously_applied_followed_release() {
+    use commonfabric_core_store::{events::EventTarget, log::LoggedArgument};
+    let fixture = Fixture::new("release");
+    let mut s = fixture.create();
+    let owner = session(OWNER);
+    let mut provider = plan();
+    provider.header.lineage = LineageId([8; 32]);
+    install(&mut s, 1, &provider, "provider");
+    let parent = s
+        .instantiate(
+            owner,
+            provider.header.lineage,
+            &Default::default(),
+            false,
+            100,
+        )
+        .unwrap();
+    let mut reader = extended(true);
+    add_reference(&mut reader, INPUT, RefKind::RowRef { row_type: ROW });
+    install(&mut s, 2, &reader, "reader");
+    let mut link = row_link(*parent.instance_id.as_bytes());
+    link.fields.insert(3, 3);
+    let child = s
+        .instantiate(owner, LINEAGE, &[(INPUT, link)].into(), false, 100)
+        .unwrap();
+    let branch = s.branch(owner, child.created_at_position).unwrap();
+    reader.inputs.get_mut(&INPUT).unwrap().kind = InputKind::Reference {
+        reads: [FieldId(3)].into(),
+        writes: Default::default(),
+    };
+    let req = SaveRequest {
+        branch: Some(branch),
+        ..request(&[3; 16], SaveCondition::Revision(1))
+    };
+    assert!(matches!(
+        save(&mut s, owner, req, &reader, "read"),
+        Err(AdminError::Save(SaveRefusal::Upgrade(
+            UpgradeRejection::ConsumerContractBroken(LINEAGE)
+        )))
+    ));
+    let mut release = extended(true);
+    release.header.lineage = provider.header.lineage;
+    let instance = reserved_instance(s.store()).unwrap();
+    let apply = QueuedEvent {
+        target: EventTarget {
+            instance: *instance.as_bytes(),
+            handler: following::Verb::Apply as u32,
+            owning_row: None,
+        }
+        .encode(),
+        plan_hash: executable_hash(&release).unwrap().0,
+        arguments: [
+            encode_executable(&release).unwrap(),
+            b"fixed".to_vec(),
+            vec![],
+            vec![],
+            vec![7; 32],
+            vec![0],
+        ]
+        .into_iter()
+        .map(|value| LoggedArgument { value, label: 0 })
+        .collect(),
+        ..event(s.branch_ingress(OWNER).unwrap(), OWNER)
+    };
+    let refused = QueuedEvent {
+        target: apply.target.clone(),
+        ..event(s.branch_ingress(OWNER).unwrap(), OWNER)
+    };
+    s.branch_event(
+        owner,
+        branch,
+        apply,
+        EventOverlay::new(EventOutcome::Accepted(vec![])),
+    )
+    .unwrap();
+    s.branch_event(
+        owner,
+        branch,
+        refused,
+        EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
+            ReasonClass::Guard,
+        ))),
+    )
+    .unwrap();
+    drop(s);
+    let mut s = fixture.open();
+    let result = save(&mut s, owner, req, &reader, "read");
+    assert!(
+        matches!(result, Ok(SaveResult::Rehearsed(..))),
+        "{result:?}"
+    );
+    assert_incompatible(&mut s, &reader);
 }

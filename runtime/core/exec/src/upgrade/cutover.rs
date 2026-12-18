@@ -380,9 +380,11 @@ impl<'s> UpgradeSpace<'s> {
     pub(super) fn require_bindings(&self, input: &UpgradeCheckInput<'_>) -> Result<()> {
         let lineage = self.chain.anchor.lineage;
         let mut peers = Vec::new();
+        let mut heads = BTreeMap::new();
         for other in self.home.read(|s| s.state_lineages(HEAD_PARTITION))? {
             if other != lineage {
                 let mut chain = GenerationChain::open(self.home, other)?;
+                heads.insert(other, chain.anchor.plan);
                 for id in chain.active() {
                     peers.push(
                         chain
@@ -400,7 +402,7 @@ impl<'s> UpgradeSpace<'s> {
             .map(|id| &self.chain.generations[id])
             .chain(&peers)
             .collect();
-        bindings::require_generation_bindings(self.home, &stores, input)
+        bindings::require_generation_bindings(self.home, &stores, &heads, input)
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -508,6 +510,7 @@ impl<'s> UpgradeSpace<'s> {
             .unwrap_or(self.home);
         let state = match self.live.entry(location) {
             std::collections::btree_map::Entry::Vacant(e) => {
+                store.prepare_instances()?;
                 e.insert(SequencerState::open(store, BatchLimits::default())?)
             }
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),

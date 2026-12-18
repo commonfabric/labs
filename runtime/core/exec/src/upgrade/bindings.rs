@@ -18,6 +18,7 @@ pub(crate) fn broken_binding(
 pub(super) fn require_generation_bindings(
     home: &Store,
     stores: &[&Store],
+    heads: &BTreeMap<LineageId, PlanHash>,
     input: &UpgradeCheckInput<'_>,
 ) -> Result<()> {
     // The provider and consumer can live in distinct generation stores.
@@ -36,7 +37,17 @@ pub(super) fn require_generation_bindings(
             },
             input.current,
             input.candidate,
-            |instance| (instance.plan, None),
+            // The stored hashes authenticate the edge in its physical store.
+            // Publication changes the schema selected for an unpinned peer.
+            |instance| {
+                (
+                    heads
+                        .get(&instance.lineage)
+                        .copied()
+                        .unwrap_or(instance.plan),
+                    None,
+                )
+            },
         )
     };
     if let Some(reason) = check(None)? {
@@ -140,22 +151,36 @@ fn check_bindings<'a>(
     new: &VerifiedPlan<'_>,
     version: impl Fn(Instance) -> (PlanHash, Option<&'a [u8]>),
 ) -> binding::Result<Option<UpgradeRejection>> {
-    let present = |id: Id| match view {
-        View::Branch {
-            space,
-            base,
-            removed,
-        } => space.instance_at(id, base) && !removed.contains(id.as_bytes()),
-        _ => true,
-    };
     let mut plans = BTreeMap::new();
     let mut consumer = old.header.lineage;
     let fits = store.read(|home| {
+        if let View::Branch { base, .. } = view
+            && !(commonfabric_core_store::log::history_floor(home)?..=home.image_positions()?.batch)
+                .contains(&base)
+        {
+            return Ok(false);
+        }
         let accepts = |edge: RetainedBinding| {
-            if !present(edge.child.id) || !present(edge.provider) {
-                return Ok(true);
-            }
             consumer = edge.child.lineage;
+            if let View::Branch {
+                space,
+                base,
+                removed,
+            } = view
+            {
+                for id in [edge.child.id, edge.provider] {
+                    if removed.contains(id.as_bytes()) {
+                        return Ok(true);
+                    }
+                    if !space.instance_at(id, base) {
+                        match home.row_owned_at(id, base)? {
+                            Some(true) => {}
+                            Some(false) => return Ok(true),
+                            None => return Ok(false),
+                        }
+                    }
+                }
+            }
             if edge.consumer_moves && !input_fits(old, new, &edge) {
                 return Ok(false);
             }
@@ -165,10 +190,16 @@ fn check_bindings<'a>(
             } else if edge.consumer_moves
                 && (handle || matches!(edge.binding.source, Source::Reference(_)))
             {
-                let Some(provider) = view.find(home, |s| s.instance(edge.provider))? else {
+                let Some((provider, linked)) =
+                    view.find(home, |s| s.binding_endpoint(edge.provider))?
+                else {
                     return Ok(false);
                 };
-                Some(version(provider))
+                Some(if linked {
+                    (provider.plan, None)
+                } else {
+                    version(provider)
+                })
             } else if handle {
                 Some(if edge.child_linked {
                     (edge.child.plan, None)
@@ -178,6 +209,24 @@ fn check_bindings<'a>(
             } else {
                 None
             };
+            // Signature and collection numbers belong to the authenticated
+            // consumer. Its selected executable can intern those types anew.
+            if handle {
+                let hash = edge.child.plan;
+                let stored;
+                let schema = if hash == old.hash() {
+                    old
+                } else {
+                    if !load_plan(store, home, &view, hash, None, &mut plans)? {
+                        return Ok(false);
+                    }
+                    stored = plans[&hash].verified();
+                    &stored
+                };
+                if !handle_identity_fits(schema, &edge) {
+                    return Ok(false);
+                }
+            }
             let installed;
             let other = if let Some((hash, bytes)) = peer {
                 if !load_plan(store, home, &view, hash, bytes, &mut plans)? {
@@ -210,10 +259,14 @@ fn check_bindings<'a>(
             } => snapshot
                 .unwrap_or(home)
                 .generation_bindings_fit(moving, accepts),
-            View::Branch { space, base, .. } => home.branch_bindings_fit(
+            View::Branch {
+                space,
+                base,
+                removed,
+            } => home.branch_bindings_fit(
                 old.header.lineage,
                 |id, input| {
-                    present(id)
+                    (space.instance_at(id, base) && !removed.contains(id.as_bytes()))
                         .then(|| space.prior_binding_batch(id, input, base))
                         .flatten()
                 },
@@ -267,7 +320,7 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
     }
 }
 
-// Load only the pinned endpoint and its named imports. A linked child can
+// Load the requested executable and its named imports. A linked child can
 // retain an older plan even when both endpoints share a lineage.
 fn load_plan(
     store: &Store,
@@ -398,28 +451,23 @@ fn input_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBindi
                 && crate::space_instance::compatible(new, b, binding)
                 && old.accepts_export(a.ty, new, b.ty)
         }
-        Source::Instance(t) => {
-            let number = match before {
-                TypeDef::Reference {
-                    kind: RefKind::Instance { interface },
-                } => interface.0,
-                TypeDef::Reference {
-                    kind: RefKind::Collection { row_type },
-                } => row_type.0,
-                _ => return false,
-            };
-            t.interface == number && old.accepts_export(a.ty, new, b.ty)
-        }
-        Source::Verb(v) => {
-            let TypeDef::Reference {
-                kind: RefKind::Verb { signature },
-            } = before
-            else {
-                return false;
-            };
-            v.target.interface == signature.0 && old.accepts_export(a.ty, new, b.ty)
-        }
+        Source::Instance(_) | Source::Verb(_) => old.accepts_export(a.ty, new, b.ty),
         Source::Value(_) => true,
+    }
+}
+
+fn handle_identity_fits(stored: &PlanSchema<'_>, edge: &RetainedBinding) -> bool {
+    let Some(slot) = stored.inputs.get(&edge.input) else {
+        return false;
+    };
+    let TypeDef::Reference { kind } = &stored.types[slot.ty.0 as usize] else {
+        return false;
+    };
+    match (&edge.binding.source, kind) {
+        (Source::Instance(t), RefKind::Instance { interface }) => t.interface == interface.0,
+        (Source::Instance(t), RefKind::Collection { row_type }) => t.interface == row_type.0,
+        (Source::Verb(v), RefKind::Verb { signature }) => v.target.interface == signature.0,
+        _ => false,
     }
 }
 
@@ -444,13 +492,12 @@ fn handle_fits(
             let Some(h) = provider.handlers.get(&HandlerId(v.handler)) else {
                 return false;
             };
-            return (edge.consumer_moves || v.target.interface == signature.0)
-                && accepts_arguments(reader, parameters[0], provider, h.argument_row_type)
+            return accepts_arguments(reader, parameters[0], provider, h.argument_row_type)
                 && reader.accepts_export(*result, provider, h.result)
                 && verb_fits(bound, provider, v);
         }
         (Source::Instance(t), RefKind::Collection { row_type }) => {
-            if t.label != 0 || (!edge.consumer_moves && t.interface != row_type.0) {
+            if t.label != 0 {
                 return false;
             }
             if !edge.child_linked {

@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS space_root(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner BLOB NOT NULL, instance BLOB
 );
 CREATE TABLE IF NOT EXISTS instances(
-    id BLOB PRIMARY KEY, plan BLOB NOT NULL, owner BLOB, lineage BLOB NOT NULL
+    id BLOB PRIMARY KEY, plan BLOB NOT NULL, owner BLOB, lineage BLOB NOT NULL,
+    created_batch INTEGER
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS instances_lineage ON instances(lineage);
 CREATE TABLE IF NOT EXISTS linked_instances(
@@ -230,6 +231,7 @@ impl Store {
                 'override_marks','interface_rows','interface_versions','interface_inputs',
                 'interface_keys','interface_asc','interface_desc',
                 'interface_classes','interface_add','interface_remove')
+             AND (name!='instances' OR instr(lower(sql),'created_batch')>0)
              AND (name!='root_events' OR instr(lower(sql),'actor blob')>0)
              AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('pattern_references','upgrade_instances'))",
             [],
@@ -244,6 +246,10 @@ impl Store {
             }
             db.batch("DROP TRIGGER IF EXISTS upgrade_instances")?;
             db.batch(SCHEMA)?;
+            // A missing creation batch leaves fork membership unknown.
+            if db.query("SELECT 1 FROM pragma_table_info('instances') WHERE name='created_batch'", [], |_| Ok(()))?.is_empty() {
+                db.batch("ALTER TABLE instances ADD COLUMN created_batch INTEGER")?;
+            }
             // Unscoped retries belong to the founding principal.
             if db.query("SELECT 1 FROM pragma_table_info('root_events') WHERE name='actor'", [], |_| Ok(()))?.is_empty() {
                 db.batch("ALTER TABLE root_events RENAME TO founder_events")?;
@@ -361,6 +367,13 @@ impl Writer<'_> {
         })
     }
 
+    // Settlement runs before the sequencer advances the durable head.
+    fn instance_batch(&self) -> Result<u64> {
+        self.committing_batch
+            .get()
+            .map_or_else(|| crate::log::meta(self.db(), "batch"), Ok)
+    }
+
     /// Creates the instance and all its checked bindings in the enclosing batch.
     pub fn create_instance(
         &self,
@@ -378,12 +391,13 @@ impl Writer<'_> {
         });
         self.write_op(|db| {
             db.execute(
-                "INSERT INTO instances(id,plan,owner,lineage) VALUES(?,?,?,?)",
+                "INSERT INTO instances(id,plan,owner,lineage,created_batch) VALUES(?,?,?,?,?)",
                 params![
                     instance.id.as_bytes(),
                     instance.plan.0,
                     instance.owner.map(|id| *id.as_bytes()),
-                    instance.lineage.0
+                    instance.lineage.0,
+                    self.instance_batch()?
                 ],
             )?;
             for (input, binding) in bindings {
@@ -971,6 +985,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn migrating_an_owned_instance_leaves_its_creation_batch_unknown() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("space");
+        let mut store = Store::open(&path)?;
+        store.prepare_instances()?;
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch(
+            "ALTER TABLE instances DROP COLUMN created_batch;
+             INSERT INTO instances(id,plan,owner,lineage)
+             VALUES(zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32))",
+        )?;
+        drop(db);
+        store.prepare_instances()?;
+        assert_eq!(
+            store.read(|s| s.row_owned_at(Id::from_bytes([0; 32]), 0))?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_stored_row_link_must_consume_the_whole_binding() {
         let binding = Binding {
             source: Source::Reference(Link {
@@ -998,7 +1033,7 @@ mod tests {
         let lineage = LineageId([6; 32]);
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute(
-            "INSERT INTO instances VALUES(zeroblob(32),zeroblob(32),NULL,?)",
+            "INSERT INTO instances(id,plan,owner,lineage) VALUES(zeroblob(32),zeroblob(32),NULL,?)",
             [lineage.0],
         )
         .unwrap();

@@ -234,6 +234,12 @@ impl Administration {
         self.versions.get(&lineage)?.last()?.1
     }
 
+    fn version_at(&self, lineage: LineageId, base: u64) -> Option<Saved> {
+        let versions = self.versions.get(&lineage)?;
+        let visible = versions.partition_point(|(position, _)| *position <= base);
+        versions[..visible].last()?.1
+    }
+
     fn next_revision(&self, lineage: LineageId) -> binding::Result<u64> {
         self.versions
             .get(&lineage)
@@ -923,9 +929,10 @@ impl SpaceInstance {
             }
         }
         let mut private = None;
-        let mut peers = BTreeMap::new();
+        let mut peers = BTreeMap::<LineageId, (Saved, &[u8])>::new();
         let mut removed = Vec::new();
         if let Some(branch) = &branch {
+            let instance = reserved_instance(&self.store)?;
             for (index, event) in branch.events().iter().enumerate() {
                 if event.target == b"cf-space/remove" {
                     let [arg] = event.arguments.as_slice() else {
@@ -933,14 +940,22 @@ impl SpaceInstance {
                     };
                     removed.push(arg.value.as_slice().try_into().map_err(|_| INVALID)?);
                 }
-                if event.target != REHEARSAL {
+                let Some(BranchInstallation {
+                    saved,
+                    plan,
+                    executable,
+                    ..
+                }) = decode_branch_installation(instance, event, index, |peer| {
+                    peers
+                        .get(&peer)
+                        .map(|(saved, _)| *saved)
+                        .or_else(|| self.admin.version_at(peer, base))
+                        .map_or(0, |saved| saved.revision)
+                })?
+                else {
                     continue;
-                }
-                let (saved, plan) = rehearsal(event, index)?;
-                peers.insert(
-                    saved.lineage,
-                    (saved.plan_hash, Some(event.arguments[0].value.as_slice())),
-                );
+                };
+                peers.insert(saved.lineage, (saved, executable));
                 if saved.lineage == lineage {
                     previous = Some(saved);
                     revision = saved.revision;
@@ -994,11 +1009,10 @@ impl SpaceInstance {
                 verified,
                 &candidate,
                 |peer| {
-                    peers.get(&peer).copied().or_else(|| {
-                        let versions = self.admin.versions.get(&peer)?;
-                        let visible = versions.partition_point(|(position, _)| *position <= base);
-                        Some((versions[..visible].last()?.1?.plan_hash, None))
-                    })
+                    peers
+                        .get(&peer)
+                        .map(|(saved, bytes)| (saved.plan_hash, Some(*bytes)))
+                        .or_else(|| Some((self.admin.version_at(peer, base)?.plan_hash, None)))
                 },
             )?
         } else {
@@ -1222,6 +1236,76 @@ pub fn branch_installation_receipt(
     branch_save(events, actor, key)
         .map(|(index, event)| rehearsal_details(event, index).map(|(receipt, _)| receipt))
         .transpose()
+}
+
+/// The genesis site for the fixed space interface.
+pub const SPACE_LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
+
+/// Mints the reserved space address used by directory events.
+pub fn reserved_instance(store: &Store) -> binding::Result<Id> {
+    Ok(mint_instance(
+        &store.space_identity()?,
+        0,
+        SiteId(SPACE_LINEAGE.0),
+        1,
+    ))
+}
+
+/// The executable and lock installed by a private source save or release.
+pub struct BranchInstallation<'a> {
+    pub executable: &'a [u8],
+    pub saved: Saved,
+    pub plan: ExecutablePlan,
+    pub lock: Vec<u8>,
+}
+
+/// Decodes one installation in journal order. Release events advance the
+/// revision visible immediately before the event.
+pub fn decode_branch_installation(
+    instance: Id,
+    event: &BranchEvent,
+    index: usize,
+    revision: impl FnOnce(LineageId) -> u64,
+) -> binding::Result<Option<BranchInstallation<'_>>> {
+    if event.target == REHEARSAL {
+        let (receipt, plan) = rehearsal_details(event, index)?;
+        return Ok(Some(BranchInstallation {
+            saved: receipt.saved,
+            executable: &event.arguments[0].value,
+            plan,
+            lock: receipt.lock,
+        }));
+    }
+    let apply = EventTarget {
+        instance: *instance.as_bytes(),
+        handler: super::following::Verb::Apply as u32,
+        owning_row: None,
+    };
+    if !event.outcome.applied() || event.target != apply.encode() {
+        return Ok(None);
+    }
+    let [code, lock, _, ..] = event.arguments.as_slice() else {
+        return Err(INVALID);
+    };
+    let (plan, hash) =
+        commonfabric_core_ir::plan::decode_hashed_executable(&code.value).map_err(|_| INVALID)?;
+    if hash.0 != event.plan_hash {
+        return Err(INVALID);
+    }
+    let lineage = plan.header.lineage;
+    let saved = Saved {
+        lineage,
+        revision: revision(lineage).checked_add(1).ok_or(INVALID)?,
+        plan_hash: hash,
+        bundle_id: None,
+        position: index as u64 + 1,
+    };
+    Ok(Some(BranchInstallation {
+        saved,
+        plan,
+        lock: lock.value.clone(),
+        executable: &code.value,
+    }))
 }
 
 pub fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, ExecutablePlan)> {

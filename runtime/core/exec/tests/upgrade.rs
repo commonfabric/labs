@@ -2257,3 +2257,73 @@ fn cross_generation_binding(generated_provider: bool) {
         LockSnapshot::new(CONSUMER, [BASE[0], BASE[1], G_LOCK], Default::default()).unwrap();
     finish(&mut space, check(&d, &next, &locks, &locks), event(6)).unwrap();
 }
+
+#[test]
+fn consumer_upgrade_reads_the_published_schema_of_an_inherited_provider() {
+    let fixture = Fixture::new();
+    let initial = plan();
+    let first = labeled(FIELD, policy(&["Ada"], IntegrityExpr::None));
+    let mut second = first.clone();
+    stored(&mut second, &[(F, field(INT)), (G, field(INT))]);
+    let fields = &mut second.relations.get_mut(&R).unwrap().fields;
+    fields.get_mut(&F).unwrap().floor = Some(P);
+    fields.get_mut(&G).unwrap().default = Some(ConstantId(0));
+    second.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    let (a, b, c) = (
+        verify_plan(&initial).unwrap(),
+        verify_plan(&first).unwrap(),
+        verify_plan(&second).unwrap(),
+    );
+    let provider = Instance {
+        id: Id::from_bytes(id(41)),
+        owner: None,
+        plan: b.hash(),
+        lineage: LINEAGE,
+    };
+    {
+        let mut store = fixture.populate(&a, 1);
+        let mut space = UpgradeSpace::open(&mut store, SPACE, LINEAGE).unwrap();
+        finish(
+            &mut space,
+            check(&a, &b, &lock(&[]), &lock(&[POLICY])),
+            event(1),
+        )
+        .unwrap();
+        create_in_generation(&mut space, 2, provider, Default::default());
+        finish(
+            &mut space,
+            check(&b, &c, &lock(&[POLICY]), &lock(&[POLICY, G_LOCK])),
+            event(3),
+        )
+        .unwrap();
+        assert_eq!(
+            space
+                .storage(R)
+                .unwrap()
+                .read(|s| s.instance(provider.id))
+                .unwrap(),
+            Some(provider)
+        );
+    }
+    let mut store = fixture.open();
+    let mut reader = retained_input();
+    reader.header.lineage = CONSUMER;
+    let mut next = reader.clone();
+    next.types.push(TypeDef::String);
+    let (before, after) = (verify_plan(&reader).unwrap(), verify_plan(&next).unwrap());
+    let mut link = row_binding(F);
+    let commonfabric_core_store::instances::Source::Reference(reference) = &mut link.source else {
+        unreachable!()
+    };
+    reference.instance = *provider.id.as_bytes();
+    reference.field = G.0;
+    link.fields.insert(F.0, G.0);
+    consumer_root(&mut store, &before, link);
+    let locks = LockSnapshot::new(CONSUMER, BASE, Default::default()).unwrap();
+    let mut space = UpgradeSpace::open(&mut store, SPACE, CONSUMER).unwrap();
+    finish(&mut space, check(&before, &after, &locks, &locks), event(4)).unwrap();
+    assert_eq!(space.hash(), after.hash());
+}

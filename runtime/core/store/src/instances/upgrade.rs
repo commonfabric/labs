@@ -24,6 +24,35 @@ fn moving_instances(db: &Database, lineage: LineageId) -> Result<BTreeSet<Id>> {
 }
 
 impl Snapshot<'_> {
+    /// Reads the endpoint and its pin in the same physical store.
+    pub fn binding_endpoint(&self, id: Id) -> Result<Option<(Instance, bool)>> {
+        let Some(instance) = self.instance(id)? else {
+            return Ok(None);
+        };
+        let linked = !self
+            .db()
+            .query(
+                "SELECT 1 FROM linked_instances WHERE id=?",
+                [id.as_bytes()],
+                |_| Ok(()),
+            )?
+            .is_empty();
+        Ok(Some((instance, linked)))
+    }
+
+    /// Returns no verdict when a row-owned instance lacks creation evidence.
+    pub fn row_owned_at(&self, id: Id, base: u64) -> Result<Option<bool>> {
+        Ok(self
+            .db()
+            .query(
+                "SELECT created_batch FROM instances WHERE id=? AND owner IS NOT NULL",
+                [id.as_bytes()],
+                |row| row.get::<_, Option<u64>>(0),
+            )?
+            .pop()
+            .map_or(Some(false), |batch| batch.map(|b| b <= base)))
+    }
+
     /// Linked instances stay pinned when their origin lineage moves.
     pub fn moving_instances(&self, lineage: LineageId) -> Result<BTreeSet<Id>> {
         moving_instances(self.db(), lineage)
