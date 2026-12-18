@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use commonfabric_core_ir::{
     bundle::{SourceBundle, content_hash},
@@ -195,7 +195,7 @@ pub(super) struct Administration {
     creations: HashMap<(PrincipalId, Hash), (InstanceView, u64)>,
     pub(super) instances: BTreeMap<Id, InstanceView>,
     binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
-    removed: HashSet<Id>,
+    removed: HashMap<Id, std::ops::Range<u64>>,
     root_made: bool,
     branches: BTreeMap<u64, PrincipalId>,
 }
@@ -309,9 +309,14 @@ impl Administration {
                     .push((p.batch, actor));
             }
             Change::Remove(id) => {
-                self.instances.remove(&id);
-                self.removed.insert(id);
-                self.binders.retain(|(key, _), _| *key != id);
+                // On reopen, removals replay before configured genesis instances
+                // are adopted. Those instances have no creation record.
+                let created = self
+                    .instances
+                    .remove(&id)
+                    .map_or(0, |i| i.created_at_position);
+                self.removed.insert(id, created..p.batch);
+                // Branches based before removal still need the binding history.
             }
             Change::Forget(lineage) => {
                 self.receipts
@@ -480,7 +485,7 @@ impl SpaceInstance {
         }
         for instance in instances {
             if self.admin.instances.contains_key(&instance.id)
-                || self.admin.removed.contains(&instance.id)
+                || self.admin.removed.contains_key(&instance.id)
             {
                 continue;
             }
@@ -506,6 +511,23 @@ impl SpaceInstance {
     /// top-level instance through a retained physical record.
     pub fn live_instance(&self, id: Id) -> bool {
         !self.fenced && !self.deleted() && self.admin.instances.contains_key(&id)
+    }
+
+    /// Checks top-level membership at a main-line batch. Callers still check
+    /// current authority and any branch-local removals.
+    pub fn instance_at(&self, id: Id, batch: u64) -> bool {
+        !self.fenced
+            && !self.deleted()
+            && (self
+                .admin
+                .instances
+                .get(&id)
+                .is_some_and(|i| i.created_at_position <= batch)
+                || self
+                    .admin
+                    .removed
+                    .get(&id)
+                    .is_some_and(|life| life.contains(&batch)))
     }
 
     /// The host binds this principal when it evaluates owner-only writes.
@@ -1595,12 +1617,7 @@ impl SpaceInstance {
         base: u64,
     ) -> Result<BTreeMap<InputId, Binding>> {
         self.owner(actor)?;
-        if self
-            .admin
-            .instances
-            .get(&id)
-            .is_none_or(|i| i.created_at_position > base)
-        {
+        if !self.instance_at(id, base) {
             return Err(ReasonClass::NotFound.into());
         }
         Ok(self.store.read(|snapshot| {

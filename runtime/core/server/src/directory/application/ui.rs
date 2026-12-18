@@ -403,11 +403,18 @@ pub(super) fn collection<'a>(
                         .branch
                         .as_ref()
                         .map_or(&[][..], |(_, image)| image.removed.as_slice());
-                    let mut entries = snapshot.projected_interfaces(
+                    snapshot.projected_interfaces_where(
                         collection,
                         order,
                         batch,
-                        removed,
+                        |instance| {
+                            let id = Id::from_bytes(*instance);
+                            !removed.contains(instance)
+                                && match batch {
+                                    Some(batch) => live.core.instance_at(id, batch),
+                                    None => live.core.live_instance(id),
+                                }
+                        },
                         |source, row| {
                             let key = source.key();
                             let id = &source.row;
@@ -503,15 +510,7 @@ pub(super) fn collection<'a>(
                                 row,
                             )
                         },
-                    )?;
-                    // Remove retains the physical provider for historical reads.
-                    // Only a live Text order needs the current directory membership.
-                    if batch.is_none() && order.is_none() {
-                        entries.retain(|(_, row)| {
-                            live.core.live_instance(Id::from_bytes(row.instance))
-                        });
-                    }
-                    Ok(entries)
+                    )
                 };
                 // Evaluating a branch export borrows the live reader for its child.
                 if branch.is_some() {

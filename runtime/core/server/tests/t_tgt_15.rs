@@ -171,6 +171,18 @@ fn reviewed(
     nonce: u64,
     burst: Option<wire::SealedBurst>,
 ) -> Vec<u8> {
+    reviewed_with_card((first, "Note"), session, instance, plan, hash, nonce, burst)
+}
+
+fn reviewed_with_card(
+    (first, card): (&FirstMessage, &str),
+    session: &wire::Session,
+    instance: [u8; 32],
+    plan: &ExecutablePlan,
+    hash: [u8; 32],
+    nonce: u64,
+    burst: Option<wire::SealedBurst>,
+) -> Vec<u8> {
     use call::Value;
     use commonfabric_core_kernel::trusted::interaction::{
         Binding, Review, discloses_digest, snapshot_digest,
@@ -285,7 +297,7 @@ fn reviewed(
         use commonfabric_core_store::schema::Value as Stored;
         for v in [
             Stored::text(&"Ada".into()),
-            Stored::text(&"Note".into()),
+            Stored::text(&card.into()),
             Stored::text(&"Owner".into()),
             Stored::Opaque(vec![]),
         ] {
@@ -2336,12 +2348,61 @@ async fn base_only_session_rejects_signed_invocation_after_compact_withdrawal() 
     Ok(())
 }
 
-#[tokio::test]
-async fn configured_text_reorders_the_consumer_after_a_direct_provider_edit() -> HostResult<()> {
-    use commonfabric_core_ir::plan::{LineageId, decode_executable};
-    let tmp = tempfile::tempdir()?;
-    let dir = tmp.path();
-    let mut source = BOARD
+async fn fork_at(admin: &mut Socket, target: Space, position: u64) -> HostResult<u64> {
+    let fork = event(
+        target,
+        80,
+        SpaceVerbId::Branch,
+        arguments(&[(1, call::Value::Bytes(position.to_le_bytes().to_vec()))].into()).unwrap(),
+        None,
+    );
+    let frame = invoke(admin, fork).await;
+    let Outcome::Receipt(r) = &frame.replies[0].kind else {
+        panic!("{frame:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(call::Value::Bytes(bytes)),
+        ..
+    } = &r.disposition
+    else {
+        panic!("{frame:?}")
+    };
+    Ok(u64::from_le_bytes(bytes.as_slice().try_into()?))
+}
+
+async fn remove_provider(author: &mut Socket, target: Space, member: [u8; 32]) {
+    let remove = event(
+        target,
+        88,
+        SpaceVerbId::Remove,
+        arguments(&[(1, call::Value::Bytes(member.to_vec()))].into()).unwrap(),
+        None,
+    );
+    let reply = invoke(author, remove).await;
+    assert!(
+        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+        "{reply:?}"
+    );
+}
+
+async fn edit_provider(author: &mut Socket, member: [u8; 32], toggle: u32, nonce: u8) {
+    let mut edit = event(
+        (id(7), member),
+        nonce,
+        SpaceVerbId::Branch,
+        arguments(&Default::default()).unwrap(),
+        None,
+    );
+    edit.handler = toggle;
+    let reply = invoke(author, edit).await;
+    assert!(
+        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+        "{reply:?}"
+    );
+}
+
+fn text_ordered_board() -> String {
+    BOARD
         .replace("type BlobRef", "type BlobRef,type Text")
         .replace(
             "interface Pin {",
@@ -2353,7 +2414,15 @@ async fn configured_text_reorders_the_consumer_after_a_direct_provider_edit() ->
         .replace(
             "interface Card { title: string",
             "interface Card { title: Text",
-        );
+        )
+}
+
+#[tokio::test]
+async fn configured_text_reorders_the_consumer_after_a_direct_provider_edit() -> HostResult<()> {
+    use commonfabric_core_ir::plan::{LineageId, decode_executable};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let mut source = text_ordered_board();
     let start = source.find("[UI]:<div>{s.title}").unwrap();
     source.replace_range(
         start..,
@@ -2378,43 +2447,127 @@ async fn configured_text_reorders_the_consumer_after_a_direct_provider_edit() ->
     .await;
     assert_eq!(titles(&first.rows, false), ["Alpha"]);
     let mut author = server.connect(1).await;
-    let mut edit = event(
-        (id(7), member),
-        87,
-        SpaceVerbId::Branch,
-        arguments(&Default::default()).unwrap(),
-        None,
-    );
-    edit.handler = toggle;
-    let reply = invoke(&mut author, edit).await;
-    assert!(
-        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
-        "{reply:?}"
-    );
+    edit_provider(&mut author, member, toggle, 87).await;
     let frame = FrameMessage::decode_batch(&receive(&mut reader).await)?.0;
     assert_eq!(frame.deltas.len(), 1);
     assert_eq!(titles(&frame.deltas[0].delta, true), ["Aardvark"]);
 
     // This view reads no roles. Removing its first provider must still
     // advance the window to the next live title.
-    let remove = event(
-        (id(7), space),
-        88,
-        SpaceVerbId::Remove,
-        arguments(&[(1, call::Value::Bytes(member.to_vec()))].into()).unwrap(),
-        None,
-    );
-    let reply = invoke(&mut author, remove).await;
-    assert!(
-        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
-        "{reply:?}"
-    );
+    remove_provider(&mut author, (id(7), space), member).await;
     let frame = FrameMessage::decode_batch(&receive(&mut reader).await)?.0;
     assert_eq!(frame.deltas.len(), 1);
     assert_eq!(titles(&frame.deltas[0].delta, true), ["Alpha"]);
+
     drop((author, reader));
     server.stop().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn configured_text_order_keeps_the_provider_removed_on_main_after_the_fork() -> HostResult<()>
+{
+    use commonfabric_core_ir::plan::LineageId;
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let source = text_ordered_board().replace("s.cards.map", "s.cards.slice(0,1).map");
+    let (lock, plan, _) = setup_source(dir, 0, &[1], 2, &source).await;
+    let instance = installed::root(dir, 7, &key(1), &plan);
+    let db = Store::open(installed::path(dir, 7))?;
+    let member = *db.configured_instance(LineageId([11; 32]))?.as_bytes();
+    let space = *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes();
+    let position = db.reader()?.read(|s| Ok(s.image_positions()?.batch))?;
+    db.park()?;
+    let server = Server::start(dir, 99).await;
+    let mut author = server.connect(1).await;
+    let branch = fork_at(&mut author, (id(7), space), position).await?;
+    remove_provider(&mut author, (id(7), space), member).await;
+    let request = ClientMessage::decode(&subscription(
+        id(7),
+        instance,
+        lock.views.active["entry#default.[UI]"],
+    ))?;
+    let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let reply = exchange(&mut tab, request.encode_scoped(Some(branch))?).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&reply)? else {
+        panic!(
+            "Expected the fork to retain its provider, got {:?}",
+            ServerMessage::decode(&reply)
+        )
+    };
+    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+    use commonfabric_core_store::schema::Value;
+    let changes = decode_projection(&first.rows, false).unwrap();
+    let titles = changes
+        .values()
+        .flatten()
+        .filter_map(|edit| match edit {
+            Edit::Update { fields, .. } => Some(fields),
+            _ => None,
+        })
+        .flat_map(|fields| fields.values().flatten())
+        .filter_map(|field| match &field.value {
+            Some(Value::Text(text)) if text == b"Alpha" || text == b"Zulu" => Some(text.as_slice()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(titles, [b"Alpha"]);
+    drop((author, tab));
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_text_review_reconstructs_the_window_after_removal() -> HostResult<()> {
+    use commonfabric_core_ir::plan::{LineageId, decode_executable};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let source = text_ordered_board()
+        .replace("<cf-input discloses={[s.title]} oncf-submit={send(s)}/>", "")
+        .replace("s.cards.map(card=><span>{card.title}</span>)", "s.cards.slice(0,1).map(card=>{const title=card.title; return <span>{title}<cf-input discloses={[title]} oncf-submit={send(s)}/></span>;})");
+    let (lock, plan, hash) = setup_source(dir, 100, &[1], 2, &source).await;
+    let instance = installed::root(dir, 7, &key(1), &plan);
+    let db = Store::open(installed::path(dir, 7))?;
+    let first = *db.configured_instance(LineageId([10; 32]))?.as_bytes();
+    let alpha = *db.configured_instance(LineageId([11; 32]))?.as_bytes();
+    let space = *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes();
+    db.park()?;
+    let provider = decode_executable(&fs::read(dir.join("note.plan"))?).unwrap();
+    let toggle = provider.interface.verbs.keys().next().unwrap().0;
+    let server = Server::start(dir, 99).await;
+    let mut admin = server.connect(1).await;
+    edit_provider(&mut admin, first, toggle, 87).await;
+    remove_provider(&mut admin, (id(7), space), first).await;
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, shown) = socket::subscription(
+        browser,
+        id(7).to_vec(),
+        instance.to_vec(),
+        false,
+        lock.views.active["entry#default.[UI]"],
+    )
+    .await;
+    let stale = reviewed_with_card(
+        (&shown, "Alpha"),
+        &session,
+        instance,
+        &plan,
+        hash.0,
+        79,
+        None,
+    );
+    edit_provider(&mut admin, alpha, toggle, 89).await;
+    let frame = FrameMessage::decode_batch(&receive(&mut browser).await)?.0;
+    assert_eq!(titles(&frame.deltas[0].delta, true), ["Aardvark"]);
+    browser.send(Message::Binary(stale.into())).await?;
+    let outcome = socket::outcome(&mut browser, &[79; 32]).await;
+    assert!(
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == call::ReasonClass::Evidence),
+        "{outcome:?}"
+    );
+    drop((browser, admin));
+    server.stop().await;
+    assert_original_disclosure(dir, 7, 79, 0, b"Alpha")
 }
 
 #[tokio::test]
@@ -2806,25 +2959,7 @@ async fn configured_text_and_public_siblings_survive_private_columns_on_both_ima
     db.park()?;
     let server = Server::start(dir, 99).await;
     let mut admin = server.connect(1).await;
-    let fork = event(
-        target,
-        80,
-        SpaceVerbId::Branch,
-        arguments(&[(1, call::Value::Bytes(position.to_le_bytes().to_vec()))].into()).unwrap(),
-        None,
-    );
-    let frame = invoke(&mut admin, fork).await;
-    let Outcome::Receipt(r) = &frame.replies[0].kind else {
-        panic!("{frame:?}")
-    };
-    let Disposition::Committed {
-        result: Shown::Value(call::Value::Bytes(bytes)),
-        ..
-    } = &r.disposition
-    else {
-        panic!("{frame:?}")
-    };
-    let branch = Some(u64::from_le_bytes(bytes.as_slice().try_into()?));
+    let branch = Some(fork_at(&mut admin, target, position).await?);
 
     for scope in [None, branch] {
         let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
@@ -2866,6 +3001,22 @@ async fn configured_text_and_public_siblings_survive_private_columns_on_both_ima
             matches!(ServerMessage::decode(&reply)?, ServerMessage::Refusal(_)),
             "private predicate in {scope:?}"
         );
+        if scope.is_none() {
+            remove_provider(&mut admin, target, *member.as_bytes()).await;
+            let (frame, ended) = FrameMessage::decode_batch(&receive(&mut tab).await)?;
+            assert!(ended.is_empty(), "{ended:?}");
+            assert_eq!(frame.deltas.len(), 1);
+            assert_eq!(frame.deltas[0].sub_id, first.sub_id);
+            use commonfabric_core_protocol::payload::{Edit, decode_projection};
+            let edits = decode_projection(&frame.deltas[0].delta, true).unwrap();
+            assert!(
+                edits
+                    .values()
+                    .flatten()
+                    .any(|e| matches!(e, Edit::Remove(_))),
+                "{edits:?}"
+            );
+        }
     }
     drop(admin);
     server.stop().await;

@@ -366,6 +366,27 @@ impl Snapshot<'_> {
         order: Option<FieldId>,
         batch: Option<u64>,
         removed: &[[u8; 32]],
+        resolve: impl FnMut(&InterfaceSource, &mut InterfaceRow) -> Result<bool>,
+        evaluate: impl FnMut(u32, &BTreeMap<u32, u32>, &mut InterfaceRow) -> Result<bool>,
+    ) -> Result<Vec<(Id, InterfaceRow)>> {
+        self.projected_interfaces_where(
+            collection,
+            order,
+            batch,
+            |id| !removed.contains(id),
+            resolve,
+            evaluate,
+        )
+    }
+
+    /// Filters providers before resolving their sources or evaluating exports.
+    /// A retained interface can outlive its provider's directory membership.
+    pub fn projected_interfaces_where(
+        &self,
+        collection: Id,
+        order: Option<FieldId>,
+        batch: Option<u64>,
+        includes: impl Fn(&[u8; 32]) -> bool,
         mut resolve: impl FnMut(&InterfaceSource, &mut InterfaceRow) -> Result<bool>,
         mut evaluate: impl FnMut(u32, &BTreeMap<u32, u32>, &mut InterfaceRow) -> Result<bool>,
     ) -> Result<Vec<(Id, InterfaceRow)>> {
@@ -409,7 +430,7 @@ impl Snapshot<'_> {
                 }
                 let Some(bytes) = record.get::<_, Option<Vec<u8>>>(1)? else {
                     let row: InterfaceRow = decode(&record.get::<_, Vec<u8>>(2)?)?;
-                    if !removed.contains(&row.instance) {
+                    if includes(&row.instance) {
                         entries.insert((record.get(3)?, id), row);
                     }
                     return Ok(true);
@@ -421,7 +442,7 @@ impl Snapshot<'_> {
                     binding,
                     legacy_keys,
                 } = decode(&bytes)?;
-                if removed.contains(&row.instance) {
+                if !includes(&row.instance) {
                     return Ok(true);
                 }
                 if batch.is_some() {

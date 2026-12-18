@@ -695,6 +695,21 @@ fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_r
     assert_eq!(s.instances(OWNER).unwrap(), [instance]);
     assert_eq!(s.bound_by(OWNER, id, INPUT).unwrap(), OWNER);
     s.remove(writer, id, 104).unwrap();
+    let removed = s.history(OWNER).unwrap().last().unwrap().position;
+    let check_history = |space: &SpaceInstance| {
+        let created = instance.created_at_position;
+        assert!(!space.instance_at(id, created - 1));
+        assert_eq!(
+            space.bindings_at(OWNER, id, created).unwrap()[&INPUT],
+            binding(10)
+        );
+        assert_eq!(
+            space.bindings_at(OWNER, id, removed - 1).unwrap()[&INPUT],
+            binding(13)
+        );
+        assert!(!space.instance_at(id, removed));
+    };
+    check_history(&s);
     let second = s
         .instantiate(writer, LINEAGE, &bindings, false, 105)
         .unwrap();
@@ -703,6 +718,7 @@ fn creators_and_owners_control_instances_and_only_the_genesis_lineage_gets_one_r
     drop(s);
     let mut s = f.open();
     assert!(s.instances(OWNER).unwrap().is_empty());
+    check_history(&s);
     assert!(s.lineages(OWNER).unwrap().is_empty());
     assert!(s.source(OWNER, LINEAGE).is_err());
     assert_eq!(install(&mut s, 2, &p, "again").revision, 2);
@@ -1134,8 +1150,11 @@ fn configured_genesis_is_listed_once_and_removed_ids_stay_retired() {
     assert!(!view.has_bundle);
     assert_eq!(view.revision, 1);
     s.remove(session(OWNER), id, 110).unwrap();
+    let removed = s.history(OWNER).unwrap().last().unwrap().position;
     drop(s);
     let s = f.open();
+    assert!(s.instance_at(id, 0));
+    assert!(!s.instance_at(id, removed));
     assert!(!s.live_instance(id));
     assert!(s.instances(OWNER).unwrap().is_empty());
 }

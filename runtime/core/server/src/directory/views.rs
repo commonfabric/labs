@@ -551,7 +551,11 @@ impl Live {
         asset: impl FnOnce(PlanHash) -> Option<&'a crate::http::PlanAsset>,
     ) -> Option<InstancePlan> {
         let id = Id::from_bytes(id);
-        let (row, existence) = self.visible_instance(peer, id, branch)?;
+        let (row, existence) = if branch.is_some() {
+            self.readable_instance(peer, id, branch)?
+        } else {
+            self.visible_instance(peer, id, None)?
+        };
         let mut hash = row.plan;
         let mut lock = None;
         let mut bytes = None;
@@ -559,13 +563,7 @@ impl Live {
         if let Some(branch) = branch {
             let view = self.private_branch(peer, branch)?;
             let image = super::branch::Image::load(self, view).ok()?;
-            if image.removed.contains(id.as_bytes())
-                || !self
-                    .core
-                    .instances(peer.session.principal)
-                    .ok()?
-                    .iter()
-                    .any(|i| i.instance_id == id && i.created_at_position <= view.base_batch)
+            if image.removed.contains(id.as_bytes()) || !self.core.instance_at(id, view.base_batch)
             {
                 return None;
             }
