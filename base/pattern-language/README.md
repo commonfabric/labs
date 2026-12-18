@@ -37,13 +37,15 @@ With `pattern<Input>(body)`, the exposed output type is `object`. A body whose
 output type declares no keys can return arbitrary stored fields alongside
 `[UI]`. The contextual return type checks those fields recursively.
 
-A handler body finishes synchronously and returns `void` or `undefined`.
-`Verb<Event>` is callable only when the event type passes the stored data check.
+A handler body finishes synchronously and returns `void`, `undefined`, plain
+data, or `open(...)`. `Verb<Event>` is callable only when the event type passes
+the stored data check.
 
-Use ordinary handlers even when only one person edits. By default, a handler
-requires `writer` access. It admits `owner` and `writer` and refuses `reader`.
-Reserve `handler<RequiresOwner<Event>, State>` for owner-only actions that must
-also exclude writers.
+When a pattern has one editing tier (alongside any read-only viewers), use
+`handler<Event, State>` even when only one person edits. It admits `writer` and
+`owner` and refuses `reader`. Reserve `handler<RequiresOwner<Event>, State>` for
+a second editing tier with owner-only actions that must also exclude writers,
+such as finalizing a board.
 
 `handler<AdmitsSender<Event>, State>` sets the minimum role to `sender`. It
 admits `sender`, `reader`, `writer`, and `owner`, subject to deployment
@@ -55,10 +57,10 @@ labels unchanged.
 In a view or derived value, `myRole()` reads the viewer's role in this space.
 Pass a row or instance reference to `myRole(ref)` to read the role in its space.
 Only the viewer receives the result. A missing role is `refused`. Show ordinary
-editing controls when `myRole() === "owner" || myRole() === "writer"`. For
-owner-only actions, show controls when `myRole() === "owner"` and use
-`RequiresOwner` on the handler to enforce access. Handlers and rules cannot read
-`myRole`. A plain evaluation supplies a `role` function in its fixture.
+editing controls when `myRole() === "owner" || myRole() === "writer"`. Use
+`myRole() === "owner"` only for controls whose handlers enforce access with
+`RequiresOwner`. Handlers and rules cannot read `myRole`. A plain evaluation
+supplies a `role` function in its fixture.
 
 Use `<cf-space-act act="grant" subject={person} role="writer" verb="record" />`
 to propose a membership change. The shell shows its own confirmation. The
