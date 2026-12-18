@@ -112,7 +112,7 @@ async fn agent_46_one_commit_serves_every_session_that_waits() {
     let root = work_root();
     let store = open(root.path());
     let mut sessions = Vec::new();
-    for index in 0..20 {
+    for index in 0..130 {
         sessions.push(opened(&store, &format!("session-{index}")).await);
     }
 
@@ -700,10 +700,8 @@ async fn agent_19_the_context_is_read_from_the_last_replacement_with_the_turns_p
     );
 }
 
-#[tokio::test]
-async fn agent_37_handles_are_read_back_in_the_order_they_were_minted() {
-    let root = work_root();
-    let entry = |handle: &str| HandleEntry {
+fn entry(handle: &str) -> HandleEntry {
+    HandleEntry {
         handle: handle.into(),
         referent: Referent {
             identity: format!("identity of {handle}"),
@@ -714,7 +712,12 @@ async fn agent_37_handles_are_read_back_in_the_order_they_were_minted() {
         },
         source: HandleSource::Outcome("call".into()),
         held: None,
-    };
+    }
+}
+
+#[tokio::test]
+async fn agent_37_handles_are_read_back_in_the_order_they_were_minted() {
+    let root = work_root();
     let session: SessionId = "one".into();
     {
         let store = open(root.path());
@@ -1146,24 +1149,282 @@ async fn t_htest_4_waiting_sessions_share_a_durable_commit() {
     for n in 0..100 {
         sessions.push(opened(&store, &format!("job-{n}")).await);
     }
-    let release = store.hold();
+    // Stop inside the transaction, after SQLite has inserted one row.
+    // The rendezvous confirms that SQLite has applied the first append.
     let before = store.commits();
-    let mut waits = Vec::new();
-    for id in &sessions {
-        store.record(id, vec![message(4096)]).unwrap();
-        waits.push(store.sync());
-    }
-    drop(release);
+    let first = &sessions[0];
+    let durable = store.durable(first).unwrap();
+    let start = store.hold();
+    store.record(first, vec![message(4096)]).unwrap();
+    let applying = store.hold();
+    drop(start);
+    applying.send(()).unwrap();
+
+    let first_wait = store.sync();
+    let waits = std::thread::scope(|scope| {
+        let writers: Vec<_> = sessions[1..]
+            .chunks(25)
+            .map(|group| {
+                scope.spawn(|| {
+                    group
+                        .iter()
+                        .map(|id| {
+                            store.record(id, vec![message(4096)]).unwrap();
+                            store.sync()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .flat_map(|writer| writer.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(*durable.borrow(), 1);
+    assert!(store.events(first, 1, 1).unwrap().is_empty());
+    drop(applying);
+    first_wait.await.unwrap();
+    assert_eq!(*durable.borrow(), 2);
     for wait in waits {
         wait.await.unwrap();
     }
-    let commits = store.commits() - before;
-    assert!(commits < sessions.len() as u64);
-    assert_eq!(commits, 1);
+    assert_eq!(store.commits() - before, 1);
+
     drop(store);
     let reopened = Store::open(root.path(), StoreOptions::default()).unwrap();
     for id in &sessions {
-        assert_eq!(reopened.events(id, 1, 1).unwrap().len(), 1);
+        let events = reopened.events(id, 1, 1).unwrap();
+        assert_eq!(events[0].position, 1);
+        assert_eq!(events[0].body, message(4096).body);
     }
-    println!("{commits} commit for {} waiting sessions", sessions.len());
+}
+
+#[tokio::test]
+async fn agent_46_a_late_insert_failure_rolls_back_every_session_in_the_batch() {
+    let root = work_root();
+    let store = Store::open(root.path(), StoreOptions::default()).unwrap();
+    let one = opened(&store, "one").await;
+    let two = opened(&store, "two").await;
+    let durable = store.durable(&one).unwrap();
+    Connection::open(root.path().join(STORE_FILE))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_outcome BEFORE INSERT ON event
+             WHEN NEW.kind = 'tool-call-outcome' BEGIN
+                 SELECT RAISE(ABORT, 'refused outcome');
+             END;",
+        )
+        .unwrap();
+
+    let start = store.hold();
+    store.record(&one, vec![message(4096)]).unwrap();
+    let first = store.sync();
+    let applying = store.hold();
+    drop(start);
+    applying.send(()).unwrap();
+    let accepted = enqueue(store.create(new_session("three", None)));
+    let duplicate = enqueue(store.create(new_session("three", None)));
+    let rejected = enqueue(store.create(new_session("one", None)));
+    store.record(&two, vec![outcome(10240)]).unwrap();
+    let second = store.sync();
+    drop(applying);
+
+    assert!(matches!(first.await, Err(StoreError::Failed(_))));
+    assert!(matches!(second.await, Err(StoreError::Failed(_))));
+    let failure = accepted.await.unwrap_err();
+    assert!(matches!(failure, StoreError::Failed(_)));
+    assert_eq!(duplicate.await, Err(failure));
+    assert_eq!(rejected.await, Err(StoreError::SessionExists(one.clone())));
+    assert!(store.session(&"three".into()).unwrap().is_none());
+    assert_eq!(*durable.borrow(), 1);
+    drop(store);
+    let reopened = Store::open(root.path(), StoreOptions::default()).unwrap();
+    for id in [&one, &two] {
+        assert!(reopened.events(id, 1, 1).unwrap().is_empty());
+    }
+}
+
+/// Polls through enqueue while the writer is held at a known command.
+fn enqueue<F: Future>(future: F) -> std::pin::Pin<Box<F>> {
+    let mut future = Box::pin(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(future.as_mut().poll(&mut context).is_pending());
+    future
+}
+
+async fn closed_tree(store: &Store) -> harness_records::SessionRemoval {
+    let session = opened(store, "root").await;
+    for (parent, child) in [("root", "child"), ("child", "leaf")] {
+        let mut new = new_session(child, None);
+        new.snapshot.parent = Some(harness_records::ParentRef {
+            session: parent.into(),
+            run: "run".into(),
+            call: "call".into(),
+        });
+        store.create(new).await.unwrap();
+    }
+    let close = new_event(EventBody::SessionClosed(harness_records::SessionClosed {}));
+    store.record(&session, vec![close]).unwrap();
+    store.sync().await.unwrap();
+    harness_records::SessionRemoval {
+        schema: Stamp::current(),
+        session,
+        removed: Timestamp(3),
+        exported_to: None,
+    }
+}
+
+#[tokio::test]
+async fn a_late_removal_cannot_roll_back_a_preceding_append_and_sync() {
+    let root = work_root();
+    let store = open(root.path());
+    let removal = closed_tree(&store).await;
+    let leaf = "leaf".into();
+    let durable = store.durable(&leaf).unwrap();
+    Connection::open(root.path().join(STORE_FILE))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_removal BEFORE INSERT ON removal BEGIN
+                 SELECT RAISE(ABORT, 'refused removal');
+             END;",
+        )
+        .unwrap();
+
+    let start = store.hold();
+    store.record(&leaf, vec![message(10)]).unwrap();
+    let sync = store.sync();
+    let applying = store.hold();
+    drop(start);
+    applying.send(()).unwrap();
+    let remove = enqueue(store.remove_closed(removal));
+    drop(applying);
+
+    sync.await.unwrap();
+    assert!(matches!(remove.await, Err(StoreError::Failed(_))));
+    assert_eq!(*durable.borrow(), 2);
+    assert_eq!(store.events(&leaf, 1, 1).unwrap()[0].body, message(10).body);
+}
+
+#[tokio::test]
+async fn a_queued_removal_fences_the_tree_and_commits_before_later_writes() {
+    let root = work_root();
+    let store = open(root.path());
+    let removal = closed_tree(&store).await;
+    let other = opened(&store, "other").await;
+    let before = store.commits();
+    let release = store.hold();
+    let remove = enqueue(store.remove_closed(removal));
+    let writes = ["leaf", "child", "root"].map(|name| {
+        let id = SessionId::from(name);
+        let append = store.record(&id, vec![message(10)]);
+        let insert = store.record_handles(&id, &[entry("h")]);
+        let update = store.update_handle(&id, &entry("h"));
+        (id, append, insert, update)
+    });
+    store.record(&other, vec![message(20)]).unwrap();
+    let sync = store.sync();
+    drop(release);
+    sync.await.unwrap();
+    for (id, append, insert, update) in writes {
+        let missing = StoreError::UnknownSession(id);
+        assert_eq!(append.unwrap_err(), missing);
+        assert_eq!(insert.unwrap_err(), missing);
+        assert_eq!(update.unwrap_err(), missing);
+    }
+    assert_eq!(store.commits() - before, 2);
+    remove.await.unwrap();
+    assert_eq!(store.events(&other, 1, 1).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn removal_discards_earlier_files_and_refuses_later_writes() {
+    let root = work_root();
+    let store = open(root.path());
+    let removal = closed_tree(&store).await;
+    let leaf = "leaf".into();
+    let directory = store.directory(&leaf).unwrap();
+
+    let release = store.hold();
+    let earlier = enqueue(store.put_file(&leaf, b"before".to_vec(), None));
+    let remove = enqueue(store.remove_closed(removal));
+    let later = std::pin::pin!(store.put_file(&leaf, b"after".to_vec(), None));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert_eq!(
+        later.poll(&mut context),
+        std::task::Poll::Ready(Err(StoreError::UnknownSession(leaf.clone())))
+    );
+    drop(release);
+
+    let file = earlier.await.unwrap();
+    assert!(directory.join(file.digest.as_str()).is_file());
+    remove.await.unwrap();
+    assert!(!directory.try_exists().unwrap());
+}
+
+#[tokio::test]
+async fn removal_evicts_the_tree_even_if_the_caller_drops_its_future() {
+    let root = work_root();
+    let store = open(root.path());
+    let removal = closed_tree(&store).await;
+    let leaf = "leaf".into();
+    let durable = store.durable(&leaf).unwrap();
+    let before = store.commits();
+    let release = store.hold();
+    store.record(&leaf, vec![message(10)]).unwrap();
+    let preceding = store.sync();
+    drop(enqueue(store.remove_closed(removal)));
+    let following = store.sync();
+    drop(release);
+    preceding.await.unwrap();
+    following.await.unwrap();
+
+    assert_eq!(store.commits() - before, 3);
+    assert_eq!(*durable.borrow(), 2);
+    assert!(durable.has_changed().is_err());
+    for name in ["root", "child", "leaf"] {
+        let id = SessionId::from(name);
+        assert!(store.session(&id).unwrap().is_none());
+        assert_eq!(store.number(&id), Err(StoreError::UnknownSession(id)));
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_sync_commits_after_at_most_256_late_commands() {
+    let root = work_root();
+    let store = open(root.path());
+    let session = opened(&store, "one").await;
+    let before = store.commits();
+    let start = store.hold();
+    store.record(&session, vec![message(10)]).unwrap();
+    let waiting = store.sync();
+    let applying = store.hold();
+    drop(start);
+    applying.send(()).unwrap();
+
+    // Refill the queue as the writer works. The halfway hold is late
+    // command 128, so another 128 appends fit in the first transaction.
+    for _ in 0..127 {
+        store.record(&session, vec![message(10)]).unwrap();
+    }
+    let halfway = store.hold();
+    drop(applying);
+    halfway.send(()).unwrap();
+    for _ in 0..129 {
+        store.record(&session, vec![message(10)]).unwrap();
+    }
+    let next = store.hold();
+    let last = store.sync();
+    drop(halfway);
+    next.send(()).unwrap();
+
+    // The reader sees the initial append and 255 late appends while
+    // the writer is still applying the next transaction.
+    assert_eq!(store.commits() - before, 1);
+    assert_eq!(store.events(&session, 1, 257).unwrap().len(), 256);
+    waiting.await.unwrap();
+    drop(next);
+    last.await.unwrap();
+    assert_eq!(store.commits() - before, 2);
+    assert_eq!(store.events(&session, 1, 257).unwrap().len(), 257);
 }

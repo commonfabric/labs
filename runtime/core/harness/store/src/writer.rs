@@ -1,17 +1,20 @@
-//! The store's one writer: a thread that commits together every write that
-//! is waiting (AGENT-46).
+//! The store's writer commits waiting appends together (AGENT-46).
 
 use std::{
+    collections::HashSet,
     path::PathBuf,
-    sync::{Arc, atomic::Ordering, mpsc},
+    sync::{Arc, Mutex, atomic::Ordering},
     thread::JoinHandle,
 };
 
 use harness_records::{Event, SessionId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{Created, Shared, StoreError, StoreOptions, Tail, files, key, kind_name, lock};
+
+/// Maximum commands that can join a transaction already in progress.
+const LATE_COMMAND_LIMIT: usize = 256;
 
 /// The size of one frame of the write-ahead log: a page and its header.
 const FRAME_BYTES: u64 = 4096 + 24;
@@ -81,7 +84,7 @@ pub(crate) enum Command {
         done: Done<Created>,
     },
     Append {
-        id: String,
+        durable: watch::Sender<u64>,
         no: i64,
         rows: Vec<Row>,
         marks: Vec<Mark>,
@@ -118,7 +121,7 @@ pub(crate) enum Command {
     },
     /// Blocks the writer until the sender is dropped.
     #[cfg(test)]
-    Hold(mpsc::Receiver<()>),
+    Hold(std::sync::mpsc::Receiver<()>),
 }
 
 /// What a commit owes once it has completed.
@@ -130,8 +133,10 @@ enum Owed {
         Option<Result<(Created, NewTail), StoreError>>,
     ),
     Done(Done<()>),
+    /// The tails to evict before acknowledging a removal.
+    Removed(Done<()>, Vec<String>),
     /// The session's events below this position are durable.
-    Durable(String, u64),
+    Durable(watch::Sender<u64>, u64),
 }
 
 struct Writer {
@@ -148,7 +153,7 @@ struct Writer {
 
 pub(crate) fn spawn(
     connection: Connection,
-    queue: mpsc::Receiver<Command>,
+    queue: mpsc::UnboundedReceiver<Command>,
     shared: Arc<Shared>,
     log: PathBuf,
     options: &StoreOptions,
@@ -168,23 +173,22 @@ pub(crate) fn spawn(
     };
     std::thread::Builder::new()
         .name("harness-store-writer".into())
-        .spawn(move || writer.run(&queue))
+        .spawn(move || writer.run(queue))
         .map_err(StoreError::from)
 }
 
 impl Writer {
-    fn run(&mut self, queue: &mpsc::Receiver<Command>) {
-        while let Ok(first) = queue.recv() {
+    fn run(&mut self, mut queue: mpsc::UnboundedReceiver<Command>) {
+        let mut pending = None;
+        while let Some(first) = pending.take().or_else(|| queue.blocking_recv()) {
             #[cfg(test)]
             let first = match first {
                 Command::Hold(gate) => {
-                    let _ = gate.recv();
+                    while gate.recv().is_ok() {}
                     continue;
                 }
                 other => other,
             };
-            let mut batch = vec![first];
-            batch.extend(queue.try_iter());
             if self.shared.halted.load(Ordering::Acquire) || lock(&self.shared.failure).is_some() {
                 // Dropping a command drops its reply, which tells the caller
                 // that waits for it that the writer has stopped.
@@ -194,7 +198,25 @@ impl Writer {
             std::thread::sleep(std::time::Duration::from_millis(
                 self.faults.commit_delay_ms,
             ));
-            let mut batch = batch.into_iter();
+            // With one FIFO reader, a single length snapshot covers every
+            // waiting command. Read lazily so a sync can join its append,
+            // but bound late arrivals so they cannot postpone the commit.
+            // A removal ends the batch and commits alone.
+            let remaining = if matches!(first, Command::Remove { .. }) {
+                0
+            } else {
+                queue.len() + LATE_COMMAND_LIMIT
+            };
+            let rest = (0..remaining).map_while(|_| {
+                let command = queue.try_recv().ok()?;
+                if matches!(command, Command::Remove { .. }) {
+                    pending = Some(command);
+                    None
+                } else {
+                    Some(command)
+                }
+            });
+            let mut batch = std::iter::once(first).chain(rest);
             let mut owed = Vec::new();
             match self.commit(&mut batch, &mut owed) {
                 Ok(()) => {
@@ -221,6 +243,23 @@ impl Writer {
                         other => other.to_string(),
                     };
                     *lock(&self.shared.failure) = Some(detail);
+                    // Replies are in command order. A duplicate survives
+                    // rollback only if the ID predates this transaction.
+                    let mut inserted = HashSet::new();
+                    for item in owed {
+                        let Owed::Created(done, Some(result)) = item else {
+                            continue;
+                        };
+                        match result {
+                            Ok((_, Some((id, _)))) => {
+                                inserted.insert(SessionId(id));
+                            }
+                            Err(StoreError::SessionExists(id)) if !inserted.contains(&id) => {
+                                let _ = done.send(Err(StoreError::SessionExists(id)));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             // The commands that were not written are dropped here, after the
@@ -237,7 +276,7 @@ impl Writer {
     /// reply is dropped.
     fn commit(
         &mut self,
-        batch: &mut std::vec::IntoIter<Command>,
+        batch: &mut impl Iterator<Item = Command>,
         owed: &mut Vec<Owed>,
     ) -> Result<(), StoreError> {
         let mut events_left = self.events_left;
@@ -260,7 +299,7 @@ impl Writer {
                     }
                 }
                 Command::Append {
-                    id,
+                    durable,
                     no,
                     rows,
                     marks,
@@ -271,12 +310,11 @@ impl Writer {
                         events_left = Some(0);
                         break;
                     }
+                    let mut insert = transaction.prepare_cached(
+                        "INSERT INTO event (key, kind, body) VALUES (?1, ?2, ?3)",
+                    )?;
                     for row in &rows {
-                        transaction
-                            .prepare_cached(
-                                "INSERT INTO event (key, kind, body) VALUES (?1, ?2, ?3)",
-                            )?
-                            .execute(params![key(no, row.position), row.kind, row.body])?;
+                        insert.execute(params![key(no, row.position), row.kind, row.body])?;
                     }
                     events_left = events_left.map(|left| left - rows.len() as u64);
                     let Some(last) = rows.last().map(|row| row.position) else {
@@ -301,7 +339,7 @@ impl Writer {
                             )?;
                         }
                     }
-                    owed.push(Owed::Durable(id, last + 1));
+                    owed.push(Owed::Durable(durable, last + 1));
                 }
                 Command::Handles { no, rows } => {
                     for row in rows {
@@ -324,7 +362,8 @@ impl Writer {
                     files::write(&directory, &name, &bytes, self.sync)?;
                 }
                 Command::Remove { rows, done } => {
-                    owed.push(Owed::Done(done));
+                    let ids = rows.iter().map(|(id, _, _)| id.clone()).collect();
+                    owed.push(Owed::Removed(done, ids));
                     for (id, no, body) in rows {
                         transaction.execute(
                             "INSERT INTO removal (id, body, pending) VALUES (?1, ?2, 1)",
@@ -356,9 +395,7 @@ impl Writer {
                 }
                 Command::Sync { done } => owed.push(Owed::Done(done)),
                 #[cfg(test)]
-                Command::Hold(gate) => {
-                    let _ = gate.recv();
-                }
+                Command::Hold(gate) => while gate.recv().is_ok() {},
             }
         }
         transaction.commit()?;
@@ -370,7 +407,6 @@ impl Writer {
     /// Tells the callers of a committed batch, and those that follow its
     /// sessions, that it is durable.
     fn settle(&self, owed: Vec<Owed>) {
-        let mut tails = lock(&self.shared.tails);
         for item in owed {
             match item {
                 Owed::Created(done, created) => {
@@ -381,25 +417,39 @@ impl Writer {
                         // already: that tail is kept, and this one is the tail
                         // of a session no one has appended to.
                         if let Some((id, no)) = tail {
-                            tails.entry(id).or_insert_with(|| Tail {
-                                no,
-                                next: 1,
-                                handles: 0,
-                                turn: None,
-                                durable: watch::channel(1).0,
-                                closed: false,
-                            });
+                            self.shared
+                                .tails
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .entry(id)
+                                .or_insert_with(|| {
+                                    Mutex::new(Tail {
+                                        no,
+                                        next: 1,
+                                        handles: 0,
+                                        turn: None,
+                                        durable: watch::channel(1).0,
+                                        closed: false,
+                                        removing: false,
+                                    })
+                                });
                         }
                         created
                     }));
                 }
+                Owed::Removed(done, ids) => {
+                    let mut tails = self.shared.tails.write().unwrap_or_else(|e| e.into_inner());
+                    for id in ids {
+                        tails.remove(&id);
+                    }
+                    drop(tails);
+                    let _ = done.send(Ok(()));
+                }
                 Owed::Done(done) => {
                     let _ = done.send(Ok(()));
                 }
-                Owed::Durable(id, next) => {
-                    if let Some(tail) = tails.get(&id) {
-                        tail.durable.send_replace(next);
-                    }
+                Owed::Durable(durable, next) => {
+                    durable.send_replace(next);
                 }
             }
         }

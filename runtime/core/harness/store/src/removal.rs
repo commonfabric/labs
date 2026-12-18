@@ -70,10 +70,34 @@ impl Store {
             ));
         }
         let (done, reply) = oneshot::channel();
-        self.send(Command::Remove { rows, done })?;
+        {
+            // Appends, handle updates and file writes hold their tail lock
+            // through enqueue. Take locks in session ID order so overlapping
+            // removals agree on the order and unrelated sessions can write.
+            let tails = self
+                .inner
+                .shared
+                .tails
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut tree = Vec::with_capacity(ids.len());
+            for id in &ids {
+                let tail = tails
+                    .get(id.as_str())
+                    .ok_or_else(|| StoreError::UnknownSession(id.clone()))?;
+                let tail = lock(tail);
+                if tail.removing {
+                    return Err(StoreError::UnknownSession(id.clone()));
+                }
+                tree.push(tail);
+            }
+            for tail in &mut tree {
+                tail.removing = true;
+            }
+            self.send(Command::Remove { rows, done })?;
+        }
         self.reply(reply).await?;
         for session in &ids {
-            lock(&self.inner.shared.tails).remove(session.as_str());
             discard(self.root(), session)?;
         }
         let (done, reply) = oneshot::channel();

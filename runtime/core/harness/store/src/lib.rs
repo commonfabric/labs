@@ -5,9 +5,9 @@
 //!
 //! An event is _recorded_ when [`Store::record`] has returned it, and
 //! _durable_ when the sync that covers it has completed, which
-//! [`Store::sync`] waits for. One thread writes. It commits together every
-//! write that is waiting, so one sync serves every session that waits for it
-//! (AGENT-46).
+//! [`Store::sync`] waits for. One writer commits waiting appends together
+//! (AGENT-46) and limits how many late commands can join the transaction.
+//! Each removal commits separately.
 //!
 //! A step's cost does not grow with the log. An event is one row, added at
 //! the end of the event table whichever session it belongs to, and one entry
@@ -38,9 +38,8 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
     },
     thread::JoinHandle,
 };
@@ -50,7 +49,7 @@ use harness_records::{
     IdempotencyKey, RunId, SessionId, SessionStatus, Snapshot, Stamp, Timestamp, TurnId,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub use files::{digest, digest_bytes};
 use writer::{Command, HandleRow, Mark, Row, SessionInsert};
@@ -314,7 +313,7 @@ pub struct ListedSession {
 /// What the writer and the callers share.
 struct Shared {
     /// The sessions with an event recorded since the store was opened.
-    tails: Mutex<HashMap<String, Tail>>,
+    tails: RwLock<HashMap<String, Mutex<Tail>>>,
     /// The transactions the writer has committed.
     commits: AtomicU64,
     /// Whether the writer stopped at the configured event count.
@@ -343,6 +342,8 @@ struct Tail {
     /// Whether the session's log ends with the event that closes it, as
     /// the events recorded so far leave it.
     closed: bool,
+    /// Whether the writer has a removal queued for this session.
+    removing: bool,
 }
 
 struct Inner {
@@ -350,7 +351,7 @@ struct Inner {
     /// Held so that a second process cannot open the store.
     _lock: File,
     shared: Arc<Shared>,
-    commands: Mutex<Option<mpsc::Sender<Command>>>,
+    commands: Mutex<Option<mpsc::UnboundedSender<Command>>>,
     reader: Mutex<Connection>,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
@@ -593,13 +594,13 @@ impl Store {
         reader.busy_timeout(std::time::Duration::from_secs(5))?;
 
         let shared = Arc::new(Shared {
-            tails: Mutex::new(HashMap::new()),
+            tails: RwLock::new(HashMap::new()),
             commits: AtomicU64::new(0),
             halted: AtomicBool::new(false),
             failure: Mutex::new(None),
             captures: Mutex::new(HashMap::new()),
         });
-        let (commands, queue) = mpsc::channel();
+        let (commands, queue) = mpsc::unbounded_channel();
         let writer = writer::spawn(
             connection,
             queue,
@@ -859,7 +860,13 @@ impl Store {
         with: impl FnOnce(&mut Tail) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let id = checked(session)?;
-        let mut tails = lock(&self.inner.shared.tails);
+        // Keep the entry in the map through enqueue. Only writers of this
+        // session serialize their events under the same lock.
+        let tails = &self.inner.shared.tails;
+        if let Some(tail) = tails.read().unwrap_or_else(|e| e.into_inner()).get(id) {
+            return with(&mut lock(tail));
+        }
+        let mut tails = tails.write().unwrap_or_else(|e| e.into_inner());
         if !tails.contains_key(id) {
             let reader = lock(&self.inner.reader);
             let no = reader
@@ -889,17 +896,34 @@ impl Store {
             )?;
             tails.insert(
                 id.into(),
-                Tail {
+                Mutex::new(Tail {
                     no,
                     next,
                     handles,
                     turn,
                     durable: watch::channel(next).0,
                     closed,
-                },
+                    removing: false,
+                }),
             );
         }
-        with(tails.get_mut(id).expect("the tail was inserted above"))
+        with(&mut lock(
+            tails.get(id).expect("the tail was inserted above"),
+        ))
+    }
+
+    /// Keeps the removal fence in place from the check through enqueue.
+    fn with_writable_tail<T>(
+        &self,
+        session: &SessionId,
+        write: impl FnOnce(&mut Tail) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        self.with_tail(session, |tail| {
+            if tail.removing {
+                return Err(StoreError::UnknownSession(session.clone()));
+            }
+            write(tail)
+        })
     }
 
     /// Appends events to a session's log and returns them with their
@@ -1034,7 +1058,7 @@ impl Store {
             owner = Some((no, turn.as_str().to_owned()));
         }
         let captures = turn.map(|turn| (turn.as_str().to_owned(), claims.clone()));
-        let recorded = self.with_tail(session, |tail| {
+        let recorded = self.with_writable_tail(session, |tail| {
             if in_flight && tail.turn.as_deref() != turn.map(TurnId::as_str) {
                 return Err(StoreError::RunEnded);
             }
@@ -1098,7 +1122,7 @@ impl Store {
             // The command is queued while the tail is locked, so the queue
             // holds a session's events in the order of their positions.
             self.send(Command::Append {
-                id: session.as_str().into(),
+                durable: tail.durable.clone(),
                 no: tail.no,
                 rows,
                 marks,
@@ -1121,9 +1145,7 @@ impl Store {
     }
 
     /// Returns a future that completes when everything recorded before this
-    /// call is durable. The writer commits together all that is waiting, so
-    /// sessions that wait at the same time are served by one sync
-    /// (AGENT-46).
+    /// call is durable. Sessions in the same batch share a sync (AGENT-46).
     pub fn sync(&self) -> impl Future<Output = Result<(), StoreError>> + Send + 'static {
         let (done, reply) = oneshot::channel();
         let sent = self.send(Command::Sync { done });
@@ -1380,7 +1402,7 @@ impl Store {
         entries: &[HandleEntry],
     ) -> Result<(), StoreError> {
         self.stopped()?;
-        self.with_tail(session, |tail| {
+        self.with_writable_tail(session, |tail| {
             let mut rows = Vec::with_capacity(entries.len());
             for (index, entry) in entries.iter().enumerate() {
                 rows.push(HandleRow {
@@ -1404,7 +1426,7 @@ impl Store {
         entry: &HandleEntry,
     ) -> Result<(), StoreError> {
         self.stopped()?;
-        self.with_tail(session, |tail| {
+        self.with_writable_tail(session, |tail| {
             let rows = vec![HandleRow {
                 handle: entry.handle.as_str().into(),
                 ordinal: tail.handles,
@@ -1473,18 +1495,19 @@ impl Store {
         bytes: Vec<u8>,
         media_type: Option<String>,
     ) -> Result<FileRef, StoreError> {
-        let directory = self.directory(session)?;
         let reference = FileRef {
             digest: digest(&bytes),
             bytes: bytes.len() as u64,
             media_type,
         };
         let (done, reply) = oneshot::channel();
-        self.send(Command::File {
-            directory,
-            name: reference.digest.as_str().into(),
-            bytes,
-            done,
+        self.with_writable_tail(session, |_| {
+            self.send(Command::File {
+                directory: self.root().join(session.as_str()),
+                name: reference.digest.as_str().into(),
+                bytes,
+                done,
+            })
         })?;
         self.reply(reply).await?;
         Ok(reference)
@@ -1551,8 +1574,8 @@ impl Store {
     /// Blocks the writer until the returned sender is dropped, so that a
     /// test can queue writes and count the commits that serve them.
     #[cfg(test)]
-    fn hold(&self) -> mpsc::Sender<()> {
-        let (release, gate) = mpsc::channel();
+    fn hold(&self) -> std::sync::mpsc::SyncSender<()> {
+        let (release, gate) = std::sync::mpsc::sync_channel(0);
         self.send(Command::Hold(gate)).unwrap();
         release
     }
