@@ -4464,11 +4464,23 @@ async fn instance_arguments_check_each_provider_as_the_current_reader() {
         .await
         .unwrap();
     assert_eq!(reply["status"], "committed", "{reply}");
+    // Loom panels accept any readable instance regardless of its exports.
     let reply = ada
         .call(&add, panel(&profile), [22; 32], &mut confirm)
         .await
         .unwrap();
-    assert_eq!(reply["class"], "not-found", "{reply}");
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let join = verb(&app, "join");
+    let reply = ada
+        .call(
+            &join,
+            json!({"displayName":"Copy","profile":&local}),
+            [26; 32],
+            &mut confirm,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["class"], "handler", "{reply}");
     let reply = ada
         .call(
             &verb(&profile, "publish"),
@@ -4479,7 +4491,6 @@ async fn instance_arguments_check_each_provider_as_the_current_reader() {
         .await
         .unwrap();
     assert_eq!(reply["status"], "committed", "{reply}");
-    let join = verb(&app, "join");
     let args = json!({"displayName":"Copy","profile":profile});
     // SPACE-10: checking the private profile controls the public append.
     let denied = ada
