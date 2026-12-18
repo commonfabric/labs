@@ -33,6 +33,10 @@ import { harnessCfcModelContextReads } from "@commonfabric/cf-harness/contracts/
 import type { HarnessInlineImageAttachment } from "@commonfabric/cf-harness/contracts/image";
 import type { PromptSlotRole } from "@commonfabric/cf-harness/contracts/prompt-slot";
 import type { HarnessRunDepth } from "@commonfabric/cf-harness/contracts/run-depth";
+import {
+  type HarnessRunManifest,
+  LOOM_RUN_MANIFEST_TYPE,
+} from "@commonfabric/cf-harness/contracts/run-manifest";
 import type { HarnessTranscriptEvent } from "@commonfabric/cf-harness/contracts/transcript";
 import { createHarnessHandleTable } from "@commonfabric/cf-harness/handle-table";
 import {
@@ -68,6 +72,7 @@ import {
   PROVIDER_FAILURE,
 } from "@commonfabric/runner/agent-run";
 import {
+  type CfcConfClause,
   type CfcObservationMaxConfidentiality,
   CfcReadCeilingError,
   type IFCLabel,
@@ -160,10 +165,31 @@ export interface HarnessJobSpec extends HarnessModelLimits {
   /**
    * The prompt-slot role the task binds as. It is the job's authority: a
    * `direct-command` task may use write-class tools under the enforcing CFC
-   * modes, and a `context` task may not. Only the spec sets it; nothing in
-   * the task text can.
+   * modes, and a `context` task may not, except a `run_command` write whose
+   * command declares a `sink` its run's label fits, under `enforce-explicit`
+   * (see {@link promptConfidentiality}); `enforce-strict` refuses that too.
+   * Only the spec sets it; nothing in the task text can.
    */
   taskRole: PromptSlotRole;
+
+  /**
+   * The confidentiality of what the host put in the job's prompt: its task,
+   * quoted context and instructions, and every message it adds. The runner
+   * hands it to the harness in a run manifest, where it lets a write the
+   * job's command catalog gives a `sink` be admitted by its label from a task
+   * that is not a direct command. Absent, the job declares nothing: the
+   * harness then knows no label for the run and refuses those writes, which
+   * no default would make safe. `[]` says the prompt holds nothing
+   * confidential.
+   *
+   * It is a claim the harness cannot check: a caller that declares `[]` over
+   * a prompt holding a stranger's mail gets writes admitted that its true
+   * label would refuse. Only the caller that assembled the prompt makes it,
+   * the authenticated submitter of the job (for Loom, CFS), through the
+   * request; nothing the run controls (a tool's output, a child, a message)
+   * sets or lowers it.
+   */
+  promptConfidentiality?: readonly CfcConfClause[];
 
   /** The submitted result schema; absent when the answer is final assistant text. */
   resultSchema?: JSONSchema;
@@ -619,6 +645,31 @@ const argvOf = (
 ];
 
 /**
+ * Helper for the job, which writes the run manifest declaring the label of
+ * its prompt, or no label, beside its artifacts and returns its path. The
+ * manifest says nothing else: the job's ceiling and enforcement mode are the flags
+ * `argvOf` pins, and its source, `agent-runner`, leaves its model
+ * credentials to the harness as they are without one.
+ */
+const writeRunManifest = async (
+  spec: HarnessJobSpec,
+  runRoot: string,
+): Promise<string> => {
+  const manifest: HarnessRunManifest = {
+    type: LOOM_RUN_MANIFEST_TYPE,
+    version: 1,
+    source: "agent-runner",
+    ...(spec.promptConfidentiality !== undefined
+      ? { cfc: { promptConfidentiality: spec.promptConfidentiality } }
+      : {}),
+  };
+  const path = join(runRoot, "run-manifest.json");
+  await Deno.mkdir(runRoot, { recursive: true });
+  await Deno.writeTextFile(path, JSON.stringify(manifest));
+  return path;
+};
+
+/**
  * What every job is started with that decides its sandbox runtime. The
  * argument list is written here, so whoever runs a job selects the runtime
  * through the environment and never by a flag.
@@ -720,6 +771,14 @@ export const runHarnessJob = async (
     join(options.runRoot, "artifacts"),
     resultPath,
   );
+  // A follow-up passes one even when it declares no label, so the harness
+  // compares its declaration with the run it continues: given none, the
+  // harness would take the recorded run's label for the new prompt.
+  if (
+    spec.promptConfidentiality !== undefined || spec.continueFrom !== undefined
+  ) {
+    argv.push("--run-manifest", await writeRunManifest(spec, options.runRoot));
+  }
 
   for (const image of spec.imageAttachments ?? []) {
     const snapshot = await createHarnessImageAttachmentFromBase64({

@@ -6922,6 +6922,43 @@ test("Loom Codex invocation requires an authenticated owner reference", async ()
   ]);
 });
 
+test("An agent runner's manifest leaves a Codex run's credentials to the harness", async () => {
+  const { io, stderr } = createIoBuffers();
+  const asked: boolean[] = [];
+  const exitCode = await runCfHarnessCli(
+    [
+      "--run-manifest",
+      "/tmp/agent-runner.json",
+      "--model-provider",
+      "openai-codex",
+      "--prompt",
+      "hello",
+    ],
+    {
+      io,
+      cwd: "/tmp/project",
+      env: {},
+      readTextFile: () =>
+        Promise.resolve(JSON.stringify({
+          type: "cf-harness.loom-run-manifest",
+          version: 1,
+          source: "agent-runner",
+          cfc: { promptConfidentiality: [] },
+        })),
+      createModelClient: ({ loom }) => {
+        asked.push(loom);
+        throw new Error("reached the model client");
+      },
+    },
+  );
+  assertEquals(exitCode, 1);
+  assertEquals(asked, [false]);
+  assertEquals(
+    stderr.some((line) => line.includes("Loom openai-codex runs require")),
+    false,
+  );
+});
+
 test("Loom Codex invocation requires an injected owner-bound resolver", async () => {
   const { io, stderr } = createIoBuffers();
   const exitCode = await runCfHarnessCli(

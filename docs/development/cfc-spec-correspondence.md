@@ -810,6 +810,15 @@ The owner's ruling of 2026-12-10, that what the labels imply is a legal flow
 with no exception either way, directed landing it. Its deciding site carries the
 `SPEC-PENDING` marker, in a file the check does not govern.
 
+Two refusals around that declaration implement
+[specs#132](https://github.com/commonfabric/specs/pull/132) ahead of its
+ruling: the harness refuses a resume that declares a prompt label for a run
+recorded with none (`runtime/cf-harness/src/cli.ts`), and the agent runner,
+which relays a job submitter's label, refuses a message to a conversation
+under any label but the one its first job declared
+(`runtime/agent-runner/src/local-jobs/store.ts`). Both refuse more than before
+and admit nothing new. Each site carries the `SPEC-PENDING` marker.
+
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by
 `runtime/runner/src/cfc/kernel/spec-header.ts`. The hash is the snapshot's

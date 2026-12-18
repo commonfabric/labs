@@ -101,9 +101,29 @@ export const harnessCredentialOwnersEqual = (
   left.type === right.type && left.version === right.version &&
   left.ownerKey === right.ownerKey && left.tenantKey === right.tenantKey;
 
+/**
+ * Who wrote a run manifest. `loom` is the CFS host, whose runs bind a model
+ * credential to an owner it names, so an `openai-codex` run under a `loom`
+ * manifest needs that owner. `agent-runner` is the Labs agent runner, which
+ * writes a manifest only to declare what it put in the prompt
+ * (`cfc.promptConfidentiality`) and whose model credentials are its own.
+ */
+export const HARNESS_RUN_MANIFEST_SOURCES = ["loom", "agent-runner"] as const;
+export type HarnessRunManifestSource =
+  typeof HARNESS_RUN_MANIFEST_SOURCES[number];
+
+/** What an `agent-runner` manifest may hold. */
+const AGENT_RUNNER_MANIFEST_KEYS: readonly string[] = [
+  "type",
+  "version",
+  "source",
+  "cfc",
+];
+
 export interface LoomRunManifest {
   type: typeof LOOM_RUN_MANIFEST_TYPE;
   version: 1;
+  /** Read as `loom` when the manifest names no source. */
   source: "loom";
   instanceId?: string;
   wishId?: string;
@@ -128,7 +148,31 @@ export interface LoomRunManifest {
   extra?: Record<string, unknown>;
 }
 
-export type HarnessRunManifest = LoomRunManifest;
+/**
+ * An agent runner's manifest: the prompt's declared label and nothing else.
+ * Every field of a Loom manifest beside it is `never`, so the type refuses
+ * what normalization refuses, and a reader of either shape reads them as
+ * absent.
+ */
+export type AgentRunnerRunManifest =
+  & {
+    type: typeof LOOM_RUN_MANIFEST_TYPE;
+    version: 1;
+    source: "agent-runner";
+    cfc?:
+      & Pick<LoomRunManifestCfc, "promptConfidentiality">
+      & {
+        [K in Exclude<keyof LoomRunManifestCfc, "promptConfidentiality">]?:
+          never;
+      };
+  }
+  & {
+    [
+      K in Exclude<keyof LoomRunManifest, "type" | "version" | "source" | "cfc">
+    ]?: never;
+  };
+
+export type HarnessRunManifest = LoomRunManifest | AgentRunnerRunManifest;
 
 export interface LoomLocalHostBinding {
   source: "loom";
@@ -158,6 +202,9 @@ export const bindLoomLocalRunManifest = (
   binding: LoomLocalHostBinding,
   model?: string,
 ): HarnessRunManifest => {
+  // A manifest another source wrote is not the Loom host's to bind: its
+  // source would be rewritten and its run read under the Loom rules.
+  assertOptionalBindingField("source", input?.source, binding.source);
   assertOptionalBindingField(
     "provider",
     input?.modelProvider,
@@ -286,7 +333,7 @@ const normalizeCredentialOwnerRef = (
 
 export const normalizeLoomRunManifest = (
   input: unknown,
-): LoomRunManifest => {
+): HarnessRunManifest => {
   if (!isObjectNotArray(input)) {
     throw new Error("run manifest must be a JSON object");
   }
@@ -300,9 +347,27 @@ export const normalizeLoomRunManifest = (
       `unsupported run manifest version: ${String(input.version)}`,
     );
   }
-  if (input.source !== undefined && input.source !== "loom") {
+  const source = input.source === undefined
+    ? "loom"
+    : HARNESS_RUN_MANIFEST_SOURCES.find((known) => known === input.source);
+  if (source === undefined) {
     throw new Error(
       `unsupported run manifest source: ${String(input.source)}`,
+    );
+  }
+  // An agent runner's manifest declares the prompt's label and nothing else:
+  // the rest of a manifest is the Loom host's, and a field the runner did not
+  // mean would act unseen beside the source that skips the Loom rules.
+  if (
+    source === "agent-runner" &&
+    (Object.keys(input).some((key) =>
+      !AGENT_RUNNER_MANIFEST_KEYS.includes(key)
+    ) ||
+      (isObjectNotArray(input.cfc) &&
+        Object.keys(input.cfc).some((key) => key !== "promptConfidentiality")))
+  ) {
+    throw new Error(
+      "an agent-runner run manifest holds only cfc.promptConfidentiality",
     );
   }
   const promptSlot = input.promptSlot === undefined
@@ -342,16 +407,16 @@ export const normalizeLoomRunManifest = (
     ...input,
     type: LOOM_RUN_MANIFEST_TYPE,
     version: 1,
-    source: "loom",
+    source,
     ...(promptSlot !== undefined ? { promptSlot } : {}),
     ...(cfc !== undefined ? { cfc } : {}),
     ...(credentialOwner !== undefined ? { credentialOwner } : {}),
-  } as LoomRunManifest;
+  } as HarnessRunManifest;
 };
 
 export const parseLoomRunManifestJson = (
   text: string,
-): LoomRunManifest => {
+): HarnessRunManifest => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);

@@ -41,6 +41,7 @@ import {
 import type { HarnessInlineImageAttachment } from "@commonfabric/cf-harness/contracts/image";
 import type { HarnessRunDepth } from "@commonfabric/cf-harness/contracts/run-depth";
 import type { HarnessTakenMessage } from "@commonfabric/cf-harness/prompt-loop";
+import { readCeilingsEqual } from "@commonfabric/cf-harness/config";
 import type { HarnessModelLimits } from "@commonfabric/cf-harness/model/client";
 import type {
   HarnessTaskDomain,
@@ -96,6 +97,15 @@ export interface LocalJobRequest extends HarnessModelLimits {
   context?: unknown;
   /** The model-visible snapshot for this turn. When supplied, context is job metadata only. */
   quotedContext?: Record<string, unknown>;
+
+  /**
+   * The confidentiality of what the caller put in the prompt
+   * (`HarnessJobSpec.promptConfidentiality`); absent, the caller declared
+   * none. It is the conversation's for good: every message to it declares
+   * the same. It is the submitter's claim, which nothing checks
+   * (`HarnessJobSpec.promptConfidentiality`).
+   */
+  promptConfidentiality?: CfcConfClause[];
   resultSchema?: unknown;
   tools?: string[];
   maxModelTurns?: number;
@@ -165,6 +175,9 @@ export interface LocalJobMessage extends LocalJobAttachments {
   message: string;
   instructions?: string;
 
+  /** The label the message declared (`LocalJobMessageRequest`). */
+  promptConfidentiality?: CfcConfClause[];
+
   /** The intent the runner minted over `message`, if it minted one. */
   authorizedBy?: string;
   acceptedAt: string;
@@ -180,6 +193,12 @@ export interface LocalJobMessageRequest extends LocalJobAttachments {
   idempotencyKey: string;
   message: string;
   instructions?: string;
+
+  /**
+   * The label of the message, which must be the conversation's
+   * (`LocalJobRequest.promptConfidentiality`), absent when that is.
+   */
+  promptConfidentiality?: CfcConfClause[];
 
   /**
    * Set when the command host vouches that `message` is exactly what the
@@ -330,6 +349,7 @@ export interface LocalJobMessageRefusal {
     | "another_person"
     | "beyond_profile"
     | "unknown_profile"
+    | "prompt_label_mismatch"
     | "idempotency_conflict";
   error: string;
 }
@@ -487,6 +507,7 @@ CREATE TABLE IF NOT EXISTS messages (
   message TEXT NOT NULL,
   instructions TEXT,
   attachments_json TEXT NOT NULL DEFAULT '{}',
+  prompt_label_json TEXT,
   authorized_by TEXT,
   accepted_at TEXT NOT NULL,
   holder TEXT NOT NULL REFERENCES jobs (id),
@@ -552,6 +573,7 @@ interface MessageRow {
   message: string;
   instructions: string | null;
   attachments_json: string;
+  prompt_label_json: string | null;
   authorized_by: string | null;
   reads_consent: number;
   accepted_at: string;
@@ -992,6 +1014,11 @@ export class LocalJobStore {
       describedAsStored(attached, KEPT_AS_WRITTEN.request),
     );
     const hasAttachments = attachments !== "{}";
+    // Kept apart from the attachments, which a running job does not take, so
+    // that a retry is compared on it too.
+    const promptLabel = request.promptConfidentiality === undefined
+      ? null
+      : JSON.stringify(request.promptConfidentiality);
     const result = this.#write(
       (): { created: boolean } | LocalJobMessageRefusal => {
         const {
@@ -1033,7 +1060,13 @@ export class LocalJobStore {
                   : this.intent(existing.authorized_by)?.person ===
                     directCommand?.person)) &&
               hashStringOf(JSON.parse(existing.attachments_json)) ===
-                hashStringOf(JSON.parse(attachments))
+                hashStringOf(JSON.parse(attachments)) &&
+              readCeilingsEqual(
+                existing.prompt_label_json === null
+                  ? undefined
+                  : JSON.parse(existing.prompt_label_json),
+                request.promptConfidentiality,
+              )
             ? { created: false }
             : conflict;
         }
@@ -1062,6 +1095,24 @@ export class LocalJobStore {
             code: "another_person",
             error:
               "The direct command names someone other than the job's person.",
+          };
+        }
+        // A message adds to the run's prompt, whose label the harness holds
+        // fixed for the run and refuses to resume under another, so it is
+        // taken only under the label the conversation declared. One that
+        // declares none where the conversation declared one would put words
+        // no one labelled under that label.
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/132
+        if (
+          !readCeilingsEqual(
+            request.promptConfidentiality,
+            this.#requestOf(head).promptConfidentiality,
+          )
+        ) {
+          return {
+            code: "prompt_label_mismatch",
+            error:
+              "A message declares the conversation's `promptConfidentiality`, and none when it declared none.",
           };
         }
         const finished = LOCAL_JOB_TERMINAL_STATES.has(head.state);
@@ -1097,9 +1148,9 @@ export class LocalJobStore {
           : this.#mintIntent(head.id, directCommand.person, message, at);
         this.#database.prepare(`
         INSERT INTO messages (caller, idempotency_key, target, message, instructions, attachments_json,
-          authorized_by, reads_consent, accepted_at, holder, delivery, after_cancel)
-        VALUES (:caller, :key, :target, :message, :instructions, :attachments, :authorizedBy, :reads, :at,
-          :holder, 'pending', :after)
+          prompt_label_json, authorized_by, reads_consent, accepted_at, holder, delivery, after_cancel)
+        VALUES (:caller, :key, :target, :message, :instructions, :attachments, :promptLabel, :authorizedBy,
+          :reads, :at, :holder, 'pending', :after)
       `).run({
             caller,
             key,
@@ -1107,6 +1158,7 @@ export class LocalJobStore {
             message: described.message,
             instructions: described.instructions,
             attachments,
+            promptLabel,
             authorizedBy: authorizedBy ?? null,
             reads: reads ? 1 : 0,
             at,
@@ -2022,6 +2074,7 @@ export class LocalJobStore {
           ]],
           ["messages", [
             ["attachments_json", "TEXT NOT NULL DEFAULT '{}'"],
+            ["prompt_label_json", "TEXT"],
             ["authorized_by", "TEXT"],
             ["reads_consent", "INTEGER NOT NULL DEFAULT 0"],
           ]],
@@ -2166,11 +2219,13 @@ const keptBy = (tree: KeptTree): KeptFields => (field) => {
 const KEPT_AS_WRITTEN = {
   /**
    * Of a job's request, or a message's attachments: the addresses of the
-   * pieces it holds, the spaces' routes, the mounts, image bytes, and the
-   * command host's ids for the job's scope, wants and person.
+   * pieces it holds, the spaces' routes, the mounts, image bytes, the label
+   * its caller declared for its prompt, and the command host's ids for the
+   * job's scope, wants and person.
    */
   request: keptBy({
     inputs: true,
+    promptConfidentiality: true,
     foreignSpaces: true,
     hostMounts: true,
     imageAttachments: true,
@@ -2303,6 +2358,9 @@ const messageOf = (row: MessageRow): LocalJobMessage => ({
   ...(row.instructions !== null ? { instructions: row.instructions } : {}),
   ...(row.authorized_by !== null ? { authorizedBy: row.authorized_by } : {}),
   ...JSON.parse(row.attachments_json),
+  ...(row.prompt_label_json !== null
+    ? { promptConfidentiality: JSON.parse(row.prompt_label_json) }
+    : {}),
   acceptedAt: row.accepted_at,
   delivery: row.delivery,
   jobId: row.holder,

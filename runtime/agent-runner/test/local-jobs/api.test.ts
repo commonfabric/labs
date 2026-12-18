@@ -616,6 +616,157 @@ describe("local-jobs/api", () => {
       message: "Use April.",
     };
 
+    describe("a declared prompt label", () => {
+      const OWNER = "https://cfc.test/atom/owner";
+      const HEALTH = "https://cfc.test/atom/facet/health";
+
+      it("keeps a job's label, and refuses one that is not a list of confidentiality clauses, recording nothing", async () => {
+        const { post, store } = apiWith();
+        try {
+          for (const bad of ["owner", [7], [[OWNER, { anyOf: 3 }]]]) {
+            const refused = await post("/jobs", {
+              ...BODY,
+              promptConfidentiality: bad,
+            });
+            expect(refused.status).toBe(400);
+            expect((await refused.json()).error).toContain(
+              "`promptConfidentiality` must be a list of CFC confidentiality clauses: ",
+            );
+          }
+          expect(store.list(10)).toEqual([]);
+          const { job } = await (await post("/jobs", {
+            ...BODY,
+            promptConfidentiality: [OWNER],
+          })).json();
+          expect(store.get(job.id)?.request.promptConfidentiality).toEqual([
+            OWNER,
+          ]);
+          // An atom shaped like a card number is kept as declared: a label
+          // the store rewrote would not be the one the caller claimed.
+          const carded = [{ anyOf: ["urn:test:4111111111111111", OWNER] }];
+          const { job: cardedJob } = await (await post("/jobs", {
+            ...BODY,
+            idempotencyKey: "weaver-ask:carded",
+            promptConfidentiality: carded,
+          })).json();
+          expect(store.get(cardedJob.id)?.request.promptConfidentiality)
+            .toEqual(carded);
+          const { job: unlabelled } = await (await post("/jobs", {
+            ...BODY,
+            idempotencyKey: "weaver-ask:unlabelled",
+          })).json();
+          expect("promptConfidentiality" in unlabelled.request).toBe(false);
+        } finally {
+          store.close();
+        }
+      });
+
+      it("refuses a retry of a job under another label as a conflict, and answers one under the same label with the first job", async () => {
+        const { post, store } = apiWith();
+        try {
+          const first = await post("/jobs", {
+            ...BODY,
+            promptConfidentiality: [OWNER],
+          });
+          const { job } = await first.json();
+          for (
+            const other of [{}, { promptConfidentiality: [] }, {
+              promptConfidentiality: [OWNER, HEALTH],
+            }]
+          ) {
+            const retried = await post("/jobs", { ...BODY, ...other });
+            expect(retried.status).toBe(409);
+            expect((await retried.json()).code).toBe("idempotency_conflict");
+          }
+          const same = await post("/jobs", {
+            ...BODY,
+            promptConfidentiality: [OWNER],
+          });
+          expect(same.status).toBe(200);
+          expect((await same.json()).job.id).toBe(job.id);
+          expect(store.list(10)).toHaveLength(1);
+        } finally {
+          store.close();
+        }
+      });
+
+      it("takes a message to a running job only under the conversation's label", async () => {
+        const { post, store } = apiWith();
+        try {
+          const { job } = await (await post("/jobs", {
+            ...BODY,
+            promptConfidentiality: [OWNER],
+          })).json();
+          store.claimNext();
+          const { job: plain } = await (await post("/jobs", {
+            ...BODY,
+            idempotencyKey: "weaver-ask:plain",
+          })).json();
+          const refusals = [
+            [job.id, {}],
+            [job.id, { promptConfidentiality: [OWNER, HEALTH] }],
+            [job.id, { promptConfidentiality: [] }],
+            [plain.id, { promptConfidentiality: [] }],
+          ] as const;
+          for (const [i, [id, label]] of refusals.entries()) {
+            const refused = await post(`/jobs/${id}/messages`, {
+              ...MESSAGE,
+              idempotencyKey: `refused-${i}`,
+              ...label,
+            });
+            expect(refused.status).toBe(409);
+            expect((await refused.json()).code).toBe("prompt_label_mismatch");
+          }
+          expect(
+            (await post(`/jobs/${job.id}/messages`, {
+              ...MESSAGE,
+              promptConfidentiality: [OWNER],
+            })).status,
+          ).toBe(201);
+          // Declaring the label does not make it a follow-up: the running
+          // job takes it at its next turn.
+          expect(store.takeMessages(job.id, 1)).toEqual([MESSAGE.message]);
+          // A retry under another label is another request.
+          const retried = await post(`/jobs/${job.id}/messages`, MESSAGE);
+          expect(retried.status).toBe(409);
+          expect((await retried.json()).code).toBe("idempotency_conflict");
+          expect(
+            (await post(`/jobs/${plain.id}/messages`, {
+              ...MESSAGE,
+              idempotencyKey: "plain-1",
+            })).status,
+          ).toBe(201);
+        } finally {
+          store.close();
+        }
+      });
+
+      it("opens a follow-up under the conversation's label, and refuses one declared under another", async () => {
+        const { post, store } = apiWith();
+        try {
+          const { job } = await (await post("/jobs", {
+            ...BODY,
+            promptConfidentiality: [OWNER],
+          })).json();
+          store.claimNext();
+          store.finish(job.id, { state: "completed", recordedRun: true });
+          const refused = await post(`/jobs/${job.id}/messages`, MESSAGE);
+          expect(refused.status).toBe(409);
+          expect((await refused.json()).code).toBe("prompt_label_mismatch");
+          const followUp = await post(`/jobs/${job.id}/messages`, {
+            ...MESSAGE,
+            idempotencyKey: "follow-up",
+            promptConfidentiality: [OWNER],
+          });
+          expect(followUp.status).toBe(201);
+          expect((await followUp.json()).job.request.promptConfidentiality)
+            .toEqual([OWNER]);
+        } finally {
+          store.close();
+        }
+      });
+    });
+
     it("refuses a non-object quoted snapshot on a job or follow-up", async () => {
       const { post, store } = apiWith();
       try {

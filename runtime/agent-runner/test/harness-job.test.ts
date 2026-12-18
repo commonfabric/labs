@@ -524,6 +524,178 @@ describe("runHarnessJob()", () => {
     }
   });
 
+  describe("the prompt label a job declares", () => {
+    const OWNER = "https://cfc.test/atom/owner";
+    const HEALTH = "https://cfc.test/atom/facet/health";
+
+    /**
+     * Helper for tests, which runs a `context` job whose model calls
+     * `run_command` once for each of `calls`, then submits, against a
+     * command host on loopback whose `loom.compose` writes into an `[OWNER]`
+     * sink and whose `loom.peek` reads, answering with `peekLabel`. Returns
+     * what the host was posted, the policy's decisions on the writes, and
+     * the job's run root.
+     */
+    const runWriting = async (
+      spec: Partial<HarnessJobSpec>,
+      calls: readonly string[],
+      peekLabel: readonly string[] = [],
+    ) => {
+      const posted: Record<string, unknown>[] = [];
+      const server = Deno.serve(
+        { hostname: "127.0.0.1", port: 0, onListen: () => {} },
+        async (request) => {
+          if (new URL(request.url).pathname === "/commands") {
+            return Response.json({
+              commands: [
+                {
+                  id: "loom.compose",
+                  effect: "write",
+                  sink: { confidentiality: [OWNER] },
+                },
+                { id: "loom.peek", effect: "read" },
+              ],
+            });
+          }
+          const body = await request.json();
+          posted.push(body);
+          return Response.json(
+            body.id === "loom.peek"
+              ? { ok: true, ifc: { confidentiality: [...peekLabel] } }
+              : { ok: true, reads: [] },
+          );
+        },
+      );
+      let engine: CreateHarnessPromptLoopOptions["engine"];
+      try {
+        let turn = 0;
+        const result = await runHarnessJob(
+          plainSpec({
+            taskRole: "context",
+            tools: ["list_commands", "run_command"],
+            commands: {
+              url: `http://127.0.0.1:${server.addr.port}`,
+              actor: "agent:agent-runner",
+              runId: "job-label",
+            },
+            ...spec,
+          }),
+          {
+            runRoot,
+            signal: new AbortController().signal,
+            harnessDeps: {
+              env: {
+                ...SCRIPTED_ENV,
+                CF_HARNESS_RUNSC_CFC_POLICY:
+                  "/nonexistent/harness-job-test/policy.json",
+              },
+              createPromptLoop: (options) => {
+                engine = options.engine;
+                return new CfHarnessPromptLoop({
+                  ...options,
+                  modelClient: {
+                    providerId: "fixture",
+                    complete: () => {
+                      const command = calls[turn];
+                      turn++;
+                      return Promise.resolve({
+                        assistant: {
+                          role: "assistant",
+                          content: "",
+                          toolCalls: [{
+                            id: `call-${turn}`,
+                            type: "function",
+                            function: command === undefined
+                              ? {
+                                name: "submit_result",
+                                arguments: JSON.stringify({
+                                  result: { answer: "Titan" },
+                                }),
+                              }
+                              : {
+                                name: "run_command",
+                                arguments: JSON.stringify({
+                                  command,
+                                  args: {},
+                                }),
+                              },
+                          }],
+                        },
+                      });
+                    },
+                  },
+                });
+              },
+            },
+          },
+        );
+        expect(result.outcome).toBe("completed");
+      } finally {
+        await server.shutdown();
+      }
+      const decisions = (engine!.getRunState().policyDecisions ?? [])
+        .filter((entry) =>
+          entry.toolId === "run_command" &&
+          entry.reasonCodes.some((code) => code.includes("write"))
+        )
+        .map((entry) => entry.reasonCodes.join(","));
+      return {
+        writes: posted.filter((body) => body.id === "loom.compose"),
+        decisions,
+      };
+    };
+
+    it("hands the harness a manifest declaring the label, so a write that fits the command's sink reaches the host with it", async () => {
+      const { writes, decisions } = await runWriting(
+        { promptConfidentiality: [OWNER] },
+        ["loom.compose"],
+      );
+      expect(decisions).toEqual(["cfc_enforce_explicit_write_fits_sink"]);
+      expect(writes).toHaveLength(1);
+      expect(writes[0].ifc).toMatchObject({ confidentiality: [OWNER] });
+      expect(
+        JSON.parse(
+          await Deno.readTextFile(join(runRoot, "run-manifest.json")),
+        ),
+      ).toEqual({
+        type: "cf-harness.loom-run-manifest",
+        version: 1,
+        source: "agent-runner",
+        cfc: { promptConfidentiality: [OWNER] },
+      });
+    });
+
+    it("declares nothing for a job that declares no label, whose writes then stay refused as unknown", async () => {
+      const { writes, decisions } = await runWriting({}, ["loom.compose"]);
+      expect(decisions).toEqual(["cfc_enforce_explicit_write_label_unknown"]);
+      expect(writes).toEqual([]);
+      await expect(Deno.stat(join(runRoot, "run-manifest.json"))).rejects
+        .toThrow(Deno.errors.NotFound);
+    });
+
+    it("refuses a write whose declared label exceeds the command's sink", async () => {
+      const { writes, decisions } = await runWriting(
+        { promptConfidentiality: [OWNER, HEALTH] },
+        ["loom.compose"],
+      );
+      expect(decisions).toEqual(["cfc_enforce_explicit_write_exceeds_sink"]);
+      expect(writes).toEqual([]);
+    });
+
+    it("refuses a write once the run has read more than the sink holds, though the declared label fits it", async () => {
+      const { writes, decisions } = await runWriting(
+        { promptConfidentiality: [] },
+        ["loom.compose", "loom.peek", "loom.compose"],
+        [HEALTH],
+      );
+      expect(decisions).toEqual([
+        "cfc_enforce_explicit_write_fits_sink",
+        "cfc_enforce_explicit_write_exceeds_sink",
+      ]);
+      expect(writes).toHaveLength(1);
+    });
+  });
+
   it("hands a browser host to the run's engine, with the subagent profiles the spec allows", async () => {
     const host = new LocalJobBrowserHost();
     const { result, seen } = await runScripted(
