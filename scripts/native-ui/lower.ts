@@ -1,5 +1,6 @@
 // Syntax experiment. Only transform the named target properties.
 // The row compiler retains the target keys and the mounted provider reference.
+import { sha256 } from "@commonfabric/content-hash";
 import ts from "typescript";
 
 const targets: Record<string, [string, string[]]> = {
@@ -46,7 +47,7 @@ const targets: Record<string, [string, string[]]> = {
   ]],
 };
 const [src, dst] = Deno.args;
-async function bundleScene() {
+function bundleScene() {
   const base = src.slice(0, src.lastIndexOf("/") + 1);
   const design = JSON.parse(Deno.readTextFileSync(base + "design.json"));
   const files: Record<string, string> = {};
@@ -63,11 +64,8 @@ async function bundleScene() {
     files[name] = Deno.readTextFileSync(base + name);
   }
   const bundle = JSON.stringify({ design, files });
-  const digest = Array.from(
-    new Uint8Array(
-      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(bundle)),
-    ),
-  ).map((x) => x.toString(16).padStart(2, "0")).join("");
+  const digest = Array.from(sha256(new TextEncoder().encode(bundle)))
+    .map((x) => x.toString(16).padStart(2, "0")).join("");
   Deno.writeTextFileSync(dst + ".assets", bundle);
   return digest;
 }
@@ -121,7 +119,7 @@ for (const decl of file.statements) {
     components.set(name, body);
   }
 }
-const digest = components.size ? await bundleScene() : undefined;
+const digest = components.size ? bundleScene() : undefined;
 const sceneTags = ["gpu-surface", "gpu-point"];
 const mounts: Record<string, string> = {};
 let active = "";

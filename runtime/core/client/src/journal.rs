@@ -178,6 +178,27 @@ fn space_key_name(key: &PublicKey) -> String {
     format!("{}.space", hex::encode(did_from_public_key(key).digest()))
 }
 
+// std::fs can report Unsupported on mobile. Settlement and pruning must
+// still contend on the same open file, even across app processes.
+fn lock_request(file: &File) -> io::Result<()> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    return rustix::fs::flock(file, rustix::fs::FlockOperation::LockExclusive).map_err(Into::into);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    file.lock()
+}
+
+fn try_lock_request(file: &File) -> std::result::Result<(), fs::TryLockError> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    return rustix::fs::flock(file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+        |err| match err {
+            rustix::io::Errno::WOULDBLOCK => fs::TryLockError::WouldBlock,
+            _ => fs::TryLockError::Error(err.into()),
+        },
+    );
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    file.try_lock()
+}
+
 impl Journal {
     /// Creates the private journal directory, or checks that its path is a directory.
     pub fn prepare(&self) -> Result<()> {
@@ -295,7 +316,7 @@ impl Journal {
     /// Holds the request lock across receipt publication or removal.
     fn lock_entry(&self, name: &str) -> ClientResult<File> {
         let file = self.open_entry(name)?;
-        file.lock()?;
+        lock_request(&file)?;
         self.check_locked(name, &file)?;
         Ok(file)
     }
@@ -382,7 +403,7 @@ impl Journal {
         };
         let name = hex::encode(id);
         let lock = self.open_entry(&name)?;
-        match lock.try_lock() {
+        match try_lock_request(&lock) {
             Ok(()) => self.check_locked(&name, &lock)?,
             Err(fs::TryLockError::WouldBlock) => return Ok(false),
             Err(fs::TryLockError::Error(e)) => return Err(e.into()),
@@ -1471,14 +1492,14 @@ mod tests {
         let vanished = journal.open_entry(&name)?;
         let stale = journal.open_entry(&name)?;
         journal.clear(id)?;
-        vanished.lock()?;
+        lock_request(&vanished)?;
         assert!(matches!(
             journal.check_locked(&name, &vanished),
             Err(ClientError::JournalUnknown(_))
         ));
         drop(vanished);
         settled(&journal, id)?;
-        stale.lock()?;
+        lock_request(&stale)?;
         assert!(matches!(
             journal.check_locked(&name, &stale),
             Err(ClientError::JournalUnknown(_))
