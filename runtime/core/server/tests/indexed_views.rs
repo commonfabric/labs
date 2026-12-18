@@ -4,24 +4,22 @@
 
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_exec::{
-    Datum, Id, Reference, RowKey, Value, World, client,
+    Datum, Reference, RowKey, Value, World, client,
     eval::{EvalCounters, Evaluator, indexed},
 };
 use commonfabric_core_ir::{
-    identity::SpaceIdentity,
-    number::Number,
+    identity::{Id, SpaceIdentity},
     plan::{
         Arm, Block, Branch, BranchKind, Constant, ConstantId, ExecutablePlan, Exit, FieldId,
-        Function, FunctionId, FunctionKind, LabelExpr, Literal, NodeId, Operation, ParameterId,
-        QueryArgument, QueryDef, QueryEdge, QueryId, QueryNode, RelationId, TypeDef, TypeId,
-        ValueId, ViewId, decode_executable,
+        Function, FunctionId, FunctionKind, LabelExpr, Literal, NodeId, Number, Operation,
+        ParameterId, QueryArgument, QueryDef, QueryEdge, QueryId, QueryNode, RelationId, TypeDef,
+        TypeId, ValueId, ViewId, decode_executable,
     },
 };
 use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
 use commonfabric_core_store::{
-    binding::{Index, Store},
-    image::{RelationKey, Row},
-    schema::Value as Stored,
+    binding::{Row, Store},
+    schema::{Index, RelationKey, Value as Stored},
 };
 use std::collections::BTreeMap;
 
