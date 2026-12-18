@@ -89,10 +89,8 @@ fn a_browser_decodes_only_the_sorted_window() {
             assert_eq!(request["request"], "event");
             let decoded = if checked {
                 2 * writer + 4 * (size + 1 + 20)
-            } else if writer == size {
-                size + 20
             } else {
-                21
+                20 + u64::from(writer != size)
             };
             let hydration = if !checked && writer == size { size } else { 0 };
             assert_eq!(request["hydration_rows"], hydration);
