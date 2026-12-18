@@ -5,8 +5,9 @@
 //!
 //! An event is _recorded_ when [`Store::record`] has returned it, and
 //! _durable_ when the sync that covers it has completed, which
-//! [`Store::sync`] waits for. One thread writes. It commits bounded batches
-//! so sessions can share a sync (AGENT-46). Each removal commits separately.
+//! [`Store::sync`] waits for. One writer commits waiting appends together
+//! (AGENT-46) and limits how many late commands can join the transaction.
+//! Each removal commits separately.
 //!
 //! A step's cost does not grow with the log. An event is one row, added at
 //! the end of the event table whichever session it belongs to, and one entry
@@ -39,7 +40,6 @@ use std::{
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
     },
     thread::JoinHandle,
 };
@@ -49,7 +49,7 @@ use harness_records::{
     IdempotencyKey, RunId, SessionId, SessionStatus, Snapshot, Stamp, Timestamp, TurnId,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub use files::{digest, digest_bytes};
 use writer::{Command, HandleRow, Mark, Row, SessionInsert};
@@ -351,7 +351,7 @@ struct Inner {
     /// Held so that a second process cannot open the store.
     _lock: File,
     shared: Arc<Shared>,
-    commands: Mutex<Option<mpsc::Sender<Command>>>,
+    commands: Mutex<Option<mpsc::UnboundedSender<Command>>>,
     reader: Mutex<Connection>,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
@@ -600,7 +600,7 @@ impl Store {
             failure: Mutex::new(None),
             captures: Mutex::new(HashMap::new()),
         });
-        let (commands, queue) = mpsc::channel();
+        let (commands, queue) = mpsc::unbounded_channel();
         let writer = writer::spawn(
             connection,
             queue,
@@ -1574,8 +1574,8 @@ impl Store {
     /// Blocks the writer until the returned sender is dropped, so that a
     /// test can queue writes and count the commits that serve them.
     #[cfg(test)]
-    fn hold(&self) -> mpsc::SyncSender<()> {
-        let (release, gate) = mpsc::sync_channel(0);
+    fn hold(&self) -> std::sync::mpsc::SyncSender<()> {
+        let (release, gate) = std::sync::mpsc::sync_channel(0);
         self.send(Command::Hold(gate)).unwrap();
         release
     }

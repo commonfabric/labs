@@ -1,20 +1,20 @@
-//! The store's writer commits waiting writes in bounded batches (AGENT-46).
+//! The store's writer commits waiting appends together (AGENT-46).
 
 use std::{
     collections::HashSet,
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::Ordering, mpsc},
+    sync::{Arc, Mutex, atomic::Ordering},
     thread::JoinHandle,
 };
 
 use harness_records::{Event, SessionId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{Created, Shared, StoreError, StoreOptions, Tail, files, key, kind_name, lock};
 
-/// Maximum commands in one transaction, including arrivals during writes.
-const BATCH_LIMIT: usize = 256;
+/// Maximum commands that can join a transaction already in progress.
+const LATE_COMMAND_LIMIT: usize = 256;
 
 /// The size of one frame of the write-ahead log: a page and its header.
 const FRAME_BYTES: u64 = 4096 + 24;
@@ -121,7 +121,7 @@ pub(crate) enum Command {
     },
     /// Blocks the writer until the sender is dropped.
     #[cfg(test)]
-    Hold(mpsc::Receiver<()>),
+    Hold(std::sync::mpsc::Receiver<()>),
 }
 
 /// What a commit owes once it has completed.
@@ -153,7 +153,7 @@ struct Writer {
 
 pub(crate) fn spawn(
     connection: Connection,
-    queue: mpsc::Receiver<Command>,
+    queue: mpsc::UnboundedReceiver<Command>,
     shared: Arc<Shared>,
     log: PathBuf,
     options: &StoreOptions,
@@ -173,14 +173,14 @@ pub(crate) fn spawn(
     };
     std::thread::Builder::new()
         .name("harness-store-writer".into())
-        .spawn(move || writer.run(&queue))
+        .spawn(move || writer.run(queue))
         .map_err(StoreError::from)
 }
 
 impl Writer {
-    fn run(&mut self, queue: &mpsc::Receiver<Command>) {
+    fn run(&mut self, mut queue: mpsc::UnboundedReceiver<Command>) {
         let mut pending = None;
-        while let Some(first) = pending.take().or_else(|| queue.recv().ok()) {
+        while let Some(first) = pending.take().or_else(|| queue.blocking_recv()) {
             #[cfg(test)]
             let first = match first {
                 Command::Hold(gate) => {
@@ -198,15 +198,17 @@ impl Writer {
             std::thread::sleep(std::time::Duration::from_millis(
                 self.faults.commit_delay_ms,
             ));
-            // Drain lazily so a sync can join its append during the write.
-            // A removal always commits alone. Keep it first in line when
-            // it arrives while another transaction is in progress.
+            // With one FIFO reader, a single length snapshot covers every
+            // waiting command. Read lazily so a sync can join its append,
+            // but bound late arrivals so they cannot postpone the commit.
+            // A removal ends the batch and commits alone.
             let remaining = if matches!(first, Command::Remove { .. }) {
                 0
             } else {
-                BATCH_LIMIT - 1
+                queue.len() + LATE_COMMAND_LIMIT
             };
-            let rest = queue.try_iter().take(remaining).map_while(|command| {
+            let rest = (0..remaining).map_while(|_| {
+                let command = queue.try_recv().ok()?;
                 if matches!(command, Command::Remove { .. }) {
                     pending = Some(command);
                     None

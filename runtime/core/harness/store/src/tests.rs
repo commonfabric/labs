@@ -112,7 +112,7 @@ async fn agent_46_one_commit_serves_every_session_that_waits() {
     let root = work_root();
     let store = open(root.path());
     let mut sessions = Vec::new();
-    for index in 0..20 {
+    for index in 0..130 {
         sessions.push(opened(&store, &format!("session-{index}")).await);
     }
 
@@ -1390,14 +1390,41 @@ async fn removal_evicts_the_tree_even_if_the_caller_drops_its_future() {
 }
 
 #[tokio::test]
-async fn a_backlog_cannot_extend_a_sync_beyond_256_commands() {
+async fn a_waiting_sync_commits_after_at_most_256_late_commands() {
     let root = work_root();
     let store = open(root.path());
-    let release = store.hold();
-    let waits: Vec<_> = (0..257).map(|_| store.sync()).collect();
-    drop(release);
-    for wait in waits {
-        wait.await.unwrap();
+    let session = opened(&store, "one").await;
+    let before = store.commits();
+    let start = store.hold();
+    store.record(&session, vec![message(10)]).unwrap();
+    let waiting = store.sync();
+    let applying = store.hold();
+    drop(start);
+    applying.send(()).unwrap();
+
+    // Refill the queue as the writer works. The halfway hold is late
+    // command 128, so another 128 appends fit in the first transaction.
+    for _ in 0..127 {
+        store.record(&session, vec![message(10)]).unwrap();
     }
-    assert_eq!(store.commits(), 2);
+    let halfway = store.hold();
+    drop(applying);
+    halfway.send(()).unwrap();
+    for _ in 0..129 {
+        store.record(&session, vec![message(10)]).unwrap();
+    }
+    let next = store.hold();
+    let last = store.sync();
+    drop(halfway);
+    next.send(()).unwrap();
+
+    // The reader sees the initial append and 255 late appends while
+    // the writer is still applying the next transaction.
+    assert_eq!(store.commits() - before, 1);
+    assert_eq!(store.events(&session, 1, 257).unwrap().len(), 256);
+    waiting.await.unwrap();
+    drop(next);
+    last.await.unwrap();
+    assert_eq!(store.commits() - before, 2);
+    assert_eq!(store.events(&session, 1, 257).unwrap().len(), 257);
 }
