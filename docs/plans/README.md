@@ -377,6 +377,10 @@ a record: archive it to `docs/history/plans/` following the procedure in
   factory's request. It carries the shape of program that has no home without
   one, the two routes a design could take and what each gives up, and the
   provider-side stack left standing in the meantime.
+- [Common Fabric identifiers and signing keys](mldsa65-key-as-did-key.md)
+  proposes carrying an ML-DSA-65 signer's public key in `did:key` form and
+  deriving a compact `did:cf` identifier from the raw public key bytes for
+  references to principals and spaces.
 
 ## Concepts not planned for deployment
 
