@@ -8,7 +8,8 @@ import { Extraction } from "./extraction.ts";
 export const proposal =
   test("submits the scales and preserves raw values", (t) => {
     const a = t.owner("Ada");
-    const other = a.session("Other");
+    const tab = a.session("Other");
+    const other = t.writer("Ben");
     const p = Extraction({
       dimensions: [
         {
@@ -66,7 +67,11 @@ export const proposal =
         ],
         reasoning: "Near the park reads as a great location.",
       }),
-      other.sees(p.draft, ""),
+      a.sees(p.draft, "Another option"),
+      tab.sees(p.draft, ""),
+      tab.sees(p.prompt, "A sunny loft near the park"),
+      tab.sees(p.result, { optionName: "Sunny Loft" }),
+      other.sees(p.system, ""),
       other.sees(p.prompt, ""),
       other.sees(p.result, undefined),
       a.sends(p.clearQuickAdd, undefined),

@@ -119,6 +119,23 @@ impl SessionIds {
     }
 }
 
+/// Checks every principal tag in a decoded input, including map keys and roster members.
+pub(crate) fn valid_principals(value: &Datum) -> bool {
+    match &*value.value {
+        Value::Principal(text) => std::str::from_utf8(text.index_key())
+            .ok()
+            .and_then(crate::auth::parse_did)
+            .is_some(),
+        _ => value.children().all(valid_principals),
+    }
+}
+
+pub(crate) fn checked_event_arguments(bytes: &[u8]) -> Result<Datum, ReasonClass> {
+    Core::pending_arguments(bytes, &LabelDictionary::new().public())
+        .filter(valid_principals)
+        .ok_or(ReasonClass::Invalid)
+}
+
 impl Resolver<'_> {
     /// Decodes a handler record using the installed declaration. A literal
     /// reference needs prior delivery. Text never updates session history.
@@ -159,8 +176,7 @@ impl Resolver<'_> {
             .get(&HandlerId(event.handler))
             .ok_or(NotFound)?
             .argument_row_type;
-        let value = Core::pending_arguments(&event.arguments, &LabelDictionary::new().public())
-            .ok_or(Invalid)?;
+        let value = checked_event_arguments(&event.arguments)?;
         self.argument(store, &plan.plan, ty, &value)
     }
 
@@ -176,11 +192,6 @@ impl Resolver<'_> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
         let child = |ty, v: &Datum| self.argument(store, plan, ty, v);
         let converted = match (plan.types.get(ty.0 as usize).ok_or(Invalid)?, &*value.value) {
-            (TypeDef::Principal, Value::Principal(text)) => {
-                let did = std::str::from_utf8(text.index_key()).map_err(|_| Invalid)?;
-                crate::auth::parse_did(did).ok_or(Invalid)?;
-                return Ok(value.clone());
-            }
             (TypeDef::Row { fields }, Value::Record(record)) => {
                 let mut out = record.clone();
                 for (&id, v) in &mut out {

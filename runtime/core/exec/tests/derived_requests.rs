@@ -365,6 +365,12 @@ fn standing_embedding_advances_only_the_sole_readers_partition() {
     let [row] = rows.as_slice() else { panic!() };
     assert_eq!(row.partition, u32::from_le_bytes([2; 4]));
     assert_eq!(row.issuer, Some(alice.digest()));
+    let owner = f
+        .outbox
+        .store()
+        .read(|s| s.partition_principal(row.partition))
+        .unwrap();
+    assert_eq!(owner, Some(alice.digest()));
     assert_eq!(row.fields[&7], Value::Bytes(WRITER.0.to_vec()));
     let after = positions(&f);
     assert_eq!(after.space_position, before.space_position);

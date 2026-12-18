@@ -602,12 +602,44 @@ impl DerivedRequests {
                 .get()
                 .max(budget.interval_seconds.saturating_mul(1000));
         let mut charges = BTreeMap::<LabelClassId, Usage>::new();
+        // A standing rule can create several readers' partitions in one batch.
+        // Resolve each class once so the row issuer and durable owner agree.
+        let mut partitions = BTreeMap::new();
+        let mut partition_principals = BTreeMap::new();
+        for class in current
+            .keys()
+            .map(|key| key.label_class)
+            .collect::<BTreeSet<_>>()
+        {
+            let Some(source) = source_label(&dictionary, class)
+                .filter(|label| sink.is_some_and(|s| s.fits(label)))
+            else {
+                continue;
+            };
+            let Some(reader) = sole_reader(&source) else {
+                partitions.insert(class, (0, None));
+                continue;
+            };
+            let Ok(reader) = reader.parse::<MlDsa65Did>() else {
+                continue;
+            };
+            let issuer = reader.digest();
+            let partition = u32::from_le_bytes(issuer[..4].try_into().unwrap()).max(1);
+            if partition_principals
+                .insert(partition, issuer)
+                .is_some_and(|owner| owner != issuer)
+            {
+                return Err(Error::Format("Conflicting derived partition owners"));
+            }
+            partitions.insert(class, (partition, Some(issuer)));
+        }
         let mut seq = Sequencer::open(outbox.store_mut(), BatchLimits::default())?;
         let report = check.submit(
             &mut seq,
             vec![event],
             BatchOptions {
                 coarse_time_ms: time,
+                partition_principals,
                 ..Default::default()
             },
             |event, view| {
@@ -623,20 +655,9 @@ impl DerivedRequests {
                         errors.insert(key, DerivedFailure::MissingPayer);
                         continue;
                     };
-                    let Some(source) = source_label(&dictionary, input.class)
-                        .filter(|label| sink.is_some_and(|s| s.fits(label)))
-                    else {
+                    let Some(&(partition, issuer)) = partitions.get(&input.class) else {
                         errors.insert(key, DerivedFailure::Sink(Failure::Denied));
                         continue;
-                    };
-                    // Standing demand can run under a different principal from the sole reader.
-                    let issuer = match sole_reader(&source).map(str::parse::<MlDsa65Did>) {
-                        Some(Ok(reader)) => Some(reader.digest()),
-                        Some(Err(_)) => {
-                            errors.insert(key, DerivedFailure::Sink(Failure::Denied));
-                            continue;
-                        }
-                        None => None,
                     };
                     if now.saturating_sub(input.changed) < binding.debounce_ms {
                         continue;
@@ -670,9 +691,6 @@ impl DerivedRequests {
                         PayerConfig::Viewer => input.viewer.0,
                         PayerConfig::SpaceBudget(account) => account,
                     };
-                    let partition = issuer.map_or(0, |reader| {
-                        u32::from_le_bytes(reader[..4].try_into().unwrap()).max(1)
-                    });
                     overlay.upserts.push((
                         relation,
                         Row {

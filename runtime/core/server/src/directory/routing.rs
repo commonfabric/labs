@@ -4518,6 +4518,230 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         Ok(())
     }
 
+    fn fork_form(
+        live: &mut Live,
+        actor: Session,
+        request: commonfabric_core_compiler::CompileRequest,
+        compiled: Box<commonfabric_core_compiler::CompiledPlan>,
+    ) -> HostResult<(commonfabric_core_ir::identity::Id, u64)> {
+        let lineage = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?
+            .header
+            .lineage;
+        live.save_system(actor, lineage, request, compiled)?;
+        let app = live
+            .core
+            .instantiate_event(
+                actor,
+                lineage,
+                &Default::default(),
+                false,
+                crate::lifecycle::now() as i64,
+                Some((&[33; 32], live.position + 1)),
+            )
+            .unwrap();
+        for label in crate::exec_core::principal_labels(actor.principal) {
+            live.core.admin_class(label).unwrap();
+        }
+        let image = super::super::branch::Image::fork(live, actor.principal).unwrap();
+        let base = live.core.store().read(|s| s.image_positions())?.batch;
+        let branch = live
+            .core
+            .fork(
+                actor,
+                base,
+                crate::persistence::encode(&image)?,
+                crate::lifecycle::now() as i64,
+            )
+            .unwrap();
+        Ok((app.instance_id, branch))
+    }
+
+    #[test]
+    fn engine_admission_checks_scalar_and_roster_principals() -> HostResult<()> {
+        check_principal_admission(false)
+    }
+
+    #[test]
+    fn branch_admission_checks_scalar_and_roster_principals() -> HostResult<()> {
+        check_principal_admission(true)
+    }
+
+    fn check_principal_admission(on_branch: bool) -> HostResult<()> {
+        use crate::protocol::ReasonClass;
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+        use commonfabric_core_store::instances::Instance;
+
+        let source = r#"
+import {handler, pattern, UI, type Default, type PatternState, type Principal} from "@commonfabric/pattern-language";
+type State = {saved: Default<boolean, false>};
+const save = handler<{owner: Principal, roster: Principal[]}, State>((_, s) => { s.saved = true; });
+export const Form = pattern((s: PatternState<State>, { viewer }) => {
+    const submit = save(s);
+    return { [UI]: <button onClick={() => submit({owner: viewer, roster: [viewer]})}>
+        {s.saved ? "Saved" : "Ready"}
+    </button> };
+});
+"#;
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let response = compile_in_process(&request);
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        let handler = compiled.updated_lock.handlers.active["entry#save"];
+        let view = compiled.updated_lock.views.active["entry#Form.[UI]"];
+        let hash = compiled.plan_hash;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, mut output) = connect(&host);
+        Arc::get_mut(&mut peer).unwrap().engine = true;
+        let actor = peer.session;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let (instance, branch) = if on_branch {
+            let mut turn = shared.available(id).unwrap();
+            turn.slot.wake(shared, id)?;
+            let live = turn.slot.live.as_mut().unwrap();
+            let (instance, branch) = fork_form(live, actor, request, compiled)?;
+            (instance, Some(branch))
+        } else {
+            directory.park_idle(std::time::Duration::ZERO)?;
+            let path =
+                super::super::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+            let mut store = Store::open(path)?;
+            let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
+            let lineage = plan.header.lineage;
+            store.install_plan(&plan)?;
+            let root = Instance {
+                id: store.configured_instance(lineage)?,
+                lineage,
+                plan: commonfabric_core_ir::plan::PlanHash(hash),
+                owner: None,
+            };
+            store.write(|w| {
+                w.initialize_root(Some(actor.principal))?;
+                w.install_root_candidate(root)?;
+                w.set_root(Some(root.id))
+            })?;
+            use crate::{
+                exec_core::{Bootstrap, ExecSpaceCore},
+                http::PlanAssets,
+                queue::SpaceCore,
+            };
+            let assets = PlanAssets::from_store(&store, root.plan)?;
+            let (&relation, def) = plan.relations.first_key_value().unwrap();
+            let field = def.fields.keys().next().unwrap();
+            let seed = Bootstrap {
+                inputs: plan
+                    .inputs
+                    .keys()
+                    .map(|input| [input.0, relation.0, field.0])
+                    .collect(),
+                ..Default::default()
+            };
+            ExecSpaceCore::new(assets, vec![actor.principal], seed).open(&mut store)?;
+            store.park()?;
+            (root.id, None)
+        };
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let mut serve = |message| {
+            if !on_branch {
+                assert!(super::super::engine::handles(
+                    turn.slot.live.as_ref().unwrap(),
+                    &peer,
+                    &message,
+                    &shared.policy
+                ));
+            }
+            shared.serve(
+                &mut turn.slot,
+                &peer,
+                Request::View(message, Default::default()),
+                Options {
+                    branch,
+                    ..Default::default()
+                },
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )
+        };
+        serve(ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: id.to_vec(),
+            instance: instance.as_bytes().to_vec(),
+            view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        }))?;
+        let first = ServerMessage::decode(&output.try_recv()?.0)?;
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        let owner = || Argument::Principal(crate::auth::did(&actor.principal.0).as_str().into());
+        let reader = || Argument::Principal(crate::auth::did(&[9; 32]).as_str().into());
+        let invalid = || Argument::Principal("did:peer:3zQm".into());
+        for (n, principal, roster, valid) in [
+            (1, invalid(), vec![reader()], false),
+            (2, owner(), vec![reader(), invalid()], false),
+            (3, owner(), vec![reader(), owner()], true),
+        ] {
+            serve(ClientMessage::Event(crate::protocol::EventMessage {
+                space: id.to_vec(),
+                instance: instance.as_bytes().to_vec(),
+                handler,
+                plan: Some(hash),
+                arguments: encode_arguments(&[(0, principal), (1, Argument::Array(roster))].into())
+                    .unwrap(),
+                ..setter_message(n, "")
+            }))?;
+            let (frame, _) = FrameMessage::decode_batch(&output.try_recv()?.0)?;
+            let [outcome] = frame.outcomes.as_slice() else {
+                panic!("{frame:?}")
+            };
+            assert_eq!(outcome.client_event_id, [n; 32]);
+            if valid {
+                assert!(
+                    matches!(outcome.kind, Outcome::Committed { .. }),
+                    "{frame:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&outcome.kind, Outcome::Refused { reason } if reason.class() == ReasonClass::Invalid),
+                    "{frame:?}"
+                );
+                assert!(frame.deltas.is_empty());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn branch_draft_publishes_only_to_its_session_without_invalidating_other_spaces()
     -> HostResult<()> {
@@ -4566,39 +4790,10 @@ export const Form=pattern((s:PatternState<State>)=>({
         else {
             panic!()
         };
-        let lineage = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?
-            .header
-            .lineage;
         let hash = compiled.plan_hash;
         let lock = compiled.updated_lock.clone();
-        let actor = peer.session;
-        live.save_system(actor, lineage, request, compiled)?;
-        let app = live
-            .core
-            .instantiate_event(
-                actor,
-                lineage,
-                &Default::default(),
-                false,
-                now() as i64,
-                Some((&[33; 32], live.position + 1)),
-            )
-            .unwrap();
-        let instance = app.instance_id.as_bytes().to_vec();
-        for label in crate::exec_core::principal_labels(actor.principal) {
-            live.core.admin_class(label).unwrap();
-        }
-        let image = super::super::branch::Image::fork(live, actor.principal).unwrap();
-        let base = live.core.store().read(|s| s.image_positions())?.batch;
-        let branch = live
-            .core
-            .fork(
-                actor,
-                base,
-                crate::persistence::encode(&image)?,
-                now() as i64,
-            )
-            .unwrap();
+        let (instance, branch) = fork_form(live, peer.session, request, compiled)?;
+        let instance = instance.as_bytes().to_vec();
         let mut serve = |message, write: &mut bool| {
             shared.serve(
                 &mut turn.slot,

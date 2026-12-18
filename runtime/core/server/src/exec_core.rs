@@ -864,6 +864,7 @@ impl BrowserBindings {
                         field: *field,
                     }) || key
                         != &client::session_key(policy.instance, key.relation, policy.partition)
+                        || !crate::resolve::valid_principals(value)
                         || !client::valid_input(
                             plan,
                             &plan.relations[&key.relation].fields[field].ty,
@@ -1027,7 +1028,8 @@ impl BrowserBindings {
                 &message.arguments,
                 &supplied,
                 &resolved,
-            ) else {
+            )
+            .filter(crate::resolve::valid_principals) else {
                 return decline(ReasonClass::Invalid);
             };
             Some(event)
@@ -1057,6 +1059,7 @@ impl BrowserBindings {
                     .inputs
                     .values()
                     .any(|pair| pair == &(row.clone(), *field))
+                || !crate::resolve::valid_principals(value)
                 || !client::valid_input(
                     plan,
                     &plan.relations[&row.relation].fields[field].ty,
@@ -2182,7 +2185,8 @@ impl Bindings for BrowserBindings {
         let Some(event) = commonfabric_core_abi::event_arguments(
             &message.arguments,
             &read.labels.dictionary().public(),
-        ) else {
+        )
+        .filter(crate::resolve::valid_principals) else {
             return Ok(invalid);
         };
         let Some(relations) = client::event_relations(plan, handler.argument_row_type, &event)

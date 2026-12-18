@@ -1191,6 +1191,7 @@ impl Live {
             return Err(ReasonClass::Invalid);
         }
         if p.branch.is_some() {
+            crate::resolve::checked_event_arguments(&m.arguments)?;
             return Ok(message);
         }
         let store = self.core.store();
@@ -2004,6 +2005,7 @@ impl Execution<'_> {
                         .inputs
                         .values()
                         .any(|(key, f)| key == row && f == field)
+                    || !crate::resolve::valid_principals(value)
                     || !client::valid_input(
                         plan,
                         &plan.relations[&row.relation].fields[field].ty,
@@ -4006,7 +4008,7 @@ impl Live {
                 return None;
             }
             let ty = &plan.relations[&row.relation].fields[&field].ty;
-            if !client::valid_input(plan, ty, &value) {
+            if !crate::resolve::valid_principals(&value) || !client::valid_input(plan, ty, &value) {
                 return None;
             }
             edits.insert(
