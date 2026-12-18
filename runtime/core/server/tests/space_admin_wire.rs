@@ -4671,6 +4671,57 @@ async fn t_space_13_room_members_advance_and_end_in_the_revoking_frame() {
 }
 
 #[tokio::test]
+async fn membership_receipt_and_roster_precede_the_insertion_handler_delta() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"import {members,onInsert,handler,pattern,UI,type Principal,type PatternState,type Default} from '@commonfabric/pattern-language';
+    type State={notice:Default<string,"waiting">};
+    type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+    const record=handler<Entry,State>((_,s)=>{s.notice="recorded";});
+    export const Page=pattern((s:PatternState<State>)=>{
+        onInsert(members(),record(s));
+        return {[UI]:<div>{members().length} {s.notice}</div>};
+    });"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!()
+    };
+    let socket = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let (mut owner, first) = socket::subscription(
+        socket,
+        target.0.to_vec(),
+        instance.clone(),
+        false,
+        lock.views.active["entry#Page.[UI]"],
+    )
+    .await;
+    let grant = commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let [roster] = grant.deltas.as_slice() else {
+        panic!("{grant:?}")
+    };
+    assert_eq!(roster.sub_id, first.sub_id);
+    assert!(roster.positions.space > first.positions.space);
+    let (follow, ended) = FrameMessage::decode_batch(&receive(&mut owner).await).unwrap();
+    assert!(ended.is_empty() && follow.replies.is_empty());
+    let [notice] = follow.deltas.as_slice() else {
+        panic!("{follow:?}")
+    };
+    assert_eq!(notice.sub_id, first.sub_id);
+    assert!(notice.positions.space > roster.positions.space);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_space_13_member_rule_runs_without_a_subscription() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

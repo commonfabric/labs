@@ -889,32 +889,38 @@ impl Live {
                 presence_position: None,
             });
         }
-        match &message {
-            ClientMessage::Subscribe(m) if !once => {
-                peer.subs.lock().unwrap().insert(m.sub_id, id.to_vec());
-            }
+        let subscription = match &message {
+            ClientMessage::Subscribe(m) if !once => Some(m.sub_id),
             ClientMessage::Unsubscribe(m) => {
                 peer.subs.lock().unwrap().remove(&m.sub_id);
                 peer.rooms.lock().unwrap().retain(|e| e.sub_id != m.sub_id);
+                None
             }
-            _ => {}
-        }
+            _ => None,
+        };
 
         let size = message.encode()?.len();
-        if matches!(message, ClientMessage::Event(_)) {
-            engine.clients[&peer.id].session.expect_reply();
+        if writing {
+            for id in self.subscribers.keys() {
+                if let Some(client) = engine.clients.get(id) {
+                    paused
+                        .directory_frames()
+                        .insert(client.session.acting.id, None);
+                }
+            }
+        }
+        let session = &engine.clients[&peer.id].session;
+        if matches!(message, ClientMessage::Event(_))
+            && !paused.directory_frames().contains_key(&session.acting.id)
+        {
+            session.expect_reply();
         }
         let mode = if one_shot.is_some() {
             crate::queue::ViewMode::Once
         } else {
             crate::queue::ViewMode::Live
         };
-        queue.request_with_mode(
-            engine.clients[&peer.id].session.clone(),
-            message,
-            size,
-            mode,
-        )?;
+        queue.request_with_mode(session.clone(), message, size, mode)?;
         if writing {
             let directory = self
                 .application
@@ -924,6 +930,13 @@ impl Live {
             engine.publication = directory.stage_engine_rules(&store, id, peer)?;
         }
         let store = Self::pump(&mut self.engine, store, self.generation)?;
+        let engine = self.engine.as_mut().expect("active engine");
+        if let Some(sub) = subscription {
+            let session = engine.clients[&peer.id].session.acting.id;
+            if engine.paused().is_subscribed(session, sub) {
+                peer.subs.lock().unwrap().insert(sub, id.to_vec());
+            }
+        }
         if let Some(sub) = one_shot {
             peer.ids.lock().unwrap().end(id, sub);
         }
@@ -934,7 +947,36 @@ impl Live {
             self.core = resume(store)?;
         }
         if writing {
-            self.publish_response(target.ok_or("Missing event instance")?)?;
+            let mut frames = BrowserFrames::new();
+            let mut replies = Vec::new();
+            let mut pending = std::mem::take(engine.paused().directory_frames());
+            for (&id, client) in &engine.clients {
+                let Some(Some(frame)) = pending.remove(&client.session.acting.id) else {
+                    continue;
+                };
+                if id == peer.id {
+                    replies = frame.outcomes;
+                }
+                if !frame.deltas.is_empty() {
+                    frames.insert(
+                        id,
+                        FrameDelivery {
+                            deltas: frame.deltas,
+                            dictionaries: frame.dictionaries,
+                        },
+                    );
+                }
+            }
+            self.release_frames(
+                replies.into_iter().map(|reply| (peer.as_ref(), reply)),
+                frames,
+                true,
+                None,
+                super::routing::Publication::Application(
+                    target.ok_or("Missing event instance")?,
+                    None,
+                ),
+            )?;
         }
         Ok(self)
     }
@@ -980,6 +1022,7 @@ impl Live {
     }
 
     fn end_browser_reads(&self, peer: &Peer, ended: &mut Vec<(u32, u32)>) {
+        peer.update_presence(self.core.space_id(), |reads| *reads = Default::default());
         if let Some(engine) = &self.engine
             && let Some(client) = engine.clients.get(&peer.id)
         {
@@ -987,9 +1030,6 @@ impl Live {
                 .core
                 .borrow()
                 .subscription_requests(client.session.acting.id);
-            if let Some(relay) = peer.presence.get() {
-                relay.replace(peer.id, engine.id, Default::default());
-            }
             {
                 let mut subs = peer.subs.lock().unwrap();
                 let mut rooms = peer.rooms.lock().unwrap();
@@ -1060,6 +1100,7 @@ impl Live {
                         .role(peer.session.principal)
                         .is_some_and(|r| r.can_read())
                     {
+                        peer.update_presence(engine.id, |reads| *reads = Default::default());
                         peer.closed.cancel();
                     } else {
                         engine.queue.source_changed(client.session.acting.id);
@@ -1406,7 +1447,7 @@ impl Engine {
                 let Some(peer) = client.peer.upgrade() else {
                     continue;
                 };
-                if !peer.active() {
+                if !peer.active() || peer.closed.is_cancelled() {
                     peer.closed.cancel();
                     continue;
                 }

@@ -880,6 +880,44 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
 }
 
 #[test]
+fn an_oversized_group_fallback_is_discarded_after_serving_the_page() {
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    store
+        .write(|w| {
+            for n in 1..=1024 {
+                let mut row = ordered_row(&indexes, n, n as f64);
+                // The highest ranks share one group and exhaust the bounded walk.
+                row.fields.insert(KEY.0, Value::number(n.min(512) as f64));
+                w.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let query = SortedWindow {
+        rows: Some(2),
+        index: Index::Declared(2),
+        first: Some(commonfabric_core_exec::eval::indexed::groups::FirstRows {
+            grouped: Index::Declared(1),
+            demand: Default::default(),
+        }),
+        ..window()
+    };
+    let mut connection = store.reader().unwrap();
+    connection.take_work();
+    for _ in 0..2 {
+        let rows = connection
+            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&rows[0].id[..8], &1024u64.to_be_bytes());
+        assert_eq!(&rows[1].id[..8], &511u64.to_be_bytes());
+        assert_eq!(connection.take_work().combined_builds, 1);
+    }
+}
+
+#[test]
 fn t_view_26_first_rows_of_two_readable_classes_out_of_three() {
     use commonfabric_core_store::binding::groups::Groups;
     let (mut store, key, _labels) = ordered_fixture();

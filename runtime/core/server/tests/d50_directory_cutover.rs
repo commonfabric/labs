@@ -156,43 +156,59 @@ async fn a_browser_retains_its_template_and_checked_row_export_on_one_connection
     let data = tempfile::tempdir().unwrap();
     let (lock, plan, hash) = seed(data.path(), 7, COUNTER, &[1, 2]);
     let (addr, stop, task) = installed::serve(data.path()).await;
-    let (mut browser, _) = socket::connect_view(
-        addr,
-        7,
-        hash,
-        1,
-        false,
-        lock.views.active["entry#Board.[UI]"],
-    )
-    .await;
+    let connect = |signer| {
+        socket::connect_view(
+            addr,
+            7,
+            hash,
+            signer,
+            false,
+            lock.views.active["entry#Board.[UI]"],
+        )
+    };
+    let (mut browser, _) = connect(1).await;
+    let (mut observer, _) = connect(2).await;
     let count = lock.views.active["entry#Board.count"];
     assert!(plan.interface.outputs.contains_key(&ViewId(count)));
     subscribe_output(&mut browser, count, 2).await;
+    subscribe_output(&mut observer, count, 2).await;
     let mut row = row_tab(addr, browser.instance, count).await;
-    for i in 1..=2 {
-        bump(
-            &mut row,
-            hash,
-            plan.interface.verbs.keys().next().unwrap().0,
-            i,
-        )
-        .await;
-        assert!(!delta(&mut row, true).await.is_empty());
-        let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
-            panic!("Expected a joint publication")
-        };
-        assert_eq!(frame.deltas.len(), 2, "{frame:?}");
-        for id in [1, 2] {
-            let change = frame.deltas.iter().find(|d| d.sub_id == id).unwrap();
-            assert!(
-                change
-                    .delta
-                    .windows(8)
-                    .any(|v| v == f64::from(i).to_le_bytes())
-            );
+    for i in 1..=3 {
+        let from_browser = i == 2;
+        if from_browser {
+            bump(&mut browser, hash, lock.handlers.active["entry#bump"], i).await;
+        } else {
+            bump(
+                &mut row,
+                hash,
+                plan.interface.verbs.keys().next().unwrap().0,
+                i,
+            )
+            .await;
+        }
+        assert!(!delta(&mut row, !from_browser).await.is_empty());
+        for (socket, author) in [(&mut browser, from_browser), (&mut observer, false)] {
+            let ServerMessage::Frame(frame) = socket::receive(socket).await else {
+                panic!("Expected a joint publication")
+            };
+            assert_eq!(frame.replies.len(), usize::from(author), "{frame:?}");
+            if author {
+                assert_eq!(frame.replies[0].client_event_id, [i; 32]);
+                assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+            }
+            assert_eq!(frame.deltas.len(), 2, "{frame:?}");
+            for id in [1, 2] {
+                let change = frame.deltas.iter().find(|d| d.sub_id == id).unwrap();
+                assert!(
+                    change
+                        .delta
+                        .windows(8)
+                        .any(|v| v == f64::from(i).to_le_bytes())
+                );
+            }
         }
     }
-    drop((browser, row));
+    drop((browser, observer, row));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

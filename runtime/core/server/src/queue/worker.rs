@@ -386,6 +386,16 @@ fn open_queue_writer(
 }
 
 impl Paused {
+    pub(crate) fn is_subscribed(&self, session: SessionId, sub: u32) -> bool {
+        self.subscribed.is_subscribed(session, sub)
+    }
+
+    /// The directory joins these sessions' next event batch with row exports
+    /// before encoding the frame, including any browser-only instructions.
+    pub(crate) fn directory_frames(&mut self) -> &mut BTreeMap<SessionId, Option<FrameMessage>> {
+        &mut self.subscribed.directory_frames
+    }
+
     pub(crate) fn sequencing(&mut self) -> &mut SequencerState {
         &mut self.sequencing
     }
@@ -1130,6 +1140,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
 
 #[derive(Default)]
 struct Subscriptions {
+    directory_frames: BTreeMap<SessionId, Option<FrameMessage>>,
     editors: editors::Relay,
     sessions: HashMap<SessionId, (ActingSession, HashSet<u32>)>,
     demand_changed: bool,
@@ -1212,7 +1223,13 @@ impl Subscriptions {
             ended.entry(*id).or_default().push(first);
         }
         for (id, frame) in frames {
-            if let Some(session) = active.get(&id) {
+            if !events.is_empty()
+                && let Some(pending) = self.directory_frames.get_mut(&id)
+            {
+                if pending.replace(frame).is_some() {
+                    return Err("Multiple batches in one directory event".into());
+                }
+            } else if let Some(session) = active.get(&id) {
                 session.enqueue(
                     ServerMessage::Frame(frame),
                     ended.get(&id).map_or(&[], Vec::as_slice),

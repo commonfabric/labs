@@ -3406,14 +3406,6 @@ impl Shared {
                     live.retire_engine()?;
                 }
                 let live = slot.live.as_mut().expect("live directory entry");
-                if committed
-                    && changed
-                    && matches!(verb, SpaceVerbId::Grant | SpaceVerbId::Redeem)
-                    && let Some(member) = live.core.inserted_member(membership_position)
-                {
-                    slot.update(|live| live.member_inserted(member.id, &self.policy))?;
-                }
-                let live = slot.live.as_mut().expect("live directory entry");
                 let event = EventOutcome {
                     client_event_id: m.client_event_id.clone(),
                     kind: result,
@@ -3452,7 +3444,15 @@ impl Shared {
                         Publication::Space
                     },
                 )?;
-                if live.core.deleted() {
+                // An insertion handler can commit and publish its own delta.
+                // Queue the membership receipt and its roster first.
+                if committed
+                    && changed
+                    && matches!(verb, SpaceVerbId::Grant | SpaceVerbId::Redeem)
+                    && let Some(member) = live.core.inserted_member(membership_position)
+                {
+                    slot.update(|live| live.member_inserted(member.id, &self.policy))?;
+                } else if live.core.deleted() {
                     self.delete(id, slot)?;
                 }
                 return Ok(());
@@ -4112,7 +4112,6 @@ impl Live {
         );
         if let Some(engine) = &self.engine
             && let ServerMessage::Frame(batch) = &message
-            && !batch.replies.is_empty()
             && !batch.deltas.is_empty()
         {
             engine.published(peer, batch);
@@ -5080,8 +5079,10 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
 
     #[test]
     fn a_mounted_roster_keeps_the_editor_stream_and_presence_grant() -> HostResult<()> {
-        check_editor_stream(
-            r#"
+        check_editor_stream(MOUNTED_EDITOR)
+    }
+
+    const MOUNTED_EDITOR: &str = r#"
 import {handler,members,pattern,UI,type PatternState,type Default,type Text} from "@commonfabric/pattern-language";
 const Roster = pattern((s: PatternState<{}>) => ({[UI]:<p>{members().length}</p>}));
 interface PageState { body: Default<Text,"">; title: Default<string,""> }
@@ -5089,18 +5090,10 @@ const rename = handler<void,PageState>((_,s)=>{s.title="Named";});
 export const Page = pattern((s: PatternState<PageState>) => ({
     title:s.title, rename:rename(s), [UI]:<div><cf-code-editor $value={s.body}/><Roster/></div>
 }));
-"#,
-        )
-    }
+"#;
 
-    fn check_editor_stream(source: &str) -> HostResult<()> {
-        use commonfabric_core_abi::collaborative::{
-            Action, Delivery, Editor, Request as Control, Update,
-        };
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_lease, mut peer, mut output) = connect(&host);
-        Arc::get_mut(&mut peer).unwrap().engine = true;
-        use commonfabric_core_protocol::presence::{Channel, Owner, PresenceLimits};
+    fn connect_presence(peer: &Peer) {
+        use commonfabric_core_protocol::presence::PresenceLimits;
         let relay = crate::presence::dispatch::Relay::new(PresenceLimits {
             max_presence_bytes: 256,
             max_presence_rate_per_sec: 30,
@@ -5111,6 +5104,148 @@ export const Page = pattern((s: PatternState<PageState>) => ({
         .unwrap();
         relay.connect(peer.id, peer.session.principal.0);
         assert!(peer.presence.set(relay).is_ok());
+    }
+
+    #[test]
+    fn leave_clears_presence_for_a_browser_with_a_row_export() -> HostResult<()> {
+        use commonfabric_core_exec::space_instance::SpaceVerb;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_owner, owner, _) = connect(&host);
+        let (_lease, mut peer, mut output) = connect_as(&host, AuthorityCase::Direct, 4);
+        Arc::get_mut(&mut peer).unwrap().engine = true;
+        connect_presence(&peer);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, space_instance) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        grant_role(live, &owner, 2, &peer, Role::Writer)?;
+        let (instance, _, export, _) = install_setter(live, &owner, MOUNTED_EDITOR)?;
+        let plan = live.instance_plan(&peer, instance, None).unwrap();
+        let view = plan.plan.interface.text_editors.keys().next().unwrap().0;
+        subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 1)?;
+        subscribe_preview(shared, &mut turn, &peer, &mut output, instance, export, 2)?;
+        assert!(
+            turn.slot.live.as_ref().unwrap().subscribers[&peer.id]
+                .demands
+                .contains_key(&2)
+        );
+        assert!(
+            peer.presence_reads.lock().unwrap()[&id]
+                .engine
+                .contains_key(&1)
+        );
+        let event = crate::protocol::EventMessage {
+            space: id.to_vec(),
+            instance: space_instance.to_vec(),
+            handler: SpaceVerbId::Leave as u32,
+            arguments: SpaceVerb::Leave.arguments(),
+            session_values: vec![],
+            ..setter_message(54, "")
+        };
+        shared.serve(
+            &mut turn.slot,
+            &peer,
+            Request::View(ClientMessage::Event(event), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            &mut false,
+        )?;
+        let (frame, ended) = FrameMessage::decode_batch(&output.try_recv()?.0)?;
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+            "{frame:?}"
+        );
+        assert_eq!(
+            ended.iter().map(|e| e.sub_id).collect::<BTreeSet<_>>(),
+            [1, 2].into()
+        );
+        assert!(!peer.presence_reads.lock().unwrap().contains_key(&id));
+        Ok(())
+    }
+
+    #[test]
+    fn refused_browser_subscriptions_leave_quota_for_a_valid_mount() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, mut output) = connect(&host);
+        let config = Arc::get_mut(&mut peer).unwrap();
+        config.engine = true;
+        config.limits.max_subscriptions_per_session = 2;
+        config.limits.max_queue_bytes = 1024;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, ..) = install_setter(live, &peer, MOUNTED_EDITOR)?;
+        let plan = live.instance_plan(&peer, instance, None).unwrap();
+        let view = plan.plan.interface.text_editors.keys().next().unwrap().0;
+        for sub_id in 1..=4 {
+            let oversized = sub_id % 2 == 0;
+            let request = ClientMessage::Subscribe(SubscribeMessage {
+                sub_id,
+                request_id: sub_id,
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                view: if oversized { view } else { u32::MAX },
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: if oversized {
+                    (0..40).map(|n| [n; 32]).collect()
+                } else {
+                    vec![]
+                },
+                positions: None,
+                include_changes: false,
+            });
+            shared.serve(
+                &mut turn.slot,
+                &peer,
+                Request::View(request, Default::default()),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )?;
+            let ServerMessage::Refusal(refusal) = ServerMessage::decode(&output.try_recv()?.0)?
+            else {
+                panic!()
+            };
+            assert_eq!(matches!(refusal.reason, Refusal::Busy { .. }), oversized);
+            assert!(peer.subs.lock().unwrap().is_empty());
+        }
+        subscribe_preview(shared, &mut turn, &peer, &mut output, instance, view, 5)
+    }
+
+    fn check_editor_stream(source: &str) -> HostResult<()> {
+        use commonfabric_core_abi::collaborative::{
+            Action, Delivery, Editor, Request as Control, Update,
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, mut output) = connect(&host);
+        Arc::get_mut(&mut peer).unwrap().engine = true;
+        use commonfabric_core_protocol::presence::{Channel, Owner};
+        connect_presence(&peer);
         let root = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
             root.path(),

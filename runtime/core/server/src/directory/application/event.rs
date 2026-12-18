@@ -3691,8 +3691,13 @@ impl Live {
                     prepared,
                     None,
                 )?;
-                let store =
-                    Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
+                let (store, frames) = Self::install_batch_for(
+                    &mut self.engine,
+                    &mut self.application,
+                    store,
+                    &report,
+                    self.subscribers.keys().copied().collect(),
+                )?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
                 self.position = self
@@ -3700,6 +3705,13 @@ impl Live {
                     .store()
                     .reader()?
                     .read(|s| Ok(s.image_positions()?.space_position + 1))?;
+                self.release_frames(
+                    None,
+                    frames,
+                    true,
+                    None,
+                    Publication::Application(target.instance, None),
+                )?;
             }
         }
         Ok(self)
