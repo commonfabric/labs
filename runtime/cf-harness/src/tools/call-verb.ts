@@ -385,6 +385,9 @@ export const createCallVerbTool = (
     );
     if (!piece.ok) return fail(piece.message);
 
+    // The event is the model's, so it carries what the run read: the call
+    // hands the run's confidentiality with it, and the handler's writes carry
+    // it to the commit, where writer-fit measures it like any other write's.
     // Awaited to its settlement rather than raced with the run's abort: a
     // handler that commits after the tool had answered "cancelled" would be
     // a write the run reported as not made.
@@ -394,6 +397,9 @@ export const createCallVerbTool = (
       piece.cell.getAsNormalizedFullLink(),
       name,
       input.event,
+      {
+        eventConfidentiality: context.toolInputCfcLabel?.confidentiality ?? [],
+      },
     );
     // SHORTCUT (2026-10-12): a failing handler's message, its thrown text
     // included, reaches the model as written. A handler over data the model
