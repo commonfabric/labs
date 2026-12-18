@@ -142,6 +142,8 @@ describe("the repository's gate suites", () => {
       .toEqual(["check-iframe-bundles"]);
     expect(reached("base/pattern-language/deno.jsonc"))
       .toContain("check-iframe-bundles");
+    expect(reached("patterns/showcase/guest-actions.mts"))
+      .toContain("check-iframe-bundles");
     expect(reached("base/pattern-language/guest/connect.ts"))
       .toContain("check-iframe-bundles");
     // Every file the CFC rule governs reaches the gate scanning it, by
@@ -412,7 +414,7 @@ describe("the repository's gate suites", () => {
     // A module other packages import reaches their groups too, and no
     // group it imports from.
     const shared = typecheck.unitsForChange!(
-      new Set(["runtime/runner/src/cell.ts"]),
+      new Set(["runtime/runner/src/index.ts"]),
     );
     expect(shared).toContain("runner");
     expect(shared).toContain("piece");

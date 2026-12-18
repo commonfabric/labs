@@ -1,5 +1,5 @@
-//! LIFE-80 reviews use a test-owned session and the installed singleton row.
-//! Only the explicit review step signs. Its event is the template's input hole.
+//! Signs the projected event with the actor's test session. Named surfaces
+//! require an explicit review. A reviewed template signs on activation.
 
 use super::*;
 use commonfabric_core_exec::cfc::{ReviewTarget, Session, review_hex as hex};
@@ -8,17 +8,61 @@ use commonfabric_core_kernel::trusted::{
     Transaction, Values,
 };
 
+/// Only the control resolver can supply a rendered template action.
+pub(super) enum Surface<'a> {
+    Named(&'a UiContract),
+    Template {
+        hash: [u8; 32],
+        node: u32,
+        owner: [u8; 32],
+    },
+}
+
+/// The binding committed to by the nonce and signed by the test actor.
+pub(super) struct ActionTarget {
+    pub plan: PlanHash,
+    pub handler: HandlerId,
+    pub instance: [u8; 32],
+    pub owner: [u8; 32],
+    pub template: String,
+    pub action: String,
+}
+
+impl From<&ReviewTarget> for ActionTarget {
+    fn from(target: &ReviewTarget) -> Self {
+        Self {
+            plan: target.plan,
+            handler: target.handler,
+            instance: target.instance,
+            owner: *target.row.id.as_bytes(),
+            template: ReviewTarget::template_hash(target.handler, &target.contract),
+            action: target.contract.action.clone(),
+        }
+    }
+}
+
 pub(super) struct Review {
     record: NonceRecord,
     arguments: String,
     claimed: bool,
 }
 
+pub(super) enum Verification {
+    Named(ReviewTarget),
+    Template(PlanHash, HandlerId, u64),
+}
+
+impl From<ReviewTarget> for Verification {
+    fn from(target: ReviewTarget) -> Self {
+        Self::Named(target)
+    }
+}
+
 impl Review {
     pub fn issue(
         actor: &setup::Actor,
         session: usize,
-        target: &ReviewTarget,
+        target: ActionTarget,
         nonce: [u8; 32],
         positions: &commonfabric_core_store::image::Positions,
         now: u64,
@@ -33,10 +77,10 @@ impl Review {
                 issued_at: now,
                 expires_at: now + 60_000,
                 instance: hex(&target.instance),
-                owning_row: hex(target.row.id.as_bytes()),
+                owning_row: hex(&target.owner),
                 plan_hash: hex(&target.plan.0),
-                template_hash: ReviewTarget::template_hash(target.handler, &target.contract),
-                action_node: target.contract.action.clone(),
+                template_hash: target.template,
+                action_node: target.action,
                 positions: [
                     ("space".into(), positions.space_position),
                     ("batch".into(), positions.batch),
@@ -49,12 +93,16 @@ impl Review {
         }
     }
 
-    pub fn sign(&self, actor: &setup::Actor, surface: &UiContract) -> Result<SignedGesture> {
+    pub fn sign(
+        &self,
+        actor: &setup::Actor,
+        surface: Option<&UiContract>,
+    ) -> Result<SignedGesture> {
         let r = &self.record;
         let payload = json!({
             "plan_hash": r.plan_hash,
-            "template_hash": ReviewTarget::template_hash(HandlerId(r.claim_class), surface),
-            "action_node": surface.action,
+            "template_hash": surface.map_or_else(|| r.template_hash.clone(), |s| ReviewTarget::template_hash(HandlerId(r.claim_class), s)),
+            "action_node": surface.map_or(&r.action_node, |s| &s.action),
             "instance": r.instance,
             "owning_row": r.owning_row,
             "positions": r.positions,
@@ -77,26 +125,27 @@ impl Review {
         &mut self,
         actor: &setup::Actor,
         session: &mut Session,
-        target: ReviewTarget,
+        target: impl Into<Verification>,
         signed: &SignedGesture,
         now: u64,
     ) -> std::result::Result<(), Refusal> {
         let r = self.record.clone();
-        session.verify_review(
-            actor,
-            self,
-            Request {
-                session: &r.session,
-                key: &actor.session.session_signing_key,
-                instance: &r.instance,
-                owning_row: &r.owning_row,
-                action_node: &r.action_node,
-                now,
-                gesture: Some(signed),
-                presence: None,
-            },
-            target,
-        )
+        let request = Request {
+            session: &r.session,
+            key: &actor.session.session_signing_key,
+            instance: &r.instance,
+            owning_row: &r.owning_row,
+            action_node: &r.action_node,
+            now,
+            gesture: Some(signed),
+            presence: None,
+        };
+        match target.into() {
+            Verification::Named(target) => session.verify_review(actor, self, request, target),
+            Verification::Template(plan, handler, ingress) => {
+                session.verify_template(actor, self, request, (plan, handler, ingress))
+            }
+        }
     }
 }
 
@@ -171,13 +220,13 @@ mod tests {
         let mut review = Review::issue(
             &actor,
             1,
-            &target(),
+            (&target()).into(),
             [4; 32],
             &Default::default(),
             42,
             b"event",
         );
-        let signed = review.sign(&actor, &target().contract).unwrap();
+        let signed = review.sign(&actor, Some(&target().contract)).unwrap();
         let mut signed = SignedGesture::decode_evidence(&signed.encode_evidence()).unwrap();
         signed.signature[0] ^= 1;
         assert_eq!(

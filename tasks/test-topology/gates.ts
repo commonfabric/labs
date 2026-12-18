@@ -65,6 +65,12 @@ function denoTask(name: string): string[] {
 export const IFRAME_BUNDLE_PATTERNS: readonly string[] = [
   "patterns/examples/guest-counter/",
   "patterns/examples/guest-list/",
+  "patterns/showcase/iframe-firebreak-commons/",
+  "patterns/showcase/iframe-impossible-machine/",
+  "patterns/showcase/iframe-orbital-salvage-yard/",
+  "patterns/showcase/iframe-ring-loops/",
+  "patterns/showcase/iframe-shared-tape-lab/",
+  "patterns/showcase/iframe-signal-atlas/",
 ];
 
 /** The workspace packages whose sources the guest bundles inline. */
@@ -272,6 +278,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     // directories holding a bundle.
     reachedBy: [
       ...IFRAME_BUNDLE_PATTERNS,
+      "patterns/showcase/guest-actions.mts",
       "base/pattern-language/deno.jsonc",
       "base/pattern-language/guest/",
       ...IFRAME_BUNDLE_PACKAGES.flatMap((member) => [
