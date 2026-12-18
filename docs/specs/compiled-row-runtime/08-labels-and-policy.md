@@ -1304,3 +1304,22 @@ proposed.
 - **What a frame tick costs.** Releasing to cleared viewers each frame gives
   a weaker timing bound than shaping per second, and the ruling may attach
   conditions.
+- **Integrity records that name one event.** Some integrity atoms name one
+  message or one ingested value, so rows written by different events hold
+  different integrity records. LABEL-1 interns these apart from
+  confidentiality classes, and STORE-66 reclaims them. Two places do work
+  per distinct record. A requirement (LABEL-22, LABEL-92) is decided and
+  memoized per pair of record and requirement, so a requirement that every
+  message from one sender meets is decided once per message. A grouped
+  derived relation keeps one partial per integrity record of its
+  contributors
+  ([Derived relations](07-queries-views-and-rules.md#derived-relations)), so
+  a count of the tasters' ratings of each flavor holds one partial per
+  rating when each rating has its own record, and each viewer's aggregate
+  combines all of them. A requirement could instead be decided against the
+  class of records that the per-event atoms refine, such as every message
+  from one sender, with the per-event atoms kept only so that values of
+  different events are not combined, and a partial could then be kept per
+  class. Whether the CFC specification allows that, and where it states the
+  role of per-event atoms, is not established, and this specification
+  states neither.

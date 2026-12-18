@@ -1081,3 +1081,16 @@ after the database is closed and reopened.
 - **Redelivery without a seek.** If the retry seek of STORE-18 shows in the
   one-event figure, a retry key that increases per client lets admission
   decide from memory.
+- **What a relation costs before it holds a row.** Each relation is one
+  table with an index on expiry, one on the owner, and one for each index
+  the plan declares (STORE-6). Each is a B-tree of at least one page. A
+  space holds one relation for each stored declaration of every plan
+  installed in it, whatever the number of instances, so a space with many
+  installed patterns holds many tables of few rows. SQLite reads the whole
+  schema when a connection first runs a statement, so a wake reads every
+  table and index definition in the file. STORE-58 bounds the pages a wake
+  reads by the space's history but not by the number of installed plans.
+  Keeping an index in both orders, or letting a window's index hold the
+  row's columns, which STORE-7 rules out, multiplies the count. The bytes
+  and the wake time per installed relation are not measured, and whether
+  the small relations of one plan should share a table is not decided.
