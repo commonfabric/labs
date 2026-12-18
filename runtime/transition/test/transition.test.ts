@@ -585,8 +585,8 @@ describe("runTransition()", () => {
       );
       expect(report.viewers.flatMap((v) => v.differences)).toEqual([]);
       expect(
-        report.viewers.slice(0, 4).map((v) => [v.matches, v.unchecked.length]),
-      ).toEqual([[21, 0], [21, 0], [21, 0], [8, 0]]);
+        report.viewers.slice(0, 4).map((v) => [v.matches, v.unchecked]),
+      ).toEqual([19, 19, 19, 6].map((n) => [n, ["local", "note"]]));
       expect(report.viewers.every((v) => v.viewer !== v.represents)).toBe(true);
       await reopen(options, report, async (url) => {
         const server = { url, server: report.server };
@@ -1074,6 +1074,7 @@ describe("runTransition()", () => {
           { did: owner.did, role: "OWNER" },
           current.acl,
         );
+        expect(result.unchecked).toEqual([]);
         expect(result.differences).toEqual([{
           file: "board.sqlite",
           id: "a-post",

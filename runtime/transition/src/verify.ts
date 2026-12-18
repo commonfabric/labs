@@ -27,7 +27,10 @@ export interface ViewerResult {
   matches: number;
   role: Member["role"] | "outsider";
   represents?: string;
+
+  /** Carried personal notes whose name and text this viewer cannot read. */
   unchecked: string[];
+
   differences: {
     file: string;
     id: string;
@@ -165,7 +168,7 @@ export async function compareViews(
           }
           // A temporary role cannot stand in for the recipient's identity.
           if (!allowed || recipient.did !== key.did) {
-            result.matches++;
+            result.unchecked.push(id);
             continue;
           }
           const name = getAtPath(row.document?.value, map.fields.name.path);
