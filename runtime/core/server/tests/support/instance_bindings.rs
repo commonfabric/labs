@@ -753,6 +753,15 @@ fn team(member: u8) -> Value {
 
 #[tokio::test]
 async fn revoking_team_membership_keeps_the_sibling_live_on_the_same_socket() {
+    check_team_withdrawal(team(1)).await;
+}
+
+#[tokio::test]
+async fn emptying_the_team_keeps_the_sibling_live_and_restores_the_view_on_the_same_socket() {
+    check_team_withdrawal(Value::Array(vec![])).await;
+}
+
+async fn check_team_withdrawal(replacement: Value) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -787,7 +796,7 @@ async fn revoking_team_membership_keeps_the_sibling_live_on_the_same_socket() {
     shows(ServerMessage::decode(&bytes).unwrap(), "sibling");
 
     let roster = card.exports.active["input:entry#Page.team"];
-    bind_input(&mut owner, target, app.1, roster, 14, team(1)).await;
+    bind_input(&mut owner, target, app.1, roster, 14, replacement).await;
     assert_removed(&only_delta(&mut reader, 1).await);
     assert!(matches!(
         open(&server, 2, app, &card).await,

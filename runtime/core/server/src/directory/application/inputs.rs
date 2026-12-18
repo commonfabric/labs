@@ -488,6 +488,9 @@ pub(crate) fn roles_with_references(
             _ => return None,
         };
         let names = match value {
+            // An empty roster is a valid binding, but the instance has no
+            // resolvable audience until the role has a member again.
+            Value::Array(items) if items.is_empty() => return None,
             Value::Array(items) => items
                 .iter()
                 .map(|v| principal(v.as_ref()?))
