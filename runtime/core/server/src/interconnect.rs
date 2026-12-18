@@ -23,7 +23,7 @@ use std::{
     collections::BTreeMap,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
 };
 
 use commonfabric_core_identity::MlDsa65Did;
@@ -569,6 +569,7 @@ pub fn server_config(
 pub struct Interconnect {
     pub(crate) endpoint: quinn::Endpoint,
     pub(crate) gate: Arc<dyn InterconnectGate>,
+    pub(crate) spaces: SpaceControl,
 }
 
 impl Interconnect {
@@ -581,10 +582,55 @@ impl Interconnect {
         Ok(Self {
             endpoint: quinn::Endpoint::server(config, address)?,
             gate,
+            spaces: SpaceControl::default(),
         })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.endpoint.local_addr()
+    }
+
+    /// Acts on the spaces of the server that accepts this interconnect.
+    pub fn spaces(&self) -> SpaceControl {
+        self.spaces.clone()
+    }
+}
+
+/// Acts on the spaces of the server that accepts an [`Interconnect`], from
+/// when it starts serving them until it stops. Every clone acts on the same
+/// server.
+#[derive(Clone, Default)]
+pub struct SpaceControl(Arc<OnceLock<Weak<crate::directory::Shared>>>);
+
+impl SpaceControl {
+    pub(crate) fn attach(&self, directory: &Arc<crate::directory::Shared>) {
+        let _ = self.0.set(Arc::downgrade(directory));
+    }
+
+    /// Closes every file the server holds open for `space`, a canonical
+    /// space DID, leaving its database checkpointed, so that the space's
+    /// own files hold all of it: its record, its data directory and its
+    /// restore journal.
+    ///
+    /// Only for a space the gate refuses. Eviction waits until
+    /// [`drained`](InterconnectGate::drained), and then until the space's
+    /// writer is free. The server forgets the space as if it had exited:
+    /// the next request the gate admits reopens it from its files,
+    /// recovering it first if it had effects still to deliver, and any
+    /// session subscribed to it must subscribe again.
+    pub async fn evict_space(&self, space: &str) -> crate::HostResult<()> {
+        let id = space
+            .parse::<MlDsa65Did>()
+            .ok()
+            .filter(|did| did.as_str() == space)
+            .ok_or("Not a canonical space DID")?
+            .digest();
+        let directory = self
+            .0
+            .get()
+            .ok_or("The interconnect's server has not started")?
+            .upgrade()
+            .ok_or("The interconnect's server has stopped")?;
+        directory.evict(id).await
     }
 }

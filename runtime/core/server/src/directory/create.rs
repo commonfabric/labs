@@ -21,7 +21,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
 use super::restore::{Restore, read_restore, record_bound};
-use super::{Follow, SpaceId, catalog::Catalog, layout, routing::Subscriber};
+use super::{
+    Follow, SpaceId,
+    catalog::{Active, Catalog},
+    layout,
+    routing::Subscriber,
+};
 use crate::{
     HostResult,
     auth::{decode_hex, did, hex},
@@ -206,6 +211,8 @@ pub(crate) struct SpaceSlot {
     pub(super) live: Option<Box<Live>>,
     pub(super) last_activity: Instant,
     pub(super) delivering: Option<Arc<tokio::sync::Notify>>,
+    /// Aborts the task that owns `delivering`.
+    pub(super) delivery: Option<futures_util::future::AbortHandle>,
 }
 
 impl SpaceSlot {
@@ -216,6 +223,7 @@ impl SpaceSlot {
             live: None,
             last_activity: Instant::now(),
             delivering: None,
+            delivery: None,
         }
     }
 
@@ -685,6 +693,9 @@ pub(crate) struct Shared {
     weak: std::sync::Weak<Self>,
     /// Decides which spaces this host may write. Every turn answers to it.
     gate: Option<Arc<dyn InterconnectGate>>,
+    /// The recovery of each space that a gated directory defers until the
+    /// gate admits it.
+    recovering: Mutex<BTreeMap<SpaceId, Recovery>>,
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
@@ -727,6 +738,15 @@ pub(super) fn replace(path: &Path, bytes: &[u8]) -> HostResult<()> {
     #[cfg(feature = "measure")]
     super::measurement::record(super::measurement::Observation::Checkpoint(0));
     Ok(())
+}
+
+/// What a gated directory still owes a space the catalog marks open.
+#[derive(Clone, Copy)]
+enum Recovery {
+    /// The catalog's entry, which the first admitted turn reconciles.
+    Due(Active),
+    /// Reconciled, with effects that its waiting task delivers.
+    Deliver,
 }
 
 // Return the parent handle at the rename boundary. Once the record has
@@ -772,7 +792,8 @@ impl Directory {
     }
 
     /// Opens a directory that writes a space only while `gate` admits it.
-    /// Opening still recovers the spaces that were open at the last exit.
+    /// A space that was open at the last exit is recovered under the first
+    /// turn the gate admits, and its files are untouched until then.
     pub(crate) fn gated(
         path: &Path,
         policy: CreationPolicy,
@@ -879,7 +900,14 @@ impl Directory {
         }
         let catalog = Catalog::open(&root, import)?;
         let mut deadlines = Vec::new();
-        let resume = reconcile(&root, &policy, &effects, &catalog, &mut deadlines)?;
+        let (resume, deferred) = if gate.is_some() {
+            (vec![], catalog.recovery()?)
+        } else {
+            (
+                reconcile(&root, &policy, &effects, &catalog, &mut deadlines)?,
+                vec![],
+            )
+        };
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
@@ -887,6 +915,7 @@ impl Directory {
             failed_effects: Default::default(),
             weak: weak.clone(),
             gate,
+            recovering: Default::default(),
             file_deadlines: Default::default(),
             #[cfg(test)]
             collected: Default::default(),
@@ -926,6 +955,9 @@ impl Directory {
         }
         for id in resume {
             shared.deliver_once_admitted(id);
+        }
+        for active in deferred {
+            shared.defer_recovery(active);
         }
         let sweeper = Sweeper::start(shared.clone())?;
         Ok(Self { shared, sweeper })
@@ -1021,51 +1053,66 @@ fn reconcile(
 ) -> HostResult<Vec<SpaceId>> {
     let mut resume = vec![];
     for active in catalog.recovery()? {
-        let id = active.id;
-        let recovered = SpaceSlot::new(read_registration(root, id)?);
-        match recovered.record {
-            Registration::Active { owner, .. } if owner == active.owner => {
-                if let Some(live) = recovered.open(root, policy, id, effects)? {
-                    super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
-                    let live = live.drain_issues(None, policy)?.0;
-                    if !live.core.store().list_follows()?.is_empty() {
-                        catalog.replace_follows(id, &super::follow::index(&live)?)?;
-                        checkpoint(root, id, live.core.store())?;
-                    }
-                    if !live.core.store().revocations(PrincipalId(id))?.is_empty() {
-                        checkpoint(root, id, live.core.store())?;
-                    }
-                    let journal = layout::locate(&root.join("restore"), id)?;
-                    catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
-                    deadlines.extend(
-                        live.application
-                            .issue_deadlines
-                            .iter()
-                            .map(|(&ingress, &at)| (id, ingress, at)),
-                    );
-                    let pending = live.application.pending;
-                    let dirty = live.park()?;
-                    if pending {
-                        resume.push(id);
-                    } else if !dirty {
-                        catalog.parked(id)?;
-                    }
-                    continue;
-                }
-                publish(root, id, &Registration::Deleted)?.sync_all()?;
-            }
-            Registration::Deleted => (),
-            Registration::Unknown if active.creating => {
-                remove_unpublished(root, id)?;
-                catalog.release(id)?;
-                continue;
-            }
-            _ => return Err("Missing or inconsistent active registration".into()),
+        if reconcile_space(root, policy, effects, catalog, active, deadlines)? {
+            resume.push(active.id);
         }
-        remove_data(root, id)?;
-        catalog.release(id)?;
     }
     Ok(resume)
+}
+
+/// Finishes one space the catalog marks open: recovers and parks a
+/// published space, or removes a deleted or unpublished one. Returns
+/// whether the space has effects to deliver.
+fn reconcile_space(
+    root: &Path,
+    policy: &CreationPolicy,
+    effects: &Registries,
+    catalog: &Catalog,
+    active: Active,
+    deadlines: &mut Vec<(SpaceId, u64, u64)>,
+) -> HostResult<bool> {
+    let id = active.id;
+    let recovered = SpaceSlot::new(read_registration(root, id)?);
+    match recovered.record {
+        Registration::Active { owner, .. } if owner == active.owner => {
+            if let Some(live) = recovered.open(root, policy, id, effects)? {
+                super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
+                let live = live.drain_issues(None, policy)?.0;
+                if !live.core.store().list_follows()?.is_empty() {
+                    catalog.replace_follows(id, &super::follow::index(&live)?)?;
+                    checkpoint(root, id, live.core.store())?;
+                }
+                if !live.core.store().revocations(PrincipalId(id))?.is_empty() {
+                    checkpoint(root, id, live.core.store())?;
+                }
+                let journal = layout::locate(&root.join("restore"), id)?;
+                catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
+                deadlines.extend(
+                    live.application
+                        .issue_deadlines
+                        .iter()
+                        .map(|(&ingress, &at)| (id, ingress, at)),
+                );
+                let pending = live.application.pending;
+                let dirty = live.park()?;
+                if !pending && !dirty {
+                    catalog.parked(id)?;
+                }
+                return Ok(pending);
+            }
+            publish(root, id, &Registration::Deleted)?.sync_all()?;
+        }
+        Registration::Deleted => (),
+        Registration::Unknown if active.creating => {
+            remove_unpublished(root, id)?;
+            catalog.release(id)?;
+            return Ok(false);
+        }
+        _ => return Err("Missing or inconsistent active registration".into()),
+    }
+    remove_data(root, id)?;
+    catalog.release(id)?;
+    Ok(false)
 }
 
 pub(super) fn read_registration(root: &Path, id: SpaceId) -> HostResult<Registration> {
@@ -1212,9 +1259,11 @@ impl SpaceSlot {
         Ok(Some(live))
     }
 
-    fn discover(&mut self, root: &Path, id: SpaceId) -> HostResult<()> {
+    /// Every path to a space's files passes here first, under its turn.
+    fn discover(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
+        directory.recover_deferred(id)?;
         if matches!(self.record, Registration::Unknown) {
-            self.record = read_registration(root, id)?;
+            self.record = read_registration(&directory.root, id)?;
         }
         Ok(())
     }
@@ -1233,7 +1282,7 @@ impl SpaceSlot {
         id: SpaceId,
         inputs: Option<&BTreeSet<SpaceId>>,
     ) -> HostResult<()> {
-        self.discover(&directory.root, id)?;
+        self.discover(directory, id)?;
         if self.live.is_none() {
             match self.record {
                 Registration::Active { owner, .. } => directory.catalog.mark_open(id, owner)?,
@@ -1414,7 +1463,7 @@ impl Shared {
 
     fn published(&self, id: SpaceId) -> HostResult<Turn> {
         let mut turn = self.available(id)?;
-        turn.slot.discover(&self.root, id)?;
+        turn.slot.discover(self, id)?;
         if !matches!(turn.slot.record, Registration::Active { .. }) {
             return Err("Missing active registration".into());
         }
@@ -1515,7 +1564,7 @@ impl Shared {
                 }
                 Err(reason) => return Err(format!("Home writer: {reason}").into()),
             };
-            turn.slot.discover(&self.root, id)?;
+            turn.slot.discover(self, id)?;
             if turn.slot.home(id) {
                 turn.slot.wake(self, id)?;
             } else if matches!(turn.slot.record, Registration::Unknown) {
@@ -1576,7 +1625,7 @@ impl Shared {
         }
         let digest = content_hash(&bytes);
         let slot = &mut turn.slot;
-        slot.discover(&self.root, id)?;
+        slot.discover(self, id)?;
         let result = if !matches!(slot.record, Registration::Unknown) {
             slot.retry(id, digest)?
         } else {
@@ -1690,6 +1739,154 @@ impl Shared {
             },
             Live::new(core, application, reader, instance, generation),
         ))
+    }
+}
+
+impl Shared {
+    /// Reconciles `id` under its turn if this gated directory deferred its
+    /// recovery. A space with effects to deliver keeps an entry for the
+    /// task that delivers them.
+    fn recover_deferred(&self, id: SpaceId) -> HostResult<()> {
+        let Some(Recovery::Due(active)) = self.recovering.lock().unwrap().get(&id).copied() else {
+            return Ok(());
+        };
+        let mut deadlines = vec![];
+        let deliver = reconcile_space(
+            &self.root,
+            &self.policy,
+            &self.effects,
+            &self.catalog,
+            active,
+            &mut deadlines,
+        )?;
+        // Opening an ungated directory schedules these.
+        if let Some(shared) = self.weak.upgrade() {
+            for (id, ingress, deadline) in deadlines {
+                shared.schedule_issue(id, ingress, deadline, Default::default());
+            }
+        }
+        let mut recovering = self.recovering.lock().unwrap();
+        if deliver {
+            recovering.insert(id, Recovery::Deliver);
+        } else {
+            recovering.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Recovers `active`'s space under the first turn the gate admits, as
+    /// opening an ungated directory would, then delivers its effects.
+    fn defer_recovery(self: &Arc<Self>, active: Active) {
+        let id = active.id;
+        // An entry already has its task, which takes the newer one too.
+        if self
+            .recovering
+            .lock()
+            .unwrap()
+            .insert(id, Recovery::Due(active))
+            .is_some()
+        {
+            return;
+        }
+        let shared = self.clone();
+        self.tasks.spawn(async move {
+            let Some(turn) = shared.turn_once_admitted(id).await else {
+                return;
+            };
+            let directory = shared.clone();
+            let recovered = tokio::task::spawn_blocking(move || {
+                directory.recover_deferred(id)?;
+                let mut recovering = directory.recovering.lock().unwrap();
+                let deliver = matches!(recovering.get(&id), Some(Recovery::Deliver));
+                if deliver {
+                    recovering.remove(&id);
+                }
+                HostResult::Ok(deliver.then_some(turn))
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.into()));
+            match recovered {
+                Ok(Some(turn)) => shared.deliver(turn),
+                Ok(None) => (),
+                // The space's next admitted turn tries again.
+                Err(error) => eprintln!("Space recovery failed for {}: {error}", did(&id)),
+            }
+        });
+    }
+
+    /// Closes every handle on the files of a space the gate refuses, once
+    /// the writes it admitted have settled, and forgets the space as if this
+    /// process had exited. The next turn the gate admits reopens it from its
+    /// files, recovering it first if the catalog still marks it open.
+    pub(crate) async fn evict(self: &Arc<Self>, id: SpaceId) -> HostResult<()> {
+        let stopped = "The directory has stopped";
+        if self.stop.is_cancelled() {
+            return Err(stopped.into());
+        }
+        let gate = self
+            .gate
+            .clone()
+            .ok_or("The directory answers to no gate")?;
+        let name = did(&id);
+        let refused = || match gate.admit_local(&name) {
+            Ok(_) => Err("Only a space the gate refuses can be evicted"),
+            Err(_) => Ok(()),
+        };
+        refused()?;
+        tokio::select! {
+            _ = self.stop.cancelled() => return Err(stopped.into()),
+            () = gate.drained(&name) => (),
+        }
+        // The gate admits nothing more, so this turn asks it nothing.
+        let turn = tokio::select! {
+            _ = self.stop.cancelled() => return Err(stopped.into()),
+            turn = self.turn_holding(id, None) => turn,
+        };
+        refused()?;
+        let shared = self.clone();
+        tokio::task::spawn_blocking(move || shared.close(turn)).await?
+    }
+
+    fn close(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
+        let id = turn.id;
+        let slot = &mut turn.slot;
+        // A delivery's next turn would find the space reopened under it.
+        if let Some(delivery) = slot.delivery.take() {
+            delivery.abort();
+        }
+        slot.delivering = None;
+        slot.readers.lock().unwrap().take();
+        if let Some(live) = slot.live.take() {
+            if !live.consumers.is_empty() {
+                self.catalog
+                    .replace_follows(id, &super::follow::index(&live)?)?;
+            }
+            // Undelivered effects keep the recovery mark, as at an exit.
+            if !live.park()? {
+                self.catalog.parked(id)?;
+            }
+        } else {
+            // A space not woken since an unclean exit can still have a WAL.
+            let file = layout::locate(&self.root.join("data"), id)?.join("space.sqlite");
+            let mut wal = file.clone().into_os_string();
+            wal.push("-wal");
+            let unclean = match fs::metadata(&wal) {
+                Ok(wal) => wal.len() > 0,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+            if unclean {
+                Store::open(&file)?.park()?;
+            }
+        }
+        slot.record = Registration::Unknown;
+        self.homes.remove(id);
+        self.ingress.lock().unwrap().remove(&id);
+        self.file_deadlines.lock().unwrap().remove(&id);
+        if let Some(active) = self.catalog.active(id)? {
+            self.defer_recovery(active);
+        }
+        Ok(())
     }
 }
 
