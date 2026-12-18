@@ -1369,6 +1369,61 @@ function spacesPicker(page: Page) {
     .getByRole("button", { name: "My Spaces" });
 }
 
+it("shares the saved appearance with native controls and follows the system again", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    const room = await install("patterns/examples/counter/main.tsx", "root");
+    await writer(room);
+    await page.emulateMedia({ colorScheme: "light" });
+    await open(room);
+    const increment = page.getByRole("button", { name: "+ Increment" });
+    const colors = () =>
+      increment.evaluate((button) => {
+        const control = getComputedStyle(button);
+        const header = getComputedStyle(
+          document.querySelector(".row-shell > nav")!,
+        );
+        return [
+          header.backgroundColor,
+          control.color,
+          control.colorScheme,
+        ];
+      });
+    const appearance = page.getByRole("combobox", { name: "Appearance" });
+    await increment.waitFor();
+    expect(
+      await increment.evaluate((button) =>
+        getComputedStyle(button).borderRadius
+      ),
+    ).toBe("8px");
+    const light = await colors();
+    expect(light[2]).toBe("light");
+    await spacesPicker(page).click();
+    await appearance.selectOption("dark");
+    await page.keyboard.press("Escape");
+    const dark = await colors();
+    expect(dark[2]).toBe("dark");
+    expect(dark[0]).not.toBe(light[0]);
+    expect(dark[1]).not.toBe(light[1]);
+    await increment.click();
+    await page.getByText("Counter is the 1st number").waitFor();
+    await settled(page);
+    await page.reload();
+    await increment.waitFor();
+    expect(await colors()).toEqual(dark);
+    await spacesPicker(page).click();
+    await appearance.selectOption("auto");
+    await page.keyboard.press("Escape");
+    expect(await colors()).toEqual(light);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.locator('main > cf-theme[style*="color-scheme: dark"]').waitFor({
+      state: "attached",
+    });
+    expect(await colors()).toEqual(dark);
+    expect(
+      await page.evaluate(() => localStorage.getItem("cf-theme-preference")),
+    ).toBeNull();
+  }, true));
+
 describe("row-assets", () => {
   it("renders an exported view while Home is still loading", () =>
     withPatterns(async ({ page, install, writer, open }) => {

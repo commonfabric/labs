@@ -33,6 +33,7 @@ import { membershipTarget } from "./membership.ts";
 import { directoryFor, displayPanels, localSpace } from "./panels.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
 import { proposeSpaceAct } from "./space-act.ts";
+import { installTheme } from "./theme.ts";
 import {
   bootRowShell,
   type Runtime,
@@ -441,6 +442,7 @@ export async function startRowShell(
 ) {
   // The HTML bootstrap captures the URL before importing this module.
   if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;
+  installTheme();
   const login = deviceLogin(initialDeviceLink, report);
   let joining: ReturnType<typeof browserRuntime> | undefined;
   async function invitation(address: string, route?: string) {

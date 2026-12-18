@@ -2,6 +2,7 @@
 
 import { action, element } from "./controls.ts";
 import type { RowLocation } from "./location.ts";
+import { appearanceControl } from "./theme.ts";
 
 const paths = {
   chevron: "m6 9 6 6 6-6",
@@ -82,54 +83,51 @@ export function spaceNavigation(
   const list = element("div");
   menu.append(element("h2", "My Spaces"), personalLink);
   action(menu, "Create a space", create).prepend(icon("plus"));
-  menu.append(list);
+  menu.append(list, appearanceControl());
   return { nav, menu, title, list };
 }
 
 /** Shell styles stay outside the pattern's controls and embedded hosts. */
 export const shellStyles = `
-body:has(> .row-shell) { margin:0 }
 .row-shell {
   font:16px/1.6 system-ui; overflow-wrap:anywhere;
-  --shell-ink:#1b2a2b; --shell-muted:#59696c; --shell-line:#e1e7e6; --shell-accent:#12685c;
-  --shell-wash:#edf6f3;
   > main, > header, > section {
     max-width:64rem; margin-inline:auto; padding-inline:clamp(12px, 3vw, 32px)
   }
   > main { padding-block:24px 48px }
   > :where(nav, aside, section, .row-panel) {
-    color:var(--shell-ink); font:14px/1.5 system-ui;
+    color:var(--font-color); font:14px/1.5 system-ui;
     & a { color:inherit; text-decoration:none }
     & button, & input, & select, & textarea {
       box-sizing:border-box; max-width:100%; color:inherit; font:inherit;
-      background:white; border:1px solid #ccd6d4; border-radius:8px;
+      background:var(--shell-surface); border:1px solid var(--shell-divider); border-radius:8px;
       padding:7px 11px; margin:4px 4px 4px 0
     }
     & button { cursor:pointer; font-weight:550 }
     & button:disabled { opacity:.55; cursor:default }
     & :focus-visible { outline:2px solid var(--shell-accent); outline-offset:2px }
-    & button:enabled:hover, & a:hover { background:#f2f5f4 }
-    & output:not(:empty) { display:block; margin:6px 0; color:#9b331e }
+    & button:enabled:hover, & a:hover { background:var(--shell-surface-hover) }
+    & output:not(:empty) { display:block; margin:6px 0; color:var(--shell-danger) }
     & pre { white-space:pre-wrap; font-size:13px }
   }
   > nav {
     display:flex; align-items:center; gap:4px; min-height:58px;
-    padding:0 clamp(12px, 2vw, 32px); background:white;
-    position:sticky; top:0; z-index:3; border-bottom:1px solid var(--shell-line);
+    padding:0 clamp(12px, 2vw, 32px); background:var(--shell-surface);
+    position:sticky; top:0; z-index:3; border-bottom:1px solid var(--shell-divider);
     & button, & a {
       display:flex; flex:none; align-items:center; justify-content:center;
       gap:7px; margin:0; padding:0 11px; min-height:36px; border:none;
-      border-radius:8px; font-size:13px; font-weight:520; color:var(--shell-muted)
+      border-radius:8px; font-size:13px; font-weight:520; color:var(--shell-text-muted)
     }
     & button { background:transparent; padding:6px; gap:5px }
     & a:first-of-type { min-width:0; flex:0 1 auto; margin-right:auto }
     & a:first-of-type span { display:flex; align-items:center; gap:10px }
     & a:has(bdi:not(:empty)) span::after { content:"/"; color:#a5b4b1 }
     & bdi { overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-      font-size:14px; font-weight:600; color:var(--shell-ink) }
+      font-size:14px; font-weight:600; color:var(--font-color) }
     & bdi:empty { display:none }
-    & a:not(:first-of-type)[aria-current] { color:var(--shell-accent); background:var(--shell-wash) }
-    & a:hover { color:var(--shell-ink) }
+    & a:not(:first-of-type)[aria-current] { color:var(--shell-accent); background:var(--shell-highlight) }
+    & a:hover { color:var(--font-color) }
   }
   > :is(nav,aside) svg { display:block }
   > :is(nav,aside) :is(button,a) > svg {
@@ -140,23 +138,29 @@ body:has(> .row-shell) { margin:0 }
   > aside {
     position:fixed; inset:53px auto auto clamp(12px, 2vw, 32px);
     box-sizing:border-box; width:min(23rem,100vw - 24px); max-height:calc(100dvh - 70px);
-    margin:0; padding:8px; border:1px solid var(--shell-line); border-radius:14px;
-    background:white; box-shadow:0 14px 46px #1025221a,0 2px 6px #1025220a;
-    & h2 { margin:6px 10px; font-size:12px; color:var(--shell-muted); font-weight:550 }
+    margin:0; padding:8px; border:1px solid var(--shell-divider); border-radius:14px;
+    background:var(--shell-surface); box-shadow:0 14px 46px #1025221a,0 2px 6px #1025220a;
+    & h2 { margin:6px 10px; font-size:12px; color:var(--shell-text-muted); font-weight:550 }
     & a, & > button { display:flex; gap:10px; align-items:center; border:0;
       border-radius:8px; padding:10px; font-weight:550; margin:0 }
     & > button { width:100%; color:var(--shell-accent) }
-    & > div:not(:empty) { border-top:1px solid var(--shell-line); margin-top:4px; padding-top:4px }
+    & > div:not(:empty) { border-top:1px solid var(--shell-divider); margin-top:4px; padding-top:4px }
     & p { display:grid; grid-template-columns:1fr auto; align-items:center;
       margin:3px 0; padding-right:5px; border-radius:8px }
-    & p:has([aria-current]) { background:var(--shell-wash); color:var(--shell-accent) }
+    & p:has([aria-current]) { background:var(--shell-highlight); color:var(--shell-accent) }
     & p a { display:block; font-size:13px; padding:0 }
     & p a:hover { text-decoration:underline; background:transparent }
-    & p a[data-address] { font:12px/1.45 ui-monospace, monospace }
+    & p a[data-address] { font:12px/1.45 var(--font-primary) }
     & p span { padding:8px 10px }
-    & small { display:block; font-size:12px; font-weight:400; color:var(--shell-muted) }
-    & p button { border:0; background:transparent; font-size:12px; color:var(--shell-muted) }
-    & p button:enabled:hover { color:#9b331e; background:#ffede9 }
+    & small { display:block; font-size:12px; font-weight:400; color:var(--shell-text-muted) }
+    & p button { border:0; background:transparent; font-size:12px; color:var(--shell-text-muted) }
+    & p button:enabled:hover { color:var(--shell-danger); background:light-dark(#ffede9,#452820) }
+    & > label {
+      display:flex; align-items:center; justify-content:space-between;
+      margin-top:6px; padding:8px 10px 0; border-top:1px solid var(--shell-divider);
+      font-size:13px; font-weight:500
+    }
+    & > label select { margin:0; cursor:pointer }
     & p output { grid-column:1/-1; padding-inline:10px }
   }
   > header { padding-top:20px }
@@ -170,12 +174,12 @@ body:has(> .row-shell) { margin:0 }
     & .member, & .grant, & .invite {
       display:flex; align-items:center; flex-wrap:wrap; gap:8px
     }
-    & .member { border-bottom:1px solid var(--shell-line); padding-bottom:12px }
+    & .member { border-bottom:1px solid var(--shell-divider); padding-bottom:12px }
     & .member span { flex:1; min-width:10rem }
-    & .member button { color:#953820 }
+    & .member button { color:var(--shell-danger) }
     & .grant { padding-top:8px }
     & .grant input { flex:1 1 18rem }
-    & .grant button { background:var(--shell-accent); color:white; border-color:transparent }
+    & .grant button { background:var(--shell-action); color:white; border-color:transparent }
     & .grant button:enabled:hover { background:#0c574d }
     & .invite label { flex:1 1 12rem; font-weight:550; font-size:13px }
     & .invite input { display:block; width:100%; font:14px/1.5 system-ui }
@@ -185,7 +189,7 @@ body:has(> .row-shell) { margin:0 }
     & :is(.grant,.invite,.member) output:empty { display:none }
     & :is(.grant,.invite,.member) output:not(:empty) { flex-basis:100% }
     & input[readonly] { width:100%; margin-top:12px }
-    & details { padding:12px 0; border-bottom:1px solid var(--shell-line) }
+    & details { padding:12px 0; border-bottom:1px solid var(--shell-divider) }
     & summary { cursor:pointer; font-weight:550 }
   }
   @media (max-width:700px) {

@@ -42,29 +42,29 @@ function identityDialog(register: boolean, current?: string, renewing = false) {
     "style",
     `
     .row-auth { box-sizing:border-box; width:min(28rem,94vw); padding:1.5rem;
-      color-scheme:light; color:#192e33; background:white; border-radius:1rem;
-      font:1rem/1.45 system-ui; border:1px solid #dfe7e5; box-shadow:0 12px 36px #133b3210 }
-    .row-auth::backdrop { background:#f1f5f4 }
-    .row-shell ~ .row-auth::backdrop { background:#19313b66 }
+      color:var(--font-color); background:var(--shell-surface); border-radius:1rem;
+      font:1rem/1.45 system-ui; border:1px solid var(--shell-divider); box-shadow:0 12px 36px #133b3210 }
+    .row-auth::backdrop { background:var(--bg-primary) }
+    .row-shell ~ .row-auth::backdrop { background:var(--shell-overlay-bg) }
     .row-auth .row-brand { display:flex; align-items:center; gap:.6rem;
       font-size:.875rem; font-weight:600; margin-bottom:1.5rem }
     .row-auth svg { display:block }
-    .row-auth input::file-selector-button { background:#edf5f3; color:#12685c;
+    .row-auth input::file-selector-button { background:var(--shell-highlight); color:var(--shell-accent);
       border:none; border-radius:5px; padding:.4rem .6rem; cursor:pointer;
       font:inherit; font-weight:550; margin-right:.6rem }
     .row-auth h2 { margin:0; font-size:1.35rem }
     .row-auth p { margin:.75rem 0 }
     .row-auth button, .row-auth textarea, .row-auth input[type=file] {
       display:block; box-sizing:border-box; width:100%; font:inherit;
-      border:1px solid #a4b6b7; border-radius:.5rem; padding:.6rem; margin:.6rem 0 }
-    .row-auth button { cursor:pointer; color:inherit; background:#f2f7f6; font-weight:600 }
-    .row-auth button.primary { background:#12685c; color:white; border-color:transparent }
+      border:1px solid light-dark(#a4b6b7,#64748b); border-radius:.5rem; padding:.6rem; margin:.6rem 0 }
+    .row-auth button { cursor:pointer; color:inherit; background:var(--shell-highlight); font-weight:600 }
+    .row-auth button.primary { background:var(--shell-action); color:white; border-color:transparent }
     .row-auth button:disabled { opacity:.5; cursor:default }
-    .row-auth button:hover:enabled { border-color:#192e33 }
+    .row-auth button:hover:enabled { border-color:var(--font-color) }
     .row-auth code { display:block; overflow-wrap:anywhere; font-size:.9rem }
-    .row-auth [role=alert] { color:#9d2919 }
-    .row-auth .words { padding:1rem; background:#f2f7f6; border-radius:.5rem;
-      font:1rem/1.8 monospace; user-select:all }
+    .row-auth [role=alert] { color:var(--shell-danger) }
+    .row-auth .words { padding:1rem; background:var(--shell-highlight); border-radius:.5rem;
+      font:1rem/1.8 var(--font-primary); user-select:all }
     .row-auth label { display:block; margin-top:1rem; font-weight:500 }
   `,
   );
