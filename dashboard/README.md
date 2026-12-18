@@ -1075,9 +1075,12 @@ another process wrote there, and reads them back when it starts, so a restart
 forgets none, and neither does a deploy when the cache directory is on a volume
 that outlasts it. Any other pool or box, such as the pool of runners that came
 and went without running a job, leaves as soon as nothing keeps it on the board.
-The balls are as big as lets every pool fit, from 16 pixels down to 6; when not
-every pool fits even at 6, the pools with no jobs are left off first, if any
-pool has jobs, and those left off are counted at the bottom.
+The board's balls are as big as lets every pool fit, from 16 pixels down to 6;
+when not every pool fits even at 6, the pools with no jobs are left off first,
+if any pool has jobs, and those left off are counted at the bottom. A slot is a
+quarter bigger across than the board's balls, and a job running in a box of
+slots or places has a ball as big as a slot, so that its ball covers its slot's
+ring.
 
 A queued job waits in the pool of the first runner online and in service that
 has every label it asks for, or, when none of those runners is, of the first of
@@ -1110,8 +1113,9 @@ the board changes without moving anything.
 
 Pointing at a ball shows its run's color and says what run and job it is, how
 long it has run and where, or how long it has waited and for what labels.
-Pointing at a slot names its runner and says what it is doing. Clicking a ball
-opens its job on GitHub.
+Pointing at a slot names its runner and says what it is doing. The ball of a job
+whose runner is out of service or offline says that too, as it covers the
+runner's slot. Clicking a ball opens its job on GitHub.
 
 The server keeps which jobs are queued and running (`runner-jobs.ts`), from each
 `workflow_job` and `workflow_run` delivery of the GitHub webhook relay. A page's

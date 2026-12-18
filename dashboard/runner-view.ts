@@ -1006,7 +1006,13 @@ export class RunnersView {
 
   /** Helper for `#name()`, which returns what is at `point`, where `token`'s ball is if any, in words. */
   #words(point: { x: number; y: number }, token: Token | undefined): string | undefined {
-    if (token) return RunnersView.describe(token, Date.now());
+    if (token) {
+      // A job's ball covers its slot, so it says too what is wrong with the
+      // slot's runner, if anything.
+      const slot = this.#layout?.slots.find((entry) => entry.slot.job?.id === token.id)?.slot;
+      const wrong = slot !== undefined && (slot.outOfService || !slot.online);
+      return RunnersView.describe(token, Date.now()) + (wrong ? `\n${slot.name}: ${RunnersView.#doing(slot)}` : "");
+    }
     const slot = this.#layout?.slots.find(({ rect }) =>
       point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y &&
       point.y <= rect.y + rect.height
