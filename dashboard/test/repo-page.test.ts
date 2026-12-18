@@ -405,7 +405,7 @@ describe("repo-page", () => {
       expect(prs).toBeGreaterThan(main);
       expect(html).toContain("The newest finished run on main passed 30 min ago.");
       // A bar for each run, linked to it.
-      expect(html).toContain(`href="https://github.com/commonfabric/labs/actions/runs/11" target="_blank" rel="noopener" tabindex="-1" title="fix(runner): keep labels (#8248) — green · 30m 00s · 1h ago"`);
+      expect(html).toContain(`href="https://github.com/commonfabric/labs/actions/runs/11" target="_blank" rel="noopener" tabindex="-1" title="fix(runner): keep labels (#8248) — passed · 30m 00s · 1h ago"`);
       // A run on main is listed by its commit, linked to the run, with its
       // pull request number linked to the pull request.
       expect(html).toContain(`<span class="what"><a href="https://github.com/commonfabric/labs/actions/runs/11" target="_blank" rel="noopener">fix(runner): keep labels </a><a class="pr" href="https://github.com/commonfabric/labs/pull/8248" target="_blank" rel="noopener">(#8248)</a></span>`);

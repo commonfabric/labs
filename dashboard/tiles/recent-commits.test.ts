@@ -186,14 +186,14 @@ describe("recent-commits", () => {
   });
 
   describe("runOutcome()", () => {
-    it("returns a green dot and `green` for a run that passed on its first attempt", () => {
-      expect(runOutcome(run())).toEqual({ dot: "green", text: "green" });
+    it("returns a green dot and `passed` for a run that passed on its first attempt", () => {
+      expect(runOutcome(run())).toEqual({ dot: "green", text: "passed" });
     });
 
     it("returns an amber dot and names the attempt for a run that passed only on a retry", () => {
       expect(runOutcome(run({ run_attempt: 3 }))).toEqual({
         dot: "amber",
-        text: "green on retry #3",
+        text: "passed on attempt 3",
       });
     });
 
@@ -1032,9 +1032,9 @@ describe("recent-commits", () => {
         // listed only for its run has no pull request to count lines of or
         // to have been open.
         expect(rowsOf(view.extra)[0]).toContain(
-          `<span class="dot green" role="img" aria-label="green" title="green"></span>`,
+          `<span class="dot green" role="img" aria-label="passed" title="passed"></span>`,
         );
-        expect(view.extra).not.toContain("· green ·");
+        expect(view.extra).not.toContain("· passed ·");
         expect(rowsOf(view.extra)[0]).toContain(
           `</span><span class="evwide evsize"></span><span class="evwide evopen"></span><a class="evdur"`,
         );

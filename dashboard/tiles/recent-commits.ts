@@ -565,9 +565,9 @@ export function commitRows(
 
 /**
  * Returns the dot a run is marked with and the words its result is given:
- * running until it completes, green when it passed at the first attempt, amber
- * and saying which attempt passed when it took more than one, and otherwise its
- * conclusion, in words.
+ * running until it completes, green and "passed" when it passed at the first
+ * attempt, amber and saying which attempt passed when it took more than one,
+ * and otherwise its conclusion, in words.
  */
 export function runOutcome(run: Run): { dot: string; text: string } {
   if (run.status !== "completed") {
@@ -579,7 +579,7 @@ export function runOutcome(run: Run): { dot: string; text: string } {
   return {
     dot: concDot(run.conclusion, run.run_attempt),
     text: run.conclusion === "success"
-      ? (run.run_attempt > 1 ? `green on retry #${run.run_attempt}` : "green")
+      ? (run.run_attempt > 1 ? `passed on attempt ${run.run_attempt}` : "passed")
       : (run.conclusion?.replaceAll("_", " ") ?? "done"),
   };
 }
