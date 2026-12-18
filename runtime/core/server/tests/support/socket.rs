@@ -192,10 +192,10 @@ pub(super) async fn open_with_features(
         understands,
         requires: vec![],
         client_nonce: [8; 16],
-        signing_key: key(signer).did().to_string(),
+        signing_key: key(signer).public_key().to_vec(),
         signature: key(signer)
             .try_sign(&open_bytes(&nonce, &identity, &authority))
-            .unwrap()
+            .unwrap()[1952..]
             .to_vec(),
         chain: vec![],
         scope: None,

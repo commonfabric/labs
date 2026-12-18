@@ -425,7 +425,7 @@ impl Pattern {
         let Some(Control::Open(open)) = Control::decode(&ws.read().unwrap().into_data()) else {
             panic!("Expected open")
         };
-        assert_eq!(open.signing_key, did(signer));
+        assert_eq!(open.signing_key, key(signer).public_key());
         assert_eq!(open.chain.len(), 1);
         for feature in peer_session::OFFERS {
             assert!(open.requires.iter().any(|s| s == feature));

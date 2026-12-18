@@ -31,7 +31,9 @@ export type Open = Session & {
   understands: readonly string[];
   requires: readonly string[];
   clientNonce: Bytes;
-  signingKey: string;
+  /** The signer's raw ML-DSA-65 public key, 1,952 bytes. */
+  signingKey: Bytes;
+  /** The raw ML-DSA-65 signature made with that key, 3,309 bytes. */
   signature: Bytes;
   chain: readonly Bytes[];
   scope?: Bytes;
@@ -108,7 +110,9 @@ const tags = {
   closing: 19,
   further: 30,
 };
-const proofBytes = 1952 + 3309;
+const keyBytes = 1952;
+const signatureBytes = 3309;
+const proofBytes = keyBytes + signatureBytes;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -146,7 +150,7 @@ export function encodeControl(m: Control): Bytes {
       put(2, names(m.understands));
       put(3, names(m.requires));
       put(4, m.clientNonce);
-      put(5, encoder.encode(m.signingKey));
+      put(5, m.signingKey);
       put(6, m.signature);
       put(7, payload((w) => w.list(m.chain, (b) => w.blob(b))));
       if (m.scope) put(8, m.scope);
@@ -315,8 +319,8 @@ export function decodeControl(bytes: Bytes): Control {
         understands: list(2),
         requires: list(3),
         clientNonce: field(4, 16),
-        signingKey: did(5),
-        signature: field(6, proofBytes),
+        signingKey: field(5, keyBytes),
+        signature: field(6, signatureBytes),
         chain: read(7, (r) => r.list(() => r.blob(), 4)),
         ...(fields.has(8) ? { scope: field(8) } : {}),
         ...(fields.has(11) && { readsFor: field(11) }),

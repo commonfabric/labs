@@ -452,10 +452,10 @@ export class DeviceIdentity {
         : { clientKind: "row" as const }),
       ...interactionFeatures([...understands, "release-session"]),
       clientNonce: clientNonce.slice(),
-      signingKey: this.#key.did,
+      signingKey: this.#key.publicKey,
       signature: this.#key.sign(
         challengeBytes("open", challenge.nonce, identity + server.host),
-      ),
+      ).subarray(1952),
       chain,
       ...(this.#persona?.readsFor
         ? { readsFor: this.#persona.readsFor.slice() }

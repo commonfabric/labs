@@ -59,8 +59,14 @@ pub fn bind_first_session(identifiers: &mut [u8], id: &[u8; 32]) -> Option<()> {
     Some(())
 }
 
+/// Size of an ML-DSA-65 public key in FIPS 204 `pkEncode` form.
+pub const PUBLIC_KEY_BYTES: usize = 1952;
+
+/// Size of an ML-DSA-65 signature in FIPS 204 `sigEncode` form.
+pub const SIGNATURE_BYTES: usize = 3309;
+
 /// Public key and signature size in the ML-DSA-65 principal wire form.
-pub const PROOF_BYTES: usize = 1952 + 3309;
+pub const PROOF_BYTES: usize = PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
 pub type Nonce = [u8; 16];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,7 +93,10 @@ pub struct Open {
     pub understands: Vec<String>,
     pub requires: Vec<String>,
     pub client_nonce: Nonce,
-    pub signing_key: String,
+    /// The signer's public key, [`PUBLIC_KEY_BYTES`] long. The server
+    /// derives the signer's identifier from it.
+    pub signing_key: Vec<u8>,
+    /// The signature alone, [`SIGNATURE_BYTES`] long, made with that key.
     pub signature: Vec<u8>,
     pub chain: Vec<Vec<u8>>,
     pub scope: Option<Vec<u8>>,
@@ -195,11 +204,14 @@ impl<'a> Fields<'a> {
         self.get(tag)?.try_into().map_err(|_| Error::Encoding)
     }
     fn proof(&self, tag: u8) -> Result<Vec<u8>> {
-        let proof = self.get(tag)?;
-        if proof.len() != PROOF_BYTES {
+        self.exact(tag, PROOF_BYTES)
+    }
+    fn exact(&self, tag: u8, len: usize) -> Result<Vec<u8>> {
+        let bytes = self.get(tag)?;
+        if bytes.len() != len {
             return Err(Error::Encoding);
         }
-        Ok(proof.to_vec())
+        Ok(bytes.to_vec())
     }
     fn names(&self, tag: u8) -> Result<Vec<String>> {
         self.read(tag, |r| {
@@ -295,8 +307,8 @@ impl Control {
                     understands: f.names(2)?,
                     requires: f.names(3)?,
                     client_nonce: f.array(4)?,
-                    signing_key: f.did(5)?,
-                    signature: f.proof(6)?,
+                    signing_key: f.exact(5, PUBLIC_KEY_BYTES)?,
+                    signature: f.exact(6, SIGNATURE_BYTES)?,
                     chain: f.read(7, |r| {
                         (0..r.count(4, 4)?)
                             .map(|_| {
@@ -410,7 +422,7 @@ impl Control {
                 add(2, &features(&m.understands)?);
                 add(3, &features(&m.requires)?);
                 add(4, &m.client_nonce);
-                add(5, m.signing_key.as_bytes());
+                add(5, &m.signing_key);
                 add(6, &m.signature);
                 let mut w = Writer::payload();
                 w.len(m.chain.len())?;

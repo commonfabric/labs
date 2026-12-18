@@ -359,6 +359,17 @@ pub fn verify_indexed(
     if slot != expected_slot {
         return Err(IdentityError::KeyMismatch);
     }
+    verify_signature(key, payload, signature)?;
+    Ok(())
+}
+
+/// Verifies a raw signature with a key that travels apart from it, in the
+/// context of that key's identifier, and returns the identifier.
+pub fn verify_signature(
+    key: &PublicKey,
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<MlDsa65Did, IdentityError> {
     check_payload(payload)?;
     let signature = signature
         .try_into()
@@ -367,12 +378,9 @@ pub fn verify_indexed(
         ml_dsa_65::PublicKey::try_from_bytes(*key).map_err(|_| IdentityError::InvalidSignature)?;
     #[cfg(feature = "measure")]
     VERIFICATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if !public.verify(
-        payload,
-        signature,
-        did_from_public_key(key).as_str().as_bytes(),
-    ) {
+    let did = did_from_public_key(key);
+    if !public.verify(payload, signature, did.as_str().as_bytes()) {
         return Err(IdentityError::InvalidSignature);
     }
-    Ok(())
+    Ok(did)
 }

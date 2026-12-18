@@ -612,20 +612,16 @@ export function authenticateSocket(
         started = performance.now();
         serverTime = message.time;
         nonce = crypto.getRandomValues(new Uint8Array(16));
-        const signature = key.sign(
+        const proof = key.sign(
           signed("open", message.nonce, identity + authority),
         );
-        anchor = sessionAnchor(
-          identity,
-          message.nonce,
-          nonce,
-          signature.subarray(0, 1952),
-        );
+        const signingKey = proof.subarray(0, 1952);
+        anchor = sessionAnchor(identity, message.nonce, nonce, signingKey);
         socket.send(encodeControl({
           kind: "open",
           clientNonce: nonce,
-          signingKey: key.did,
-          signature,
+          signingKey,
+          signature: proof.subarray(1952),
           ...interactionFeatures(
             [
               ...(options.understands ?? ["base", "presence"]),

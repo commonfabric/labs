@@ -406,14 +406,14 @@ impl Server {
         };
         let signature = key(signer)
             .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))
-            .unwrap()
+            .unwrap()[1952..]
             .to_vec();
         let open = Control::Open(Open {
             kind,
             understands: requires,
             requires: vec!["base".into()],
             client_nonce: [1; 16],
-            signing_key: key(signer).did().to_string(),
+            signing_key: key(signer).public_key().to_vec(),
             signature,
             chain: vec![],
             scope: None,

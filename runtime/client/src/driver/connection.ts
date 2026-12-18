@@ -122,21 +122,15 @@ class Opening {
     this.bound = readsFor
       ? verifyReadsFor(actor, readsFor, time, () => false).expires
       : actor.expires;
-    const signature = this.key.sign(
-      signed("open", nonce, identity + authority),
-    );
-    this.anchor = sessionAnchor(
-      identity,
-      nonce,
-      this.nonce,
-      signature.subarray(0, 1952),
-    );
+    const proof = this.key.sign(signed("open", nonce, identity + authority));
+    const signingKey = proof.subarray(0, 1952);
+    this.anchor = sessionAnchor(identity, nonce, this.nonce, signingKey);
     return encodeControl({
       kind: "open",
       clientKind: "row",
       clientNonce: this.nonce,
-      signingKey: this.key.did,
-      signature,
+      signingKey,
+      signature: proof.subarray(1952),
       ...interactionFeatures(
         this.options.releaseSession
           ? ["base", "presence", "release-session"]

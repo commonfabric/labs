@@ -6,9 +6,9 @@ use std::sync::Arc;
 use commonfabric_core_abi::session::{Closing, Open, Refused};
 use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
-    Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, ReadAuthority,
-    ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target, verify_chain,
-    verify_principal_signature,
+    Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, PublicKey,
+    ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
+    verify_chain, verify_principal_signature, verify_signature,
 };
 use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
 use commonfabric_core_store::events::PrincipalId;
@@ -163,9 +163,12 @@ pub(super) fn verify_session(
     redaction: [u8; 32],
 ) -> Result<Verified, Refused> {
     let invalid = Refused::Authentication;
-    let signer = open.signing_key.parse().map_err(|_| invalid)?;
-    let public_key = verify_principal_signature(&open.signing_key, challenge, &open.signature)
+    let public_key: PublicKey = open
+        .signing_key
+        .as_slice()
+        .try_into()
         .map_err(|_| invalid)?;
+    let signer = verify_signature(&public_key, challenge, &open.signature).map_err(|_| invalid)?;
     let stated = open
         .scope
         .as_deref()

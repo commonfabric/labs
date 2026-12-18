@@ -161,9 +161,10 @@ reads them only after it has sent `welcome`.
 | `release` | Client to server | The session number to retire when both sides support `release-session` (CONN-24) |
 
 - **CONN-8.** `open` carries the client's kind, the features it understands
-  and requires, a nonce of its own, the signing key, the signature of
-  [SERVER-13](11-server-host.md#sessions) over the server's nonce and
-  identity and the authority, the chain of delegations where there is one
+  and requires, a nonce of its own, the signing key's public key, the
+  signature of [SERVER-13](11-server-host.md#sessions) made with that key
+  over the server's nonce and identity and the authority, the chain of
+  delegations where there is one
   ([IDENT-7](22-identity-and-delegation.md#a-delegation)), a `reads-for`
   delegation where the session presents one
   ([IDENT-24](22-identity-and-delegation.md#representing-a-principal)), a
@@ -172,6 +173,12 @@ reads them only after it has sent `welcome`.
   from an engine client, the plan formats and execution profiles its core
   runs. It may carry a name and a build of the client, which the server
   records for diagnosis and which decide nothing.
+  The public key and the signature are separate fields of 1,952 and 3,309
+  bytes, each in the encoding FIPS 204 gives it. The server refuses an
+  `open` in which either has another length. It derives the signing key's
+  identifier from the public key, verifies the signature with that key in
+  the context of that identifier, tests the chain against the identifier,
+  and derives `session_anchor` (CONN-26) from the public key.
   The server advertises `acts-for-write-bound` in its description,
   challenge and the optional offers field of `welcome` (tag 9). A
   client can require it in `open` to ensure the server applies
@@ -256,8 +263,8 @@ struct Open {
     understands: Vec<Feature>,
     requires: Vec<Feature>,
     client_nonce: [u8; 16],
-    signing_key: PrincipalId,
-    signature: Signature,
+    signing_key: [u8; 1952], // the public key
+    signature: [u8; 3309], // made with it, with no key ahead of it
     chain: Vec<Delegation>,
     scope: Option<Scope>,
     core: Option<CoreSupport>, // plan formats and execution profiles
@@ -466,7 +473,10 @@ struct Welcome {
   identity, with a second use of a nonce, and after the allowed time is
   each refused with `authentication`. A client that holds the
   deployment's identity ends a connection whose `welcome` carries a
-  signature by another key.
+  signature by another key. The Rust and the TypeScript implementation
+  read one file of `open` envelopes. Each verifies the valid one as the
+  same signing key, refuses one whose public key or signature has another
+  length, and refuses one whose signature another key made.
 - **T-CONN-5. Reconnection.** The connection is cut with subscriptions
   open and events unsettled, with and without a restart of the server.
   On the new session the client receives the changes since its positions

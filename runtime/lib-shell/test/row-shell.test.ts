@@ -33,6 +33,7 @@ import {
   verifyChain,
   verifyPrincipalSignature,
   verifyRevocation,
+  verifySignature,
 } from "../../client/src/identity/mod.ts";
 import {
   browserDeployment,
@@ -609,10 +610,9 @@ describe("Compiled-row shell", () => {
     const open = decodeControl(encodeControl(handshake.message));
     if (open.kind !== "open") throw new Error("Expected open");
     expect(open.chain).toEqual(records);
-    expect(open.signingKey).toBe(device.did);
     expect(
-      verifyPrincipalSignature(
-        device.did,
+      verifySignature(
+        open.signingKey,
         Uint8Array.of(
           ...encoder.encode("cf-row/open\0"),
           ...nonce,
@@ -620,7 +620,7 @@ describe("Compiled-row shell", () => {
         ),
         open.signature,
       ),
-    ).toBe(true);
+    ).toBe(device.did);
     const welcome = {
       kind: "welcome" as const,
       principal: root.did,

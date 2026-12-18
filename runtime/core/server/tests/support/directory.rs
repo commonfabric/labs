@@ -181,10 +181,10 @@ async fn open_with_anchor(
         understands,
         requires,
         client_nonce: [8; 16],
-        signing_key: did(&id(n)),
+        signing_key: key(n).public_key().to_vec(),
         signature: key(n)
             .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()
+            .unwrap()[1952..]
             .to_vec(),
         chain,
         scope,

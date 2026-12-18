@@ -343,6 +343,7 @@ impl Deployment {
             *self.key.redaction_key(),
         )
         .map_err(|_| invalid())?;
+        let signing_key = verified.signer().to_string();
         let interaction = commonfabric_core_protocol::interaction::Session {
             session_slot: 0,
             session_anchor: commonfabric_core_identity::session_anchor(
@@ -485,7 +486,7 @@ impl Deployment {
                 sessions: self.sessions.clone(),
                 public_id,
                 engine: matches!(m.kind, ClientKind::Engine(_)),
-                signing_key: m.signing_key,
+                signing_key,
                 renewal_nonce,
                 configured,
                 deadline,

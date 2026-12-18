@@ -202,8 +202,8 @@ fn open(socket: &mut WebSocket<TcpStream>, authority: &str) -> Control {
     let bytes = commonfabric_core_server::lifecycle::open_bytes(&nonce, &identity, authority);
     let open = Control::Open(Open {
         kind: ClientKind::Row,
-        signing_key: key.did().to_string(),
-        signature: key.try_sign(&bytes).unwrap().to_vec(),
+        signing_key: key.public_key().to_vec(),
+        signature: key.try_sign(&bytes).unwrap()[1952..].to_vec(),
         understands: vec!["base".into()],
         requires: vec![],
         chain: vec![],

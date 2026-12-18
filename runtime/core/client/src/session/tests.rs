@@ -71,9 +71,9 @@ async fn challenge(
     let Some(Control::Open(open)) = Control::decode(&bytes) else {
         panic!("Expected open")
     };
-    assert_eq!(open.signing_key, credentials.signer.did().as_str());
-    verify_principal_signature(
-        &open.signing_key,
+    assert_eq!(open.signing_key, credentials.signer.public_key());
+    commonfabric_core_identity::verify_signature(
+        credentials.signer.public_key(),
         &open_bytes(&nonce, &identity, "localhost"),
         &open.signature,
     )?;

@@ -217,10 +217,10 @@ fn signed_open(addr: SocketAddr, challenge: &[u8], chain: Vec<Vec<u8>>) -> Open 
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
-        signing_key: did(&id(1)),
+        signing_key: key(1).public_key().to_vec(),
         signature: key(1)
             .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
-            .unwrap()
+            .unwrap()[1952..]
             .to_vec(),
         chain,
         scope: None,
@@ -355,7 +355,7 @@ async fn t_ident_13_only_ml_dsa_65_opens_a_session() {
         ));
     }
     let (mut s, mut open) = challenge(server.addr).await;
-    open.signing_key = did(&id(2));
+    open.signing_key = key(2).public_key().to_vec();
     let reply = exchange(&mut s, Control::Open(open).encode().unwrap()).await;
     assert!(matches!(
         Control::decode(&reply),

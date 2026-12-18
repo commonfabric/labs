@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use commonfabric_core_address::Authority;
 use commonfabric_core_identity::{
-    Delegation, MlDsa65Did, ReadDelegation, Scope, SigningKey, verify_chain,
+    Delegation, MlDsa65Did, PUBLIC_KEY_LEN, ReadDelegation, Scope, SigningKey, verify_chain,
     verify_principal_signature,
 };
 use commonfabric_core_protocol::session::{
@@ -749,8 +749,9 @@ impl Opening {
                 vec!["base".into(), D52_COMPACT.into()]
             },
             client_nonce,
-            signing_key: key.did().to_string(),
-            signature: key.try_sign(&open_bytes(&nonce, identity, host))?.to_vec(),
+            signing_key: key.public_key().to_vec(),
+            signature: key.try_sign(&open_bytes(&nonce, identity, host))?[PUBLIC_KEY_LEN..]
+                .to_vec(),
             chain: credentials
                 .chain
                 .iter()

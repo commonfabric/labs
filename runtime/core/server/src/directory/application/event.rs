@@ -4816,14 +4816,14 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             understands: vec!["base".into()],
             requires: vec![],
             client_nonce: nonce,
-            signing_key: key.did().to_string(),
+            signing_key: key.public_key().to_vec(),
             signature: key
                 .try_sign(&crate::lifecycle::open_bytes(
                     &nonce,
                     auth.identity(),
                     authority,
                 ))
-                .unwrap()
+                .unwrap()[1952..]
                 .to_vec(),
             chain: vec![],
             scope: None,

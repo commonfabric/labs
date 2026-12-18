@@ -29,10 +29,10 @@ async fn authenticate(
         },
         requires: vec!["d52-compact".into()],
         client_nonce,
-        signing_key: key(signer).did().to_string(),
+        signing_key: key(signer).public_key().to_vec(),
         signature: key(signer)
             .try_sign(&open_bytes(&nonce, &identity, &server.addr.to_string()))
-            .unwrap()
+            .unwrap()[1952..]
             .to_vec(),
         chain: vec![],
         scope: None,

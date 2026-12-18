@@ -8,6 +8,7 @@ import type { Bytes } from "@commonfabric/client/protocol";
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
+  didFromPublicKey,
   encodeDelegation,
   fullScope,
   issueDelegation,
@@ -138,7 +139,7 @@ describe("DeviceIdentity", () => {
         },
       );
       expect(handshake.message.chain).toEqual([signed]);
-      expect(handshake.message.signingKey).toBe(request.did);
+      expect(didFromPublicKey(handshake.message.signingKey)).toBe(request.did);
       // The request's only data is the key's identifier, and the device
       // has none.
       expect([JSON.stringify(request), JSON.stringify(device)])
