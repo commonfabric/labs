@@ -265,8 +265,9 @@ code it tests.
 | [Tool providers](27-tool-providers.md#tests) | `T-TOOL-1` to `T-TOOL-17` | 17 | The harness lane: H.5, H.6, H.7, H.9, H.10, and H.11, each for its provider |
 | [Harness runs and records](28-harness-runs-and-records.md#tests) | `T-RUN-1` to `T-RUN-15` | 15 | The harness lane: H.1 for schemas, H.5, H.8 for the audit, H.13 for the worker, H.14 for the console |
 | [Harness targets and conformance](29-harness-targets-and-conformance.md#tests) | `T-HTEST-1` to `T-HTEST-8` | 8 | The harness lane: H.2 for behavior that is kept, H.4 for the adapters, H.5 for the kit's own tests, H.6, H.15 for the figures |
+| [Client replica](30-client-replica.md#tests) | `T-REPLICA-1` to `T-REPLICA-13` | 13 | No milestone of the implementation plan holds this work yet. It follows M8, and T-REPLICA-12 follows M11 |
 
-There are 525 tests in all. The six tests of this module run for every
+There are 538 tests in all. The six tests of this module run for every
 workload from the milestone in which the workload first exists.
 
 ## Interfaces to other modules

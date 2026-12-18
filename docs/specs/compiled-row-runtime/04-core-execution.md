@@ -137,8 +137,11 @@ browser (D1). Both builds are held to one result for one input.
   generated into the source. No operation calls a library of the platform or
   of the host.
 - **CORE-16.** The browser build contains `ir`, `oplib`, `kernel`, `verify`,
-  `exec`, the memory image of `store`, and `abi`. It does not contain the
-  SQLite binding or the server host. A second WebAssembly build that adds
+  `exec`, `abi`, and of `store` the memory image and the SQLite binding
+  that a client's replica uses
+  ([REPLICA-2](30-client-replica.md#one-file-per-principal-and-deployment)).
+  It does not contain the sequencer, the batch log, or the server host. A
+  second WebAssembly build that adds
   `reference` exists for tests only.
 - **CORE-17.** The browser build's size in bytes, compressed and not, is
   reported by continuous integration for every change, with the difference
@@ -975,9 +978,10 @@ verifier admits the derivation.
   targets need one value of at least 1 MiB and one event of at least
   8 MiB, so the memory limit of a run is at least the largest event plus
   the base, and CORE-111's amount per byte is set with it.
-- **Rows in the browser.** CORE-16 leaves SQLite out of the browser build.
-  Whether a browser keeps rows across page loads is a question for
-  [Client and rendering](09-client-and-rendering.md).
+- **SQLite in the browser build.** CORE-16 includes the SQLite binding in
+  the browser build for the client's replica. What it adds to the build's
+  size, and what follows if the build exceeds its ceiling, is an open
+  question of [Client replica](30-client-replica.md#open-questions).
 - **Containment on the server.** CORE-76 relies on catching a panic. A stack
   overflow or an abort inside SQLite ends the process. Whether spaces are
   spread over more than one process for that reason is a question for
