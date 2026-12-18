@@ -141,8 +141,7 @@ A `subscribe` may also carry the flag `once`
 ([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
 and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)).
 Under the feature `replica`, a `subscribe` may carry the hold's kind, the
-plan hash, the generation and positions the client holds and their
-resume token, an extent, and
+plan hash and the generation and positions the client holds, an extent, and
 the flag `held`, and a `window` may carry an extent
 ([REPLICA-16, REPLICA-23, REPLICA-24](30-client-replica.md)). A
 `save` may also carry a client event identifier, a condition, the flag
