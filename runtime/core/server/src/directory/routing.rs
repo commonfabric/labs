@@ -1726,7 +1726,14 @@ impl Shared {
         }
         drop(watchers);
         for source in retry {
-            drop(self.refresh_sources(id, [source].into(), dependencies.clone(), false, None));
+            drop(self.refresh_sources(
+                id,
+                [source].into(),
+                None,
+                dependencies.clone(),
+                false,
+                None,
+            ));
         }
         Ok(())
     }
@@ -1973,14 +1980,26 @@ impl Shared {
                 }
             };
             let deferred = Arc::new(Mutex::new(BTreeMap::new()));
+            // Ranks visit every input before its consumers. Keep the full path
+            // for fence checks even after an upstream writer has finished.
+            let mut ancestors = BTreeMap::<SpaceId, Arc<BTreeSet<SpaceId>>>::new();
             for group in ranks {
                 if failed {
                     break;
                 }
                 let turns = group
-                    .iter()
-                    .filter_map(|(&id, inputs)| {
-                        if !inputs.is_disjoint(&blocked) || directory.projection_fenced(id, inputs)
+                    .into_iter()
+                    .filter_map(|(id, inputs)| {
+                        let mut upstream = inputs.clone();
+                        for input in &inputs {
+                            if let Some(inherited) = ancestors.get(input) {
+                                upstream.extend(inherited.iter().copied());
+                            }
+                        }
+                        let upstream = Arc::new(upstream);
+                        ancestors.insert(id, upstream.clone());
+                        if !upstream.is_disjoint(&blocked)
+                            || directory.projection_fenced(id, &upstream)
                         {
                             blocked.insert(id);
                             return None;
@@ -1996,11 +2015,7 @@ impl Shared {
                         if !current && cause.is_none() {
                             return None;
                         }
-                        let inputs = if current {
-                            inputs.clone()
-                        } else {
-                            BTreeSet::new()
-                        };
+                        let inputs = if current { inputs } else { BTreeSet::new() };
                         // A join can race a sibling's retry on their common
                         // source. Reserve the input turns in space order before
                         // evaluating it so both branches use one stable cut.
@@ -2011,7 +2026,14 @@ impl Shared {
                         };
                         Some((
                             id,
-                            directory.refresh_sources(id, inputs, reservations, wake, cause),
+                            directory.refresh_sources(
+                                id,
+                                inputs,
+                                Some(upstream),
+                                reservations,
+                                wake,
+                                cause,
+                            ),
                         ))
                     })
                     .collect::<Vec<_>>();
@@ -2019,11 +2041,18 @@ impl Shared {
                     let result = turn.await;
                     // A maintenance turn can fence a participant after reservation.
                     // Keep its cause and dependent causes for recovery.
-                    if directory.projection_fenced(id, &group[&id]) {
+                    if directory.projection_fenced(id, &ancestors[&id]) {
                         blocked.insert(id);
                     } else if !matches!(result, Ok(true)) {
                         failed = true;
                     }
+                }
+            }
+            // A fence in a later rank also quarantines already completed
+            // turns on that branch until recovery can replay their causes.
+            for (&id, upstream) in &ancestors {
+                if directory.projection_fenced(id, upstream) {
+                    blocked.insert(id);
                 }
             }
             let deadline = {
@@ -2037,7 +2066,12 @@ impl Shared {
                     eprintln!("Cannot settle rule wave: {e}");
                     failed = true;
                 }
-                deferred.values().min().copied()
+                pending
+                    .iter()
+                    .filter(|c| !blocked.contains(&c.consumer))
+                    .filter_map(|c| deferred.get(&c.id))
+                    .min()
+                    .copied()
             };
             if failed {
                 // Recovery replays the intact queue before resuming the outbox.
@@ -2128,40 +2162,54 @@ impl Shared {
         self: &Arc<Self>,
         id: SpaceId,
         homes: BTreeSet<SpaceId>,
+        ancestors: Option<Arc<BTreeSet<SpaceId>>>,
         mut spaces: BTreeSet<SpaceId>,
         wake: bool,
         cause: Option<RuleTurn>,
     ) -> tokio::task::JoinHandle<bool> {
         let directory = self.clone();
         self.tasks.spawn(async move {
-            if wake && let Err(error) = directory.wait_projection(id, &homes).await {
-                eprintln!("Cannot recover projection: {error}");
-                return false;
-            }
-            spaces.insert(id);
-            let mut turns = BTreeMap::new();
-            for space in spaces {
-                let turn = tokio::select! {
-                    _ = directory.stop.cancelled() => return false,
-                    turn = directory.projection_turn(space) => turn,
-                };
-                turns.insert(space, turn);
-            }
-            let mut turn = turns.remove(&id).expect("target turn");
-            let permit = tokio::select! {
-                _ = directory.stop.cancelled() => return false,
-                permit = directory.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
+            let upstream = ancestors.as_deref().unwrap_or(&homes);
+            let acquire = async {
+                spaces.insert(id);
+                let mut turns = BTreeMap::new();
+                for space in spaces {
+                    turns.insert(space, directory.projection_turn(space).await);
+                }
+                let permit = directory
+                    .deliveries
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("delivery pool");
+                (turns, permit)
             };
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if turn.slot.fenced() || directory.projection_fenced(id, &homes) {
+            let (mut turns, permit) = match directory
+                .wait_projection(id, wake.then_some(&homes), upstream, acquire)
+                .await
+            {
+                Ok(Some(ready)) => ready,
+                Ok(None) => return false,
+                Err(error) => {
+                    eprintln!("Cannot recover projection: {error}");
                     return false;
                 }
-                if wake && let Err(e) = if turn.slot.live.is_some() {
-                    directory.refresh_open(id, &mut turn.slot, Some(&homes))
-                } else {
-                    turn.slot.wake_for(&directory, id, Some(&homes))
-                } {
+            };
+            let mut turn = turns.remove(&id).expect("target turn");
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if turn.slot.fenced()
+                    || directory.projection_fenced(id, ancestors.as_deref().unwrap_or(&homes))
+                {
+                    return false;
+                }
+                if wake
+                    && let Err(e) = if turn.slot.live.is_some() {
+                        directory.refresh_open(id, &mut turn.slot, Some(&homes))
+                    } else {
+                        turn.slot.wake_for(&directory, id, Some(&homes))
+                    }
+                {
                     eprintln!("Cannot wake dependent space: {e}");
                     return false;
                 }
@@ -2172,8 +2220,8 @@ impl Shared {
                     && let Err(e) = turn.slot.update(|mut live| {
                         *live.application.sources.get_mut() = turns;
                         let mut live = live.refresh_home(homes, &directory.policy)?;
-                        if let Some(cause)=cause {
-                            live=directory.fire_queued(live,cause)?;
+                        if let Some(cause) = cause {
+                            live = directory.fire_queued(live, cause)?;
                         }
                         directory.finish_sources(&mut live)?;
                         Ok(live)
@@ -2182,11 +2230,19 @@ impl Shared {
                     eprintln!("Home refresh failed: {e}");
                     return false;
                 }
-                if !wake && turn.slot.live.as_ref().is_some_and(|l| l.application.pending) {
+                if !wake
+                    && turn
+                        .slot
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| l.application.pending)
+                {
                     directory.deliver(turn);
                 }
                 true
-            }).await.unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false)
         })
     }
 
@@ -4335,7 +4391,7 @@ mod tests {
         let waiting = shared.wait_delivery(id, &signal, crate::lifecycle::now() as i64 + 60_000);
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
-        drop(shared.refresh_sources(id, [[7; 32]].into(), BTreeSet::new(), false, None));
+        drop(shared.refresh_sources(id, [[7; 32]].into(), None, BTreeSet::new(), false, None));
         shared.tasks.close();
         tokio::time::timeout(Duration::from_secs(10), shared.tasks.wait()).await?;
         signal.notify_one();
@@ -6957,6 +7013,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         DamagedConsumer,
         FencedAfterReservation,
         FencedDuringProjectionWait,
+        AncestorFencedDuringProjectionWait,
         QueueFailure,
         EngineWrite(EngineCase),
         StaleAuthority,
@@ -7013,6 +7070,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             false,
             Role::Writer,
             AuthorityCase::FencedDuringProjectionWait,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn fencing_a_completed_ancestor_releases_the_waiting_branch_and_sibling_effects()
+    -> HostResult<()> {
+        check_rule_delivery(
+            false,
+            Role::Writer,
+            AuthorityCase::AncestorFencedDuringProjectionWait,
         )
         .await
     }
@@ -7226,6 +7294,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     | AuthorityCase::DamagedConsumer
                     | AuthorityCase::FencedAfterReservation
                     | AuthorityCase::FencedDuringProjectionWait
+                    | AuthorityCase::AncestorFencedDuringProjectionWait
             );
         if deferred {
             let budget = &mut plan.rules.values_mut().next().unwrap().budget;
@@ -7521,16 +7590,29 @@ export const Work=pattern((s:PatternState<State>)=>{
             )?;
             if matches!(
                 case,
-                AuthorityCase::FencedAfterReservation | AuthorityCase::FencedDuringProjectionWait
+                AuthorityCase::FencedAfterReservation
+                    | AuthorityCase::FencedDuringProjectionWait
+                    | AuthorityCase::AncestorFencedDuringProjectionWait
             ) {
-                let waiting = matches!(case, AuthorityCase::FencedDuringProjectionWait);
-                for (id, input) in [(hub, source), (subscriber, hub)] {
-                    let export = (waiting && id == hub).then_some((input, EXPORT));
+                let late = matches!(case, AuthorityCase::AncestorFencedDuringProjectionWait);
+                let mut branch = vec![hub, subscriber];
+                let waiting = if late {
+                    branch.insert(1, create(11)?);
+                    Some(subscriber)
+                } else if matches!(case, AuthorityCase::FencedDuringProjectionWait) {
+                    Some(hub)
+                } else {
+                    None
+                };
+                let mut input = source;
+                for &id in &branch {
+                    let export = (waiting == Some(id)).then_some((input, EXPORT));
                     shared.catalog.replace_dependencies(
                         id,
                         &[(input, EdgeKind::RuleTrigger)],
                         export.as_slice(),
                     )?;
+                    input = id;
                 }
                 let queue = |position, targets| -> HostResult<()> {
                     shared.catalog.queue_rules(
@@ -7548,23 +7630,38 @@ export const Work=pattern((s:PatternState<State>)=>{
                         None,
                     )
                 };
-                let mut maintenance = shared.turn(hub).await;
-                queue(1, [hub, subscriber, consumer].into())?;
+                let mut maintenance = if late {
+                    None
+                } else {
+                    Some(shared.turn(hub).await)
+                };
+                queue(1, branch.iter().copied().chain([consumer]).collect())?;
                 assert!(shared.waves.lock().unwrap().reserved.contains_key(&hub));
-                if waiting {
+                if waiting.is_some() {
                     shared.awaiting_projection.notified().await;
                 }
+                if late {
+                    // Only the subscriber needs an engine. Its wait starts after
+                    // both upstream ranks finish, with the wave still reserved.
+                    assert!(calls.lock().unwrap().is_empty());
+                    maintenance = shared.maintenance_turn(hub).await;
+                }
+                let mut maintenance = maintenance.unwrap();
                 maintenance.slot.fence();
                 drop(maintenance);
                 shared.tasks.close();
-                shared.tasks.wait().await;
+                tokio::select! {
+                    _ = shared.tasks.wait() => (),
+                    _ = shared.awaiting_projection.notified() => panic!("Fenced branch resumed waiting"),
+                }
+                assert!(shared.waves.lock().unwrap().reserved.is_empty());
                 for id in [source, consumer] {
                     assert!(!shared.failed_effects.lock().unwrap().contains(&id));
                 }
                 let pending = shared.catalog.pending_rules(None)?;
                 assert_eq!(
                     pending.iter().map(|c| c.consumer).collect::<BTreeSet<_>>(),
-                    [hub, subscriber].into()
+                    branch.into_iter().collect()
                 );
                 assert_eq!(calls.lock().unwrap().len(), 1);
                 write(source, 19, 2, first.0)?;
@@ -7940,7 +8037,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             write(source, 10, 2, peer.session.principal.0)?;
             assert!(
                 shared
-                    .refresh_sources(hub, [source].into(), BTreeSet::new(), true, None)
+                    .refresh_sources(hub, [source].into(), None, BTreeSet::new(), true, None)
                     .await?
             );
             let turn = shared.turn(hub).await;

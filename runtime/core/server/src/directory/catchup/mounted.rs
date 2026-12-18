@@ -341,23 +341,35 @@ impl Shared {
         Ok(true)
     }
 
-    pub(in crate::directory) async fn wait_projection(
+    /// Waits for the direct inputs and acquires the writer turns. A fence
+    /// anywhere upstream cancels both waits and releases any turns held.
+    pub(in crate::directory) async fn wait_projection<T>(
         &self,
         id: SpaceId,
-        inputs: &BTreeSet<SpaceId>,
-    ) -> HostResult<()> {
+        mut inputs: Option<&BTreeSet<SpaceId>>,
+        ancestors: &BTreeSet<SpaceId>,
+        acquire: impl Future<Output = T>,
+    ) -> HostResult<Option<T>> {
         let changed = self.projection_changed();
+        // Keep our place in the writer queue across unrelated notifications.
+        tokio::pin!(acquire);
         loop {
             let bound = changed.notified();
-            // A fenced branch may never reattach its projection engine.
-            if self.projection_fenced(id, inputs) || self.projection_ready(id, inputs)? {
-                return Ok(());
+            if self.projection_fenced(id, ancestors) {
+                return Ok(None);
             }
-            #[cfg(test)]
-            self.awaiting_projection.notify_one();
+            if let Some(direct) = inputs {
+                if self.projection_ready(id, direct)? {
+                    inputs = None;
+                } else {
+                    #[cfg(test)]
+                    self.awaiting_projection.notify_one();
+                }
+            }
             tokio::select! {
-                _ = self.stop.cancelled() => return Err("Directory stopped".into()),
+                _ = self.stop.cancelled() => return Ok(None),
                 _ = bound => (),
+                ready = &mut acquire, if inputs.is_none() => return Ok(Some(ready)),
             }
         }
     }
