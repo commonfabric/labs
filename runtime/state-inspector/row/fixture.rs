@@ -195,7 +195,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .unwrap();
     let mut store = space_instance.into_store()?;
-    Branch::fork(&mut store, owner, 15, 0)?;
+    let mut branch = Branch::fork(&mut store, owner, 15, 0)?;
     let event = QueuedEvent {
         ingress: 1,
         principal: owner.0,
@@ -207,6 +207,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         admitted_at_ms: 100,
         random_seed: [3; 32],
     };
+    branch.record(
+        &mut store,
+        event.clone(),
+        EventOverlay::new(EventOutcome::Accepted(vec![9])),
+    )?;
     let mut seq = Sequencer::open(&mut store, BatchLimits::default())?;
     seq.submit(
         vec![event],
