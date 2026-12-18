@@ -176,6 +176,11 @@ impl Resolver<'_> {
         use ReasonClass::{Invalid, NotFound, Unavailable};
         let child = |ty, v: &Datum| self.argument(store, plan, ty, v);
         let converted = match (plan.types.get(ty.0 as usize).ok_or(Invalid)?, &*value.value) {
+            (TypeDef::Principal, Value::Principal(text)) => {
+                let did = std::str::from_utf8(text.index_key()).map_err(|_| Invalid)?;
+                crate::auth::parse_did(did).ok_or(Invalid)?;
+                return Ok(value.clone());
+            }
             (TypeDef::Row { fields }, Value::Record(record)) => {
                 let mut out = record.clone();
                 for (&id, v) in &mut out {
@@ -202,7 +207,10 @@ impl Resolver<'_> {
                     .map(|v| child(*element, v))
                     .collect::<Result<_, _>>()?,
             ),
-            (TypeDef::Optional { value: inner }, Value::Some(v)) => Value::Some(child(*inner, v)?),
+            (
+                TypeDef::Optional { value: inner } | TypeDef::Available { value: inner },
+                Value::Some(v),
+            ) => Value::Some(child(*inner, v)?),
             (TypeDef::Union { cases }, Value::Union { tag, payload }) => Value::Union {
                 tag: *tag,
                 payload: child(*cases.get(tag).ok_or(Invalid)?, payload)?,

@@ -7,6 +7,7 @@ use std::{
     num::NonZeroU64,
 };
 
+use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_ir::{
     bundle::content_hash,
     identity::{Cause, Derivation, IdentityKey, SiteId, SpaceIdentity, mint},
@@ -262,7 +263,7 @@ pub struct DerivedRequests {
 
 // A browser presents both user facts for its subject. Other conditions,
 // such as expiry, can restrict access without naming another reader.
-fn private_to(label: &Label, viewer: &str) -> bool {
+fn sole_reader(label: &Label) -> Option<&str> {
     let mut audiences = label.confidentiality.iter().filter_map(|clause| {
         let users: BTreeSet<_> = clause
             .iter()
@@ -273,13 +274,15 @@ fn private_to(label: &Label, viewer: &str) -> bool {
             .collect();
         (!users.is_empty()).then_some(users)
     });
-    let Some(mut common) = audiences.next() else {
-        return false;
-    };
+    let mut common = audiences.next()?;
     for users in audiences {
         common.retain(|name| users.contains(name));
     }
-    common.len() == 1 && common.contains(viewer)
+    if common.len() == 1 {
+        common.pop_first()
+    } else {
+        None
+    }
 }
 
 #[test]
@@ -287,20 +290,19 @@ fn private_audience_counts_only_users_common_to_every_roster() {
     let alice = Atom::User("Alice".into());
     let bob = Atom::User("Bob".into());
     let mut label = Label::default();
-    assert!(!private_to(&label, "Alice"));
+    assert_eq!(sole_reader(&label), None);
     label.confidentiality.push(vec![alice.clone(), bob.clone()]);
-    assert!(!private_to(&label, "Alice"));
+    assert_eq!(sole_reader(&label), None);
     label
         .confidentiality
         .push(vec![alice.clone(), Atom::DisplayableToUser("Bob".into())]);
-    assert!(!private_to(&label, "Alice"));
+    assert_eq!(sole_reader(&label), None);
     label
         .confidentiality
         .push(vec![alice.clone(), Atom::Service("model".into())]);
-    assert!(private_to(&label, "Alice"));
-    assert!(!private_to(&label, "Bob"));
+    assert_eq!(sole_reader(&label), Some("Alice"));
     label.confidentiality.push(vec![bob]);
-    assert!(!private_to(&label, "Alice"));
+    assert_eq!(sole_reader(&label), None);
 }
 
 fn labels(class: LabelClassId) -> RowLabels {
@@ -627,6 +629,15 @@ impl DerivedRequests {
                         errors.insert(key, DerivedFailure::Sink(Failure::Denied));
                         continue;
                     };
+                    // Standing demand can run under a different principal from the sole reader.
+                    let issuer = match sole_reader(&source).map(str::parse::<MlDsa65Did>) {
+                        Some(Ok(reader)) => Some(reader.digest()),
+                        Some(Err(_)) => {
+                            errors.insert(key, DerivedFailure::Sink(Failure::Denied));
+                            continue;
+                        }
+                        None => None,
+                    };
                     if now.saturating_sub(input.changed) < binding.debounce_ms {
                         continue;
                     }
@@ -659,20 +670,16 @@ impl DerivedRequests {
                         PayerConfig::Viewer => input.viewer.0,
                         PayerConfig::SpaceBudget(account) => account,
                     };
-                    let viewer = (check.subject)(&input.viewer.0);
-                    let private = private_to(&source, &viewer);
-                    let partition = if private {
-                        u32::from_le_bytes(input.viewer.0[..4].try_into().unwrap()).max(1)
-                    } else {
-                        0
-                    };
+                    let partition = issuer.map_or(0, |reader| {
+                        u32::from_le_bytes(reader[..4].try_into().unwrap()).max(1)
+                    });
                     overlay.upserts.push((
                         relation,
                         Row {
                             id,
                             owner: key.instance,
                             partition,
-                            issuer: private.then_some(input.viewer.0),
+                            issuer,
                             labels: labels(input.class),
                             expiry: None,
                             version: 0,
