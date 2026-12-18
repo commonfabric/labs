@@ -74,6 +74,43 @@ pub(crate) enum Mutation {
     RemoveInterface(Key, Key),
 }
 
+impl Snapshot<'_> {
+    /// Reads the binding written by a committed creation or rebind. A trimmed
+    /// record cannot establish the provider at a branch base.
+    pub(crate) fn binding_change(
+        &self,
+        batch: u64,
+        id: Id,
+        input: InputId,
+    ) -> Result<Option<Binding>> {
+        let generation = self.image_positions()?.generation;
+        let Some(batch) = crate::log::read_batch(self, generation, batch)? else {
+            return Ok(None);
+        };
+        verify(&batch)?;
+        let Some(PlaneRecord::Space { record, .. }) = batch.plane_records.last() else {
+            return Ok(None);
+        };
+        let changes: Changes = rmp_serde::from_slice(record)
+            .map_err(|_| Error::Format("Invalid space replay record"))?;
+        Ok(changes
+            .mutations
+            .into_iter()
+            .rev()
+            .find_map(|change| match change {
+                Mutation::Bind(child, slot, binding)
+                    if child == *id.as_bytes() && slot == input.0 =>
+                {
+                    Some(binding)
+                }
+                Mutation::Create(child, _, _, _, bindings) if child == *id.as_bytes() => bindings
+                    .into_iter()
+                    .find_map(|(slot, binding)| (slot == input.0).then_some(binding)),
+                _ => None,
+            }))
+    }
+}
+
 impl Writer<'_> {
     pub(crate) fn record_space_change(&self, change: impl FnOnce() -> Mutation) {
         if let Some(changes) = self.space_changes.borrow_mut().as_mut() {

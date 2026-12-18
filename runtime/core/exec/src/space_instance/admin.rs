@@ -923,14 +923,24 @@ impl SpaceInstance {
             }
         }
         let mut private = None;
+        let mut peers = BTreeMap::new();
+        let mut removed = Vec::new();
         if let Some(branch) = &branch {
-            for (index, event) in branch
-                .events()
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.target == REHEARSAL)
-            {
+            for (index, event) in branch.events().iter().enumerate() {
+                if event.target == b"cf-space/remove" {
+                    let [arg] = event.arguments.as_slice() else {
+                        return Err(INVALID.into());
+                    };
+                    removed.push(arg.value.as_slice().try_into().map_err(|_| INVALID)?);
+                }
+                if event.target != REHEARSAL {
+                    continue;
+                }
                 let (saved, plan) = rehearsal(event, index)?;
+                peers.insert(
+                    saved.lineage,
+                    (saved.plan_hash, Some(event.arguments[0].value.as_slice())),
+                );
                 if saved.lineage == lineage {
                     previous = Some(saved);
                     revision = saved.revision;
@@ -974,14 +984,27 @@ impl SpaceInstance {
                 input.consumers = compiled.consumers;
                 verify_upgrade(&input)
             });
-        let comparison = if comparison.is_ok()
-            && prior.is_some()
-            && let Some(reason) = crate::upgrade::broken_binding(&self.store, verified, &candidate)?
-        {
-            Err(reason)
+        let broken = if comparison.is_err() || prior.is_none() {
+            None
+        } else if branch.is_some() {
+            crate::upgrade::broken_branch_binding(
+                self,
+                base,
+                &removed,
+                verified,
+                &candidate,
+                |peer| {
+                    peers.get(&peer).copied().or_else(|| {
+                        let versions = self.admin.versions.get(&peer)?;
+                        let visible = versions.partition_point(|(position, _)| *position <= base);
+                        Some((versions[..visible].last()?.1?.plan_hash, None))
+                    })
+                },
+            )?
         } else {
-            comparison
+            crate::upgrade::broken_binding(&self.store, verified, &candidate)?
         };
+        let comparison = broken.map_or(comparison, Err);
         let (changes, mut refusal) = match comparison {
             Ok(report) => (report.changes, None),
             Err(reason) => {
@@ -1692,6 +1715,26 @@ impl SpaceInstance {
             update(writer)?;
             projection::publish(writer, projection::BINDINGS, rows)
         })
+    }
+
+    /// Identifies the last write visible at the fork for an input subsequently
+    /// rebound on main. The creation batch holds the initial binding.
+    pub(crate) fn prior_binding_batch(&self, id: Id, input: InputId, base: u64) -> Option<u64> {
+        let versions = self.admin.binders.get(&(id, input))?;
+        let visible = versions.partition_point(|(batch, _)| *batch <= base);
+        if visible == versions.len() {
+            return None;
+        }
+        versions[..visible]
+            .last()
+            .map(|&(batch, _)| batch)
+            .or_else(|| {
+                self.admin
+                    .instances
+                    .get(&id)
+                    .map(|instance| instance.created_at_position)
+            })
+            .or_else(|| self.admin.removed.get(&id).map(|life| life.start))
     }
 
     /// Restores the scalar bindings visible at a retained branch base.

@@ -1,6 +1,7 @@
 //! Checks the stored field and parameter identities at both ends of a binding.
 
 use super::*;
+use crate::space_instance::SpaceInstance;
 use commonfabric_core_store::instances::{RetainedBinding, VerbSource};
 use commonfabric_core_verify::{InstalledPlan, PlanSchema};
 
@@ -9,33 +10,42 @@ pub(crate) fn broken_binding(
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
 ) -> binding::Result<Option<UpgradeRejection>> {
-    check_bindings(
-        store,
-        None,
-        old,
-        new,
-        |_| true,
-        |instance| (instance.plan, None),
-    )
+    check_bindings(store, View::Home, old, new, |instance| {
+        (instance.plan, None)
+    })
 }
 
 pub(super) fn require_generation_bindings(
     home: &Store,
-    generation: &Store,
+    stores: &[&Store],
     input: &UpgradeCheckInput<'_>,
 ) -> Result<()> {
-    let rejection = generation.read(|snapshot| {
+    // The provider and consumer can live in distinct generation stores.
+    let lineage = input.current.header.lineage;
+    let mut moving = home.read(|s| s.moving_instances(lineage))?;
+    for store in stores {
+        moving.extend(store.read(|s| s.moving_instances(lineage))?);
+    }
+    let check = |snapshot: Option<&binding::Snapshot<'_>>| {
         check_bindings(
             home,
-            Some(snapshot),
+            View::Cutover {
+                snapshot,
+                stores,
+                moving: &moving,
+            },
             input.current,
             input.candidate,
-            |_| true,
             |instance| (instance.plan, None),
         )
-    })?;
-    if let Some(reason) = rejection {
+    };
+    if let Some(reason) = check(None)? {
         return Err(Error::Rejected(reason));
+    }
+    for store in stores {
+        if let Some(reason) = store.read(|snapshot| check(Some(snapshot)))? {
+            return Err(Error::Rejected(reason));
+        }
     }
     Ok(())
 }
@@ -43,31 +53,101 @@ pub(super) fn require_generation_bindings(
 /// Checks a rehearsal against the instances present at the fork and the
 /// executables selected by the branch's private installation history.
 pub fn rehearsal_bindings_fit<'a>(
-    space: &crate::space_instance::SpaceInstance,
+    space: &SpaceInstance,
     base: u64,
     removed: &[[u8; 32]],
     input: &UpgradeCheckInput<'_>,
     version: impl Fn(LineageId) -> Option<(PlanHash, Option<&'a [u8]>)>,
 ) -> binding::Result<bool> {
-    let rejection = check_bindings(
-        space.store(),
-        None,
+    Ok(broken_branch_binding(
+        space,
+        base,
+        removed,
         input.current,
         input.candidate,
-        |id| space.instance_at(id, base) && !removed.contains(id.as_bytes()),
+        version,
+    )?
+    .is_none())
+}
+
+pub(crate) fn broken_branch_binding<'a>(
+    space: &SpaceInstance,
+    base: u64,
+    removed: &[[u8; 32]],
+    old: &PlanSchema<'_>,
+    new: &VerifiedPlan<'_>,
+    version: impl Fn(LineageId) -> Option<(PlanHash, Option<&'a [u8]>)>,
+) -> binding::Result<Option<UpgradeRejection>> {
+    check_bindings(
+        space.store(),
+        View::Branch {
+            space,
+            base,
+            removed,
+        },
+        old,
+        new,
         |instance| version(instance.lineage).unwrap_or((instance.plan, None)),
-    )?;
-    Ok(rejection.is_none())
+    )
+}
+
+enum View<'a> {
+    Home,
+    Cutover {
+        snapshot: Option<&'a binding::Snapshot<'a>>,
+        moving: &'a BTreeSet<Id>,
+        stores: &'a [&'a Store],
+    },
+    Branch {
+        space: &'a SpaceInstance,
+        base: u64,
+        removed: &'a [[u8; 32]],
+    },
+}
+
+impl View<'_> {
+    fn find<T>(
+        &self,
+        home: &binding::Snapshot<'_>,
+        read: impl Fn(&binding::Snapshot<'_>) -> binding::Result<Option<T>>,
+    ) -> binding::Result<Option<T>> {
+        if let Self::Cutover {
+            snapshot: Some(local),
+            ..
+        } = self
+            && let Some(value) = read(local)?
+        {
+            return Ok(Some(value));
+        }
+        if let Some(value) = read(home)? {
+            return Ok(Some(value));
+        }
+        if let Self::Cutover { stores, .. } = self {
+            for store in *stores {
+                if let Some(value) = store.read(&read)? {
+                    return Ok(Some(value));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn check_bindings<'a>(
     store: &Store,
-    generation: Option<&binding::Snapshot<'_>>,
+    view: View<'_>,
     old: &PlanSchema<'_>,
     new: &VerifiedPlan<'_>,
-    present: impl Fn(Id) -> bool,
     version: impl Fn(Instance) -> (PlanHash, Option<&'a [u8]>),
 ) -> binding::Result<Option<UpgradeRejection>> {
+    let present = |id: Id| match view {
+        View::Branch {
+            space,
+            base,
+            removed,
+        } => space.instance_at(id, base) && !removed.contains(id.as_bytes()),
+        _ => true,
+    };
     let mut plans = BTreeMap::new();
     let mut consumer = old.header.lineage;
     let fits = store.read(|home| {
@@ -85,11 +165,7 @@ fn check_bindings<'a>(
             } else if edge.consumer_moves
                 && (handle || matches!(edge.binding.source, Source::Reference(_)))
             {
-                let local = generation
-                    .map(|s| s.instance(edge.provider))
-                    .transpose()?
-                    .flatten();
-                let Some(provider) = local.or(home.instance(edge.provider)?) else {
+                let Some(provider) = view.find(home, |s| s.instance(edge.provider))? else {
                     return Ok(false);
                 };
                 Some(version(provider))
@@ -104,7 +180,7 @@ fn check_bindings<'a>(
             };
             let installed;
             let other = if let Some((hash, bytes)) = peer {
-                if !load_plan(store, home, generation, hash, bytes, &mut plans)? {
+                if !load_plan(store, home, &view, hash, bytes, &mut plans)? {
                     return Ok(false);
                 }
                 installed = plans[&hash].verified();
@@ -128,9 +204,22 @@ fn check_bindings<'a>(
             }
             Ok(provider_fits(old, new, &edge))
         };
-        match generation {
-            Some(snapshot) => snapshot.generation_bindings_fit(home, old.header.lineage, accepts),
-            None => home.retained_bindings_fit(old.header.lineage, accepts),
+        match view {
+            View::Cutover {
+                snapshot, moving, ..
+            } => snapshot
+                .unwrap_or(home)
+                .generation_bindings_fit(moving, accepts),
+            View::Branch { space, base, .. } => home.branch_bindings_fit(
+                old.header.lineage,
+                |id, input| {
+                    present(id)
+                        .then(|| space.prior_binding_batch(id, input, base))
+                        .flatten()
+                },
+                accepts,
+            ),
+            View::Home => home.retained_bindings_fit(old.header.lineage, accepts),
         }
     })?;
     Ok((!fits).then_some(UpgradeRejection::ConsumerContractBroken(consumer)))
@@ -183,7 +272,7 @@ fn provider_fits(old: &PlanSchema<'_>, new: &VerifiedPlan<'_>, edge: &RetainedBi
 fn load_plan(
     store: &Store,
     home: &binding::Snapshot<'_>,
-    generation: Option<&binding::Snapshot<'_>>,
+    view: &View<'_>,
     root: PlanHash,
     private: Option<&[u8]>,
     plans: &mut BTreeMap<PlanHash, InstalledPlan>,
@@ -202,11 +291,7 @@ fn load_plan(
         } else {
             let bytes = if let Some(bytes) = private.filter(|_| hash == root) {
                 bytes.to_vec()
-            } else if let Some(bytes) = home.plan_bytes(hash)? {
-                bytes
-            } else if let Some(snapshot) = generation
-                && let Some(bytes) = snapshot.plan_bytes(hash)?
-            {
+            } else if let Some(bytes) = view.find(home, |s| s.plan_bytes(hash))? {
                 bytes
             } else if let Some(bytes) =
                 crate::space_instance::following::release_bytes(store, hash)?

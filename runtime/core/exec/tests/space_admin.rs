@@ -649,33 +649,42 @@ fn binding(n: i64) -> Binding {
     }
 }
 
-#[test]
-fn check_and_save_refuse_dropped_or_retyped_row_links() {
-    let f = Fixture::new("retained-link");
-    let mut s = f.create();
+fn row_reader() -> ExecutablePlan {
     let mut p = plan();
-    p.types.push(TypeDef::Reference {
-        kind: RefKind::RowRef { row_type: ROW },
-    });
-    p.inputs.insert(
-        INPUT,
-        InputDef {
-            ty: TypeId(3),
-            kind: InputKind::Reference {
-                reads: [F].into(),
-                writes: Default::default(),
-            },
-            default: None,
-            requires_integrity: None,
-            wish: None,
-            scope: None,
-        },
-    );
-    install(&mut s, 1, &p, "base");
-    let before = s.lineages(OWNER).unwrap();
-    let link = Binding {
+    add_reference(&mut p, INPUT, RefKind::RowRef { row_type: ROW });
+    p.inputs.get_mut(&INPUT).unwrap().kind = InputKind::Reference {
+        reads: [F].into(),
+        writes: Default::default(),
+    };
+    p
+}
+
+fn install_row_reader(s: &mut SpaceInstance) -> ExecutablePlan {
+    let mut provider = plan();
+    provider.header.lineage = LineageId([8; 32]);
+    install(s, 3, &provider, "provider");
+    let owner = session(OWNER);
+    let target = s
+        .instantiate(
+            owner,
+            provider.header.lineage,
+            &Default::default(),
+            false,
+            100,
+        )
+        .unwrap();
+    let reader = row_reader();
+    install(s, 1, &reader, "base");
+    let link = row_link(*target.instance_id.as_bytes());
+    s.instantiate(owner, LINEAGE, &[(INPUT, link)].into(), false, 100)
+        .unwrap();
+    reader
+}
+
+fn row_link(instance: [u8; 32]) -> Binding {
+    Binding {
         source: Source::Reference(Link {
-            instance: [8; 32],
+            instance,
             relation: R.0,
             row: [7; 32],
             field: F.0,
@@ -685,10 +694,16 @@ fn check_and_save_refuse_dropped_or_retyped_row_links() {
         }),
         fields: [(F.0, F.0)].into(),
         allow_skip: false,
-    };
+    }
+}
+
+#[test]
+fn check_and_save_refuse_dropped_or_retyped_row_links() {
+    let f = Fixture::new("retained-link");
+    let mut s = f.create();
+    let p = install_row_reader(&mut s);
+    let before = s.lineages(OWNER).unwrap();
     let owner = session(OWNER);
-    s.instantiate(owner, LINEAGE, &[(INPUT, link)].into(), false, 100)
-        .unwrap();
     let req = request(&[2; 16], SaveCondition::Revision(1));
     let check = SaveRequest { check: true, ..req };
     let mut changed = p.clone();
@@ -1433,29 +1448,7 @@ fn retained_query_requires_the_same_parameter_id() {
 fn retained_reference_allows_an_unused_field_to_change() {
     let f = Fixture::new("unused");
     let mut s = f.create();
-    let mut p = plan();
-    add_reference(&mut p, INPUT, RefKind::RowRef { row_type: ROW });
-    p.inputs.get_mut(&INPUT).unwrap().kind = InputKind::Reference {
-        reads: [F].into(),
-        writes: Default::default(),
-    };
-    install(&mut s, 1, &p, "base");
-    let link = Binding {
-        source: Source::Reference(Link {
-            instance: [8; 32],
-            relation: R.0,
-            row: [7; 32],
-            field: F.0,
-            label: 0,
-            supplier: 0,
-            writable: false,
-        }),
-        fields: [(F.0, F.0)].into(),
-        allow_skip: false,
-    };
-    s.instantiate(session(OWNER), LINEAGE, &[(INPUT, link)].into(), false, 100)
-        .unwrap();
-    let mut next = p;
+    let mut next = install_row_reader(&mut s);
     next.types.push(TypeDef::Row {
         fields: [(F, field(INT)), (FieldId(3), field(BOOL))].into(),
     });
@@ -1475,27 +1468,10 @@ fn retained_inbound_link_blocks_removing_the_producer_field() {
     let provider = s
         .instantiate(session(OWNER), LINEAGE, &Default::default(), false, 100)
         .unwrap();
-    let mut reader = plan();
+    let mut reader = row_reader();
     reader.header.lineage = LineageId([11; 32]);
-    add_reference(&mut reader, INPUT, RefKind::RowRef { row_type: ROW });
-    reader.inputs.get_mut(&INPUT).unwrap().kind = InputKind::Reference {
-        reads: [F].into(),
-        writes: Default::default(),
-    };
     install(&mut s, 2, &reader, "reader");
-    let link = Binding {
-        source: Source::Reference(Link {
-            instance: *provider.instance_id.as_bytes(),
-            relation: R.0,
-            row: [7; 32],
-            field: F.0,
-            label: 0,
-            supplier: 0,
-            writable: false,
-        }),
-        fields: [(F.0, F.0)].into(),
-        allow_skip: false,
-    };
+    let link = row_link(*provider.instance_id.as_bytes());
     s.instantiate(
         session(OWNER),
         reader.header.lineage,
@@ -1651,4 +1627,106 @@ fn handle_upgrade(drop_input: Option<InputId>) {
     store
         .write(|w| w.claim_verb(child.id, v, "owner", &[1]))
         .unwrap();
+}
+
+#[test]
+fn rehearsal_checks_the_provider_bound_at_the_fork_after_main_rebinds() {
+    use commonfabric_core_exec::upgrade::rehearsal_bindings_fit;
+    use commonfabric_core_verify::{
+        upgrade::{LockUpgradeInput, UpgradeCheckInput},
+        verify_plan,
+    };
+
+    let f = Fixture::new("branch-binding");
+    let mut s = f.create();
+    let owner = session(OWNER);
+    let first = extended(true);
+    let mut second = first.clone();
+    second.header.lineage = LineageId([6; 32]);
+    let mut reader = row_reader();
+    reader.header.lineage = LineageId([7; 32]);
+    install(&mut s, 1, &first, "first");
+    install(&mut s, 2, &second, "second");
+    install(&mut s, 3, &reader, "reader");
+    let a = s
+        .instantiate(owner, LINEAGE, &Default::default(), false, 100)
+        .unwrap();
+    let b = s
+        .instantiate(
+            owner,
+            second.header.lineage,
+            &Default::default(),
+            false,
+            100,
+        )
+        .unwrap();
+    let c = s
+        .instantiate(
+            owner,
+            reader.header.lineage,
+            &[(INPUT, row_link(*a.instance_id.as_bytes()))].into(),
+            false,
+            100,
+        )
+        .unwrap();
+    s.branch(owner, c.created_at_position).unwrap();
+    let rebind = |s: &mut SpaceInstance, target: &InstanceView, time| {
+        s.bind(
+            owner,
+            c.instance_id,
+            INPUT,
+            &row_link(*target.instance_id.as_bytes()),
+            time,
+        )
+        .unwrap();
+        s.history(OWNER).unwrap().last().unwrap().position
+    };
+    let on_second = rebind(&mut s, &b, 101);
+    let on_first = rebind(&mut s, &a, 102);
+    let latest = rebind(&mut s, &b, 103);
+    drop(s);
+    let mut s = f.open();
+    let branch = s.branches(OWNER).unwrap()[0];
+    let mut incompatible = first.clone();
+    stored(
+        &mut incompatible,
+        &[(
+            FieldId(3),
+            FieldType {
+                optional: true,
+                ..field(BOOL)
+            },
+        )],
+    );
+    let current = verify_plan(&first).unwrap();
+    let candidate = verify_plan(&incompatible).unwrap();
+    let locks = lock(LINEAGE);
+    let input = UpgradeCheckInput::new(
+        &current,
+        &candidate,
+        LockUpgradeInput {
+            current: &locks,
+            candidate: &locks,
+        },
+    );
+    let fits = |base| rehearsal_bindings_fit(&s, base, &[], &input, |_| None).unwrap();
+    assert!(fits(latest));
+    assert!(!fits(on_first));
+    assert!(fits(on_second));
+    let req = SaveRequest {
+        branch: Some(branch.branch_id),
+        ..request(&[4; 16], SaveCondition::Revision(1))
+    };
+    assert!(!fits(branch.base_batch));
+    let result = save(&mut s, owner, req, &incompatible, "retire");
+    assert!(
+        matches!(result, Err(AdminError::Save(SaveRefusal::Upgrade(UpgradeRejection::ConsumerContractBroken(id)))) if id == reader.header.lineage),
+        "{result:?}"
+    );
+    assert_eq!(s.branches(OWNER).unwrap()[0].event_count, 0);
+    incompatible.header.lineage = second.header.lineage;
+    assert!(matches!(
+        save(&mut s, owner, req, &incompatible, "unbound"),
+        Ok(SaveResult::Rehearsed(..))
+    ));
 }

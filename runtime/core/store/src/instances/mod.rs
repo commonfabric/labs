@@ -652,6 +652,15 @@ impl Snapshot<'_> {
         state(self.db(), key, owners)
     }
 
+    /// Lists the lineages with durable state in a reserved partition.
+    pub fn state_lineages(&self, partition: &[u8]) -> Result<Vec<LineageId>> {
+        self.db().query(
+            "SELECT DISTINCT lineage FROM owner_state WHERE partition=? ORDER BY lineage",
+            [partition],
+            |r| Ok(LineageId(r.get(0)?)),
+        )
+    }
+
     /// Tests a mark at plan time.
     pub fn marked(&self, column: Column) -> Result<bool> {
         Ok(!self

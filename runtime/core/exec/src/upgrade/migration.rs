@@ -466,7 +466,7 @@ impl<'a, 's> UpgradeEngine<'a, 's> {
         let version = Version {
             inherited,
             maintenance: maintenance.clone(),
-            previous: self.space.generation,
+            previous: self.space.generation(),
             link: succession,
             relations: self.work.keys().copied().collect(),
             sites: self

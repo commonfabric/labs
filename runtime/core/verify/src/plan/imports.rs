@@ -454,13 +454,12 @@ impl VerifiedPlan<'_> {
                 )?;
             }
             require(
-                compatible(
-                    &budget,
-                    self.plan,
+                crate::upgrade::accepts_arguments(
+                    self,
                     expected.argument_row_type,
                     provider,
                     export.argument_row_type,
-                )? && compatible(&budget, self.plan, expected.result, provider, export.result)?,
+                ) && compatible(&budget, self.plan, expected.result, provider, export.result)?,
                 InvalidBinding,
             )?;
             Ok(export.handler)

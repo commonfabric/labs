@@ -34,8 +34,8 @@ use crate::{Datum, Refusal, space_instance::role};
 pub use cutover::UpgradeSpace;
 pub use succession::{UpgradeEngine, can_upgrade_plan};
 
-pub(crate) use bindings::broken_binding;
 pub use bindings::rehearsal_bindings_fit;
+pub(crate) use bindings::{broken_binding, broken_branch_binding};
 
 fn require_bindings(store: &Store, input: &UpgradeCheckInput<'_>) -> Result<()> {
     if let Some(reason) = broken_binding(store, input.current, input.candidate)? {

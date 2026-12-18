@@ -860,27 +860,27 @@ impl Frame {
         {
             return Err("Incompatible verb".into());
         }
-        let mut event = event.clone();
+        let mut event = commonfabric_core_exec::members::member_argument(
+            &provider.plan,
+            export.argument_row_type,
+            event,
+        )
+        .map_err(|_| "Invalid verb argument")?;
         let (TypeDef::Row { fields }, Value::Record(values)) = (
             &provider.plan.types[export.argument_row_type.0 as usize],
-            std::rc::Rc::make_mut(&mut event.value),
+            &*event.value,
         ) else {
             return Err("Invalid verb argument".into());
         };
         for (field, ty) in fields {
-            if ty.optional {
-                let value = values
-                    .entry(field.0)
-                    .or_insert_with(|| Datum::new(Value::Undefined, event.label.clone()));
-                if matches!(*value.value, Value::Undefined) {
-                    continue;
-                }
-            }
             if let TypeDef::Reference {
                 kind: RefKind::PatternRef { interface },
             } = provider.plan.types[ty.ty.0 as usize]
             {
                 let value = values.get(&field.0).ok_or("Missing configured reference")?;
+                if ty.optional && matches!(*value.value, Value::Undefined) {
+                    continue;
+                }
                 let Value::Reference(Reference::Pattern { use_id, .. }) = &*value.value else {
                     return Err("Expected pattern".into());
                 };
