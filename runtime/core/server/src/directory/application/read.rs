@@ -43,6 +43,7 @@ impl Pending {
 }
 
 pub(crate) struct Read {
+    pub(in crate::directory) provisional_rev: u64,
     pub(in crate::directory) overlay: Option<super::super::routing::Provisional>,
     pub(in crate::directory) lease: crate::exec_core::WindowLease,
     // Hold the worker's verification cache entry for this subscription.
@@ -270,6 +271,7 @@ impl Read {
             return None;
         }
         Some(Self {
+            provisional_rev: 0,
             overlay: None,
             lease: Default::default(),
             instance,

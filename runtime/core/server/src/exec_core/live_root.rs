@@ -45,12 +45,20 @@ pub struct Window {
 
 impl Window {
     pub fn new(positions: Positions, durable: Projection) -> Self {
+        Self::resume(positions, durable, 0)
+    }
+
+    pub(crate) fn resume(positions: Positions, durable: Projection, revision: u64) -> Self {
         Self {
             positions,
             durable,
             live: None,
-            revision: 0,
+            revision,
         }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn first(&self, once: bool) -> (&Projection, Option<&Overlay>) {

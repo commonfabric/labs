@@ -1282,6 +1282,33 @@ async fn preview(
 }
 
 #[tokio::test]
+async fn preview_reverts_for_another_viewer_when_the_writer_socket_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (instance, handler, view, hash) = install_setter(&mut owner, target).await;
+    let (writer, session) = signed_socket(&server).await;
+    let (mut writer, _) =
+        socket::subscription(writer, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let (viewer, _) = signed_socket(&server).await;
+    let (mut viewer, _) =
+        socket::subscription(viewer, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let mut setter = preview_setter(&session, instance, handler, hash);
+    preview(&mut writer, &mut setter, now(), 1, "draft").await;
+    let (_, first) = FrameMessage::decode_live(&receive(&mut viewer).await).unwrap();
+    assert_eq!(first[0].kind, LiveKind::Provisional);
+    drop(writer);
+    let (frame, changes) = FrameMessage::decode_live(&receive(&mut viewer).await).unwrap();
+    assert!(frame.deltas.is_empty());
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].kind, LiveKind::Reverted);
+    assert_eq!(changes[0].positions, first[0].positions);
+    assert!(changes[0].revision > first[0].revision);
+    drop((owner, viewer));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn expiration_reveals_the_surviving_setter_during_maintenance() {
     check_surviving_setter(false).await;
 }

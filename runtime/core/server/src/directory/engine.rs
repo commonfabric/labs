@@ -1458,7 +1458,7 @@ impl Peer {
                     .lookup(move || {
                         turn.slot.update(|live| {
                             let mut live = live.disconnect(id, &directory.policy)?;
-                            live.subscribers.remove(&id);
+                            live.remove_subscriber(id);
                             directory.finish_sources(&mut live)?;
                             Ok(live)
                         })

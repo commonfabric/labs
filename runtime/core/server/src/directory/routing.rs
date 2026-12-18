@@ -395,6 +395,17 @@ pub(super) struct Provisional {
     window: Window,
 }
 
+impl super::application::Read {
+    // Releasing the preview budget leaves the subscription's revision intact.
+    fn keep_overlay(&mut self, mut overlay: Provisional) {
+        self.provisional_rev = overlay.window.revision();
+        if overlay.base.is_some() && !overlay.edits.is_empty() {
+            overlay.edits.shrink_to_fit();
+            self.overlay = Some(overlay);
+        }
+    }
+}
+
 impl Demand {
     fn suppress_unchanged(&mut self, live: &Live, peer: &Peer, sub: u32) -> bool {
         let Some(read) = self.application.as_mut().filter(|read| read.unchanged) else {
@@ -403,14 +414,17 @@ impl Demand {
         // The recipient keeps its last announced positions. Expiration
         // still needs the current rows and positions behind that image.
         if let Some(mut overlay) = read.overlay.take() {
-            if overlay.refresh(live, peer, read).is_some() {
-                read.overlay = Some(overlay);
-            } else if let Some(change) = overlay
-                .update(None)
-                .and_then(|c| Provisional::change(sub, c))
-            {
-                peer.enqueue_live(live, &[change]);
+            let count = overlay.edits.len();
+            if overlay.refresh(live, peer, read).is_none() || overlay.edits.len() != count {
+                let preview = overlay.cached(live, peer, self, sub);
+                if let Some(change) = overlay
+                    .update(preview)
+                    .and_then(|c| Provisional::change(sub, c))
+                {
+                    peer.enqueue_live(live, &[change]);
+                }
             }
+            self.application.as_mut().unwrap().keep_overlay(overlay);
         }
         true
     }
@@ -447,6 +461,10 @@ impl Provisional {
                     .ok()?;
                 edit.setter = Some((setter, reservation));
             }
+        }
+        self.edits.retain(|edit| edit.setter.is_some());
+        if self.edits.is_empty() {
+            return None;
         }
         self.base = Some(Box::new(base));
         Some(())
@@ -569,7 +587,12 @@ impl Shared {
     ) -> Option<crate::protocol::EventMessage> {
         let space = turn.id;
         let live = turn.slot.live.as_mut()?;
-        if o.target.instance == live.instance || o.created_at_ms > (1 << 53) - 1 || !peer.active() {
+        if o.target.instance == live.instance
+            || o.created_at_ms > (1 << 53) - 1
+            || !peer.active()
+            || peer.closed.is_cancelled()
+            || !live.subscribers.contains_key(&peer.id)
+        {
             return None;
         }
         let message = crate::protocol::EventMessage {
@@ -596,31 +619,25 @@ impl Shared {
             }
             let mut changes = vec![];
             for (&sub, demand) in &mut subscriber.demands {
-                let Some(read) = demand.application.as_ref() else {
+                let Some(read) = demand.application.as_mut() else {
                     continue;
                 };
                 if read.instance() != o.target.instance || demand.branch.is_some() {
                     continue;
                 }
-                let positions = read.positions;
-                let mut overlay = demand
-                    .application
-                    .as_mut()
-                    .unwrap()
-                    .overlay
-                    .take()
-                    .unwrap_or_else(|| Provisional {
-                        edits: vec![],
-                        base: None,
-                        viewer_role: None,
-                        window: Window::new(
-                            positions,
-                            Projection {
-                                rows: vec![],
-                                spans: vec![],
-                            },
-                        ),
-                    });
+                let mut overlay = read.overlay.take().unwrap_or_else(|| Provisional {
+                    edits: vec![],
+                    base: None,
+                    viewer_role: None,
+                    window: Window::resume(
+                        read.positions,
+                        Projection {
+                            rows: vec![],
+                            spans: vec![],
+                        },
+                        read.provisional_rev,
+                    ),
+                });
                 let key = (peer.id, o.burst_id);
                 overlay.edits.retain(|edit| edit.key != key);
                 overlay.base = None;
@@ -629,9 +646,7 @@ impl Shared {
                     overlay.project(live, &viewer, demand, sub)
                 });
                 let change = overlay.update(preview);
-                if overlay.base.is_some() {
-                    demand.application.as_mut().unwrap().overlay = Some(overlay);
-                }
+                demand.application.as_mut().unwrap().keep_overlay(overlay);
                 changes.extend(change.and_then(|c| Provisional::change(sub, c)));
             }
             viewer.enqueue_live(live, &changes);
@@ -645,7 +660,31 @@ impl Shared {
         let Some(live) = turn.slot.live.as_mut() else {
             return;
         };
-        let mut subscribers = std::mem::take(&mut live.subscribers);
+        live.clear_edits(|key| key == (peer.id, burst));
+    }
+}
+
+impl Live {
+    pub(super) fn remove_subscriber(&mut self, id: SpaceId) {
+        self.subscribers.remove(&id);
+        self.clear_edits(|(writer, _)| writer == id);
+    }
+
+    fn prune_subscribers(&mut self) {
+        let before = self.subscribers.len();
+        self.subscribers.retain(|_, s| s.peer.strong_count() != 0);
+        self.clear_departed(before);
+    }
+
+    fn clear_departed(&mut self, before: usize) {
+        if self.subscribers.len() < before {
+            let active: BTreeSet<_> = self.subscribers.keys().copied().collect();
+            self.clear_edits(|(writer, _)| !active.contains(&writer));
+        }
+    }
+
+    fn clear_edits(&mut self, remove: impl Fn(BurstKey) -> bool) {
+        let mut subscribers = std::mem::take(&mut self.subscribers);
         for subscriber in subscribers.values_mut() {
             let Some(viewer) = subscriber.peer.upgrade() else {
                 continue;
@@ -656,19 +695,16 @@ impl Shared {
                     continue;
                 };
                 let n = p.edits.len();
-                p.edits.retain(|e| e.key != (peer.id, burst));
+                p.edits.retain(|e| !remove(e.key));
                 if p.edits.len() != n {
-                    p.edits.shrink_to_fit();
-                    let preview = p.cached(live, &viewer, demand, sub);
+                    let preview = p.cached(self, &viewer, demand, sub);
                     changes.extend(p.update(preview).and_then(|c| Provisional::change(sub, c)));
                 }
-                if !p.edits.is_empty() {
-                    demand.application.as_mut().unwrap().overlay = Some(p);
-                }
+                demand.application.as_mut().unwrap().keep_overlay(p);
             }
-            viewer.enqueue_live(live, &changes);
+            viewer.enqueue_live(self, &changes);
         }
-        live.subscribers = subscribers;
+        self.subscribers = subscribers;
     }
 }
 
@@ -2836,7 +2872,7 @@ impl Shared {
                             .lock()
                             .expect("session subscriptions")
                             .insert(m.sub_id, id.to_vec());
-                        live.subscribers.retain(|_, s| s.peer.strong_count() != 0);
+                        live.prune_subscribers();
                         live.subscribers
                             .entry(peer.id)
                             .or_insert_with(|| Subscriber {
@@ -2933,7 +2969,7 @@ impl Shared {
                 if let Some(s) = live.subscribers.get_mut(&peer.id) {
                     s.demands.remove(&m.sub_id);
                     if s.demands.is_empty() {
-                        live.subscribers.remove(&peer.id);
+                        live.remove_subscriber(peer.id);
                     }
                 }
                 return Ok(());
@@ -3297,7 +3333,7 @@ pub(super) enum Publication {
 
 impl Live {
     pub(super) fn active_subscriptions(&mut self) -> usize {
-        self.subscribers.retain(|_, s| s.peer.strong_count() != 0);
+        self.prune_subscribers();
         self.subscribers
             .values()
             .map(|s| s.demands.len())
@@ -3433,6 +3469,7 @@ impl Live {
             }
         }
         if changed {
+            let before = self.subscribers.len();
             let mut subscribers = std::mem::take(&mut self.subscribers);
             let mut fanout = super::application::Fanout::default();
             let mut pending = Vec::new();
@@ -3632,6 +3669,7 @@ impl Live {
             }
             subscribers.extend(retained);
             self.subscribers = subscribers;
+            self.clear_departed(before);
         }
         author_result
     }
@@ -3676,10 +3714,7 @@ impl Live {
                     p.window.rebase(delta.positions, remaining)
                 };
                 changes.extend(change.and_then(|c| Provisional::change(delta.sub_id, c)));
-                if !p.edits.is_empty() && p.base.is_some() {
-                    p.edits.shrink_to_fit();
-                    demand.application.as_mut().unwrap().overlay = Some(p);
-                }
+                demand.application.as_mut().unwrap().keep_overlay(p);
             }
         }
         // A frame addresses each subscription once. A rebase follows its
@@ -4548,36 +4583,15 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             .replace("PADDING", &"s".repeat(12 * 1024)),
         )?;
         for sub_id in 1..=count {
-            shared.serve(
-                &mut turn.slot,
+            subscribe_preview(
+                shared,
+                &mut turn,
                 &writer,
-                Request::View(
-                    ClientMessage::Subscribe(SubscribeMessage {
-                        sub_id,
-                        request_id: sub_id,
-                        space: id.to_vec(),
-                        instance: instance.to_vec(),
-                        view,
-                        parameters: vec![],
-                        window: ViewWindow {
-                            cursor: vec![],
-                            count: 10,
-                        },
-                        held_plan_hashes: vec![],
-                        positions: None,
-                        include_changes: false,
-                    }),
-                    Default::default(),
-                ),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                &mut false,
+                &mut output,
+                instance,
+                view,
+                sub_id,
             )?;
-            assert!(matches!(
-                ServerMessage::decode(&output.try_recv()?.0)?,
-                ServerMessage::First(_)
-            ));
         }
         drop(turn);
         let opening = Opening {
@@ -4595,11 +4609,223 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         check(shared, id, &writer, &mut output, opening)
     }
 
+    fn subscribe_preview(
+        shared: &Shared,
+        turn: &mut Turn,
+        writer: &Arc<Peer>,
+        output: &mut DeliveryQueue,
+        instance: SpaceId,
+        view: u32,
+        sub_id: u32,
+    ) -> HostResult<()> {
+        shared.serve(
+            &mut turn.slot,
+            writer,
+            Request::View(
+                ClientMessage::Subscribe(SubscribeMessage {
+                    sub_id,
+                    request_id: sub_id,
+                    space: turn.id.to_vec(),
+                    instance: instance.to_vec(),
+                    view,
+                    parameters: vec![],
+                    window: ViewWindow {
+                        cursor: vec![],
+                        count: 10,
+                    },
+                    held_plan_hashes: vec![],
+                    positions: None,
+                    include_changes: false,
+                }),
+                Default::default(),
+            ),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            &mut false,
+        )?;
+        assert!(matches!(
+            ServerMessage::decode(&output.try_recv()?.0)?,
+            ServerMessage::First(_)
+        ));
+        Ok(())
+    }
+
     fn preview_arguments(value: &str) -> Vec<u8> {
         commonfabric_core_abi::space::arguments(
             &[(0, crate::protocol::call::Value::text(&value.into()))].into(),
         )
         .unwrap()
+    }
+
+    fn with_two_preview_writers(
+        check: impl FnOnce(
+            &Shared,
+            SpaceId,
+            &Arc<Peer>,
+            &Arc<Peer>,
+            &mut DeliveryQueue,
+            Opening,
+        ) -> HostResult<()>,
+    ) -> HostResult<()> {
+        with_live_previews(1, |shared, id, viewer, output, opening| {
+            let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+            let (_lease, writer, mut replies) = connect(&host);
+            let mut turn = shared.available(id).unwrap();
+            let view = turn.slot.live.as_ref().unwrap().subscribers[&viewer.id].demands[&1].view;
+            subscribe_preview(
+                shared,
+                &mut turn,
+                &writer,
+                &mut replies,
+                opening.target.instance,
+                view,
+                1,
+            )?;
+            drop(turn);
+            check(shared, id, viewer, &writer, output, opening)
+        })
+    }
+
+    #[test]
+    fn preview_removal_releases_all_edits_by_a_departing_writer() -> HostResult<()> {
+        with_two_preview_writers(|shared, id, _, writer, output, mut opening| {
+            let total = shared.preview_bytes.available_permits();
+            for (burst, value) in [(7, "one"), (8, "two")] {
+                opening.burst_id = [burst; 16];
+                shared
+                    .micro(
+                        shared.available(id).unwrap(),
+                        writer,
+                        &opening,
+                        &preview_arguments(value),
+                    )
+                    .unwrap();
+                let (_, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+                assert_eq!(changes[0].kind, LiveKind::Provisional);
+            }
+            assert!(shared.preview_bytes.available_permits() < total);
+            shared.serve(
+                &mut shared.available(id).unwrap().slot,
+                writer,
+                Request::View(
+                    ClientMessage::Unsubscribe(crate::protocol::UnsubscribeMessage { sub_id: 1 }),
+                    Default::default(),
+                ),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )?;
+            assert_eq!(shared.preview_bytes.available_permits(), total);
+            let (_, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert_eq!(changes.len(), 1);
+            assert_eq!(
+                (changes[0].kind, changes[0].revision),
+                (LiveKind::Reverted, 3)
+            );
+            assert!(output.try_recv().is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn preview_revisions_advance_after_budget_recovery() -> HostResult<()> {
+        with_live_previews(1, |shared, id, writer, output, opening| {
+            let mut step = |value: &str| -> HostResult<_> {
+                shared
+                    .micro(
+                        shared.available(id).unwrap(),
+                        writer,
+                        &opening,
+                        &preview_arguments(value),
+                    )
+                    .unwrap();
+                let (_, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+                assert_eq!(changes.len(), 1);
+                Ok((changes[0].kind, changes[0].revision))
+            };
+            assert_eq!(step("first")?, (LiveKind::Provisional, 1));
+            let budget = &shared.preview_bytes;
+            let occupied = budget
+                .try_acquire_many(budget.available_permits() as u32)
+                .unwrap();
+            assert_eq!(step("too large")?, (LiveKind::Reverted, 2));
+            drop(occupied);
+            assert_eq!(step("next")?, (LiveKind::Provisional, 3));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn preview_revalidation_reveals_the_surviving_setter_on_unchanged_rows() -> HostResult<()> {
+        with_two_preview_writers(|shared, id, viewer, writer, output, opening| {
+            let mut step = |peer: &Arc<Peer>, value: &str| -> HostResult<_> {
+                shared
+                    .micro(
+                        shared.available(id).unwrap(),
+                        peer,
+                        &opening,
+                        &preview_arguments(value),
+                    )
+                    .unwrap();
+                let (_, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+                assert_eq!(changes[0].kind, LiveKind::Provisional);
+                Ok(changes[0].delta.clone())
+            };
+            let first = step(viewer, "first")?;
+            let remaining = shared.preview_bytes.available_permits();
+            assert_ne!(step(writer, "cover")?, first);
+            *writer.ids.lock().unwrap() = Default::default();
+            let mut turn = shared.available(id).unwrap();
+            turn.slot
+                .live
+                .as_mut()
+                .unwrap()
+                .publish_response(opening.target.instance)?;
+            let (frame, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert!(frame.deltas.is_empty());
+            assert_eq!(changes.len(), 1);
+            assert_eq!(
+                (changes[0].kind, changes[0].revision),
+                (LiveKind::Provisional, 3)
+            );
+            assert_eq!(changes[0].delta, first);
+            assert_eq!(shared.preview_bytes.available_permits(), remaining);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn preview_revalidation_reverts_an_unauthorized_setter_on_unchanged_rows() -> HostResult<()> {
+        with_live_previews(1, |shared, id, writer, output, opening| {
+            let total = shared.preview_bytes.available_permits();
+            let event = shared
+                .micro(
+                    shared.available(id).unwrap(),
+                    writer,
+                    &opening,
+                    &preview_arguments("draft"),
+                )
+                .unwrap();
+            let (_, first) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert_eq!(first[0].kind, LiveKind::Provisional);
+            *writer.ids.lock().unwrap() = Default::default();
+            let mut turn = shared.available(id).unwrap();
+            let live = turn.slot.live.as_mut().unwrap();
+            assert!(
+                live.speculative_setter(writer, &event, &shared.policy)
+                    .is_none()
+            );
+            live.publish_response(opening.target.instance)?;
+            let (frame, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert!(frame.deltas.is_empty());
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].kind, LiveKind::Reverted);
+            assert_eq!(changes[0].positions, first[0].positions);
+            assert_eq!(shared.preview_bytes.available_permits(), total);
+            Ok(())
+        })
     }
 
     #[test]
