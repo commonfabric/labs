@@ -431,7 +431,12 @@ impl Pattern {
             assert!(open.requires.iter().any(|s| s == feature));
         }
         let scope = Scope::decode(open.scope.as_ref().unwrap()).unwrap();
-        let chain = Delegation::decode(&open.chain[0]).unwrap();
+        // The signing key is in its own field, so an issuer that signs the
+        // `open` as well has no entry among the keys.
+        let issuer_key = *key(1).public_key();
+        assert!(open.keys.iter().all(|held| held == &issuer_key));
+        assert_eq!(open.keys.is_empty(), signer == 1);
+        let chain = Delegation::decode_detached(&open.chain[0], &|_| Some(issuer_key)).unwrap();
         assert_eq!(chain.issuer, *key(1).did());
         assert_eq!(chain.delegate, *key(signer).did());
         assert!(!scope.further);

@@ -48,6 +48,7 @@ pub async fn login(url: &str, key: SigningKey) -> Result<Socket> {
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce,
+        keys: vec![],
         signing_key: key.public_key().to_vec(),
         signature: key.try_sign(&open_bytes(&nonce, &identity, &authority))?
             [commonfabric_core_identity::PUBLIC_KEY_LEN..]

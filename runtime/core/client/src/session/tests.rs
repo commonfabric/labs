@@ -71,7 +71,11 @@ async fn challenge(
     let Some(Control::Open(open)) = Control::decode(&bytes) else {
         panic!("Expected open")
     };
-    assert_eq!(open.signing_key, credentials.signer.public_key());
+    let signer = &credentials.signer;
+    assert!(
+        open.signing_key == signer.public_key()
+            || open.signing_key == signer.did().as_str().as_bytes()
+    );
     commonfabric_core_identity::verify_signature(
         credentials.signer.public_key(),
         &open_bytes(&nonce, &identity, "localhost"),
@@ -82,13 +86,13 @@ async fn challenge(
         credentials
             .chain
             .iter()
-            .map(|link| link.encode().unwrap())
+            .map(|link| link.encode_detached().unwrap())
             .collect::<Vec<_>>()
     );
     let route = Routing::decode(&bytes).unwrap();
     assert_eq!(
         route.reads_for,
-        grant.map(|g| g.encode().unwrap()).as_deref()
+        grant.map(|g| g.encode_detached().unwrap()).as_deref()
     );
     let binding = interaction::Session {
         session_slot: 0,
@@ -155,13 +159,17 @@ fn welcome_message(
     })
 }
 
-async fn renewal(peer: &mut Socket, session: u32, signer: &MlDsa65Did, nonce: u8) -> Result<()> {
+async fn renewal(peer: &mut Socket, session: u32, signer: &SigningKey, nonce: u8) -> Result<()> {
     let bytes = binary(peer).await?;
     assert_eq!(Routing::decode(&bytes).unwrap().session, session);
     let Some(Control::Renew { signature }) = Control::decode(&bytes) else {
         panic!("Expected renewal")
     };
-    verify_principal_signature(signer.as_str(), &renew_bytes(&[nonce; 16]), &signature)?;
+    commonfabric_core_identity::verify_signature(
+        signer.public_key(),
+        &renew_bytes(&[nonce; 16]),
+        &signature,
+    )?;
     Ok(())
 }
 
@@ -223,7 +231,7 @@ async fn idle_lease_signs_the_current_nonce_and_reports_closing() -> Result<()> 
     let respond = async {
         let open = challenge(&mut peer, &server, 1, &person, None).await?;
         welcome(&mut peer, &server, open, person.signer.did(), 0, 2000).await?;
-        renewal(&mut peer, 0, person.signer.did(), 4).await?;
+        renewal(&mut peer, 0, &person.signer, 4).await?;
         send(
             &mut peer,
             0,
@@ -235,7 +243,7 @@ async fn idle_lease_signs_the_current_nonce_and_reports_closing() -> Result<()> 
             .unwrap(),
         )
         .await?;
-        renewal(&mut peer, 0, person.signer.did(), 5).await?;
+        renewal(&mut peer, 0, &person.signer, 5).await?;
         send(
             &mut peer,
             0,
@@ -361,7 +369,7 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             .unwrap(),
         )
         .await?;
-        renewal(&mut peer, 7, profile.signer.did(), 11).await?;
+        renewal(&mut peer, 7, &profile.signer, 11).await?;
         send(
             &mut peer,
             7,

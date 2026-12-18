@@ -42,11 +42,18 @@ pub(super) async fn further_at(
     else {
         panic!("Missing challenge")
     };
+    let socket::Detached {
+        chain,
+        grant: reads_for,
+        keys,
+    } = socket::detach(&chain, reads_for);
+    let reads_for = reads_for.as_deref();
     let open = Control::Open(Open {
         kind: ClientKind::Row,
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [7; 16],
+        keys,
         signing_key: key(1).public_key().to_vec(),
         signature: key(1)
             .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
@@ -248,10 +255,7 @@ async fn t_conn_14() {
         })
     ));
     let renewal = Control::Renew {
-        signature: key(1)
-            .try_sign(&renew_bytes(&renewal_nonce))
-            .unwrap()
-            .to_vec(),
+        signature: key(1).try_sign(&renew_bytes(&renewal_nonce)).unwrap()[1952..].to_vec(),
     };
     assert!(matches!(
         Control::decode(&exchange(&mut s, renewal.encode().unwrap()).await),

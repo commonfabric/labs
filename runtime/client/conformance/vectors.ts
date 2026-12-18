@@ -285,7 +285,10 @@ function checkDelegations() {
     const key = new SigningKey(
       new Uint8Array(32).fill(delegations.keys.indexOf(link.issuer) + 1),
     );
-    assertEquals(key.sign(delegationBytes(link), true), link.signature);
+    assertEquals(
+      key.sign(delegationBytes(link), true),
+      Uint8Array.of(...link.issuerKey, ...link.signature),
+    );
   }
   for (const hex of Object.values(delegations.records)) {
     assertEquals(

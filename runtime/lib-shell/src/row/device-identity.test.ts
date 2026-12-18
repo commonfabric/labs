@@ -8,6 +8,7 @@ import type { Bytes } from "@commonfabric/client/protocol";
 import { RowDriver } from "../../../client/src/driver/mod.ts";
 import {
   decodeDelegation,
+  detachDelegation,
   didFromPublicKey,
   encodeDelegation,
   fullScope,
@@ -138,7 +139,9 @@ describe("DeviceIdentity", () => {
           requires: [],
         },
       );
-      expect(handshake.message.chain).toEqual([signed]);
+      expect(handshake.message.chain)
+        .toEqual([detachDelegation(signed).statement]);
+      expect(handshake.message.keys).toEqual([person.publicKey]);
       expect(didFromPublicKey(handshake.message.signingKey)).toBe(request.did);
       // The request's only data is the key's identifier, and the device
       // has none.
@@ -252,7 +255,7 @@ describe("DeviceIdentity", () => {
           offers: ["base"],
           requires: [],
         }).message.chain,
-      ).toEqual([newer]);
+      ).toEqual([detachDelegation(newer).statement]);
 
       // Neither an earlier statement, another principal's, nor another
       // scope replaces it.

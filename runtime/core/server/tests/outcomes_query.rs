@@ -106,6 +106,7 @@ impl Server {
             understands: requires,
             requires: vec!["base".into()],
             client_nonce: [1; 16],
+            keys: vec![],
             signing_key: key(signer).public_key().to_vec(),
             signature: key(signer)
                 .try_sign(&open_bytes(&nonce, &identity, &self.addr.to_string()))

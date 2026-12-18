@@ -3,12 +3,11 @@ import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
-  encodeDelegation,
+  encodeDetachedDelegation,
   fullScope,
   issueDelegation,
   parseDid,
   SigningKey,
-  verifyPrincipalSignature,
   verifySignature,
 } from "../identity/mod.ts";
 import {
@@ -86,6 +85,8 @@ describe("RowDriver", () => {
         const identity = server.did;
         const utf8 = (s: string) => new TextEncoder().encode(s);
         const nonce = (n: number) => new Uint8Array(16).fill(n);
+        // Identifiers of the keys a welcomed `open` has presented.
+        const presented = new Set<string>();
         const challenge = async (n: number, key: SigningKey) => {
           peer.send(
             encodeControl({
@@ -99,9 +100,11 @@ describe("RowDriver", () => {
           );
           const open = decodeControl(await read());
           if (open.kind !== "open") throw new Error("Expected open");
-          expect(open.signingKey).toEqual(key.publicKey);
+          expect(open.signingKey).toEqual(
+            presented.has(key.did) ? utf8(key.did) : key.publicKey,
+          );
           expect(verifySignature(
-            open.signingKey,
+            key.publicKey,
             Uint8Array.of(
               ...utf8("cf-row/open\0"),
               ...nonce(n),
@@ -111,6 +114,7 @@ describe("RowDriver", () => {
           )).toBe(key.did);
           return {
             ...open,
+            signer: key.did,
             anchor: sessionAnchor(
               identity,
               nonce(n),
@@ -122,8 +126,11 @@ describe("RowDriver", () => {
         const welcome = (
           id: number,
           principal: string,
-          { clientNonce, anchor }: Awaited<ReturnType<typeof challenge>>,
-        ) =>
+          { clientNonce, anchor, signer }: Awaited<
+            ReturnType<typeof challenge>
+          >,
+        ) => {
+          presented.add(signer);
           peer.send(attachSession(
             encodeControl({
               kind: "welcome",
@@ -157,6 +164,7 @@ describe("RowDriver", () => {
               },
             },
           ));
+        };
         const first = RowDriver.authenticate(socket, space, person, identity);
         welcome(0, person.did, await challenge(1, person));
         const a = await first;
@@ -181,8 +189,11 @@ describe("RowDriver", () => {
         const next = a.openFurtherSession(device, { chain, readsFor });
         expect(decodeControl(await read())).toEqual({ kind: "further" });
         const proof = await challenge(2, device);
-        expect(proof.chain).toEqual(chain.map(encodeDelegation));
-        expect(proof.readsFor).toEqual(encodeDelegation(readsFor));
+        expect(proof.chain).toEqual(chain.map(encodeDetachedDelegation));
+        expect(proof.readsFor).toEqual(encodeDetachedDelegation(readsFor));
+        // The first session presented the person's key, which signed the
+        // read grant, so this `open` carries the profile's key alone.
+        expect(proof.keys).toEqual([profile.publicKey]);
         welcome(session, profile.did, proof);
         const b = await next;
         expect(b.session).toBe(session);
@@ -289,12 +300,12 @@ describe("RowDriver", () => {
         if (renew.kind !== "renew") throw new Error("Expected renewal");
         expect(renew.session).toBe(session);
         expect(
-          verifyPrincipalSignature(
-            device.did,
+          verifySignature(
+            device.publicKey,
             Uint8Array.of(...utf8("cf-row/renew\0"), ...nonce(9)),
             renew.signature,
           ),
-        ).toBe(true);
+        ).toBe(device.did);
         peer.send(
           encodeControl({
             kind: "renewed",

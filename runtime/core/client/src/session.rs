@@ -1,6 +1,10 @@
 //! Discovery and signed leases share a deployment authority and TLS roots.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use commonfabric_core_address::Authority;
 use commonfabric_core_identity::{
@@ -686,6 +690,9 @@ struct Opening {
 }
 
 struct Proof {
+    /// The keys this `open` presents, which the connection holds once the
+    /// server has welcomed the session.
+    presents: Vec<MlDsa65Did>,
     anchor: Id,
     requires_write_bound: bool,
     client_nonce: [u8; 16],
@@ -714,7 +721,16 @@ impl Opening {
         )
     }
 
-    fn prove(&mut self, nonce: [u8; 16], time: u64, identity: &str, host: &str) -> Result<Vec<u8>> {
+    /// `presented` names the keys the connection has given the server. An
+    /// `open` names one of those by its identifier and sends the rest.
+    fn prove(
+        &mut self,
+        nonce: [u8; 16],
+        time: u64,
+        identity: &str,
+        host: &str,
+        presented: &BTreeSet<MlDsa65Did>,
+    ) -> Result<Vec<u8>> {
         let started = Instant::now();
         let credentials = &self.credentials;
         let key = &credentials.signer;
@@ -728,9 +744,25 @@ impl Opening {
         let mut bound = actor.expires;
         let grant = if let Some(grant) = &self.reads_for {
             bound = Some(actor.verify_reads_for(grant, time, |_| false)?.expires);
-            Some(grant.encode()?)
+            Some(grant.encode_detached()?)
         } else {
             None
+        };
+        let issuers = credentials
+            .chain
+            .iter()
+            .map(|link| (&link.issuer, &link.issuer_key))
+            .chain(self.reads_for.iter().map(|g| (&g.issuer, &g.issuer_key)));
+        let mut keys = BTreeMap::new();
+        for (issuer, issuer_key) in issuers {
+            if issuer != key.did() && !presented.contains(issuer) {
+                keys.insert(issuer_key.to_vec(), issuer.clone());
+            }
+        }
+        let signing_key = if presented.contains(key.did()) {
+            key.did().as_str().as_bytes().to_vec()
+        } else {
+            key.public_key().to_vec()
         };
         let client_nonce = random()?;
         let requires_write_bound = actor.acts_for && actor.scope.reads.is_some();
@@ -749,18 +781,20 @@ impl Opening {
                 vec!["base".into(), D52_COMPACT.into()]
             },
             client_nonce,
-            signing_key: key.public_key().to_vec(),
+            signing_key,
             signature: key.try_sign(&open_bytes(&nonce, identity, host))?[PUBLIC_KEY_LEN..]
                 .to_vec(),
             chain: credentials
                 .chain
                 .iter()
-                .map(Delegation::encode)
+                .map(Delegation::encode_detached)
                 .collect::<std::result::Result<_, _>>()?,
+            keys: keys.keys().cloned().collect(),
             scope: credentials.scope.as_ref().map(Scope::encode).transpose()?,
             client: None,
         });
         self.proof = Some(Proof {
+            presents: keys.into_values().chain([key.did().clone()]).collect(),
             anchor: commonfabric_core_identity::session_anchor(
                 identity,
                 &nonce,
@@ -833,6 +867,8 @@ struct Connection {
     opening: Option<Opening>,
     leases: BTreeMap<u32, Lease>,
     limit: Option<u32>,
+    /// The keys the server holds for this connection (CONN-8).
+    presented: BTreeSet<MlDsa65Did>,
 }
 
 impl Connection {
@@ -854,6 +890,7 @@ impl Connection {
             opening: Some(opening),
             leases: BTreeMap::new(),
             limit: None,
+            presented: BTreeSet::new(),
         };
         tokio::spawn(async move {
             if let Err(error) = connection.run(rx).await
@@ -936,7 +973,7 @@ impl Connection {
         let signature = lease
             .credentials
             .signer
-            .try_sign(&renew_bytes(&lease.nonce))?
+            .try_sign(&renew_bytes(&lease.nonce))?[PUBLIC_KEY_LEN..]
             .to_vec();
         let bytes = Control::Renew { signature }
             .encode()
@@ -1005,7 +1042,7 @@ impl Connection {
                     .take()
                     .filter(|o| o.proof.is_none())
                     .ok_or("Unexpected challenge")?;
-                match opening.prove(nonce, time, &identity, &self.host) {
+                match opening.prove(nonce, time, &identity, &self.host, &self.presented) {
                     Ok(bytes) => {
                         self.opening = Some(opening);
                         self.send(bytes).await?;
@@ -1064,6 +1101,7 @@ impl Connection {
                     token,
                     max_sessions: self.limit,
                 };
+                self.presented.extend(proof.presents.iter().cloned());
                 let mut lease = Lease {
                     credentials: opening.credentials.clone(),
                     routes: Arc::downgrade(&routes),

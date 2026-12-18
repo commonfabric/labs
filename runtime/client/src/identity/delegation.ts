@@ -11,8 +11,11 @@ import {
 import {
   parseDid,
   PRINCIPAL_SIGNATURE_LENGTH,
+  PUBLIC_KEY_LENGTH,
+  SIGNATURE_LENGTH,
   SigningKey,
   verifyPrincipalSignature,
+  verifySignature,
 } from "./principal.ts";
 
 const encoder = new TextEncoder();
@@ -84,7 +87,10 @@ export interface Delegation {
   /** Exclusive end time, absent only for control statements. */
   expires?: bigint;
 
-  /** Issuer's principal proof. */
+  /** Issuer's public key, from which a verifier derives `issuer`. */
+  issuerKey: Bytes;
+
+  /** Signature alone, made with that key. */
   signature: Bytes;
 }
 
@@ -218,7 +224,7 @@ export function scopeWithin(child: Scope, parent: Scope) {
 }
 
 /** A statement before the proof is attached. */
-type Unsigned = Omit<Delegation, "signature">;
+type Unsigned = Omit<Delegation, "issuerKey" | "signature">;
 
 /** RULING-PENDING(IDENT-11) Checks the sole perpetual form. */
 export function isControl(link: Unsigned) {
@@ -251,6 +257,7 @@ export function delegationBytes(link: Unsigned) {
         "scope",
         "notBefore",
         "expires",
+        "issuerKey",
         "signature",
       ].includes(k)
     ),
@@ -278,26 +285,82 @@ function signed(bytes: Bytes, proof: Bytes) {
   return w.finish();
 }
 
-/** Appends the fixed-width issuer proof. */
+/** Appends the issuer's key and then the fixed-width signature. */
 export function encodeDelegation(link: Delegation) {
-  return signed(delegationBytes(link), link.signature);
+  const w = new FrameWriter("payload");
+  w.bytes(delegationBytes(link));
+  w.bytes(fixed(link.issuerKey, PUBLIC_KEY_LENGTH));
+  w.bytes(fixed(link.signature, SIGNATURE_LENGTH));
+  return w.finish();
+}
+
+/**
+ * Encodes for a reader that already holds the issuer's key: the signed bytes
+ * and then the signature, with no key between them.
+ */
+export function encodeDetachedDelegation(link: Delegation) {
+  const w = new FrameWriter("payload");
+  w.bytes(delegationBytes(link));
+  w.bytes(fixed(link.signature, SIGNATURE_LENGTH));
+  return w.finish();
 }
 
 /** Reads one complete signed statement without granting authority. */
 export function decodeDelegation(bytes: Bytes): Delegation {
+  return readDelegation(bytes);
+}
+
+/**
+ * Reads what `encodeDetachedDelegation()` wrote. `keyOf` returns the key the
+ * reader holds for an issuer.
+ *
+ * @throws {TypeError} When `keyOf` returns no key for the issuer.
+ */
+export function decodeDetachedDelegation(
+  bytes: Bytes,
+  keyOf: (issuer: string) => Bytes | undefined,
+): Delegation {
+  return readDelegation(bytes, keyOf);
+}
+
+function readDelegation(
+  bytes: Bytes,
+  keyOf?: (issuer: string) => Bytes | undefined,
+): Delegation {
   const r = reader(bytes, delegationDomain);
+  const id = r.bytes(16);
+  const issuer = did(decoder.decode(r.bytes(57)));
+  const held = keyOf?.(issuer);
+  requireValid(!keyOf || held !== undefined);
   const link: Delegation = {
-    id: r.bytes(16),
-    issuer: did(decoder.decode(r.bytes(57))),
+    id,
+    issuer,
     delegate: did(decoder.decode(r.bytes(57))),
     kind: kinds[r.u8()],
     scope: decodeScope(r.blob()),
     notBefore: r.u64(),
     expires: r.bool() ? r.u64() : undefined,
-    signature: fixed(r.rest(), PRINCIPAL_SIGNATURE_LENGTH),
+    issuerKey: fixed(held ?? r.bytes(PUBLIC_KEY_LENGTH), PUBLIC_KEY_LENGTH),
+    signature: fixed(r.rest(), SIGNATURE_LENGTH),
   };
   validateDelegation(link);
   return link;
+}
+
+/**
+ * Splits an encoded delegation into the detached form and its issuer's key
+ * without reading its fields.
+ */
+export function detachDelegation(bytes: Bytes) {
+  const at = bytes.length - PRINCIPAL_SIGNATURE_LENGTH;
+  requireValid(at >= 0);
+  const w = new FrameWriter("payload");
+  w.bytes(bytes.subarray(0, at));
+  w.bytes(bytes.subarray(at + PUBLIC_KEY_LENGTH));
+  return {
+    statement: w.finish(),
+    issuerKey: bytes.slice(at, at + PUBLIC_KEY_LENGTH),
+  };
 }
 
 /**
@@ -313,7 +376,12 @@ export function issueDelegation(
     issuer: key.did,
     id: crypto.getRandomValues(new Uint8Array(16)),
   };
-  return { ...link, signature: key.sign(delegationBytes(link)) };
+  const proof = key.sign(delegationBytes(link));
+  return {
+    ...link,
+    issuerKey: proof.slice(0, PUBLIC_KEY_LENGTH),
+    signature: proof.slice(PUBLIC_KEY_LENGTH),
+  };
 }
 
 /**
@@ -351,11 +419,8 @@ export function createProfile(
 export function verifyDelegation(link: Delegation, time: bigint) {
   return link.notBefore <= time &&
     (link.expires === undefined || time < link.expires) &&
-    verifyPrincipalSignature(
-      link.issuer,
-      delegationBytes(link),
-      link.signature,
-    );
+    verifySignature(link.issuerKey, delegationBytes(link), link.signature) ===
+      link.issuer;
 }
 
 /** Checks the expected profile and proof as well as the form. */

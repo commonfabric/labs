@@ -55,7 +55,8 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   delegation, a revocation, and a server's description) carry
   self-describing signatures by their principal's key. `open` carries the
   same two parts, the signing key's public key and its signature, as
-  separate fields
+  separate fields, and names by its identifier a key the connection has
+  presented
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)).
   Session events, installing `save` messages, batch seals, and gesture
   evidence carry key-indexed signatures by the session's authenticated
@@ -94,7 +95,13 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Kind | `represents`, `acts-for`, or `reads-for` (IDENT-24) |
   | Scope | What the delegation covers (IDENT-6) |
   | Not before, expires | The times between which it holds |
-  | Signature | By the issuer's key (IDENT-1) |
+  | Issuer's key | The public key that the issuer's identifier is derived from. The signature does not cover it |
+  | Signature | By the issuer's key (IDENT-1), alone |
+
+  A delegation is stored, recorded, and passed on with its issuer's key
+  directly ahead of the signature. In `open`, on a connection that has the
+  key, it is sent without the key
+  ([CONN-8](17-connection-and-compatibility.md#opening-a-session)).
 
 - **IDENT-6.** A scope has these parts, and each bounds what the
   delegation conveys:
@@ -133,7 +140,8 @@ struct Delegation {
     scope: Scope,
     not_before: u64,
     expires: Option<u64>, // None only in a control statement
-    signature: Signature,
+    issuer_key: PublicKey, // the identifier of which is `issuer`
+    signature: Signature, // without the key
 }
 
 struct Scope {

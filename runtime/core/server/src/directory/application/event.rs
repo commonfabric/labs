@@ -4540,6 +4540,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             understands: vec!["base".into()],
             requires: vec![],
             client_nonce: nonce,
+            keys: vec![],
             signing_key: key.public_key().to_vec(),
             signature: key
                 .try_sign(&crate::lifecycle::open_bytes(
@@ -4553,8 +4554,10 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             scope: None,
             client: None,
         };
-        let (mut lease, Control::Welcome { renewal_nonce, .. }) =
-            auth.deployment.open(&nonce, authority, open, None).unwrap()
+        let (mut lease, Control::Welcome { renewal_nonce, .. }) = auth
+            .deployment
+            .open(&nonce, authority, open, None, &mut Default::default())
+            .unwrap()
         else {
             panic!()
         };
@@ -4610,7 +4613,7 @@ fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_r
             let sig = key
                 .try_sign(&crate::lifecycle::renew_bytes(&renewal_nonce))
                 .unwrap();
-            lease.renew(&sig, 0).unwrap();
+            lease.renew(&sig[1952..], 0).unwrap();
             assert!(!peer.active());
         }
         let report = commit_batch(
