@@ -23,10 +23,10 @@ export interface Offer {
   fromPrincipal: RepresentsCurrentUser<Principal>;
 
   /** The name the sender gave itself, shown as its own words. */
-  fromName: string;
+  fromName: Default<string, "">;
 
   /** The sender's key for the offered space; a later offer replaces it. */
-  id: string;
+  id: Default<string, "">;
 
   did: string;
   instance: string;
@@ -34,9 +34,9 @@ export interface Offer {
   /** Empty when the sender granted a role instead of inviting. */
   invitationId: string;
 
-  title: string;
+  title: Default<string, "">;
   note: string;
-  receivedAt: number;
+  receivedAt: Default<number, 0>;
 }
 
 /** A sender whose offers the owner no longer wants listed or accepted. */

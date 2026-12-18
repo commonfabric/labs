@@ -167,6 +167,7 @@ async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
             .map(|(file, text)| (*file, text.as_str()))
             .collect::<Vec<_>>(),
         Some(HOME_ROOT.plan.header.lineage.0),
+        Default::default(),
     );
     assert_ne!(earlier.hash(), HOME_ROOT.hash());
     {
@@ -200,4 +201,90 @@ async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
                 .is_some()
         );
     }
+}
+
+#[tokio::test]
+async fn startup_applies_declared_system_lock_edits_and_reports_diagnostics() {
+    use commonfabric_core_compiler::lock::Edits as LockEdits;
+    use std::collections::BTreeMap;
+
+    let root = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_seed(&[11; 32]);
+    let id = key.did().digest();
+    let open = || {
+        Directory::open(
+            root.path(),
+            crate::directory::CreationPolicy {
+                creators: [(key.did().to_string(), 1)].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let lineage = [0x42; 32];
+    let v1 = Pattern::compile(
+        &[(
+            "main.tsx",
+            r#"
+import { type Default, handler, pattern, type PatternState, type PerSpace, UI } from "@commonfabric/pattern-language";
+type State = { count: PerSpace<Default<number, 0>> };
+const oldInc = handler<void, State>((_, s) => { s.count = s.count + 1; });
+export const Counter = pattern((s: PatternState<State>) => ({
+  count: s.count,
+  inc: oldInc(s),
+  [UI]: <button onClick={oldInc(s)}>{s.count}</button>,
+}));
+"#,
+        )],
+        Some(lineage),
+        BTreeMap::new(),
+    );
+    let v2_source = r#"
+import { type Default, handler, pattern, type PatternState, type PerSpace, UI } from "@commonfabric/pattern-language";
+type State = { count: PerSpace<Default<number, 0>> };
+const newInc = handler<void, State>((_, s) => { s.count = s.count + 2; });
+export const Counter = pattern((s: PatternState<State>) => ({
+  count: s.count,
+  inc: newInc(s),
+  [UI]: <button onClick={newInc(s)}>{s.count}</button>,
+}));
+"#;
+    let v2_without_edits =
+        Pattern::compile(&[("main.tsx", v2_source)], Some(lineage), BTreeMap::new());
+    let mut edits = BTreeMap::new();
+    edits.insert(
+        "handlers".into(),
+        LockEdits {
+            renames: vec![],
+            retire: vec!["entry#oldInc".into()],
+        },
+    );
+    let v2_with_edits = Pattern::compile(&[("main.tsx", v2_source)], Some(lineage), edits);
+    {
+        let dir = open();
+        publish_patterns(&dir, &key, &[&v1]).unwrap();
+        let err = publish_patterns(&dir, &key, &[&v2_without_edits])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("PLAN-11") && err.contains("handlers"),
+            "expected PLAN-11 handler diagnostic, got: {err}"
+        );
+    }
+    let dir = open();
+    publish_patterns(&dir, &key, &[&v2_with_edits]).unwrap();
+    // Second publish must skip the already-applied retirement idempotently.
+    publish_patterns(&dir, &key, &[&v2_with_edits]).unwrap();
+    let mut turn = dir.shared.available(id).unwrap();
+    turn.slot.wake(&dir.shared, id).unwrap();
+    let core = &turn.slot.live.as_ref().unwrap().core;
+    let head = core
+        .publications(PrincipalId(id))
+        .unwrap()
+        .into_iter()
+        .find(|h| h.publication.lineage == lineage)
+        .unwrap()
+        .publication;
+    assert_eq!(head.plan, v2_with_edits.hash());
+    assert_eq!(head.number, 2);
 }
