@@ -1841,6 +1841,10 @@ function failure(error: unknown): number {
   return 1;
 }
 
-// The process ends when the command does: a session `watch` was still opening
-// when it quit is not waited for.
-if (import.meta.main) Deno.exit(await main(Deno.args).then(() => 0, failure));
+/** Runs the Topics command and exits with its status. */
+export async function runCli(): Promise<never> {
+  Deno.exit(await main(Deno.args).then(() => 0, failure));
+}
+
+// A session `watch` was still opening when it quit is not waited for.
+if (import.meta.main) await runCli();

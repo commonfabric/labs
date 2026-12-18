@@ -10,6 +10,13 @@ read and write it. `deno task -q topics --help` lists them, and
 `skills/topics/SKILL.md` is the guide to using it; this file is how it works. It
 is team tooling for this pattern, not part of the product's `cf`.
 
+`TOPICS_LABS_ROOT` names a Labs checkout whose `topics` task runs in place of
+this client. The task receives the arguments, standard streams, and environment;
+the redirect variable is cleared for that task. A relative path is resolved from
+the directory where the command was typed. The selected checkout's skill
+documents its commands, board settings, and identity. The selected task uses the
+same Deno executable as the caller.
+
 ## Reads come from a local copy
 
 The copy is a file under `$XDG_CACHE_HOME` (or `~/.cache`), in
