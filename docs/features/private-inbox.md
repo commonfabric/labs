@@ -17,9 +17,10 @@ The pattern is `patterns/system/private-inbox/private-inbox.tsx`.
 - **The inbox piece** runs `private-inbox.tsx`, in a space created for it. The
   space is named `private-inbox` in the owner's Home space, so it is one space
   per identity, whichever device creates it and however many times. An inbox
-  in that space is one Home made. An inbox Home did not make, such as one a
-  loom daemon created, which lives wherever its creator put it, Home does not
-  hold: it replaces it with its own, as "Creating or adopting it" says.
+  in that space is one Home made. An inbox Home did not make, such as one an
+  older loom daemon created, which lives wherever its creator put it, Home
+  does not hold: it replaces it with its own, as "Creating or adopting it"
+  says.
 - **Home** holds a link to the piece in its `privateInbox` field, under the key
   `piece`. The field is empty until Home first ensures the inbox. The inbox
   Home created for itself, once it has needed one, is in its `ownPrivateInbox`
@@ -42,25 +43,17 @@ as "Creating or adopting it" says; any other such pointer is left as it is.
 
 An identity has one inbox, and Home's own program runs it. Home creates it, or
 adopts one of its own that a profile already advertises. An inbox Home did not
-make, such as one a loom daemon created, Home replaces with its own when it
-holds that inbox, when the deciding profile advertises it and it is usable, or
-both: it keeps reading each replaced inbox, and points every profile that
+make, such as one an older loom daemon created, Home replaces with its own when
+it holds that inbox, when the deciding profile advertises it and it is usable,
+or both: it keeps reading each replaced inbox, and points every profile that
 advertised one at its own. So the inbox senders deliver to keeps everything an
-offer says, whatever program the replaced one ran. A client that would
-otherwise create an inbox of its own, as a loom daemon does, asks Home for it
-instead through Home's `requestPrivateInbox` stream when Home has that stream,
-and adopts the inbox the profile it names then points at, as "Requesting it"
-says.
-
-A loom daemon that creates a share inbox of its own and points a profile at it,
-because Home has no such stream or because the daemon does not ask, races Home
-for the pointer. When both arrive together, as when a new person's Home and
-daemon first come up, each can read the pointer before the other sets it, and
-the one that sets it last decides what it names. Each side then settles by the
-same profile, the one `#profile` answers with: Home replaces the daemon's inbox
-that profile advertises with its own and points the profile at its own, and a
-loom daemon adopts a pointer that moved; each keeps reading the inbox it held.
-A loom daemon does its half as cfs #7300 describes.
+offer says, whatever program the replaced one ran. A client such as a loom
+daemon makes no inbox of its own: it adopts the inbox the profile advertises,
+or asks Home for one through Home's `requestPrivateInbox` stream and adopts
+the inbox the profile it names then points at, as "Requesting it" says. An
+inbox an older loom daemon made, which a profile may still advertise, is one
+Home did not make, and Home replaces it as above when the daemon asks Home to
+hold it, sending Home's `ensurePrivateInbox` as the web shell does.
 
 The host gives Home its inbox, normally once per runtime worker, when it first
 brings up the user's Home pattern: `PiecesController.ensurePrivateInbox()` in
@@ -219,13 +212,12 @@ nothing clears it.
 Home adopts or replaces again only when an ensure runs, which is at a runtime
 worker's first bring-up of Home, and again at the worker's next bring-up of
 Home if that ensure failed. So when a pointer moves away from the inbox Home
-holds, as when a daemon writes the pointer last or the owner points a profile
-elsewhere, Home goes on holding the earlier inbox while senders deliver to the
-new one, until the next runtime worker to start brings Home up. Nothing watches
+holds, as when the owner points a profile elsewhere, Home goes on holding the
+earlier inbox while senders deliver to the new one, until the next runtime
+worker to start brings Home up. Nothing watches
 the pointers in between. A loom daemon instead reads its profile's pointer
-again at intervals. A daemon that asks Home for the inbox, as "Requesting it"
-says, writes no pointer of its own, so the pointer moves this way only for a
-daemon that creates its own inbox, or when the owner points a profile
+again at intervals. A loom daemon writes no pointer of its own, as "Requesting
+it" says, so the pointer moves this way only when the owner points a profile
 elsewhere.
 
 Home opens without waiting for the ensure, which reads every profile's pointer
@@ -326,8 +318,7 @@ and then in the profile's, so the event carries `replacing` and `setInbox`
 checks the pointer again in the transaction that writes it: holding
 `undefined` from `pointAtInboxIfUnset()`, and holding a link to the refused
 inbox from `pointAtInboxInPlaceOf()`. A pointer that something else sets
-between the two,
-such as a loom daemon pointing the profile at a share inbox it has minted, is
+between the two is
 kept, and the profile goes on advertising it. Two senders racing to point the
 same unpointed profile both read it unset, and the one that commits second
 finds its commit stale, runs again, and leaves the first one's pointer. A
@@ -515,15 +506,19 @@ A client tells the cases apart by what Home has and what it answers:
 
 - **No Home, or a Home without the stream**, as one whose source predates it:
   the identity's Home space has no root, or `requestPrivateInbox` at Home's
-  root holds nothing. The client sends nothing, and goes on as it would
-  without a Home: a loom daemon creates its own inbox, and the race in
-  "Creating or adopting it" applies to it.
+  root holds nothing. The client sends nothing. A loom daemon then sends
+  Home's `ensurePrivateInbox`, when Home has it, as the web shell does, and
+  adopts the inbox Home points the profile at; with none, the profile
+  advertises no inbox.
 - **`ensured`**: the client reads the inbox the profile points at, which Home
   holds.
 - **`unlisted`, `unpointable` or `not-held`**: Home will not have that profile
-  advertise its inbox. The client goes on as it would without a Home, a loom
-  daemon adopting the inbox the profile advertises, if it is usable, and
-  creating its own when the profile advertises none.
+  advertise its inbox now. A loom daemon adopts the inbox the profile
+  advertises, if it is usable. After `not-held`, which Home's ensure may still
+  settle, as when another profile's inbox awaits the host's vetting, it sends
+  Home's `ensurePrivateInbox` as the web shell does and adopts the inbox Home
+  then points the profile at. Otherwise the profile advertises no inbox, and
+  the daemon asks again when the owner's profiles or Home's inboxes move.
 - **A failure** of the send or of Home's handling: nothing about the inbox is
   decided. Sending the request again is safe, since the ensure it sends creates
   and re-points nothing more once it has run.
