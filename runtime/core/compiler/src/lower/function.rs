@@ -30,6 +30,7 @@ impl Allocations {
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Projection {
     Field(u32),
+    Variant(u32),
     Element,
 }
 
@@ -94,6 +95,7 @@ pub(super) struct Frame {
     pub branch: Trace,
     pub pure: bool,
     pub returns: Option<TypeId>,
+    pub(super) return_allocations: Allocations,
     pub inline_callback: bool,
     pub in_loop: bool,
     // Sibling blocks reuse value slots, so collection identities span the function.
@@ -118,6 +120,7 @@ impl Frame {
             block,
             pure,
             returns: None,
+            return_allocations: Allocations::empty(),
             inline_callback: false,
             in_loop: false,
             ready: Set::new(),
@@ -159,6 +162,7 @@ impl Frame {
         self.types.push(ty);
         let allocations = match operation {
             Operation::RecordNew { .. }
+            | Operation::UnionNew { .. }
             | Operation::ArrayNew { .. }
             | Operation::ArrayConcat { .. }
             | Operation::ArraySlice { .. }
@@ -182,6 +186,20 @@ impl Frame {
             trace,
             allocations,
         }
+    }
+
+    pub(super) fn union(&mut self, ty: TypeId, tag: u32, payload: Value) -> Value {
+        let op = Operation::UnionNew {
+            tag,
+            value: payload.id,
+        };
+        let union = self.push(ty, op, payload.trace);
+        self.store(
+            &union.allocations,
+            Projection::Variant(tag),
+            &payload.allocations,
+        );
+        union
     }
 
     pub(super) fn store(&mut self, container: &Allocations, at: Projection, value: &Allocations) {
@@ -265,7 +283,7 @@ impl Frame {
     // Join captured bindings without exporting child-local value slots.
     // Loops repeat the transfer while the entry facts grow.
     pub(super) fn merge_bindings(&mut self, inner: &Frame) -> bool {
-        let mut changed = false;
+        let mut changed = self.return_allocations.merge(&inner.return_allocations);
         for (&id, site) in &inner.heap {
             let target = self.heap.entry(id).or_default();
             let before = target.writes.len();
@@ -1638,6 +1656,7 @@ impl<'a> Lower<'a, '_> {
             branch: f.branch.clone(),
             pure: f.pure,
             returns: f.returns,
+            return_allocations: Allocations::empty(),
             inline_callback: f.inline_callback,
             in_loop: f.in_loop,
             ready: f.ready.clone(),
@@ -2329,11 +2348,12 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("unreachable statement"));
                 }
                 if let Some(e) = &r.argument {
-                    let v = if let Some(ty) = f.returns {
+                    let mut v = if let Some(ty) = f.returns {
                         self.expected(f, e, ty)?
                     } else {
                         self.expr(f, e)?
                     };
+                    v.allocations.merge(&f.return_allocations);
                     f.block.exit = Exit::Return { value: Some(v.id) };
                     return Ok(Some(v));
                 }
@@ -2380,6 +2400,7 @@ impl<'a> Lower<'a, '_> {
             }
             Statement::ReturnStatement(r) if r.argument.is_some() && f.returns.is_some() => {
                 let v = self.expected(f, r.argument.as_ref().unwrap(), f.returns.unwrap())?;
+                f.return_allocations.merge(&v.allocations);
                 f.branch.extend(v.trace);
                 f.block.exit = Exit::Return { value: Some(v.id) };
                 Ok(())

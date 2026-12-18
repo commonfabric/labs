@@ -6544,6 +6544,71 @@ fn collection_flow_helper_writes_reach_caller_aliases() {
 }
 
 #[test]
+fn helper_early_return_of_state_array_rejects_push() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { titles: string[] };
+const add = handler<{ mode: string; pick: boolean }, State>((draft, s) => {
+  const choose = (x: string[], y: string[], flag: boolean): string[] => {
+    if (flag) return x;
+    return y;
+  };
+  let local: string[] = [];
+  choose(s.titles, local, draft.pick).push(draft.mode);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let error = refused(&request(source), "PLAN-61");
+    assert!(error.message.contains("local array"), "{error:?}");
+}
+
+#[test]
+fn collection_reads_include_receiver_writes_during_argument_evaluation() {
+    for body in [
+        r#"const insert = (xs: Set<string>, key: string): string => {
+    xs.add(key);
+    return "open";
+  };
+  const modes = new Set<string>();
+  s.found.push({ active: modes.has(insert(modes, draft.mode)) });"#,
+        r#"const insert = (xs: Map<string, string>, key: string): string => {
+    xs.set(key, "yes");
+    return "open";
+  };
+  const modes = new Map<string, string>();
+  s.found.push({ active: modes.get(insert(modes, draft.mode)) === "yes" });"#,
+        r#"const insert = (xs: string[], key: string): string => {
+    xs.push(key);
+    return "open";
+  };
+  let modes: string[] = [];
+  s.found.push({ active: modes.includes(insert(modes, draft.mode)) });"#,
+    ] {
+        check_collection_write(&["mode"], body);
+    }
+}
+
+#[test]
+fn collection_flow_tagged_union_retains_payload_arrays() {
+    let holder =
+        r#"{ item: { kind: "list"; titles: string[] } | { kind: "archive"; titles: string[] } }"#;
+    for (row, value) in [
+        (holder, "holder"),
+        ("{ titles: string[] }", "{ titles: holder.item.titles }"),
+    ] {
+        check_found_write(
+            &["mode"],
+            row,
+            &r#"let titles: string[] = [];
+  const holder: HOLDER = { item: { kind: "list", titles } };
+  const row = VALUE;
+  titles.push(draft.mode);
+  s.found.push(row);"#
+                .replace("HOLDER", holder)
+                .replace("VALUE", value),
+        );
+    }
+}
+
+#[test]
 fn collection_flow_projected_field_retains_its_own_array() {
     for (name, inputs) in [("titles", &["mode"][..]), ("other", &[][..])] {
         check_found_write(

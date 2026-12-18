@@ -282,7 +282,7 @@ impl<'a> Lower<'a, '_> {
             && !self.variants.contains_key(&ty)
         {
             if let Some((&tag, _)) = cases.iter().find(|(_, payload)| **payload == v.ty) {
-                return Ok(f.push(ty, Operation::UnionNew { tag, value: v.id }, v.trace));
+                return Ok(f.union(ty, tag, v));
             }
             // A guard can narrow an optional field to one scalar case.
             if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
@@ -544,15 +544,18 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Union { cases } => {
                 let mut arms = Map::new();
                 let mut result = None;
+                let mut allocations = Allocations::empty();
                 for (tag, ty) in cases.clone() {
                     let mut arm = self.branch_frame(f, tag)?;
                     if self.names[&ty].iter().any(|n| n == name) {
-                        let record = arm.push(
+                        let mut record = arm.push(
                             ty,
                             Operation::UnionGet { union: v.id, tag },
                             v.trace.clone(),
                         );
+                        record.allocations = f.project(&v.allocations, Projection::Variant(tag));
                         let field = self.member(&mut arm, record, name, span)?;
+                        allocations.merge(&field.allocations);
                         if let Some(other) = result.replace(field.ty)
                             && other != field.ty
                         {
@@ -582,7 +585,8 @@ impl<'a> Lower<'a, '_> {
                         default: None,
                     },
                     v.trace,
-                ))
+                )
+                .with_allocations(allocations))
             }
             TypeDef::Set { .. } if name == "size" => {
                 let int = self.ty(TypeDef::Int);
@@ -766,7 +770,7 @@ impl<'a> Lower<'a, '_> {
                         })
                         .ok_or_else(|| f.fail("missing discriminant"))? as u32;
                 let v = self.expected(f, e, cases[&tag])?;
-                return Ok(f.push(ty, Operation::UnionNew { tag, value: v.id }, v.trace));
+                return Ok(f.union(ty, tag, v));
             }
             if let TypeDef::Record { fields } = &self.plan.types[ty.0 as usize] {
                 let fields = fields.clone();
@@ -1280,7 +1284,8 @@ impl<'a> Lower<'a, '_> {
             default: None,
         };
         if let Some(ty) = result {
-            Ok(Some(f.push(ty, op, trace)))
+            let value = f.push(ty, op, trace);
+            Ok(Some(value.with_allocations(f.return_allocations.clone())))
         } else {
             f.branch.extend(trace);
             f.effect(op);

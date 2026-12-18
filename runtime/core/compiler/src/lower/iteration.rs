@@ -1058,6 +1058,7 @@ impl<'a> Lower<'a, '_> {
                 .iter()
                 .map(|arg| self.expected(f, arg, element))
                 .collect::<Result<Vec<_>>>()?;
+            f.refresh(&mut array);
             for value in values {
                 let trace = self.append(f, &array, value);
                 array.trace.extend(trace);
@@ -1085,21 +1086,17 @@ impl<'a> Lower<'a, '_> {
                 TypeDef::Map { value, .. } if name == "get" => {
                     (self.optional(value), Operation::MapGet { map, key: key.id })
                 }
-                TypeDef::Set { .. } if name == "add" => {
-                    f.collection_write(&mut array);
-                    (
-                        array.ty,
-                        Operation::SetAdd {
-                            set: map,
-                            value: key.id,
-                        },
-                    )
-                }
+                TypeDef::Set { .. } if name == "add" => (
+                    array.ty,
+                    Operation::SetAdd {
+                        set: map,
+                        value: key.id,
+                    },
+                ),
                 TypeDef::Map { value, .. } if name == "set" => {
                     let v = self.expected(f, args[1], value)?;
                     f.store(&array.allocations, Element, &v.allocations);
                     array.trace.extend(v.trace);
-                    f.collection_write(&mut array);
                     (
                         array.ty,
                         Operation::MapSet {
@@ -1111,10 +1108,16 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => return Err(f.fail("unsupported collection operation")),
             };
-            let mut result = f.push(ty, op, array.trace);
+            // Argument evaluation can write through an alias of the receiver.
+            f.refresh(&mut array);
             if matches!(name, "set" | "add") {
-                result.allocations = array.allocations;
-            } else if name == "get" {
+                f.collection_write(&mut array);
+                return Ok(f
+                    .push(ty, op, array.trace)
+                    .with_allocations(array.allocations));
+            }
+            let mut result = f.push(ty, op, array.trace);
+            if name == "get" {
                 result.allocations = f.project(&array.allocations, Element);
             }
             return Ok(result);
@@ -1188,8 +1191,7 @@ impl<'a> Lower<'a, '_> {
         }
         if name == "concat" && !scalar {
             let mut arrays = vec![array.id];
-            let mut elements = f.project(&array.allocations, Element);
-            let mut trace = array.trace;
+            let mut elements = function::Allocations::empty();
             for arg in args {
                 let item = self.expr(f, arg)?;
                 let part = if item.ty == element {
@@ -1207,31 +1209,24 @@ impl<'a> Lower<'a, '_> {
                     part
                 };
                 arrays.push(part.id);
-                trace.extend(part.trace);
+                array.trace.extend(part.trace);
             }
-            let copy = f.push(array.ty, Operation::ArrayConcat { arrays }, trace);
+            f.refresh(&mut array);
+            elements.merge(&f.project(&array.allocations, Element));
+            let copy = f.push(array.ty, Operation::ArrayConcat { arrays }, array.trace);
             f.store(&copy.allocations, Element, &elements);
             return Ok(copy);
         }
-        if name == "join" && !scalar {
-            let Ty::Array(item, _) = receiver.as_ref() else {
-                return Err(f.fail("join an array"));
-            };
-            let string = self.ty(TypeDef::String);
-            array = self.map_values(f, array, string, |this, inner, v| {
-                this.join_item(inner, v, item)
-            })?;
-        }
         if matches!(name, "indexOf" | "lastIndexOf") && !scalar {
             let target = self.expected(f, args[0], element)?;
+            let start = args.get(1).map(|e| self.expr(f, e)).transpose()?;
+            f.refresh(&mut array);
             let flags = self.map_values(f, array, bool_ty, |this, inner, item| {
                 this.binary(inner, item, "===", target.clone())
             })?;
             let yes = self.literal(f, TypeDef::Bool, Literal::Bool { value: true });
             let mut values = vec![flags, yes];
-            if let Some(start) = args.get(1) {
-                values.push(self.expr(f, start)?);
-            }
+            values.extend(start);
             let op = if name == "indexOf" {
                 Op::ArrayIndexOf
             } else {
@@ -1260,17 +1255,29 @@ impl<'a> Lower<'a, '_> {
             _ => None,
         };
         if let Some((op, result)) = library {
-            let mut values = vec![array];
+            let mut values = Vec::with_capacity(args.len() + 1);
             for e in args {
                 let value = self.expr(f, e)?;
                 values.push(self.widen_enum(f, value)?);
             }
+            f.refresh(&mut array);
+            if name == "join" && !scalar {
+                let Ty::Array(item, _) = receiver.as_ref() else {
+                    return Err(f.fail("join an array"));
+                };
+                let string = self.ty(TypeDef::String);
+                array = self.map_values(f, array, string, |this, inner, v| {
+                    this.join_item(inner, v, item)
+                })?;
+            }
+            values.insert(0, array);
             return Ok(self.library(f, op, result, values));
         }
         if name == "at" {
             // Row handles and other opaque values cannot cross the library
             // boundary. Normalize the index before the typed array read.
             let raw = self.expr(f, args[0])?;
+            f.refresh(&mut array);
             let index = self.library(f, Op::MathTrunc, TypeDef::Number, vec![raw]);
             let zero = self.literal(
                 f,
@@ -1326,6 +1333,7 @@ impl<'a> Lower<'a, '_> {
                     array.trace.extend(v.trace);
                     bounds.push(v.id);
                 }
+                f.refresh(&mut array);
             }
             let start = bounds
                 .first()
@@ -1403,8 +1411,9 @@ impl<'a> Lower<'a, '_> {
         let arg = args.first().ok_or_else(|| f.fail("missing callback"))?;
         let probe = if name == "includes" {
             let value = self.expected(f, arg, element)?;
-            if let Some(start) = args.get(1) {
-                let start = self.expr(f, start)?;
+            let start = args.get(1).map(|e| self.expr(f, e)).transpose()?;
+            f.refresh(&mut array);
+            if let Some(start) = start {
                 array.trace.extend(start.trace);
                 array = f.push(
                     array.ty,
@@ -1469,7 +1478,9 @@ impl<'a> Lower<'a, '_> {
         let init = match name {
             "reduce" | "reduceRight" => {
                 if let Some(seed) = args.get(1) {
-                    self.expr(f, seed)?
+                    let seed = self.expr(f, seed)?;
+                    f.refresh(&mut array);
+                    seed
                 } else {
                     // An empty, unseeded reduction faults at its first read.
                     let index = if reverse {
