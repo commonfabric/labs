@@ -6,6 +6,7 @@ import { fromFileUrl, join, resolve } from "@std/path";
 
 import { binaryRecords } from "@commonfabric/row-client/host";
 import {
+  connectDevice,
   DeviceIdentity,
   registerHome,
   RowDriver,
@@ -65,6 +66,7 @@ import {
 import {
   acceptRowOffer,
   bootRowShell,
+  directoryFor,
   type InvitationClient,
   joinRowSpace,
   leaveRowSpace,
@@ -159,6 +161,7 @@ async function joinPage(
   url: URL,
   disk: ReturnType<typeof storage>,
   redeem: InvitationClient["join"],
+  expectedRequests = ["fetch", "socket", "socket"],
 ) {
   type Button = {
     textContent: string;
@@ -233,7 +236,7 @@ async function joinPage(
     if (failure) throw failure;
     // A linked device resolves the public invitation coordinates on a
     // direct session. Only the represented session redeems the invitation.
-    expect(requests).toEqual(["fetch", "socket", "socket"]);
+    expect(requests).toEqual(expectedRequests);
   } finally {
     restore();
   }
@@ -1104,6 +1107,59 @@ describe("row-shell-live", () => {
         expect(await open(guest.socket, deployment.identity, device, null))
           .toMatchObject({ kind: "welcome", principal });
       }
+    });
+  });
+
+  it("records an invitation in a fresh principal's Home on the same server", async () => {
+    const owner = new SigningKey();
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const principal = new SigningKey(seed).did;
+    await withDirectory(owner, principal, async (deployment) => {
+      const url = await invite(deployment, owner);
+      const disk = storage();
+      const device = await link(disk, seed, deployment);
+      const server = {
+        base: new URL(deployment.url),
+        identity: deployment.identity,
+      };
+      await joinPage(url, disk, async (request) => {
+        const { space } = parseAddressStrict(request.address);
+        if (!space || !request.instance) {
+          throw new Error("Missing invitation target");
+        }
+        await using sessions = new AsyncDisposableStack();
+        const connect = async (did: string) => {
+          const connection = await connectDevice(
+            server,
+            device,
+            did,
+            () => Promise.resolve(),
+          );
+          sessions.defer(() => connection.driver.close());
+          return connection;
+        };
+        const remote = await connect(space);
+        const personal = await directoryFor(connect, principal);
+        const target = membershipTarget(
+          remote.driver,
+          principal,
+          location.host,
+          space,
+          request.instance,
+        );
+        const { invitationId, secret } = request.arguments;
+        expect(await joinRowSpace(target, personal, invitationId, secret)).toBe(
+          "complete",
+        );
+        const membership = await target.me();
+        expect(membership?.role).toBe("writer");
+        expect(await personal.spaces()).toMatchObject([{
+          did: space,
+          role: "writer",
+          membershipId: membership?.membershipId,
+        }]);
+        expect(await personal.pending()).toEqual([]);
+      }, ["fetch", "socket", "fetch", "socket", "socket"]);
     });
   });
 
