@@ -43,7 +43,7 @@ use commonfabric_core_server::{
     protocol::*,
 };
 use futures_util::{SinkExt, StreamExt, future::BoxFuture, poll};
-use rustls::crypto::aws_lc_rs::kx_group;
+use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -270,14 +270,30 @@ impl Host {
         self.task.await.unwrap().unwrap();
     }
 
-    /// A router's client configuration: TLS 1.3, `cf-crrt/1`, key exchange
-    /// limited to `kx`, presenting `identity` if any.
+    /// A router's client configuration: TLS 1.3, `cf-crrt/1`, AES-256-GCM
+    /// then AES-128-GCM, key exchange limited to `kx`, presenting
+    /// `identity` if any.
     fn client(
         &self,
         kx: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
         identity: Option<Identity>,
     ) -> quinn::ClientConfig {
+        self.client_with(vec![AES_256, AES_128], kx, identity, Arc::default())
+    }
+
+    /// A router's client configuration offering `suites` in that order,
+    /// logging its traffic secrets' sizes to `secrets`. (rustls makes no
+    /// QUIC connection without `TLS13_AES_128_GCM_SHA256` among them, for
+    /// Initial packets: RFC 9001, section 5.2.)
+    fn client_with(
+        &self,
+        suites: Vec<rustls::SupportedCipherSuite>,
+        kx: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+        identity: Option<Identity>,
+        secrets: Arc<SecretSizes>,
+    ) -> quinn::ClientConfig {
         let provider = rustls::crypto::CryptoProvider {
+            cipher_suites: suites,
             kx_groups: kx,
             ..rustls::crypto::aws_lc_rs::default_provider()
         };
@@ -290,6 +306,7 @@ impl Host {
             None => builder.with_no_client_auth(),
         };
         tls.alpn_protocols = vec![interconnect::ALPN.to_vec()];
+        tls.key_log = secrets;
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
         quinn::ClientConfig::new(Arc::new(crypto))
     }
@@ -311,7 +328,10 @@ impl Host {
 
     /// A router: a trusted certificate and the hybrid key exchange.
     async fn router(&self) -> (quinn::Endpoint, quinn::Connection) {
-        let config = self.client(vec![kx_group::X25519MLKEM768], Some(self.routers.router()));
+        let config = self.client(
+            vec![kx_group::SECP384R1MLKEM1024],
+            Some(self.routers.router()),
+        );
         let (endpoint, connection) = self.connect(config).await;
         (endpoint, connection.unwrap())
     }
@@ -634,15 +654,37 @@ async fn refused_handshake(host: &Host, config: quinn::ClientConfig, alert: u8) 
     assert_eq!(host.sessions.active(), 0);
 }
 
+/// The sizes of the application traffic secrets a client derived: 48
+/// bytes under a SHA-384 suite (`TLS13_AES_256_GCM_SHA384`), 32 under a
+/// SHA-256 one. It shows which suite was negotiated.
+#[derive(Debug, Default)]
+struct SecretSizes(std::sync::Mutex<Vec<usize>>);
+
+impl rustls::KeyLog for SecretSizes {
+    fn log(&self, label: &str, _client_random: &[u8], secret: &[u8]) {
+        if label == "CLIENT_TRAFFIC_SECRET_0" {
+            self.0.lock().unwrap().push(secret.len());
+        }
+    }
+
+    fn will_log(&self, _label: &str) -> bool {
+        true
+    }
+}
+
+const AES_256: rustls::SupportedCipherSuite = cipher_suite::TLS13_AES_256_GCM_SHA384;
+const AES_128: rustls::SupportedCipherSuite = cipher_suite::TLS13_AES_128_GCM_SHA256;
+
 const HANDSHAKE_FAILURE: u8 = 40;
+const ACCESS_DENIED: u8 = 49;
 const UNKNOWN_CA: u8 = 48;
 const CERTIFICATE_REQUIRED: u8 = 116;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn only_a_router_certificate_and_hybrid_key_exchange_connect() {
+async fn only_a_router_certificate_and_cnsa_level_5_connect() {
     let host = Host::start().await;
     host.gate.open(space(10).as_str(), 1);
-    let hybrid = || vec![kx_group::X25519MLKEM768];
+    let hybrid = || vec![kx_group::SECP384R1MLKEM1024];
     refused_handshake(&host, host.client(hybrid(), None), CERTIFICATE_REQUIRED).await;
     let intruder = Some(Ca::new("intruders").router());
     refused_handshake(&host, host.client(hybrid(), intruder), UNKNOWN_CA).await;
@@ -652,15 +694,45 @@ async fn only_a_router_certificate_and_hybrid_key_exchange_connect() {
             .issue("host.test", rcgen::ExtendedKeyUsagePurpose::ClientAuth),
     );
     refused_handshake(&host, host.client(hybrid(), impostor), UNKNOWN_CA).await;
-    for weak in [kx_group::X25519, kx_group::SECP256R1] {
+    // Key exchange: classical curves, and ML-KEM-768 hybrids, are refused.
+    for weak in [
+        kx_group::X25519,
+        kx_group::SECP256R1,
+        kx_group::SECP384R1,
+        kx_group::X25519MLKEM768,
+        kx_group::SECP256R1MLKEM768,
+        kx_group::MLKEM768,
+    ] {
         let client = host.client(vec![weak], Some(host.routers.router()));
         refused_handshake(&host, client, HANDSHAKE_FAILURE).await;
     }
-    // A trusted router with P-384 alone is served.
-    let p384 = host.client(vec![kx_group::SECP384R1], Some(host.routers.router()));
-    let (_endpoint, connection) = host.connect(p384).await;
-    let mut route = Route::open(&connection.unwrap(), 1, 10, 1).await;
-    created(&mut route, 10).await;
+    // A router that does not offer AES-256-GCM is refused: one offering
+    // only AES-128-GCM, or ChaCha20-Poly1305.
+    for weak in [
+        vec![AES_128],
+        vec![cipher_suite::TLS13_CHACHA20_POLY1305_SHA256, AES_128],
+    ] {
+        let client = host.client_with(weak, hybrid(), Some(host.routers.router()), Arc::default());
+        refused_handshake(&host, client, ACCESS_DENIED).await;
+    }
+    // A trusted router with either ML-KEM-1024 group is served with
+    // AES-256-GCM, even one that prefers AES-128-GCM.
+    for (suites, kx) in [
+        (vec![AES_256, AES_128], kx_group::SECP384R1MLKEM1024),
+        (vec![AES_128, AES_256], kx_group::MLKEM1024),
+    ] {
+        let secrets = Arc::new(SecretSizes::default());
+        let client = host.client_with(
+            suites,
+            vec![kx],
+            Some(host.routers.router()),
+            secrets.clone(),
+        );
+        let (_endpoint, connection) = host.connect(client).await;
+        let mut route = Route::open(&connection.unwrap(), 1, 10, 1).await;
+        created(&mut route, 10).await;
+        assert_eq!(*secrets.0.lock().unwrap(), [48], "SHA-384: AES-256-GCM");
+    }
     host.stop().await;
 }
 
