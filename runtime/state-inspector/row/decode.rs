@@ -225,7 +225,13 @@ fn main() -> Result<()> {
                 Ok(branch) => {
                     record["baseBatch"] = json!(branch.base_batch());
                     record["generation"] = json!(branch.generation());
-                    record["events"] = json!(branch.events());
+                    record["events"] = json!(
+                        branch
+                            .events()
+                            .iter()
+                            .map(|e| &e.logged)
+                            .collect::<Vec<_>>()
+                    );
                     record["effects"] = json!(branch.effects());
                 }
                 Err(error) => record["error"] = json!(error.to_string()),

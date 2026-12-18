@@ -8,12 +8,12 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use harness_loop::TurnStart;
-use harness_loop::{ModelResponse, NativeTool, Options};
+use harness_loop::{ModelResponse, NativeTool, Options, RequestedCall};
 use harness_records::{
-    Boundary, CallId, Check, Class, Disposition, EnforcementMode, Event, EventBody, EventId,
-    EventKind, Label, LimitName, LoopClass, LoopTool, MessageSource, Owed, PromptPart, PromptRole,
-    RunOutcome, SessionId, SessionStatus, Subject, ToolEffect, ToolName, TrustKind, Usage, Verdict,
-    usage::TokenCounts,
+    Boundary, CallId, Check, Class, Disposition, Ending, EnforcementMode, Event, EventBody,
+    EventId, EventKind, Label, LimitName, LoopClass, LoopTool, MessageSource, Owed, ProfileOwed,
+    PromptPart, PromptRole, RunOutcome, SessionId, SessionStatus, Subject, ToolEffect, ToolName,
+    TrustKind, Usage, Verdict, usage::TokenCounts,
 };
 use harness_store::Store;
 use serde_json::json;
@@ -550,6 +550,62 @@ async fn owing(halt_after_events: Option<u64>) -> (World, SessionId) {
     let started = world.harness.start(&session, start).await;
     assert_eq!(started.is_err(), halt_after_events == Some(2));
     (world, session)
+}
+
+#[tokio::test]
+async fn agent_16_submit_result_without_finish_completes_in_one_request_even_on_resume() {
+    let mut profile = profile();
+    profile.loop_tools = vec![LoopTool::SubmitResult];
+    profile.limits.model_requests = 1;
+    profile.limits.tool_calls = 1;
+    profile.owes = vec![ProfileOwed::Result {
+        schema: json!({"type":"integer"}),
+    }];
+    let start = async |halt: Option<u64>| {
+        let mut world = World::new(profile.clone(), vec![]);
+        if halt.is_some() {
+            world.restart(halt);
+        }
+        world.script.push([respond(ModelResponse {
+            text: Some("Seven".into()),
+            calls: vec![RequestedCall {
+                tool: "submit_result".into(),
+                input: json!({"result":7}),
+            }],
+            ..Default::default()
+        })]);
+        let session = world.open("one").await;
+        let turn = TurnStart {
+            parts: vec![command("Give the answer")],
+            ..TurnStart::default()
+        };
+        world.harness.start(&session, turn).await.unwrap();
+        (world, session)
+    };
+
+    let (world, session) = start(None).await;
+    let report = world.harness.drive(&session).await.unwrap();
+    assert_eq!(
+        report.outcome,
+        RunOutcome::Completed {
+            result: Some(json!(7)),
+            message: Some("Seven".into()),
+            ending: Ending::Completed,
+        }
+    );
+    assert_eq!(world.script.seen().len(), 1);
+
+    // Stop the next run just after the accepted submission is durable.
+    let whole = kinds(&world.events(&session));
+    let submitted = whole
+        .iter()
+        .position(|kind| *kind == EventKind::ToolCallOutcome)
+        .unwrap();
+    let (mut world, session) = start(Some(submitted as u64 + 1)).await;
+    world.harness.drive(&session).await.unwrap_err();
+    assert_eq!(resume(&mut world, &session).await, report.outcome);
+    assert_eq!(world.script.seen().len(), 1);
+    assert_eq!(kinds(&world.events(&session)), whole);
 }
 
 #[tokio::test]

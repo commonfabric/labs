@@ -439,7 +439,11 @@ describe("Compiled space inspection", () => {
       expect(inspection.branches[0]).toMatchObject({
         id: "15",
         baseBatch: 0,
-        events: [],
+        events: [{
+          ingress: 1,
+          admitted_at_ms: 100,
+          outcome: { Accepted: [9] },
+        }],
         effects: [],
       });
       expect(inspection.events[0].outcome).toEqual({ Accepted: [4] });

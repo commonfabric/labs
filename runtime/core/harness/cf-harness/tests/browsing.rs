@@ -258,9 +258,7 @@ fn t_agent_10_a_browser_task_delegates_to_a_private_reader_and_returns_only_its_
             delegate("reader"),
             calls("browser_observe", json!({"kind":"dom"})),
             answer(),
-            says("Reader done."),
             answer(),
-            says("Task done."),
             calls("web_fetch", json!({"url":"https://bakery.test/"})),
             says("Done."),
         ],
@@ -307,7 +305,7 @@ fn t_agent_10_a_browser_task_delegates_to_a_private_reader_and_returns_only_its_
     assert!(!tools(3).contains("browser_click"));
     assert!(request(&world, 4).to_string().contains("reader-only-stock"));
     assert!(!request(&world, 4).to_string().contains("Bakery"));
-    for i in [6, 8] {
+    for i in [5, 6] {
         let body = request(&world, i);
         assert!(!body.to_string().contains("reader-only-stock"));
         assert!(
@@ -323,7 +321,7 @@ fn t_agent_10_a_browser_task_delegates_to_a_private_reader_and_returns_only_its_
             "{body}"
         );
     }
-    assert!(!request(&world, 8).to_string().contains("Bakery"));
+    assert!(!request(&world, 6).to_string().contains("Bakery"));
     assert_eq!(
         outcomes(&events)[1],
         json!({"state":"refused","class":"destination"})

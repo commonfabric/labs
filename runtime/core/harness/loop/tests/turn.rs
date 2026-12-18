@@ -414,6 +414,83 @@ async fn agent_15_a_model_that_stops_while_the_run_owes_is_reminded_twice_and_th
     assert_eq!([reminders(0), reminders(1), reminders(2)], [0, 1, 2]);
 }
 
+fn receipt_tools() -> Vec<KitTool> {
+    let mut begin = descriptor("begin", ToolEffect::Read);
+    begin.owes = vec![Owed::Receipt {
+        name: "sent".into(),
+    }];
+    vec![
+        tool_with(begin, |_| Ok(outcome("begun", Some(Label::default())))),
+        tool_with(descriptor("send", ToolEffect::Read), |_| {
+            let mut returned = outcome("sent", Some(Label::default()));
+            returned.receipts = vec!["sent".into()];
+            Ok(returned)
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn agent_16_submit_result_waits_for_receipts_from_later_calls() {
+    let mut profile = profile();
+    profile.loop_tools = vec![LoopTool::SubmitResult];
+    profile.owes = vec![ProfileOwed::Result {
+        schema: json!({"type":"integer"}),
+    }];
+    let world = World::new(profile, receipt_tools());
+    world.script.push([
+        calls(&[("submit_result", json!({"result":7})), ("begin", json!({}))]),
+        calls(&[("send", json!({}))]),
+    ]);
+    let session = world.open("one").await;
+    let report = world.turn(&session, vec![command("answer and send")]).await;
+    assert_eq!(world.script.seen().len(), 2);
+    assert_eq!(world.outcomes(&session)[2].record.receipts, ["sent"]);
+    assert_eq!(
+        report.outcome,
+        RunOutcome::Completed {
+            result: Some(json!(7)),
+            message: None,
+            ending: Ending::Completed,
+        }
+    );
+}
+
+#[tokio::test]
+async fn agent_11_submit_result_waits_for_a_request_with_the_callers_message() {
+    let mut profile = profile();
+    profile.loop_tools = vec![LoopTool::SubmitResult];
+    profile.owes = vec![ProfileOwed::Result {
+        schema: json!({"type":"integer"}),
+    }];
+    let world = World::new(profile, vec![]);
+    world.script.push([
+        calls(&[("submit_result", json!({"result":7}))]),
+        says("Seven"),
+    ]);
+    let session = world.open("one").await;
+    let sent = message_at_next_request(
+        &world,
+        &session,
+        vec![part(PromptRole::Context, "Spell it out")],
+    );
+    let report = world.turn(&session, vec![command("answer")]).await;
+    assert_eq!(answers(&sent).await, [Ok(())]);
+    let seen = world.script.seen();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(
+        prompts(&seen[1].context).last(),
+        Some(&(PromptRole::Context, "Spell it out".into()))
+    );
+    assert_eq!(
+        report.outcome,
+        RunOutcome::Completed {
+            result: Some(json!(7)),
+            message: Some("Seven".into()),
+            ending: Ending::Completed,
+        }
+    );
+}
+
 #[tokio::test]
 async fn agent_16_submit_result_supplies_a_result_checked_against_the_profiles_schema() {
     check_answer(json!({
@@ -515,21 +592,7 @@ async fn check_submission(schema: Value, invalid: Value, valid: Value) {
 
 #[tokio::test]
 async fn agent_15_a_receipt_a_tool_declares_is_owed_until_an_outcome_supplies_it() {
-    let mut begin = descriptor("begin", ToolEffect::Read);
-    begin.owes = vec![Owed::Receipt {
-        name: "sent".into(),
-    }];
-    let world = World::new(
-        profile(),
-        vec![
-            tool_with(begin, |_| Ok(outcome("begun", Some(Label::default())))),
-            tool_with(descriptor("send", ToolEffect::Read), |_| {
-                let mut returned = outcome("sent", Some(Label::default()));
-                returned.receipts = vec!["sent".into()];
-                Ok(returned)
-            }),
-        ],
-    );
+    let world = World::new(profile(), receipt_tools());
     world.script.push([
         calls(&[("begin", json!({}))]),
         says("stopping early"),

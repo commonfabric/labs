@@ -146,10 +146,7 @@ fn t_run_1_a_pattern_job_and_run_have_the_same_events_and_export() {
 fn t_run_12_two_delegates_race_then_only_the_claimant_renews_and_submits() {
     let mut pattern = Pattern::new();
     let first = World::new(
-        vec![
-            held(calls("submit_result", json!({"result":"rye"}))),
-            says("finished"),
-        ],
+        vec![held(calls("submit_result", json!({"result":"rye"})))],
         json!({"loop_tools":["submit_result"],"owes":[{"result":{"schema":{"type":"string"}}}]}),
     );
     let second = World::new(vec![], json!({}));
@@ -171,6 +168,7 @@ fn t_run_12_two_delegates_race_then_only_the_claimant_renews_and_submits() {
     b.update(&pattern);
     assert_eq!(pattern.history.len(), 1);
     assert_eq!(pattern.result.as_deref(), Some("rye"));
+    assert_eq!(first.gateway.recorded().len(), 1);
     assert!(second.gateway.recorded().is_empty());
 }
 
