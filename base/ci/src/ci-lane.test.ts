@@ -9476,6 +9476,21 @@ describe("the summary a lane ends with", () => {
     );
   });
 
+  it("clips a test's name too long for a log line in the warning", async () => {
+    const long = {
+      record: record("unit", "runner", `t[${"x".repeat(1024 * 1024)}]`, "fail"),
+    };
+    const warnings: unknown[][] = [];
+    const warn = console.warn;
+    console.warn = (...args: unknown[]) => warnings.push(args);
+    try {
+      await rerunCommands(() => Promise.reject(new Error("no")))([long]);
+    } finally {
+      console.warn = warn;
+    }
+    expect(String(warnings[0]![0]).length).toBeLessThan(1100);
+  });
+
   it("keeps a failure the lane fails for over any other outcome of its test", () => {
     const tests = new Map();
     const failed = record("unit", "runner", "flaps", "fail");
@@ -9528,6 +9543,23 @@ describe("the summary a lane ends with", () => {
     );
 
     expect([...tests.values()]).toEqual([]);
+  });
+
+  it("annotates a failing test with a long name, clipping each line", () => {
+    const name = `t[${"x".repeat(1024 * 1024)}]`;
+    const annotation = errorAnnotation({
+      record: record(
+        "unit",
+        "runner",
+        name,
+        "fail",
+        `${"d/".repeat(5000)}t.ts`,
+      ),
+      message: "broken",
+      rerun: `deno task test --filter '${name}'`,
+    });
+    expect(annotation.length).toBeLessThan(5000);
+    expect(annotation).toContain("characters)");
   });
 
   it("annotates a failing test with its file, name, rerun command and error", () => {
@@ -9635,6 +9667,35 @@ describe("the summary a lane ends with", () => {
     Deno.removeSync(stepSummary);
     expect(written).toMatch(/^```text\nFAILED: 12 failed/);
     expect(written).toContain("FAIL unit/runner: t0\n");
+    expect(written.endsWith("```\n")).toBe(true);
+  });
+
+  it("writes a failure with a name too long for a line to the step summary clipped, and closes its block", () => {
+    const stepSummary = Deno.makeTempFileSync({ prefix: "lane-step-" });
+    const name = `t[${"x".repeat(2 * 1024 * 1024)}]`;
+    const restore = setEnv({ GITHUB_STEP_SUMMARY: stepSummary });
+    const log = console.log;
+    console.log = () => {};
+    try {
+      reportLane(
+        {
+          tests: [
+            { record: record("unit", "runner", name, "fail") },
+            { record: record("unit", "runner", "after", "fail") },
+          ],
+          commands: [],
+          seconds: 1,
+        },
+        () => undefined,
+      );
+    } finally {
+      console.log = log;
+      restore();
+    }
+    const written = Deno.readTextFileSync(stepSummary);
+    Deno.removeSync(stepSummary);
+    expect(written.length).toBeLessThan(5000);
+    expect(written).toContain("FAIL unit/runner: after\n");
     expect(written.endsWith("```\n")).toBe(true);
   });
 });

@@ -177,13 +177,13 @@ of the tile's marks. The dashboard then leaves the tile out of its grid, and a
 link at its foot, after the **Repositories** and **Runners** buttons, opens the
 page instead. The link shows the symbol and the title. The page is live, as
 described below, and shows the tile alone, with its latest view, under the
-title; until the tile's first collection completes, it shows the tile's gray
-placeholder. Its favicon shows the tile's status. The tile's status does not
-count towards the dashboard's favicon, its collections do not move the
-dashboard's freshness indicator, and a collection of the tile sends the
-dashboard nothing. Like any collector, though, it is one of those that must
-finish before a red streak that has ended is reset. The page brings its tile up
-to date the way the dashboard brings its tiles up to date, with
+title, across the whole width of the window; until the tile's first collection
+completes, it shows the tile's gray placeholder. Its favicon shows the tile's
+status. The tile's status does not count towards the dashboard's favicon, its
+collections do not move the dashboard's freshness indicator, and a collection
+of the tile sends the dashboard nothing. Like any collector, though, it is one
+of those that must finish before a red streak that has ended is reset. The page
+brings its tile up to date the way the dashboard brings its tiles up to date, with
 `reconcileTiles`, so a reader's keyboard focus stays on a link whose element
 carries a `data-focus-key` as fresh renderings arrive. The times in it are in
 the reader's time zone, as they would be on the dashboard. The recent commits
@@ -871,8 +871,9 @@ window the same parts follow one another down the page.
 - On the left, for each of its run sources, main before pull requests, a chart
   of its newest `RECENT_DISPLAY` (50) runs: a bar for
   each run, oldest on the left, as tall as the run took and colored by what it
-  concluded, with the dashboard's diamond over each failure and the green
-  branch's star over each commit it is or was at. The charts share
+  concluded, with the dashboard's diamond over each failure, its triangle over
+  each run that passed only on a later attempt, and the green branch's star
+  over each commit it is or was at. The charts share
   the panel's height, so a taller window draws taller bars. A dashed line marks
   the median of the runs that passed. The chart's scale reaches the longest run
   but one in ten, and at least 1.7 times that median, so one run that hung does
@@ -944,24 +945,23 @@ its queue is on the left and its runners are on the right, in boxes:
 - A runner whose name is one of its labels, or one of its labels followed by a
   dash and a word, as `ci-mac-01-3` is, and that has another label saying what
   it is for, is on the machine the first label names. Each machine is a box with
-  a slot for each of its runners. An offline runner's slot is red and crossed
-  out. Machines that share a label other than their names form one pool.
+  a slot for each of its runners. Machines that share a label other than their
+  names form one pool.
 - A runner that GitHub lists with no labels of its own, beyond those that say
   what system it runs, when it had some, is out of service, as a CI Mac's
-  runners are while an update takes their labels away so that they take no
-  jobs. It stays where the labels it had put it, and counts as neither idle nor
-  offline. A machine's runner out of service has its slot outlined in dashes,
-  and its box and the board's summary count it as out of service. A machine
-  whose runners are all out of service has its box striped across. The server
-  remembers the labels of its own each runner GitHub lists has, or last had, in
-  `fabric-wall-runners-labels.json` in its cache directory, holding the file's
-  lock and starting from what is there, so a restart forgets none. When two
-  reads of the runners overlap, what the one that started later found stands,
-  except that a runner it listed and knew no labels for keeps any the earlier
-  one found. The server forgets a runner once two reads in turn have not listed
-  it, as GitHub's list, read a page at a time, can leave out a runner while
-  others come and go. A runner that never had labels of its own is pooled as
-  any other is.
+  runners are while an update takes their labels away so that they take no jobs.
+  It stays where the labels it had put it, and counts as neither idle nor
+  offline. A machine's box and the board's summary count a runner out of service
+  as out of service. A machine whose runners are all out of service has its box
+  striped across. The server remembers the labels of its own each runner GitHub
+  lists has, or last had, in `fabric-wall-runners-labels.json` in its cache
+  directory, holding the file's lock and starting from what is there, so a
+  restart forgets none. When two reads of the runners overlap, what the one that
+  started later found stands, except that a runner it listed and knew no labels
+  for keeps any the earlier one found. The server forgets a runner once two
+  reads in turn have not listed it, as GitHub's list, read a page at a time, can
+  leave out a runner while others come and go. A runner that never had labels of
+  its own is pooled as any other is.
 - Other self-hosted runners, such as virtual machines made for each job, are
   pooled by their labels. A job that asks for a runner group rather than labels
   is pooled by that group, queued or running.
@@ -992,9 +992,31 @@ controller's latest report keeps. A machine that goes leaves its place empty. A
 larger runner's box, or that of autoscaled runners, has a place for each job its
 pool can run at once, when that is known and so many are left of the 512 the
 board gives out to its pools in turn. Any other box, such as one of GitHub's own
-runners, has as many places as it has needed. An idle runner's place is
-outlined more strongly than an empty place, in the color of the board's
-headings, and a place's tooltip names its machine.
+runners, has as many places as it has needed. A place's tooltip names its
+machine.
+
+Every slot and place is drawn the same way, whatever its box, as a ring. The
+ring is dotted for an empty place, a place held for a VM requested, and a runner
+out of service, and solid for everything else. A dot in the middle is a VM that
+is not yet a runner: dotted round it, a VM requested; solid, a VM booting. A
+runner, idle or running a job, is outlined most strongly, in the color of the
+board's headings, and a running job's ball covers its ring. A VM booting,
+finishing, or unknown is outlined less strongly, the last two around a cross or
+a question mark. An empty place, a VM requested, and a runner out of service are
+outlined most faintly. While the slots are big enough to hold a label, a
+machine's runner that is idle, or out of service and running no job, shows the
+runner's name, or its first letter, inside the ring. An offline runner in
+service has a red ring, crossed out.
+
+A slot that changes how it looks changes over a quarter of a second: its ring's
+dots grow into a solid line or shrink back to dots, its dot and marks grow or
+fade, and its color shifts, so that each change shows one machine changing what
+it does. A place that comes to show another machine than it did, or a VM
+requested where a machine was, first empties, over a quarter of a second, and
+then changes to its new look over another, so that one machine never seems to
+turn into another. A slot new to the board changes in the same way from an empty
+place. While the system asks for reduced motion, and when the board is shown
+afresh, slots change at once.
 
 The controller that sizes the `cf-spot` fleet (`tofu/ci-runners` in the infra
 repository) streams a report of each of its passes, which the server reads
@@ -1012,17 +1034,13 @@ which frees the place for another VM. Such a VM is finishing if the page showed
 it running a job: its job has ended, and the controller has yet to delete it.
 The page remembers that while the controller names the VM as neither idle nor
 booting, and, while it shows the box without a report, while the VM keeps its
-place. Otherwise the VM is unknown: the page does not know
-what it is doing, as for a VM whose job the page has not yet heard of, or one
-whose job ended before the page opened. A job running on a machine the page
-cannot name runs on one of these VMs, unknown ones first, and stands for it: the
-job has a place of its own, and that VM has none. A VM booting is outlined in
-dashes around a dot, less strongly than an idle runner; a VM finishing or
-unknown is outlined as strongly as one booting, but solid, around a cross or a
-level dash; and a place held for a VM requested is outlined in dashes as faintly
-as an empty place. A machine missing from the controller's latest report is
-gone, and leaves its place empty, when the controller names all its VMs. With a
-controller that names only those idle and booting, a machine missing from its
+place. Otherwise the VM is unknown: the page does not know what it is doing, as
+for a VM whose job the page has not yet heard of, or one whose job ended before
+the page opened. A job running on a machine the page cannot name runs on one of
+these VMs, unknown ones first, and stands for it: the job has a place of its
+own, and that VM has none. A machine missing from the controller's latest report
+is gone, and leaves its place empty, when the controller names all its VMs. With
+a controller that names only those idle and booting, a machine missing from its
 latest report, as one it counts busy before the page learns of its job is, keeps
 its place while the place stays empty, for a minute of the controller's passes.
 The places of VMs requested never move: there are more of them only in empty
@@ -1057,9 +1075,12 @@ another process wrote there, and reads them back when it starts, so a restart
 forgets none, and neither does a deploy when the cache directory is on a volume
 that outlasts it. Any other pool or box, such as the pool of runners that came
 and went without running a job, leaves as soon as nothing keeps it on the board.
-The balls are as big as lets every pool fit, from 16 pixels down to 6; when not
-every pool fits even at 6, the pools with no jobs are left off first, if any
-pool has jobs, and those left off are counted at the bottom.
+The board's balls are as big as lets every pool fit, from 16 pixels down to 6;
+when not every pool fits even at 6, the pools with no jobs are left off first,
+if any pool has jobs, and those left off are counted at the bottom. A slot is a
+quarter bigger across than the board's balls, and a job running in a box of
+slots or places has a ball as big as a slot, so that its ball covers its slot's
+ring.
 
 A queued job waits in the pool of the first runner online and in service that
 has every label it asks for, or, when none of those runners is, of the first of
@@ -1092,8 +1113,9 @@ the board changes without moving anything.
 
 Pointing at a ball shows its run's color and says what run and job it is, how
 long it has run and where, or how long it has waited and for what labels.
-Pointing at a slot names its runner and says what it is doing. Clicking a ball
-opens its job on GitHub.
+Pointing at a slot names its runner and says what it is doing. The ball of a job
+whose runner is out of service or offline says that too, as it covers the
+runner's slot. Clicking a ball opens its job on GitHub.
 
 The server keeps which jobs are queued and running (`runner-jobs.ts`), from each
 `workflow_job` and `workflow_run` delivery of the GitHub webhook relay. A page's
@@ -1346,7 +1368,7 @@ installation with the same permissions; see [Credentials](#credentials).
 | labs ci trust, labs ci duration | GitHub Actions (`deno.yml` in `commonfabric/labs`), via the REST API. Trust reads the runs on main; duration reads the pull request runs. Each trust tile opens its repository's page, and each cell of its strip opens its run | `GH_TOKEN` (or `GITHUB_TOKEN`) |
 | cfs ci trust, cfs ci duration | the same two tiles for `commonfabric/cfs` (`test-fast.yml`) | `GH_TOKEN` (read access to cfs); optional `DASHBOARD_CFS_REPO`, or `DASHBOARD_LOOM_REPO` when that is unset, which the cfs flakes, selection, and coverage debt tiles do not follow (see [Repositories with test records](#repositories-with-test-records)) |
 | weaver ci trust, weaver ci duration | the same two tiles for `commonfabric/weaver` (`ci.yml`). The duration tile is not a link, because the history views cover only labs and cfs | `GH_TOKEN` (read access to weaver); optional `DASHBOARD_WEAVER_REPO` |
-| recent commits | the newest commits on the default branch of every repository the token can see that is not archived, interleaved newest first and each tagged with its repository: each commit that landed a pull request opened by an account GitHub does not mark as a bot, and each commit that the labs, cfs, or weaver main CI workflow ran on after a push. The commit a pull request landed is the one GitHub merged it with: the squashed commit, the merge commit, or the last commit rebased onto the branch, so a pull request is one row. The rest are left out: a commit pushed without a pull request, and a bot's pull request, such as an automated deployment's, unless one of those workflows ran on it. So a repository used as a notebook adds no rows. A pull request counts only when it was merged into the repository's default branch. The tile lists the organization's repositories at most every thirty seconds, and while the GitHub webhook relay vouches for the last listing, not at all. When a repository's last push has changed since its commits were read, or a push to its default branch has been delivered, one GraphQL query reads its newest hundred commits again, each with the pull request that landed it; a delivered push has them read at once (see [Following the GitHub webhook relay](#following-the-github-webhook-relay)). A repository GitHub refuses to read, for want of permission for example, keeps the commits already read until its next push, and the tile's sub line counts such repositories. A repository whose read GitHub rate-limited, or that failed for any other reason, keeps them too, and is read again on the next refresh without being counted. That read runs in the background, and the tile is collected again when it finds new commits. A commit one of those workflows ran on carries the newest such run's result and duration, from the same main-run snapshots the ci trust tiles read, and its text links to that run; the text of any other commit links to the commit. The run's result is shown by the row's dot alone, whose tooltip names it, and a legend under the tile on its page says what each dot and star means. A pull request number in a title, such as "(#1234)", links to that pull request, and the row's arrow links to the pull request that landed the commit, or to the commit when its title names none. A row whose commit the repository's green branch is or was at opens with a star, read from GitHub's activity record for the repository. The tile is red when the newest finished run of those workflows failed, and orange when one of the nine before it did | `GH_TOKEN` (Actions read on labs, cfs, and weaver; Contents and Pull requests read across the organization) |
+| recent commits | the newest commits on the default branch of every repository the token can see that is not archived, interleaved newest first and each tagged with its repository: each commit that landed a pull request opened by an account GitHub does not mark as a bot, and each commit that the labs, cfs, or weaver main CI workflow ran on after a push. The commit a pull request landed is the one GitHub merged it with: the squashed commit, the merge commit, or the last commit rebased onto the branch, so a pull request is one row. The rest are left out: a commit pushed without a pull request, and a bot's pull request, such as an automated deployment's, unless one of those workflows ran on it. So a repository used as a notebook adds no rows. A pull request counts only when it was merged into the repository's default branch. The tile lists the organization's repositories at most every thirty seconds, and while the GitHub webhook relay vouches for the last listing, not at all. When a repository's last push has changed since its commits were read, or a push to its default branch has been delivered, one GraphQL query reads its newest hundred commits again, each with the pull request that landed it; a delivered push has them read at once (see [Following the GitHub webhook relay](#following-the-github-webhook-relay)). A repository GitHub refuses to read, for want of permission for example, keeps the commits already read until its next push, and the tile's sub line counts such repositories. A repository whose read GitHub rate-limited, or that failed for any other reason, keeps them too, and is read again on the next refresh without being counted. That read runs in the background, and the tile is collected again when it finds new commits. A commit one of those workflows ran on carries the newest such run's result and duration, from the same main-run snapshots the ci trust tiles read, and its text links to that run; the text of any other commit links to the commit. The run's result is shown by the row's dot, whose tooltip names it: green when the run passed at its first attempt, orange when it passed only on a later attempt, red when it failed, and gray when it was canceled or otherwise ended without passing or failing. A legend under the tile on its page says what each dot and star means. The same GraphQL query reads, for each pull request, how many lines it added and removed and when it was opened. When the list is at least 760 pixels wide, each row a pull request landed also draws those line counts, as two bars reaching from a line in the middle: the lines removed in red to the left and the lines added in green to the right, each on a logarithmic scale from 10 lines, or fewer, which draws a bar one pixel wide, to a million lines, and each with its sign at its tip when it is wide enough to hold it. A side with no lines has no bar. The exact counts are in the bars' tooltip. Beside them, how long the pull request was open before it landed is written out, followed by a bar whose length shows that time on a logarithmic scale from 2¹¹ seconds, about 34 minutes, to 2²¹ seconds, about 24 days, so an unusually quick or slow one stands out. Pointing at that column, or at the CI run's duration, says what it measures, and for a run that was canceled, timed out or failed to start, that the duration is how long it ran before it stopped. A row listed only because one of those workflows ran on its commit shows neither. The query does not ask for each commit's own line counts: GitHub works those out from the commit's changes when asked, which makes the query take longer than GitHub allows on the largest repositories. The legend under the tile says what the two columns mean, drawing each at the end of its scale. The tile's header counts its rows and says how far back the oldest reaches, such as "50 in 9 hours". A pull request number in a title, such as "(#1234)", links to that pull request, and the row's arrow links to the pull request that landed the commit, or to the commit when its title names none. A row whose commit the repository's green branch is or was at opens with a star, read from GitHub's activity record for the repository. The tile is red when the newest finished run of those workflows failed, and orange when one of the nine before it did | `GH_TOKEN` (Actions read on labs, cfs, and weaver; Contents and Pull requests read across the organization) |
 | commit CI Gantt → `/ci-gantt` | job and step timing for every successful main workflow run attached to one commit, linked from run durations in recent commits; the commit wears the green branch's star when the branch is or was at it | `GH_TOKEN` |
 | CI duration history → `/bench?view=ci` | labs and cfs job, shard-group, and end-to-end workflow duration trends. The labs and cfs duration tiles open their repository's view, which charts runs on main rather than the pull request runs the tiles measure | `GH_TOKEN` |
 | CI run Gantt → `/bench?view=gantt` | detailed labs or cfs job phases from `scripts/ci-gantt.ts`, backed by the CI history cache | `GH_TOKEN` |

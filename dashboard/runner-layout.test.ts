@@ -42,7 +42,7 @@ const slot = (
     place?: boolean;
     occupant?: Slot["occupant"];
   } = {},
-): Slot => ({ id, name: id, label: id, online, outOfService, job, place, occupant });
+): Slot => ({ id, name: id, machine: id, label: id, online, outOfService, job, place, occupant });
 
 const box = (fields: Partial<Box> & { id: string }): Box => ({
   title: "",
@@ -531,7 +531,7 @@ describe("runner-layout", () => {
         expect(layout.outOfService).toEqual([layout.boxes[0]]);
       });
 
-      it("puts a running job's circle inside its runner's slot, and none in an empty slot", () => {
+      it("puts a running job's circle over the whole of its runner's slot, and none in an empty slot", () => {
         const machine = pool({
           id: "m",
           kind: 0,
@@ -540,12 +540,7 @@ describe("runner-layout", () => {
         const layout = layoutBoard(board([machine]), 800, 600, 16, measure);
         expect(layout.slots.map((entry) => entry.slot.id)).toEqual(["a", "b", "c"]);
         const slotRect = layout.slots[1].rect;
-        expect(layout.tokens.get(7)).toEqual({
-          x: slotRect.x + 2,
-          y: slotRect.y + 2,
-          width: 16,
-          height: 16,
-        });
+        expect(layout.tokens.get(7)).toEqual(slotRect);
         expect(slotRect.width).toBe(20);
         expect(layout.tokens.size).toBe(1);
         expect(layout.slots[1].rect.x).toBe(layout.slots[0].rect.x + 24);
@@ -561,7 +556,7 @@ describe("runner-layout", () => {
         });
         const layout = layoutBoard(board([machine]), 800, 600, 16, measure);
         const first = tokenOf(layout, 1);
-        expect(layout.tokens.get(2)).toEqual({ x: first.x + 24, y: first.y, width: 16, height: 16 });
+        expect(layout.tokens.get(2)).toEqual({ x: first.x + 24, y: first.y, width: 20, height: 20 });
         expect(layout.boxes[0].width).toBe(Math.max(2 * 24 - 4, measure("mac-01") + measure("2/1") + 16) + 12);
       });
 

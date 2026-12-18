@@ -21,6 +21,7 @@ import {
   type RunnersElements,
   RunnersView,
   showController,
+  SLOT_CHANGE_S,
   SOCKET_CHECK_MS,
 } from "../runner-view.ts";
 import { type Circle, context2dOf, installBrowser, type Mark, webglOf } from "./fake-browser.ts";
@@ -108,14 +109,32 @@ function onlyBall(elements: RunnersElements): Circle {
   return balls[0];
 }
 
-// The circles stroked on `canvas`, each with its color and opacity.
-function outlines(canvas: HTMLCanvasElement): { x: number; y: number; r: number; color: string; alpha: number }[] {
+// The circles stroked on `canvas`, each with its color, opacity, and dashes
+// and gaps, empty for a solid line.
+function outlines(
+  canvas: HTMLCanvasElement,
+): { x: number; y: number; r: number; color: string; alpha: number; dash: readonly number[] }[] {
   return context2dOf(canvas).marks.flatMap((mark) => {
     const [shape] = mark.kind === "stroke" && mark.shapes.length === 1 ? mark.shapes : [];
     return shape?.kind === "circle" && mark.kind === "stroke"
-      ? [{ x: shape.x, y: shape.y, r: shape.r, color: mark.color, alpha: mark.alpha }]
+      ? [{ x: shape.x, y: shape.y, r: shape.r, color: mark.color, alpha: mark.alpha, dash: mark.dash }]
       : [];
   });
+}
+
+// How the first slot on `canvas` looks: its ring's color, how much of its
+// ring is drawn, 1 for a solid ring, and how wide the dot in its middle is,
+// 0 for none.
+function firstSlot(canvas: HTMLCanvasElement): { color: string; drawn: number; dot: number } {
+  const [ring] = outlines(canvas);
+  const dot = context2dOf(canvas).marks.flatMap((mark) =>
+    mark.kind === "fill" && mark.shapes.length === 1 && mark.shapes[0].kind === "circle" &&
+      mark.shapes[0].x === ring.x && mark.shapes[0].y === ring.y
+      ? [mark.shapes[0].r]
+      : []
+  );
+  const [on, off] = ring.dash.length === 0 ? [1, 0] : ring.dash;
+  return { color: ring.color, drawn: on / (on + off), dot: dot[0] ?? 0 };
 }
 
 // The lines of text on `canvas`, each with its color.
@@ -557,7 +576,7 @@ describe("runner-view", () => {
             expect(titled("W".repeat(kept + 2))).toBe(cut);
           });
 
-          it("outlines each runner's slot, labeling an idle one with its runner's name, or its first letter where that is too long", () => {
+          it("outlines each runner's slot strongly, labeling an idle one faintly with its runner's name, or its first letter where that is too long", () => {
             const elements = mount();
             const { view } = viewOf(elements);
             view.show(
@@ -571,22 +590,23 @@ describe("runner-view", () => {
             const ball = onlyBall(elements);
             const slots = outlines(elements.chrome);
             expect(slots.map(({ x, y, color }) => [x - ball.x, y - ball.y, color])).toEqual([
-              [0, 0, "#909090"],
-              [24, 0, "#909090"],
-              [48, 0, "#909090"],
+              [0, 0, "#202020"],
+              [24, 0, "#202020"],
+              [48, 0, "#202020"],
             ]);
             const labels = texts(elements.chrome).filter(({ text }) => ["1", "2", "b", "builder"].includes(text));
             expect(labels).toEqual([{ text: "2", color: "#909090" }, { text: "b", color: "#909090" }]);
           });
 
-          it("outlines a place in a box of places only while it is empty", () => {
+          it("outlines a place in a box of places strongly and solid under the ball of a job it holds, and faintly and dotted while it is empty", () => {
             const elements = mount();
             const { view } = viewOf(elements);
+            const rings = () => outlines(elements.chrome).map(({ color, dash }) => [color, dash.length > 0]);
             view.show(boardOf([hostedJob(1, 7)], { runners: [] }), noOutcome, true);
-            expect(outlines(elements.chrome)).toEqual([]);
+            expect(rings()).toEqual([["#202020", false]]);
             view.show(boardOf([], { runners: [], recent: [HOSTED_KIND] }), noOutcome, false);
-            browser.frame();
-            expect(outlines(elements.chrome)).toHaveLength(1);
+            browser.frameUntil(() => browser.framesAsked === 0);
+            expect(rings()).toEqual([["#909090", true]]);
           });
 
           it("outlines an offline runner's slot in red and crosses it out", () => {
@@ -628,11 +648,7 @@ describe("runner-view", () => {
               noOutcome,
               true,
             );
-            const slots = context2dOf(elements.chrome).marks.flatMap((mark) =>
-              mark.kind === "stroke" && mark.shapes.length === 1 && mark.shapes[0].kind === "circle"
-                ? [[mark.dashed, mark.color === OUTCOME_COLORS.failed]]
-                : []
-            );
+            const slots = outlines(elements.chrome).map(({ color, dash }) => [dash.length > 0, color === OUTCOME_COLORS.failed]);
             expect(slots).toEqual([[true, false], [true, false], [false, false], [false, true]]);
             const crosses = context2dOf(elements.chrome).marks.filter((mark) =>
               mark.kind === "stroke" && mark.shapes.some((shape) => shape.kind === "line")
@@ -642,24 +658,20 @@ describe("runner-view", () => {
             expect(texts(elements.chrome).map(({ text }) => text)).not.toContain("4");
           });
 
-          it("outlines a place holding an idle runner most strongly, one holding a starting VM less so, in dashes around a dot, one holding a VM finishing or unknown as strongly, solid, around a cross or a dash, and one held for a VM requested and an empty place least, the first in dashes", () => {
+          it("outlines a place holding an idle runner most strongly, one holding a starting VM less so, around a dot, one holding a VM finishing or unknown as strongly, around a cross or a question mark, all solid, and one held for a VM requested and an empty place least, dotted, the first around a dot", () => {
             const elements = mount();
             const { view } = viewOf(elements, true);
 
             showFleet(view);
 
-            const rings = context2dOf(elements.chrome).marks.flatMap((mark) =>
-              mark.kind === "stroke" && mark.shapes.length === 1 && mark.shapes[0].kind === "circle"
-                ? [[mark.color, mark.dashed]]
-                : []
-            );
+            const rings = outlines(elements.chrome).map(({ color, dash }) => [color, dash.length > 0]);
             expect(rings).toEqual([
               ["#606060", false],
               ["#202020", false],
-              ["#606060", true],
+              ["#606060", false],
               ["#606060", false],
               ["#909090", true],
-              ["#909090", false],
+              ["#909090", true],
             ]);
             const circles = (kind: "fill" | "stroke") =>
               context2dOf(elements.chrome).marks.flatMap((mark) =>
@@ -668,25 +680,150 @@ describe("runner-view", () => {
                   ? [mark.shapes[0]]
                   : []
               );
-            const [finishing, , booting, unknown] = circles("stroke");
+            const [finishing, , booting, unknown, requested] = circles("stroke");
             const dots = circles("fill").filter((dot) => dot.r < booting.r / 2);
-            expect(dots).toEqual([{ kind: "circle", x: booting.x, y: booting.y, r: expect.any(Number) }]);
-            // The marks drawn as lines: a cross in the place of the VM
-            // finishing, and a level dash in that of the VM unknown.
+            expect(dots).toEqual([booting, requested].map(({ x, y }) => ({ kind: "circle", x, y, r: expect.any(Number) })));
+            // A cross, drawn as lines, in the place of the VM finishing, and
+            // a question mark in that of the VM unknown, and no other.
             const marks = context2dOf(elements.chrome).marks.flatMap((mark) =>
               mark.kind === "stroke" && mark.shapes.some((shape) => shape.kind === "line") ? [mark] : []
             );
-            expect(marks.map((mark) => [mark.color, mark.shapes.length])).toEqual([["#606060", 2], ["#606060", 1]]);
-            [finishing, unknown].forEach((ring, k) => {
-              for (const line of marks[k].shapes) {
-                if (line.kind !== "line") continue;
-                for (const [x, y] of [line.from, line.to]) {
-                  expect(Math.hypot(x - ring.x, y - ring.y)).toBeLessThan(ring.r);
-                }
+            expect(marks.map((mark) => [mark.color, mark.shapes.length])).toEqual([["#606060", 2]]);
+            for (const line of marks[0].shapes) {
+              if (line.kind !== "line") continue;
+              for (const [x, y] of [line.from, line.to]) {
+                expect(Math.hypot(x - finishing.x, y - finishing.y)).toBeLessThan(finishing.r);
               }
-            });
-            const [dash] = marks[1].shapes;
-            expect(dash.kind === "line" && dash.from[1] === dash.to[1]).toBe(true);
+            }
+            const questions = context2dOf(elements.chrome).marks.flatMap((mark) =>
+              mark.kind === "text" && mark.text === "?" ? [[mark.x, mark.y, mark.color]] : []
+            );
+            expect(questions).toEqual([[unknown.x, unknown.y, "#606060"]]);
+          });
+
+          it("changes a place's look over a quarter of a second, through the looks between, and only while the view is to move", () => {
+            const requested = fleetBoard(controllerReport({ idleVms: [], bootingVms: [], otherVms: [], requested: 1 }));
+            const booting = fleetBoard(controllerReport({ idleVms: [], bootingVms: ["vm-a"], otherVms: [], requested: 0 }));
+
+            const moving = mount();
+            const { view } = viewOf(moving);
+            view.show(requested, noOutcome, true);
+            const { dot } = firstSlot(moving.chrome);
+            expect(dot).toBeGreaterThan(0);
+            expect(firstSlot(moving.chrome)).toEqual({ color: "#909090", drawn: 0.5, dot });
+            view.show(booting, noOutcome, false);
+            expect(firstSlot(moving.chrome)).toEqual({ color: "#909090", drawn: 0.5, dot });
+            // Halfway, its color is halfway between, its dots have grown to
+            // close half of each gap, and its dot is as it was.
+            browser.frame(SLOT_CHANGE_S / 2);
+            expect(firstSlot(moving.chrome)).toEqual({ color: "#787878", drawn: 0.75, dot });
+            browser.frame(SLOT_CHANGE_S / 2);
+            expect(firstSlot(moving.chrome)).toEqual({ color: "#606060", drawn: 1, dot });
+            browser.frame();
+            expect(browser.framesAsked).toBe(0);
+
+            const still = mount();
+            const { view: stillView } = viewOf(still, true);
+            stillView.show(requested, noOutcome, true);
+            stillView.show(booting, noOutcome, false);
+            expect(firstSlot(still.chrome)).toEqual({ color: "#606060", drawn: 1, dot });
+          });
+
+          it("changes a place that goes on showing the same machine straight to its new look, never empty", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            const fleet = (fields: Partial<ControllerReport>) =>
+              fleetBoard(controllerReport({ idleVms: [], bootingVms: [], otherVms: [], requested: 0, ...fields }));
+            view.show(fleet({ bootingVms: ["vm-a"] }), noOutcome, true);
+            const { dot } = firstSlot(elements.chrome);
+            view.show(fleet({ idleVms: ["vm-a"] }), noOutcome, false);
+            const seen = [firstSlot(elements.chrome)];
+            for (let i = 0; i < 4; i++) {
+              browser.frame(SLOT_CHANGE_S / 4);
+              seen.push(firstSlot(elements.chrome));
+            }
+            expect(seen.every(({ drawn }) => drawn === 1)).toBe(true);
+            expect(seen[2]).toEqual({ color: "#404040", drawn: 1, dot: dot / 2 });
+            expect(seen[4]).toEqual({ color: "#202020", drawn: 1, dot: 0 });
+            browser.frame();
+            expect(browser.framesAsked).toBe(0);
+
+            // A machine that goes leaves its place empty as quickly.
+            view.show(fleet({}), noOutcome, false);
+            browser.frame(SLOT_CHANGE_S);
+            expect(firstSlot(elements.chrome)).toEqual({ color: "#909090", drawn: 0.5, dot: 0 });
+            browser.frame();
+            expect(browser.framesAsked).toBe(0);
+          });
+
+          it("empties a place on its way to showing another machine than the one it shows, even partway through a change", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            const fleet = (fields: Partial<ControllerReport>) =>
+              fleetBoard(controllerReport({ idleVms: [], bootingVms: [], otherVms: [], requested: 0, ...fields }));
+            const first = () => {
+              const [ring] = outlines(elements.chrome);
+              pointAt(elements.board, ring.x, ring.y);
+              const { color, drawn } = firstSlot(elements.chrome);
+              return [named(elements), color, drawn];
+            };
+            const empty = ["#909090", 0.5];
+
+            view.show(fleet({ idleVms: ["vm-a"] }), noOutcome, true);
+            expect(first()).toEqual(["vm-a: idle", "#202020", 1]);
+            view.show(fleet({ idleVms: ["vm-a"] }), noOutcome, false);
+            browser.frame();
+            expect(browser.framesAsked).toBe(0);
+
+            view.show(fleet({ idleVms: ["vm-b"] }), noOutcome, false);
+            expect(first()).toEqual(["vm-b: idle", "#202020", 1]);
+            browser.frame(SLOT_CHANGE_S);
+            expect(first()).toEqual(["vm-b: idle", ...empty]);
+            browser.frame(SLOT_CHANGE_S);
+            expect(first()).toEqual(["vm-b: idle", "#202020", 1]);
+            browser.frame();
+            expect(browser.framesAsked).toBe(0);
+
+            // A machine that comes once the place has emptied takes it at once.
+            view.show(fleet({}), noOutcome, false);
+            browser.frame(SLOT_CHANGE_S);
+            view.show(fleet({ idleVms: ["vm-d"] }), noOutcome, false);
+            browser.frame(SLOT_CHANGE_S);
+            expect(first()).toEqual(["vm-d: idle", "#202020", 1]);
+            browser.frame();
+            expect(browser.framesAsked).toBe(0);
+
+            // A machine that comes while the place empties of another, or that
+            // changes while the place empties for it, still waits for the
+            // place to empty.
+            view.show(fleet({}), noOutcome, false);
+            browser.frame(SLOT_CHANGE_S / 4);
+            view.show(fleet({ idleVms: ["vm-c"] }), noOutcome, false);
+            browser.frame(SLOT_CHANGE_S / 2);
+            view.show(fleet({ bootingVms: ["vm-c"] }), noOutcome, false);
+            browser.frame(SLOT_CHANGE_S);
+            expect(first()).toEqual(["vm-c: VM starting up", ...empty]);
+            browser.frame(SLOT_CHANGE_S);
+            expect(first()).toEqual(["vm-c: VM starting up", "#606060", 1]);
+          });
+
+          it("grows a new place out of an empty one, unless the board is shown afresh or the view is to stay still", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            view.show(boardOf([], { runners: [] }), noOutcome, true);
+            view.show(boardOf([hostedJob(1, 7)], { runners: [] }), noOutcome, false);
+            expect(firstSlot(elements.chrome)).toEqual({ color: "#909090", drawn: 0.5, dot: 0 });
+            browser.frame(SLOT_CHANGE_S);
+            expect(firstSlot(elements.chrome)).toEqual({ color: "#202020", drawn: 1, dot: 0 });
+
+            view.show(boardOf([hostedJob(1, 7)], { runners: [] }), noOutcome, true);
+            expect(firstSlot(elements.chrome)).toEqual({ color: "#202020", drawn: 1, dot: 0 });
+
+            const still = mount();
+            const { view: stillView } = viewOf(still, true);
+            stillView.show(boardOf([], { runners: [] }), noOutcome, true);
+            stillView.show(boardOf([hostedJob(1, 7)], { runners: [] }), noOutcome, false);
+            expect(firstSlot(still.chrome)).toEqual({ color: "#202020", drawn: 1, dot: 0 });
           });
 
           it("labels no slot once the slots are too small to hold a label", () => {
@@ -755,8 +892,9 @@ describe("runner-view", () => {
             const [first, second] = outlines(elements.chrome);
             browser.frame();
             expect(shown(elements)).toEqual([
-              { x: first.x, y: first.y, r: 8, color: runColor(board, "7"), generation: 0, clip: null },
-              { x: second.x, y: second.y, r: 8, color: runColor(board, "8"), generation: 0, clip: null },
+              // Each ball covers its slot's ring, a pixel wide, whole.
+              { x: first.x, y: first.y, r: first.r + 0.5, color: runColor(board, "7"), generation: 0, clip: null },
+              { x: second.x, y: second.y, r: second.r + 0.5, color: runColor(board, "8"), generation: 0, clip: null },
             ]);
             expect(browser.framesAsked).toBe(0);
           });
@@ -781,7 +919,7 @@ describe("runner-view", () => {
             browser.frameUntil(() => browser.framesAsked === 0);
             const after = onlyBall(elements);
             expect(after.x).toBeGreaterThan(moving.x);
-            expect([after.x - before.x, after.y - before.y, after.r]).toEqual([24, 0, 8]);
+            expect([after.x - before.x, after.y - before.y, after.r]).toEqual([24, 0, 10]);
           });
 
           it("puts a running job in its new slot at once while the view is to stay still", () => {
@@ -805,7 +943,7 @@ describe("runner-view", () => {
               browser.frame();
               const first = onlyBall(elements).r;
               browser.frameUntil(() => browser.framesAsked === 0);
-              expect([first < 8, onlyBall(elements).r]).toEqual([!still, 8]);
+              expect([first < 10, onlyBall(elements).r]).toEqual([!still, 10]);
             }
           });
 
@@ -821,8 +959,8 @@ describe("runner-view", () => {
             const growing = onlyBall(elements).r;
             browser.frameUntil(() => browser.framesAsked === 0);
             expect(crowded).toBeLessThan(growing);
-            expect(growing).toBeLessThan(8);
-            expect(onlyBall(elements).r).toBe(8);
+            expect(growing).toBeLessThan(10);
+            expect(onlyBall(elements).r).toBe(10);
           });
 
           it("draws its balls again once the browser restores a WebGL context it lost, and not before", () => {
@@ -1120,7 +1258,7 @@ describe("runner-view", () => {
         });
 
         describe("pointing", () => {
-          it("names a running job's ball pointed at, with the pointer cursor, and its slot's runner around it", () => {
+          it("names a running job's ball pointed at, with the pointer cursor, over all of its slot's ring, and its slot's runner only in the slot's corners", () => {
             const elements = mount();
             const { view } = viewOf(elements);
             view.show(boardOf([job(1, 7, { name: "build", runner: "ci-mac-01-1" })]), noOutcome, true);
@@ -1128,8 +1266,12 @@ describe("runner-view", () => {
             const ball = onlyBall(elements);
             pointAt(elements.board, ball.x, ball.y);
             expect([named(elements), elements.board.style.cursor]).toEqual([DESCRIPTION, "pointer"]);
+            // The slot's ring, which the ball covers.
+            const [ring] = outlines(elements.chrome);
+            pointAt(elements.board, ring.x - ring.r, ring.y);
+            expect([named(elements), elements.board.style.cursor]).toEqual([DESCRIPTION, "pointer"]);
             // The corner of the slot, outside the ball.
-            pointAt(elements.board, ball.x - 7.5, ball.y - 7.5);
+            pointAt(elements.board, ball.x - ball.r + 1, ball.y - ball.r + 1);
             expect([named(elements), elements.board.style.cursor]).toEqual(["ci-mac-01-1: running a job", ""]);
           });
 
@@ -1177,18 +1319,28 @@ describe("runner-view", () => {
             ]);
           });
 
-          it("names the slot of a runner out of service, idle, offline, or finishing a job", () => {
+          it("names the slot of a runner out of service or offline, and adds it to what the ball of a job such a runner runs says", () => {
             const elements = mount();
             const { view } = viewOf(elements);
-            const runners = [runner("ci-mac-01-1"), runner("ci-mac-01-2", false)].map((one) => ({ ...one, outOfService: true }));
-            view.show(boardOf([job(1, 7, { runner: "ci-mac-01-1" })], { runners }), noOutcome, true);
+            const runners = [
+              ...[runner("ci-mac-01-1"), runner("ci-mac-01-2", false)].map((one) => ({ ...one, outOfService: true })),
+              runner("ci-mac-01-3", false),
+            ];
+            view.show(
+              boardOf([job(1, 7, { runner: "ci-mac-01-1" }), job(2, 7, { runner: "ci-mac-01-3" })], { runners }),
+              noOutcome,
+              true,
+            );
             browser.frame();
-            const names = outlines(elements.chrome).map(({ x, y, r }) => {
-              // The slot's edge, outside the ball it may hold.
-              pointAt(elements.board, x - r * 0.8, y - r * 0.8);
+            const names = outlines(elements.chrome).map(({ x, y }) => {
+              pointAt(elements.board, x, y);
               return named(elements);
             });
-            expect(names).toEqual(["ci-mac-01-1: out of service, finishing a job", "ci-mac-01-2: out of service, offline"]);
+            expect(names).toEqual([
+              "labs · CI on main @ aaaaaaa\njob 1\nRunning on ci-mac-01-1\nci-mac-01-1: out of service, finishing a job",
+              "ci-mac-01-2: out of service, offline",
+              "labs · CI on main @ aaaaaaa\njob 2\nRunning on ci-mac-01-3\nci-mac-01-3: offline",
+            ]);
           });
 
           it("hides the tooltip, and clears the cursor, once the pointer moves off a ball to empty board, or off the board", () => {
@@ -1239,7 +1391,8 @@ describe("runner-view", () => {
               expect(named(elements)).toBe(DESCRIPTION);
               expect(elements.tooltip.style.left).toBe(`${ball.x * scale + 12}px`);
               clickAt(elements.board, x, y);
-              clickAt(elements.board, x - 10 * scale, y);
+              // Just outside the ball, which opens nothing.
+              clickAt(elements.board, x - (ball.r + 2) * scale, y);
               expect(opened).toEqual(["https://github.com/acme/labs/actions/runs/7/job/1"]);
             }
           });
@@ -1667,7 +1820,12 @@ describe("runner-view", () => {
       browser.frameUntil(() => browser.framesAsked === 0);
       expect([strong() > 0, counts()]).toEqual([true, true]);
       const before = headings();
-      const idleAt = () => outlines(elements.chrome).filter((ring) => ring.color === "#202020").map(({ x, y }) => [x, y]);
+      // Where the places of the pool `cf-spot` that hold idle runners are.
+      const idleAt = () =>
+        outlines(elements.chrome).filter(({ x, y }) => {
+          pointAt(elements.board, x, y);
+          return /^ci-runner-.: idle$/.test(named(elements) ?? "");
+        }).map(({ x, y }) => [x, y]);
       const idleBefore = idleAt();
 
       opened[0][1].drop();

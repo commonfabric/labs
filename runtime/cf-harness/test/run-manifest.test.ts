@@ -69,7 +69,57 @@ test("parseLoomRunManifestJson rejects malformed prompt-slot evidence", () => {
   );
 });
 
-test("parseLoomRunManifestJson rejects a non-Loom source", () => {
+test("parseLoomRunManifestJson keeps an agent runner's source, and reads none as Loom", () => {
+  assertEquals(
+    parseLoomRunManifestJson(JSON.stringify({
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+      source: "agent-runner",
+      cfc: { promptConfidentiality: [] },
+    })).source,
+    "agent-runner",
+  );
+  assertEquals(
+    parseLoomRunManifestJson(JSON.stringify({
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+    })).source,
+    "loom",
+  );
+});
+
+test("parseLoomRunManifestJson refuses an agent runner's manifest that holds more than the prompt's label", () => {
+  for (
+    const extra of [
+      {
+        credentialOwner: {
+          type: "cf-harness.credential-owner-ref",
+          version: 1,
+          ownerKey: "local",
+        },
+      },
+      { modelProvider: "openai-codex" },
+      { promptSlot: { role: "direct-command" } },
+      { cfc: { promptConfidentiality: [], maxConfidentiality: [] } },
+      { cfc: { promptConfidentiality: [], enforcementMode: "observe" } },
+    ]
+  ) {
+    assertThrows(
+      () =>
+        parseLoomRunManifestJson(JSON.stringify({
+          type: "cf-harness.loom-run-manifest",
+          version: 1,
+          source: "agent-runner",
+          cfc: { promptConfidentiality: [] },
+          ...extra,
+        })),
+      Error,
+      "an agent-runner run manifest holds only cfc.promptConfidentiality",
+    );
+  }
+});
+
+test("parseLoomRunManifestJson rejects an unknown source", () => {
   assertThrows(
     () =>
       parseLoomRunManifestJson(
@@ -260,6 +310,14 @@ test("bindLoomLocalRunManifest rejects every conflicting caller binding", () => 
       manifest: {
         ...baseManifest,
         modelProvider: "openai-compatible-gateway",
+      },
+    },
+    {
+      label: "source",
+      manifest: {
+        type: "cf-harness.loom-run-manifest",
+        version: 1,
+        source: "agent-runner",
       },
     },
     {

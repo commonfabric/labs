@@ -8,7 +8,7 @@
  *
  * Everything here runs in the browser, handed to it by name by
  * runners-page.ts, so each declaration uses only the others, those of the
- * other runner modules, and its own nested helpers.
+ * other runner modules, `rgb()` of palette.ts, and its own nested helpers.
  */
 
 import {
@@ -30,6 +30,7 @@ import {
   type Trouble,
 } from "./runner-board.ts";
 import { BallRenderer } from "./runner-gl.ts";
+import { rgb } from "./palette.ts";
 import { RUN_PALETTES, type RunColor, RunColors } from "./run-colors.ts";
 import { JobTracker, type Outcome } from "./runner-jobs.ts";
 import {
@@ -116,6 +117,66 @@ export const LATENCY_TOP_MS = 8_000;
  */
 export const CONTROLLER_REQUESTS_LOW = 1_500;
 
+/** How long a slot takes to change from one look to the next, in seconds. */
+export const SLOT_CHANGE_S = 0.25;
+
+/** The parts of a slot's look; see `Look`. */
+export const LOOK_PARTS = [
+  "dotted",
+  "dot",
+  "cross",
+  "question",
+  "slash",
+  "label",
+  "text",
+  "text-muted",
+  "text-faint",
+  "failed",
+] as const;
+
+/**
+ * How a slot is drawn, as a weight for each part from 0, not drawn, to 1:
+ * its ring dotted rather than solid; a dot in its middle; a cross, a level
+ * dash, or a slash across it; its runner's label; and the color of its ring
+ * and marks, as weights of the page's colors that add up to 1. A slot that
+ * changes how it looks passes through the looks between, each weight moving
+ * from the one to the other.
+ */
+type Look = Readonly<Record<(typeof LOOK_PARTS)[number], number>>;
+
+/** The weights of a look with nothing drawn, from which each look starts. */
+export const BLANK: Look = {
+  dotted: 0,
+  dot: 0,
+  cross: 0,
+  question: 0,
+  slash: 0,
+  label: 0,
+  text: 0,
+  "text-muted": 0,
+  "text-faint": 0,
+  failed: 0,
+};
+
+/** A look, and the machine a slot that looks so shows, if any. */
+interface Shown {
+  readonly look: Look;
+  readonly machine: string | null;
+}
+
+/** How a place that holds nothing looks: a faint dotted ring. */
+export const FREE: Shown = { look: { ...BLANK, dotted: 1, "text-faint": 1 }, machine: null };
+
+/**
+ * A slot's change of look, along `path` from `at`, in seconds, each leg
+ * taking `SLOT_CHANGE_S`. No leg goes from one machine to another: between
+ * two, the path goes through `FREE`.
+ */
+interface SlotChange {
+  path: readonly Shown[];
+  at: number;
+}
+
 /** A job's ball while its job is on the board. */
 interface Ball {
   token: Token;
@@ -179,6 +240,10 @@ export class RunnersView {
   #renderer: BallRenderer;
   #effectsDrawn = false;
   #carry = 0;
+  /** Each slot's change of look, by the slot's ID. */
+  #looks = new Map<string, SlotChange>();
+  /** When the slots were last drawn, in seconds. */
+  #chromeAt = -Infinity;
 
   /**
    * Constructs an instance that draws in `elements`, opens a job's page with
@@ -311,7 +376,7 @@ export class RunnersView {
       const planned = heapDiameter(area.jobs.length, area.rect.width, area.rect.height, layout.size);
       let heap = this.#heaps.get(area.pool);
       if (heap === undefined) {
-        heap = { rect: area.rect, world: new HeapWorld(area.rect.width, area.rect.height, planned) };
+        heap = { rect: area.rect, world: new HeapWorld(area.rect.width, area.rect.height, planned, now) };
         this.#heaps.set(area.pool, heap);
       }
       heap.rect = area.rect;
@@ -446,6 +511,25 @@ export class RunnersView {
       });
     }
     this.#balls = next;
+    // Each slot changes from how it looks now, or, new to the board, from
+    // empty, to its new look. One that shows another machine than it does now
+    // empties first, unless its new look is empty.
+    const looks = new Map<string, SlotChange>();
+    for (const { slot } of layout.slots) {
+      const to = { look: RunnersView.#look(slot), machine: slot.machine };
+      const was = this.#looks.get(slot.id) ?? { path: [FREE], at: now };
+      const last = was.path[was.path.length - 1];
+      if (!animate) {
+        looks.set(slot.id, { path: [to], at: now });
+      } else if (last.machine === to.machine && RunnersView.#same(last.look, to.look)) {
+        looks.set(slot.id, was);
+      } else {
+        const from = RunnersView.#shownAt(was, now);
+        const replaced = from.machine !== null && from.machine !== to.machine && !RunnersView.#same(to.look, FREE.look);
+        looks.set(slot.id, { path: replaced ? [from, FREE, to] : [from, to], at: now });
+      }
+    }
+    this.#looks = looks;
     this.#drawChrome();
     this.#describeRuns(steadied);
     this.#name();
@@ -538,6 +622,11 @@ export class RunnersView {
       return true;
     });
     if (this.#gone.length > 0) moving = true;
+    // The slots are drawn again while any had yet to finish changing its look
+    // when they were last drawn.
+    const ends = [...this.#looks.values()].map((change) => change.at + SLOT_CHANGE_S * (change.path.length - 1));
+    if (ends.some((end) => end > this.#chromeAt)) this.#drawChrome();
+    if (ends.some((end) => end > now)) moving = true;
     this.#drawBalls(now);
     if (moving) this.#request();
     else this.#clock = 0;
@@ -702,60 +791,78 @@ export class RunnersView {
       context.restore();
     }
     context.globalAlpha = 1;
-    // A place is outlined only while empty, to show the hole.
+    // Each slot is drawn as it looks now, in its mix of the page's colors.
+    const now = this.#now();
+    this.#chromeAt = now;
+    const tones = (["text", "text-muted", "text-faint", "failed"] as const).map((name) => ({
+      name,
+      channels: rgb(name === "failed" ? OUTCOME_COLORS.failed : color(name)),
+    }));
     for (const { slot, rect } of layout.slots) {
-      if (slot.place && slot.job !== null) continue;
-      context.beginPath();
-      context.arc(rect.x + rect.width / 2, rect.y + rect.height / 2, rect.width / 2 - 0.5, 0, 2 * Math.PI);
+      const change = this.#looks.get(slot.id);
+      const look = change === undefined ? RunnersView.#look(slot) : RunnersView.#shownAt(change, now).look;
+      const tone = `#${
+        [0, 1, 2].map((channel) => {
+          const value = tones.reduce((sum, { name, channels }) => sum + channels[channel] * look[name], 0);
+          return Math.round(value).toString(16).padStart(2, "0");
+        }).join("")
+      }`;
+      const x = rect.x + rect.width / 2;
+      const y = rect.y + rect.height / 2;
+      const r = rect.width / 2 - 0.5;
+      context.strokeStyle = tone;
+      context.fillStyle = tone;
       context.lineWidth = 1;
-      // A runner out of service is dashed, and an offline one in service red
-      // and crossed out. A place holding an idle runner is outlined most
-      // strongly, one holding a VM with no runner online yet less so, in
-      // dashes around a dot, one holding a VM finishing or unknown as
-      // strongly, solid, around a cross or a dash, and one held for a VM
-      // requested least, in dashes.
-      const offline = !slot.online && !slot.outOfService;
-      context.strokeStyle = offline
-        ? OUTCOME_COLORS.failed
-        : slot.occupant === "runner"
-        ? text
-        : slot.occupant === "vm" || slot.occupant === "finishing" || slot.occupant === "unknown"
-        ? color("text-muted")
-        : color("text-faint");
-      context.setLineDash(slot.outOfService || slot.occupant === "vm" || slot.occupant === "requested" ? [2, 2] : []);
+      context.beginPath();
+      context.arc(x, y, r, 0, 2 * Math.PI);
+      // A dotted ring's dots and gaps are about two pixels long each, and as
+      // it becomes solid, its dots grow to close the gaps.
+      if (look.dotted > 0) {
+        const period = 2 * Math.PI * r / Math.max(4, 2 * Math.round(Math.PI * r / 4));
+        context.setLineDash([period * (1 - look.dotted / 2), period * look.dotted / 2]);
+      }
       context.stroke();
       context.setLineDash([]);
-      if (offline) {
+      if (look.dot > 0) {
         context.beginPath();
-        context.moveTo(rect.x + 4, rect.y + 4);
-        context.lineTo(rect.x + rect.width - 4, rect.y + rect.height - 4);
-        context.stroke();
-      } else if (slot.occupant === "finishing") {
-        const inset = rect.width / 3;
-        context.beginPath();
-        context.moveTo(rect.x + inset, rect.y + inset);
-        context.lineTo(rect.x + rect.width - inset, rect.y + rect.height - inset);
-        context.moveTo(rect.x + rect.width - inset, rect.y + inset);
-        context.lineTo(rect.x + inset, rect.y + rect.height - inset);
-        context.stroke();
-      } else if (slot.occupant === "unknown") {
-        const inset = rect.width / 3;
-        context.beginPath();
-        context.moveTo(rect.x + inset, rect.y + rect.height / 2);
-        context.lineTo(rect.x + rect.width - inset, rect.y + rect.height / 2);
-        context.stroke();
-      } else if (slot.occupant === "vm") {
-        context.beginPath();
-        context.arc(rect.x + rect.width / 2, rect.y + rect.height / 2, Math.max(1, rect.width / 8), 0, 2 * Math.PI);
-        context.fillStyle = color("text-muted");
+        context.arc(x, y, Math.max(1, rect.width / 8) * look.dot, 0, 2 * Math.PI);
         context.fill();
-      } else if (slot.job === null && layout.size >= 12) {
+      }
+      const inset = rect.width / 3;
+      const left = rect.x + inset;
+      const right = rect.x + rect.width - inset;
+      const top = rect.y + inset;
+      const bottom = rect.y + rect.height - inset;
+      const lines = (weight: number, segments: readonly (readonly number[])[]) => {
+        if (weight <= 0) return;
+        context.globalAlpha = weight;
+        context.beginPath();
+        for (const [x0, y0, x1, y1] of segments) {
+          context.moveTo(x0, y0);
+          context.lineTo(x1, y1);
+        }
+        context.stroke();
+        context.globalAlpha = 1;
+      };
+      lines(look.slash, [[rect.x + 4, rect.y + 4, rect.x + rect.width - 4, rect.y + rect.height - 4]]);
+      lines(look.cross, [[left, top, right, bottom], [right, top, left, bottom]]);
+      if (look.question > 0) {
+        context.globalAlpha = look.question;
+        context.font = `700 ${rect.width * 0.6}px -apple-system,Segoe UI,Roboto,sans-serif`;
+        context.textAlign = "center";
+        context.textBaseline = "middle";
+        context.fillText("?", x, y);
+        context.globalAlpha = 1;
+      }
+      if (look.label > 0 && slot.label !== "" && layout.size >= 12) {
+        context.globalAlpha = look.label;
         context.font = RunnersView.#font("slot");
         const fits = context.measureText(slot.label).width <= layout.size;
         context.fillStyle = color("text-faint");
         context.textAlign = "center";
         context.textBaseline = "middle";
-        context.fillText(fits ? slot.label : slot.label.slice(0, 1), rect.x + rect.width / 2, rect.y + rect.height / 2);
+        context.fillText(fits ? slot.label : slot.label.slice(0, 1), x, y);
+        context.globalAlpha = 1;
       }
     }
     context.textAlign = "left";
@@ -899,7 +1006,13 @@ export class RunnersView {
 
   /** Helper for `#name()`, which returns what is at `point`, where `token`'s ball is if any, in words. */
   #words(point: { x: number; y: number }, token: Token | undefined): string | undefined {
-    if (token) return RunnersView.describe(token, Date.now());
+    if (token) {
+      // A job's ball covers its slot, so it says too what is wrong with the
+      // slot's runner, if anything.
+      const slot = this.#layout?.slots.find((entry) => entry.slot.job?.id === token.id)?.slot;
+      const wrong = slot !== undefined && (slot.outOfService || !slot.online);
+      return RunnersView.describe(token, Date.now()) + (wrong ? `\n${slot.name}: ${RunnersView.#doing(slot)}` : "");
+    }
     const slot = this.#layout?.slots.find(({ rect }) =>
       point.x >= rect.x && point.x <= rect.x + rect.width && point.y >= rect.y &&
       point.y <= rect.y + rect.height
@@ -949,6 +1062,61 @@ export class RunnersView {
       : seconds < 86400
       ? `${Math.floor(seconds / 3600)}h`
       : `${Math.floor(seconds / 86400)}d`;
+  }
+
+  /**
+   * Helper for `show()` and `#drawChrome()`, which returns how `slot` looks.
+   * A ring is solid while a machine is there, and dotted otherwise, as for a
+   * free place, a VM requested, or a runner out of service. A dot in the
+   * middle is a VM that is not yet a runner: one requested, or one booting.
+   * A runner is outlined most strongly, idle or running a job, which its ball
+   * covers; a VM booting, finishing, or unknown less so, the last two around
+   * a cross or a question mark; and an empty place, a VM requested, or a runner
+   * out of service least. An idle runner of a machine and one out of service
+   * show their labels, and an offline runner in service is red and crossed
+   * out.
+   */
+  static #look(slot: Slot): Look {
+    if (!slot.online && !slot.outOfService) return { ...BLANK, failed: 1, slash: 1 };
+    if (slot.outOfService) return { ...FREE.look, label: slot.job === null ? 1 : 0 };
+    if (slot.job !== null) return { ...BLANK, text: 1 };
+    switch (slot.occupant) {
+      case "runner":
+        return { ...BLANK, text: 1 };
+      case "vm":
+        return { ...BLANK, "text-muted": 1, dot: 1 };
+      case "finishing":
+        return { ...BLANK, "text-muted": 1, cross: 1 };
+      case "unknown":
+        return { ...BLANK, "text-muted": 1, question: 1 };
+      case "requested":
+        return { ...FREE.look, dot: 1 };
+      case null:
+        return slot.place ? FREE.look : { ...BLANK, text: 1, label: 1 };
+    }
+  }
+
+  /**
+   * Helper for `show()` and `#drawChrome()`, which returns how a slot changing
+   * as `change` says looks `now`, eased in and out along each leg, and the
+   * machine it shows while it does: that of either end of the leg it is on.
+   */
+  static #shownAt({ path, at }: SlotChange, now: number): Shown {
+    const legs = path.length - 1;
+    const part = Math.min(legs, Math.max(0, (now - at) / SLOT_CHANGE_S));
+    const leg = Math.min(legs - 1, Math.floor(part));
+    if (leg < 0) return path[0];
+    const [a, b] = [path[leg], path[leg + 1]];
+    const t = part - leg;
+    const eased = t * t * (3 - 2 * t);
+    const look = { ...a.look };
+    for (const name of LOOK_PARTS) look[name] = a.look[name] + (b.look[name] - a.look[name]) * eased;
+    return { look, machine: t === 1 ? b.machine : a.machine ?? b.machine };
+  }
+
+  /** Helper for `show()`, which returns whether `a` and `b` look the same. */
+  static #same(a: Look, b: Look): boolean {
+    return LOOK_PARTS.every((name) => a[name] === b[name]);
   }
 
   /** Helper for `#words()`, which returns what a slot's runner is doing. */

@@ -473,16 +473,23 @@ placeholders resolve only at the SQLite query boundary.
    reads; the harness does not verify that promise. A command whose write grants
    lasting authority (CFC §7.1) declares an integrity floor on its sink, which
    keeps every such write behind a direct command. The agent runner
-   (`runtime/agent-runner`) passes no run manifest, so its jobs declare no
-   prompt label and every such write they make is refused as unknown; passing
-   one needs a job-spec field the job's kind fills, a manifest file the runner
-   writes beside the job's artifacts, and the lane and profile plumbing on both
-   sides, which this change leaves to the next. `run_pattern` is the exception
-   and shows the shape the rest want: a named sink, an explicit ceiling, and the
-   runner's commit boundary deciding. Owner: `cf-harness` and the CFC runtime.
-   Retirement: each side-effecting tool's effect is declared as a named sink
-   whose ceiling the runner's boundary commit evaluates, so that a refusal comes
-   back as structured evidence rather than as an allow recorded in advance.
+   (`runtime/agent-runner`) takes a job's prompt label as the request's
+   `promptConfidentiality` and writes it into a run manifest beside the job's
+   artifacts (source `agent-runner`, which leaves the job's model credentials as
+   they are without a manifest). The label is the submitter's claim, which the
+   harness cannot check. A job that declares none declares no prompt label, so
+   under the `enforce-explicit` mode every runner job runs at, its sinked writes
+   from a task that is not a direct command stay refused as unknown; a
+   direct-command task's writes run and post their label marked incomplete. A
+   conversation's label is fixed at its first job, and a message declaring
+   another, or none where it declared one, is refused, as the harness refuses a
+   resume under another label, a run recorded with no manifest included.
+   `run_pattern` is the exception and shows the shape the rest want: a named
+   sink, an explicit ceiling, and the runner's commit boundary deciding. Owner:
+   `cf-harness` and the CFC runtime. Retirement: each side-effecting tool's
+   effect is declared as a named sink whose ceiling the runner's boundary commit
+   evaluates, so that a refusal comes back as structured evidence rather than as
+   an allow recorded in advance.
 7. **Direct-command bindings not bound to a subject or a submitted value.** Both
    minting surfaces produce a binding from constants: the console's is a
    module-level value reused for every turn of every session, and the CLI's

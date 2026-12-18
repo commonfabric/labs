@@ -689,6 +689,23 @@ describe("local-jobs/lane", () => {
       expect("reasoningEffort" in plain).toBe(false);
     });
 
+    it("hands the harness the prompt label the request declares, and none where it declares none", async () => {
+      const label = ["https://cfc.test/atom/owner"];
+      const spec = await localJobSpecOf(
+        { request: { ...REQUEST, promptConfidentiality: label } } as LocalJob,
+        ASK,
+        {},
+      );
+      const plain = await localJobSpecOf(
+        { request: REQUEST } as LocalJob,
+        ASK,
+        {},
+      );
+
+      expect(spec.promptConfidentiality).toEqual(label);
+      expect("promptConfidentiality" in plain).toBe(false);
+    });
+
     it("hands the harness the profile's shared cache affinity key, and none where it names none", async () => {
       const spec = await localJobSpecOf(
         { request: REQUEST } as LocalJob,

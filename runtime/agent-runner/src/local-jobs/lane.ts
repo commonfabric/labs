@@ -336,6 +336,9 @@ export const localJobSpecOf = async (
       ? { imageAttachments: runRequest.imageAttachments }
       : {}),
     taskRole: profile.taskRole,
+    ...(request.promptConfidentiality !== undefined
+      ? { promptConfidentiality: request.promptConfidentiality }
+      : {}),
     ...(profile.taskDelivery ? { taskDelivery: profile.taskDelivery } : {}),
     resultSchema: request.resultSchema as HarnessJobSpec["resultSchema"],
     tools: [

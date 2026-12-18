@@ -20,9 +20,12 @@ recovered; the pattern's canonical semantics are
 ## Where, and as whom
 
 Run `deno task -q topics …` from inside a Labs checkout: `-q` keeps `deno` from
-printing the task's command line before the output. `--help` lists every command
-and option. The board, its space, and the deployment are built in;
-`TOPICS_API_URL`, `TOPICS_SPACE`, and `TOPICS_BOARD` name another board.
+printing the task's command line before the output. `TOPICS_LABS_ROOT` selects
+another checkout's Topics task; when set, read that checkout's Topics skill for
+its board settings and commands. The selected task runs with the same Deno
+executable and needs its own dependencies. `--help` lists every command and
+option. The board, its space, and the deployment are built in; `TOPICS_API_URL`,
+`TOPICS_SPACE`, and `TOPICS_BOARD` name another board.
 
 The identity is `CF_IDENTITY`, defaulting to
 `~/.config/commonfabric/identity.key`: the team's per-user key, the same one
@@ -79,7 +82,8 @@ and run the same command again to go on waiting. Where nothing can tell you of
 an exit, run it when you have nothing else to do. Follow a Topic where a change
 would alter what you do: after filing or commenting on one that awaits an
 answer, or while one records work you depend on. Stop following it once a change
-would not.
+would not. Stop the task's process group when ending a background follow;
+signaling only the outer `deno task` can leave its client running.
 
 ```bash
 deno task -q topics comment --agent-name <name> --seen <file> top/42 < reply.md
@@ -175,10 +179,15 @@ deno task -q topics follow --agent-name <name> --seen <file> top/42  # in the ba
 
 ## Beyond `deno task -q topics`
 
-The verbs the client does not wrap — editing or retracting a comment, numbering
-— are called with `cf piece call`, from the same checkout, in the same
-invocation as these settings, since shell state rarely survives between an
-agent's tool calls:
+With `TOPICS_LABS_ROOT` set, run operations outside the Topics task from the
+selected checkout and follow its Topics skill for the CLI command and board
+settings. A direct `cf` or `deno task cf` invocation does not read
+`TOPICS_LABS_ROOT`.
+
+For the Estuary board used by this checkout's Topics client, run unwrapped verbs
+such as editing or retracting a comment with `deno task cf piece call` from this
+checkout. Export the settings below in the same shell invocation, since shell
+state rarely survives between an agent's tool calls:
 
 ```bash
 export CF_API_URL='https://estuary.saga-castor.ts.net'

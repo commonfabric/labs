@@ -14,6 +14,8 @@ import {
   testResults,
   testTitle,
 } from "./test-summary.ts";
+import { clipped } from "./step-summary.ts";
+import { maxOf } from "@commonfabric/collections/math";
 
 function record(
   name: string,
@@ -173,6 +175,17 @@ describe("test-summary", () => {
   });
 
   describe("printSummary()", () => {
+    it("clips a test's name too long for a log line", () => {
+      const name = `t[${"x".repeat(1024 * 1024)}]`;
+      const printed: string[] = [];
+      printSummary(
+        summary({ tests: [{ record: record(name, "fail"), message: "no" }] }),
+        (line) => printed.push(line),
+      );
+      expect(maxOf(printed.map((line) => line.length))).toBeLessThan(1100);
+      expect(printed).toContain(clipped(`FAIL unit/runner: ${name}`));
+    });
+
     it("prints the block under a rule", () => {
       const printed: string[] = [];
       printSummary(summary({}), (line) => printed.push(line));

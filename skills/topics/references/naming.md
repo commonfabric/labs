@@ -16,9 +16,9 @@ it.
 
 `addTopic` allocates the number, passes it into the Topic it creates, and
 returns it as `name` beside the created `topic`. A Topic's own record of its
-number is a separate read: `cf cell get --cell "$TOPIC" shortName` reads what
-the Topic publishes, and the same command with `--input` reads the durable value
-it publishes from.
+number is a separate read: `deno task cf cell get --cell "$TOPIC" shortName`
+reads what the Topic publishes, and the same command with `--input` reads the
+durable value it publishes from.
 
 Where the board keeps the pairing of numbers and Topics depends on which of two
 kinds it is. `deno task -q topics` reads both, so `show top/42` is the lookup
