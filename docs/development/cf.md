@@ -359,14 +359,12 @@ no space session. `--index URL` or `CF_INDEX_URL` selects another index.
 - `index read REF [--into DIR]` prints a shared version's files.
 - `index share ENTRY --lock FILE --description TEXT [--root DIR]
   [--name TEXT] [--tag TAG] [--channel beta|stable] [--parent
-  LINEAGE@NUMBER]` shares one bundle: the entry, its imports and guest
-  files, and the lock a `save` wrote, which names the lineage. Only the
-  member who first shared a lineage may share it again; anyone else is
-  refused with `guard` and shares a copy instead.
+  PSEUDONYM@NUMBER]` shares one bundle: the entry, its imports and guest
+  files, and the lock a `save` wrote, which names the lineage.
 - `index parents [DIR]` lists the versions recorded for a bundle directory.
 
 Where a shared pattern came from is recorded by default. `take` and `read`
-record the version they fetch in a provenance log against the bundle
+record the version they fetch, as `PSEUDONYM@NUMBER`, in a provenance log against the bundle
 directory it feeds into: the directory `take` writes, or `read`'s `--into`,
 by default the current directory. `share` sends every version recorded for
 its bundle root as the shared version's `parents`, with any `--parent`
