@@ -353,8 +353,39 @@ struct ActiveEdit {
     key: BurstKey,
     writer: Weak<Peer>,
     role: Option<Role>,
-    setter: Option<super::application::Setter>,
+    setter: Option<(super::application::Setter, OwnedSemaphorePermit)>,
+    _message_bytes: OwnedSemaphorePermit,
     message: crate::protocol::EventMessage,
+}
+
+impl ActiveEdit {
+    fn new(
+        shared: &Shared,
+        peer: &Arc<Peer>,
+        key: BurstKey,
+        message: &crate::protocol::EventMessage,
+    ) -> Option<Self> {
+        // Micro events have no owner, evidence, dependencies or session
+        // values. Reserve their fixed storage and every cloned byte first.
+        let bytes = size_of::<Self>()
+            + message.space.len()
+            + message.instance.len()
+            + message.client_event_id.len()
+            + message.arguments.len();
+        let reservation = shared
+            .preview_bytes
+            .clone()
+            .try_acquire_many_owned(bytes.try_into().ok()?)
+            .ok()?;
+        Some(Self {
+            key,
+            setter: None,
+            role: None,
+            writer: Arc::downgrade(peer),
+            message: message.clone(),
+            _message_bytes: reservation,
+        })
+    }
 }
 
 pub(super) struct Provisional {
@@ -365,15 +396,21 @@ pub(super) struct Provisional {
 }
 
 impl Demand {
-    fn suppress_unchanged(&mut self, live: &Live, peer: &Peer) -> bool {
+    fn suppress_unchanged(&mut self, live: &Live, peer: &Peer, sub: u32) -> bool {
         let Some(read) = self.application.as_mut().filter(|read| read.unchanged) else {
             return false;
         };
         // The recipient keeps its last announced positions. Expiration
         // still needs the current rows and positions behind that image.
         if let Some(mut overlay) = read.overlay.take() {
-            overlay.refresh(live, peer, read);
-            read.overlay = Some(overlay);
+            if overlay.refresh(live, peer, read).is_some() {
+                read.overlay = Some(overlay);
+            } else if let Some(change) = overlay
+                .update(None)
+                .and_then(|c| Provisional::change(sub, c))
+            {
+                peer.enqueue_live(live, &[change]);
+            }
         }
         true
     }
@@ -382,22 +419,37 @@ impl Demand {
 impl Provisional {
     // Refresh the checked base and independent replacements together on
     // each edit and durable rebase. Expiration can remove any subset.
-    fn refresh(&mut self, live: &Live, viewer: &Peer, read: &super::application::Read) {
-        // Return this subscription's reservation before competing for space.
+    fn refresh(
+        &mut self,
+        live: &Live,
+        viewer: &Peer,
+        read: &super::application::Read,
+    ) -> Option<()> {
+        // Return the old snapshot and replacements before competing for space.
         self.base = None;
-        self.base = read.preview(live, viewer).map(Box::new);
-        self.viewer_role = viewer.read_access(live);
-        let directory = live.application.directory.upgrade();
         for edit in &mut self.edits {
-            edit.setter = self
-                .base
-                .as_ref()
-                .and_then(|_| edit.writer.upgrade())
-                .and_then(|writer| {
-                    edit.role = writer.access(live);
-                    live.speculative_setter(&writer, &edit.message, &directory.as_ref()?.policy)
-                });
+            edit.setter = None;
         }
+        let base = read.preview(live, viewer)?;
+        self.viewer_role = viewer.read_access(live);
+        let directory = live.application.directory.upgrade()?;
+        for edit in &mut self.edits {
+            let Some(writer) = edit.writer.upgrade() else {
+                continue;
+            };
+            edit.role = writer.access(live);
+            if let Some(setter) = live.speculative_setter(&writer, &edit.message, &directory.policy)
+            {
+                let reservation = directory
+                    .preview_bytes
+                    .clone()
+                    .try_acquire_many_owned(setter.payload_bytes().try_into().ok()?)
+                    .ok()?;
+                edit.setter = Some((setter, reservation));
+            }
+        }
+        self.base = Some(Box::new(base));
+        Some(())
     }
 
     fn project(
@@ -407,7 +459,7 @@ impl Provisional {
         demand: &Demand,
         sub: u32,
     ) -> Option<Projection> {
-        self.refresh(live, viewer, demand.application.as_ref()?);
+        self.refresh(live, viewer, demand.application.as_ref()?)?;
         self.cached(live, viewer, demand, sub)
     }
 
@@ -419,25 +471,25 @@ impl Provisional {
         {
             return None;
         }
-        let mut prefix = super::application::Prefix::new();
+        let mut setters = Vec::new();
         for edit in &self.edits {
-            if let Some(setter) = &edit.setter
+            if let Some((setter, _)) = &edit.setter
                 && let Some(writer) = edit.writer.upgrade()
                 && writer.direct()
                 && writer.access(live) == edit.role
                 && edit.role.is_some_and(Role::can_write)
                 && writer.ids.lock().unwrap().permits(&edit.message)
             {
-                setter.apply(&mut prefix);
+                setters.push(setter);
             }
         }
-        if prefix.is_empty() {
+        if setters.is_empty() {
             return None;
         }
         let rows = self
             .base
             .as_ref()?
-            .render(live, viewer, demand, sub, prefix, now / 1000)?;
+            .render(live, viewer, demand, sub, &setters, now / 1000)?;
         Some(Projection {
             rows,
             spans: vec![],
@@ -486,6 +538,15 @@ impl Provisional {
 }
 
 impl Peer {
+    fn enqueue_live(&self, live: &Live, changes: &[LiveChange]) {
+        if !changes.is_empty() {
+            match frame().encode_live(live.generation, &[], changes) {
+                Ok(bytes) => self.enqueue(bytes, true),
+                Err(_) => self.closed.cancel(),
+            }
+        }
+    }
+
     pub(crate) fn mounted_spaces(&self) -> BTreeSet<SpaceId> {
         self.subs
             .lock()
@@ -562,24 +623,18 @@ impl Shared {
                     });
                 let key = (peer.id, o.burst_id);
                 overlay.edits.retain(|edit| edit.key != key);
-                overlay.edits.push(ActiveEdit {
-                    key,
-                    setter: None,
-                    role: None,
-                    writer: Arc::downgrade(peer),
-                    message: message.clone(),
+                overlay.base = None;
+                let preview = ActiveEdit::new(self, peer, key, &message).and_then(|edit| {
+                    overlay.edits.push(edit);
+                    overlay.project(live, &viewer, demand, sub)
                 });
-                let preview = overlay.project(live, &viewer, demand, sub);
                 let change = overlay.update(preview);
-                demand.application.as_mut().unwrap().overlay = Some(overlay);
+                if overlay.base.is_some() {
+                    demand.application.as_mut().unwrap().overlay = Some(overlay);
+                }
                 changes.extend(change.and_then(|c| Provisional::change(sub, c)));
             }
-            if !changes.is_empty() {
-                match frame().encode_live(live.generation, &[], &changes) {
-                    Ok(bytes) => viewer.enqueue(bytes, true),
-                    Err(_) => viewer.closed.cancel(),
-                }
-            }
+            viewer.enqueue_live(live, &changes);
         }
         live.subscribers = subscribers;
         Some(message)
@@ -603,6 +658,7 @@ impl Shared {
                 let n = p.edits.len();
                 p.edits.retain(|e| e.key != (peer.id, burst));
                 if p.edits.len() != n {
+                    p.edits.shrink_to_fit();
                     let preview = p.cached(live, &viewer, demand, sub);
                     changes.extend(p.update(preview).and_then(|c| Provisional::change(sub, c)));
                 }
@@ -610,11 +666,7 @@ impl Shared {
                     demand.application.as_mut().unwrap().overlay = Some(p);
                 }
             }
-            if !changes.is_empty()
-                && let Ok(bytes) = frame().encode_live(live.generation, &[], &changes)
-            {
-                viewer.enqueue(bytes, true);
-            }
+            viewer.enqueue_live(live, &changes);
         }
         live.subscribers = subscribers;
     }
@@ -3489,7 +3541,7 @@ impl Live {
                     };
                     if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
-                        if outcome.is_none() && demand.suppress_unchanged(self, &peer) {
+                        if outcome.is_none() && demand.suppress_unchanged(self, &peer, sub) {
                             tables.plans.truncate(before.0);
                             tables.identifiers.truncate(before.1);
                             tables.labels.truncate(before.2);
@@ -3550,7 +3602,7 @@ impl Live {
                     demand.application.as_mut().expect("browser"),
                     &mut batch.dictionaries,
                 ) {
-                    if demand.suppress_unchanged(self, &peer) {
+                    if demand.suppress_unchanged(self, &peer, sub) {
                         continue;
                     }
                     policies.push(0..batch.dictionaries.identifiers.len());
@@ -3624,7 +3676,8 @@ impl Live {
                     p.window.rebase(delta.positions, remaining)
                 };
                 changes.extend(change.and_then(|c| Provisional::change(delta.sub_id, c)));
-                if !p.edits.is_empty() {
+                if !p.edits.is_empty() && p.base.is_some() {
+                    p.edits.shrink_to_fit();
                     demand.application.as_mut().unwrap().overlay = Some(p);
                 }
             }
@@ -4384,7 +4437,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     fn surviving_preview_omits_collection_rows_that_expired_after_capture() -> HostResult<()> {
         use commonfabric_core_protocol::payload::{Edit, decode_projection};
         use commonfabric_core_store::schema::Value;
-        with_preview(|_, live, peer, request, prefix, expiry| {
+        with_preview(|_, live, peer, request, setter, expiry| {
             let demand = preview_demand(live, peer, request);
             let base = demand
                 .application
@@ -4394,7 +4447,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
                 .unwrap();
             let note = |time| {
                 let delta = base
-                    .render(live, peer, &demand, 1, prefix.clone(), time)
+                    .render(live, peer, &demand, 1, &[&setter], time)
                     .unwrap();
                 let changes = decode_projection(&delta, true).unwrap();
                 changes
@@ -4462,10 +4515,197 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         })
     }
 
+    fn with_live_previews(
+        count: u32,
+        check: impl FnOnce(&Shared, SpaceId, &Arc<Peer>, &mut DeliveryQueue, Opening) -> HostResult<()>,
+    ) -> HostResult<()> {
+        use commonfabric_core_protocol::interaction::Target;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut writer, mut output) = connect(&host);
+        Arc::get_mut(&mut writer).unwrap().verified.live_edits = true;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &writer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let (instance, handler, view, plan_hash) = install_setter(
+            turn.slot.live.as_mut().unwrap(),
+            &writer,
+            &r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">, sibling: Default<string, "PADDING">};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}));
+"#
+            .replace("PADDING", &"s".repeat(12 * 1024)),
+        )?;
+        for sub_id in 1..=count {
+            shared.serve(
+                &mut turn.slot,
+                &writer,
+                Request::View(
+                    ClientMessage::Subscribe(SubscribeMessage {
+                        sub_id,
+                        request_id: sub_id,
+                        space: id.to_vec(),
+                        instance: instance.to_vec(),
+                        view,
+                        parameters: vec![],
+                        window: ViewWindow {
+                            cursor: vec![],
+                            count: 10,
+                        },
+                        held_plan_hashes: vec![],
+                        positions: None,
+                        include_changes: false,
+                    }),
+                    Default::default(),
+                ),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )?;
+            assert!(matches!(
+                ServerMessage::decode(&output.try_recv()?.0)?,
+                ServerMessage::First(_)
+            ));
+        }
+        drop(turn);
+        let opening = Opening {
+            target: Target {
+                instance,
+                handler,
+                owning_row: None,
+            },
+            space_digest: id,
+            plan_hash,
+            burst_id: [7; 16],
+            after_burst_id: None,
+            created_at_ms: crate::lifecycle::now(),
+        };
+        check(shared, id, &writer, &mut output, opening)
+    }
+
+    fn preview_arguments(value: &str) -> Vec<u8> {
+        commonfabric_core_abi::space::arguments(
+            &[(0, crate::protocol::call::Value::text(&value.into()))].into(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn preview_budget_bounds_overlapping_bursts_across_subscriptions() -> HostResult<()> {
+        with_live_previews(2, |shared, id, writer, output, mut opening| {
+            let budget = &shared.preview_bytes;
+            let total = budget.available_permits();
+            let snapshot = {
+                let turn = shared.available(id).unwrap();
+                let live = turn.slot.live.as_ref().unwrap();
+                let read = live.subscribers[&writer.id].demands[&1]
+                    .application
+                    .as_ref()
+                    .unwrap();
+                let _base = read.preview(live, writer).unwrap();
+                total - budget.available_permits()
+            };
+            assert!(snapshot >= 12 * 1024, "large sibling missing from snapshot");
+            // One base and two argument/replacement pairs fit. A second
+            // copy of the unchanged sibling would exhaust the budget.
+            let limit = snapshot + 10 * 1024;
+            let _occupied = budget.try_acquire_many((total - limit) as u32).unwrap();
+            let mut previous = limit;
+            for burst in [7, 8] {
+                opening.burst_id = [burst; 16];
+                let args = preview_arguments(&burst.to_string().repeat(1024));
+                shared
+                    .micro(shared.available(id).unwrap(), writer, &opening, &args)
+                    .unwrap();
+                let (_, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+                assert_eq!(changes.len(), 1);
+                assert_eq!(
+                    (changes[0].sub_id, changes[0].kind),
+                    (1, LiveKind::Provisional)
+                );
+                let remaining = budget.available_permits();
+                let base = if burst == 7 { snapshot } else { 0 };
+                assert!(previous - remaining >= base + args.len() + 1024);
+                previous = remaining;
+                let turn = shared.available(id).unwrap();
+                let demands = &turn.slot.live.as_ref().unwrap().subscribers[&writer.id].demands;
+                assert!(demands[&2].application.as_ref().unwrap().overlay.is_none());
+            }
+            // The argument alone fits beside a fresh snapshot. Its decoded
+            // replacement does not, so neither subscription can keep it.
+            opening.burst_id = [9; 16];
+            let args = preview_arguments(&"x".repeat(6 * 1024));
+            shared
+                .micro(shared.available(id).unwrap(), writer, &opening, &args)
+                .unwrap();
+            let (_, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert_eq!(changes.len(), 1);
+            assert_eq!(
+                (changes[0].sub_id, changes[0].kind),
+                (1, LiveKind::Reverted)
+            );
+            assert_eq!(budget.available_permits(), limit);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn preview_budget_failure_reverts_an_unchanged_publication() -> HostResult<()> {
+        with_live_previews(1, |shared, id, writer, output, opening| {
+            shared
+                .micro(
+                    shared.available(id).unwrap(),
+                    writer,
+                    &opening,
+                    &preview_arguments("draft"),
+                )
+                .unwrap();
+            let (_, first) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert_eq!(first[0].kind, LiveKind::Provisional);
+            // Make reacquisition fail even after refresh returns the old permits.
+            shared.preview_bytes.close();
+            let mut turn = shared.available(id).unwrap();
+            let live = turn.slot.live.as_mut().unwrap();
+            live.publish_response(opening.target.instance)?;
+            let (frame, changes) = FrameMessage::decode_live(&output.try_recv()?.0)?;
+            assert!(frame.deltas.is_empty());
+            assert_eq!(changes.len(), 1);
+            let revert = &changes[0];
+            assert_eq!((revert.sub_id, revert.kind), (1, LiveKind::Reverted));
+            assert_eq!(revert.positions, first[0].positions);
+            assert!(revert.revision > first[0].revision);
+            assert!(revert.delta.is_empty());
+            assert!(
+                live.subscribers[&writer.id].demands[&1]
+                    .application
+                    .as_ref()
+                    .unwrap()
+                    .overlay
+                    .is_none()
+            );
+            assert_eq!(shared.preview_bytes.available_permits(), 16 * 1024 * 1024);
+            live.publish_response(opening.target.instance)?;
+            assert!(output.try_recv().is_err());
+            Ok(())
+        })
+    }
+
     #[tokio::test]
     async fn surviving_preview_invalidates_when_a_direct_reader_loses_delegated_access()
     -> HostResult<()> {
-        with_preview(|host, live, owner, request, prefix, expiry| {
+        with_preview(|host, live, owner, request, setter, expiry| {
             let (_issuer, issuer, _) = connect_as(host, AuthorityCase::Direct, 5);
             let (_viewer, viewer, _) =
                 connect_as(host, AuthorityCase::ReadsFor(5, live.core.space_id()), 4);
@@ -4480,8 +4720,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
                 .unwrap()
                 .preview(live, &viewer)
                 .unwrap();
-            let render =
-                |live: &Live| base.render(live, &viewer, &demand, 1, prefix.clone(), expiry);
+            let render = |live: &Live| base.render(live, &viewer, &demand, 1, &[&setter], expiry);
             assert!(render(live).is_some());
             let position = live.core.membership_position();
             live.core.invoke(
@@ -4509,7 +4748,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             &mut Live,
             &Peer,
             &SubscribeMessage,
-            super::super::application::Prefix,
+            super::super::application::Setter,
             u64,
         ) -> HostResult<()>,
     ) -> HostResult<()> {
@@ -4558,13 +4797,12 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             owning_row: None,
             dependencies: vec![],
         };
-        let mut prefix = super::super::application::Prefix::new();
         peer.ids.lock().unwrap().sent(id, instance);
-        live.speculative_setter(&peer, &event, &directory.shared.policy)
-            .unwrap()
-            .apply(&mut prefix);
+        let setter = live
+            .speculative_setter(&peer, &event, &directory.shared.policy)
+            .unwrap();
         let plan = live.instance_plan(&peer, instance, None).unwrap().plan;
-        let singleton = prefix.keys().next().unwrap().0.relation;
+        let singleton = setter.relation;
         let (&relation, def) = plan
             .relations
             .iter()
@@ -4608,7 +4846,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             positions: None,
             include_changes: false,
         };
-        check(&host, &mut live, &peer, &request, prefix, expiry)
+        check(&host, &mut live, &peer, &request, setter, expiry)
     }
 
     fn grant_role(

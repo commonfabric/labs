@@ -55,31 +55,38 @@ pub(super) enum Input<'a> {
     Response(&'a ResponseEvent),
 }
 
-pub(in crate::directory) type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
+type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
 
 pub(in crate::directory) struct Setter {
-    key: RelationKey,
-    row: Row,
+    pub(in crate::directory) relation: RelationId,
+    id: [u8; 32],
     field: u32,
+    value: Option<commonfabric_core_store::schema::Value>,
+    label: Option<commonfabric_core_store::LabelClassId>,
 }
 
 impl Setter {
-    // Each checked row starts at the same durable base. Only the bound
-    // field replaces a preceding setter on the same singleton.
-    pub(in crate::directory) fn apply(&self, rows: &mut Prefix) {
-        let row = rows
-            .entry((self.key, self.row.id))
-            .or_insert_with(|| self.row.clone());
-        if let Some(value) = self.row.fields.get(&self.field) {
+    pub(in crate::directory) fn payload_bytes(&self) -> usize {
+        self.value.as_ref().map_or(0, super::read::payload_bytes)
+    }
+
+    // Apply replacements in burst order to the viewer's checked singleton.
+    pub(super) fn apply(&self, rows: &mut [client::ConfirmedRow]) -> Option<()> {
+        let row = &mut rows
+            .iter_mut()
+            .find(|r| r.relation == self.relation && r.row.id == self.id)?
+            .row;
+        if let Some(value) = &self.value {
             row.fields.insert(self.field, value.clone());
         } else {
             row.fields.remove(&self.field);
         }
-        if let Some(&label) = self.row.field_labels.get(&self.field) {
+        if let Some(label) = self.label {
             row.field_labels.insert(self.field, label);
         } else {
             row.field_labels.remove(&self.field);
         }
+        Some(())
     }
 }
 
@@ -232,7 +239,7 @@ impl Live {
         {
             return None;
         }
-        let (key, row) = overlay.upserts.pop()?;
+        let (key, mut row) = overlay.upserts.pop()?;
         let definition = &plan.handlers[&handler];
         let body = &plan.functions[definition.function.0 as usize].body;
         let field = body
@@ -252,9 +259,11 @@ impl Live {
                 _ => None,
             })?;
         Some(Setter {
-            key,
-            row,
+            relation: key.relation,
+            id: row.id,
             field: field.0,
+            value: row.fields.remove(&field.0),
+            label: row.field_labels.remove(&field.0),
         })
     }
 

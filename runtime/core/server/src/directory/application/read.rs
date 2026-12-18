@@ -1065,6 +1065,22 @@ pub(super) struct PreviewRows {
     reservation: tokio::sync::OwnedSemaphorePermit,
 }
 
+pub(super) fn payload_bytes(value: &commonfabric_core_store::schema::Value) -> usize {
+    use commonfabric_core_store::schema::Value;
+    match value {
+        Value::Text(v) | Value::Bytes(v) | Value::Opaque(v) => v.capacity(),
+        Value::Vector(v) => v.capacity() * size_of::<u32>(),
+        Value::Blob(b) => 256 + b.media_type.capacity(),
+        Value::Array(v) => {
+            v.capacity() * size_of::<Option<Value>>()
+                + v.iter().flatten().map(payload_bytes).sum::<usize>()
+        }
+        Value::Record(v) => 128 * v.len() + v.values().map(payload_bytes).sum::<usize>(),
+        Value::Union(_, Some(v)) => size_of::<Value>() + payload_bytes(v),
+        _ => 0,
+    }
+}
+
 impl PreviewRows {
     // Charge a minimum for each snapshot and each row so even empty rows
     // compete for the directory budget. Variable fields include nested values
@@ -1074,23 +1090,6 @@ impl PreviewRows {
         policy: &client::BrowserPolicy,
         budget: &std::sync::Arc<tokio::sync::Semaphore>,
     ) -> Option<Self> {
-        use commonfabric_core_store::schema::Value;
-
-        fn payload(value: &Value) -> usize {
-            match value {
-                Value::Text(v) | Value::Bytes(v) | Value::Opaque(v) => v.capacity(),
-                Value::Vector(v) => v.capacity() * size_of::<u32>(),
-                Value::Blob(b) => 256 + b.media_type.capacity(),
-                Value::Array(v) => {
-                    v.capacity() * size_of::<Option<Value>>()
-                        + v.iter().flatten().map(payload).sum::<usize>()
-                }
-                Value::Record(v) => 128 * v.len() + v.values().map(payload).sum::<usize>(),
-                Value::Union(_, Some(v)) => size_of::<Value>() + payload(v),
-                _ => 0,
-            }
-        }
-
         let live = rows
             .iter()
             .filter(|r| r.row.expiry.is_none_or(|end| end >= policy.time as i64));
@@ -1106,7 +1105,7 @@ impl PreviewRows {
                         + r.reference_labels.len()
                         + r.visibility.len())
                 + r.occurrence.as_ref().map_or(0, Vec::capacity)
-                + r.fields.values().map(payload).sum::<usize>();
+                + r.fields.values().map(payload_bytes).sum::<usize>();
         }
         let reservation = budget
             .clone()
@@ -1144,7 +1143,7 @@ impl Preview {
         peer: &Peer,
         demand: &Demand,
         sub: u32,
-        rows: super::Prefix,
+        setters: &[&super::Setter],
         time: u64,
     ) -> Option<Vec<u8>> {
         // A direct Reader can keep the same role after the principal
@@ -1167,33 +1166,15 @@ impl Preview {
             .iter()
             .map(|(&id, shape)| Some((id, labels.intern(shape.clone()).ok()?)))
             .collect::<Option<BTreeMap<_, _>>>()?;
-        let mut world = client::materialize(
-            &policy,
-            plan,
-            self.rows.entries.iter().cloned(),
-            &mut labels,
-            &classes,
-        )
-        .ok()?;
+        let mut rows = self.rows.entries.clone();
+        for setter in setters {
+            setter.apply(&mut rows)?;
+        }
+        let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         world.issue_instance = Some(Id::from_bytes(read.instance));
         super::inputs::attach(plan, &policy, &mut world)?;
         crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
         world.wishes.reset(live.core.space_id());
-        client::update_rows(
-            &mut world,
-            &policy,
-            plan,
-            rows.into_iter()
-                .map(|((key, _), row)| client::ConfirmedRow {
-                    relation: key.relation,
-                    row: row.into(),
-                })
-                .collect(),
-            &Default::default(),
-            &labels.public(),
-            &Default::default(),
-        )
-        .ok()?;
         let (caller, display) = policy.session(&self.session, 0, &labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();

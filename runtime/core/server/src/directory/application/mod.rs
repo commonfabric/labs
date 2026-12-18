@@ -47,7 +47,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
-pub(super) use event::{Prefix, Setter};
+pub(super) use event::Setter;
 pub(super) use read::Read;
 pub(crate) use read::delivered_file;
 pub(super) use read::{Fanout, Preview, Released};
