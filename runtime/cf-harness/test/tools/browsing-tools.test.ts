@@ -27,11 +27,15 @@ import {
   BrowsingSessions,
   type BrowsingSessionsOptions,
 } from "../../src/browsing/sessions.ts";
-import type { TypedAnswerSchema } from "../../src/browsing/typed-answer.ts";
+import {
+  MAX_PASSAGE_LENGTH,
+  type TypedAnswerSchema,
+} from "../../src/browsing/typed-answer.ts";
 import {
   BROWSER_OBSERVED_ATOM_TYPE,
   browserTaskAtom,
   browsingPageCaveat,
+  browsingTextDigest,
   releasedToSiteAtom,
   urlAddressAtom,
   webAccountDataAtom,
@@ -1044,6 +1048,28 @@ describe("browsing tools", () => {
 
       const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
       expect(passage.address?.url).toBe(`${SHOP}/orders/42`);
+    });
+
+    it("stores no more than the passage limit of a passage the page spaced out, keeping it as compared", async () => {
+      const name = await open("locked-down", `${SHOP}/help`);
+      host.setText(name, `Dr. Lee,${"\n".repeat(600)}1 Main St`);
+      const access = loggedIn(name, { type: "passage" });
+      const engine = engineFor(access);
+      await engine.invokeBuiltinTool("page", { action: "snapshot" });
+      await engine.invokeBuiltinTool("answer", { value: "Dr. Lee, 1 Main St" });
+
+      const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+      expect([...passage.text].length).toBeLessThanOrEqual(MAX_PASSAGE_LENGTH);
+      expect(passage.text).toBe("Dr. Lee, 1 Main St");
+      expect(passage.observed?.viewDigest).toBe(
+        await browsingTextDigest("Dr. Lee, 1 Main St"),
+      );
+    });
+
+    it("names a passage's text by the SHA-256 of its UTF-8 bytes", async () => {
+      expect(await browsingTextDigest("abc")).toBe(
+        "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      );
     });
 
     it("keeps no address for a page whose address it cannot parse", async () => {

@@ -30,7 +30,12 @@ import {
 } from "../src/engine.ts";
 import { CfHarnessPromptLoop } from "../src/prompt-loop.ts";
 import { readHarnessRunArtifacts } from "../src/artifacts.ts";
-import { harnessCfcModelContextLabelAssumed } from "../src/contracts/cfc-model-context.ts";
+import {
+  type HarnessCfcModelContext,
+  harnessCfcModelContextLabelAssumed,
+} from "../src/contracts/cfc-model-context.ts";
+import { walk } from "@std/fs/walk";
+import { READING_RUN_PROFILE } from "../src/contracts/subagent.ts";
 import type { SandboxRuntime } from "../src/sandbox/types.ts";
 import type { BuiltinToolId } from "../src/contracts/tool-descriptor.ts";
 import { FakeBrowserHost, PLAIN_LINK } from "./browsing/fake-browser-host.ts";
@@ -68,6 +73,50 @@ const sandboxWith = (networkMode?: "none"): SandboxRuntime => ({
 });
 
 const sandbox = sandboxWith();
+
+/**
+ * A model context that observed a command answer with no label and no
+ * declared reads, so its label is assumed.
+ */
+const ASSUMED_CONTEXT: HarnessCfcModelContext = {
+  type: "cf-harness.cfc-model-context",
+  version: 1,
+  updatedAt: "2026-12-17T00:00:00Z",
+  label: { confidentiality: [] },
+  observations: [{
+    type: "cf-harness.cfc-model-context-observation",
+    sequence: 1,
+    at: "2026-12-17T00:00:00Z",
+    toolCallId: "call-search",
+    toolId: "loom_commands",
+    outputId: createToolOutputId("job", "loom_commands", 1),
+    channels: ["output"],
+    policy: "observed",
+    label: { confidentiality: [] },
+    labelAssumed: true,
+  }],
+};
+
+/**
+ * Whether the run whose first observation `toolId` made, among the runs
+ * whose state is kept under `artifactRoot`, holds an assumed label;
+ * `undefined` where no such run was kept.
+ */
+const assumedRunStartedBy = async (
+  artifactRoot: string,
+  toolId: string,
+): Promise<boolean | undefined> => {
+  for await (
+    const entry of walk(artifactRoot, { match: [/run-state\.json$/] })
+  ) {
+    const state = JSON.parse(await Deno.readTextFile(entry.path));
+    const context = state.cfcModelContext as HarnessCfcModelContext | undefined;
+    if (context?.observations[0]?.toolId === toolId) {
+      return harnessCfcModelContextLabelAssumed(context);
+    }
+  }
+  return undefined;
+};
 
 /** A command host no test reaches, which makes run_command available. */
 const NO_COMMAND_HOST = {
@@ -648,6 +697,10 @@ describe("prompt-loop with browser sessions", () => {
         signal?: AbortSignal;
         receipts?: BrowsingReceipt[];
         consent?: MainBrowsingInputs;
+
+        /** Whether the main agent's context holds an assumed label. */
+        assumed?: boolean;
+        artifactRoot?: string;
       } = {},
     ) => {
       const requestBodies: unknown[] = [];
@@ -678,6 +731,11 @@ describe("prompt-loop with browser sessions", () => {
                 observations: [],
               },
             }
+            : options.assumed === true
+            ? { inheritedCfcModelContext: ASSUMED_CONTEXT }
+            : {}),
+          ...(options.artifactRoot !== undefined
+            ? { artifactRoot: options.artifactRoot }
             : {}),
           loomCommands: NO_COMMAND_HOST,
         }),
@@ -766,6 +824,22 @@ describe("prompt-loop with browser sessions", () => {
         "Searching with your membership number.",
       );
       expect(result.runState.browsingRun).toBeUndefined();
+    });
+
+    it("gives the reading run the assumed mark of the agent that states the need, and none where that agent's label is known", async () => {
+      for (const assumed of [true, false]) {
+        const artifactRoot = await Deno.makeTempDir({
+          prefix: "cf-harness-reading-run-",
+        });
+        try {
+          await readingRun(new FakeBrowserHost(), { assumed, artifactRoot });
+
+          expect(await assumedRunStartedBy(artifactRoot, READING_RUN_PROFILE))
+            .toBe(assumed);
+        } finally {
+          await Deno.remove(artifactRoot, { recursive: true });
+        }
+      }
     });
 
     it("reads a need a job's agent gives a run it starts before the run starts, and gives the run's main agent a reference to the value", async () => {
@@ -1353,26 +1427,7 @@ describe("prompt-loop with browser sessions", () => {
               ? { fabricSession: options.readCeiling }
               : {}),
             ...(options.assumed === true
-              ? {
-                inheritedCfcModelContext: {
-                  type: "cf-harness.cfc-model-context" as const,
-                  version: 1 as const,
-                  updatedAt: "2026-12-17T00:00:00Z",
-                  label: { confidentiality: [] },
-                  observations: [{
-                    type: "cf-harness.cfc-model-context-observation" as const,
-                    sequence: 1,
-                    at: "2026-12-17T00:00:00Z",
-                    toolCallId: "call-search",
-                    toolId: "loom_commands",
-                    outputId: createToolOutputId("job", "loom_commands", 1),
-                    channels: ["output" as const],
-                    policy: "observed" as const,
-                    label: { confidentiality: [] },
-                    labelAssumed: true as const,
-                  }],
-                },
-              }
+              ? { inheritedCfcModelContext: ASSUMED_CONTEXT }
               : {}),
           }),
           allowedToolIds: [...MAIN_TOOLS, "start_browsing"],
@@ -1627,6 +1682,44 @@ describe("prompt-loop with browser sessions", () => {
               receipt.type === "start" ? [receipt.basis] : []
             ),
           ).toEqual(["none", agrees ? "assessed" : "none"]);
+        }
+      });
+
+      it("give the consent checker asked about a start the assumed mark of the job's agent, and none where that agent's label is known", async () => {
+        for (const assumed of [true, false]) {
+          const artifactRoot = await Deno.makeTempDir({
+            prefix: "cf-harness-checker-",
+          });
+          try {
+            const { loop } = jobLoop(
+              new FakeBrowserHost(),
+              [
+                toolCallTurn("call-request", "start_browsing", {
+                  request: true,
+                }),
+                toolCallTurn("call-verdict", "answer", { value: "request 1" }),
+                finalTurn("Found them."),
+                finalTurn("Done."),
+              ],
+              [],
+              { artifactRoot, assumed },
+            );
+            let given = false;
+
+            await loop.runPrompt({
+              prompt: "find me blue socks",
+              takeMessages: () => {
+                if (given) return [];
+                given = true;
+                return [{ content: "Only wool ones." }];
+              },
+            });
+
+            expect(await assumedRunStartedBy(artifactRoot, "consent-checker"))
+              .toBe(assumed);
+          } finally {
+            await Deno.remove(artifactRoot, { recursive: true });
+          }
         }
       });
 
