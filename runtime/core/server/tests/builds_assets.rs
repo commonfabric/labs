@@ -15,12 +15,11 @@ mod socket;
 use std::{fs, net::SocketAddr, path::Path};
 
 use commonfabric_core_abi::session::*;
-use commonfabric_core_identity::verify_principal_signature;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL},
     http::serve_directory,
-    lifecycle::{SessionConfig, description_bytes, open_proof},
+    lifecycle::{SessionConfig, open_proof, verify_description},
     protocol::*,
 };
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
@@ -171,13 +170,8 @@ impl Server {
         let (status, bytes) = get(self.addr, "/.well-known/cf-server").await;
         assert_eq!(status, 200);
         let mut body: Value = serde_json::from_slice(&bytes).unwrap();
-        let signature = body.as_object_mut().unwrap().remove("signature").unwrap();
-        verify_principal_signature(
-            key(99).did().as_str(),
-            &description_bytes(&self.addr.to_string(), &body),
-            &hex::decode(signature.as_str().unwrap()).unwrap(),
-        )
-        .unwrap();
+        verify_description(&self.addr.to_string(), &mut body).unwrap();
+        assert_eq!(body["identity"], key(99).did().as_str());
         body["builds"].as_array().unwrap().clone()
     }
 }

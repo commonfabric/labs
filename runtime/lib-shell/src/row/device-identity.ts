@@ -37,6 +37,7 @@ import {
   verifyChain,
   verifyDelegation,
   verifyPrincipalSignature,
+  verifyWelcome,
 } from "../../../client/src/identity/mod.ts";
 import {
   confirmAction,
@@ -88,6 +89,9 @@ const actions = {
   6: "Recover",
 } as const;
 const utf8 = new TextEncoder();
+
+/** The deployment's key that each socket's first `welcome` carried. */
+const serverKeys = new WeakMap<WebSocket, Welcome["serverSignature"]>();
 type StoragePort = Pick<Storage, "getItem" | "removeItem">;
 
 /** Authenticator prompt scoped to a single issuance or revocation. */
@@ -344,13 +348,18 @@ export class DeviceIdentity {
       accept: (welcome: Welcome, socket?: WebSocket) => {
         if (
           used || welcome.principal !== this.#principal ||
-          !verifyPrincipalSignature(
+          !verifyWelcome(
             identity,
-            challengeBytes("welcome", clientNonce, this.#principal),
+            clientNonce,
+            this.#principal,
+            welcome.serverKey ?? (socket && serverKeys.get(socket)),
             welcome.serverSignature,
           )
         ) {
           throw new Error("Invalid device session");
+        }
+        if (socket && welcome.serverKey) {
+          serverKeys.set(socket, welcome.serverKey);
         }
         const anchor = sessionAnchor(
           identity,

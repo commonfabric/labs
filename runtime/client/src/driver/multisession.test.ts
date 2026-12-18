@@ -10,6 +10,7 @@ import {
   parseDid,
   SigningKey,
   verifySignature,
+  welcomeStatement,
 } from "../identity/mod.ts";
 import {
   type Bytes,
@@ -144,12 +145,9 @@ describe("RowDriver", () => {
               retryWindowMs: 100n,
               token: new Uint8Array(32),
               limits: { message: 65536, window: 50, eventsPerSecond: 1 },
-              serverSignature: server.sign(
-                Uint8Array.of(
-                  ...utf8("cf-row/welcome\0"),
-                  ...clientNonce,
-                  ...utf8(principal),
-                ),
+              serverKey: server.publicKey,
+              serverSignature: server.signBare(
+                welcomeStatement(clientNonce, principal),
               ),
             }),
             {

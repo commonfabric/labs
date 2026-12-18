@@ -8,7 +8,8 @@ import {
   parseDid,
   proveOpen,
   type SigningKey,
-  verifyPrincipalSignature,
+  verifyDescription,
+  verifyWelcome,
 } from "../identity/mod.ts";
 import {
   checkedWelcome,
@@ -490,14 +491,12 @@ export async function directorySocket(base: string, identity: string) {
     cache: "no-store",
   });
   if (!response.ok) throw new Error("Server description unavailable");
-  const { signature, ...description } = await response.json();
-  const bytes = utf8.encode(
-    "cf-row/description\0" + origin.host + "\0" + JSON.stringify(description),
+  // deno-lint-ignore no-explicit-any
+  const description: any = verifyDescription(
+    origin.host,
+    await response.json(),
   );
-  if (
-    description.identity !== identity || typeof signature !== "string" ||
-    !verifyPrincipalSignature(identity, bytes, Uint8Array.fromHex(signature))
-  ) {
+  if (description === undefined || description.identity !== identity) {
     throw new Error("Invalid server description signature");
   }
   const socket = new URL(description.socket, origin);
@@ -620,9 +619,11 @@ export function authenticateSocket(
       if (nonce && anchor && !active && message.kind === "welcome") {
         if (
           message.principal !== key.did ||
-          !verifyPrincipalSignature(
+          !verifyWelcome(
             identity,
-            signed("welcome", nonce, message.principal),
+            nonce,
+            message.principal,
+            message.serverKey,
             message.serverSignature,
           )
         ) {

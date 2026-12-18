@@ -11,7 +11,7 @@ use commonfabric_core_ir::plan::{LineageId, PlanHash, WorkCounts};
 use commonfabric_core_protocol::{
     describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
     interaction::{Action, Authority as EventAuthority, Signed},
-    lifecycle::{D52_COMPACT, PROTOCOL, WRITE_BOUND, description_bytes, welcome_bytes},
+    lifecycle::{D52_COMPACT, PROTOCOL, WRITE_BOUND, sign_description, welcome_bytes},
     outcome::{self, Disposition, ObservationLabel, Shown, Value as Data},
     outcome_query::{OutcomeQuery, Settled, SettledState, installation_target},
     payload::{evidence, server},
@@ -118,11 +118,7 @@ impl Peer {
         let mut body = json!({"identity":self.server.did().as_str(),"socket":"/ws","offers":offers,
             "system_patterns":{"proposals":hex::encode(INBOX)}});
         let host = self.listener.local_addr().unwrap().to_string();
-        body["signature"] = json!(hex::encode(
-            self.server
-                .try_sign(&description_bytes(&host, &body))
-                .unwrap()
-        ));
+        sign_description(&self.server, &host, &mut body).unwrap();
         let (mut stream, _) = self.listener.accept().unwrap();
         for line in BufReader::new(&stream).lines() {
             if line.unwrap().is_empty() {
@@ -197,7 +193,7 @@ impl Peer {
         let principal = self.agent.did().to_string();
         let signature = self
             .server
-            .try_sign(&welcome_bytes(&open.client_nonce, &principal))
+            .try_sign_bare(&welcome_bytes(&open.client_nonce, &principal))
             .unwrap();
         let welcome = Control::Welcome {
             offers,
@@ -217,6 +213,7 @@ impl Peer {
                 events_per_second: 10,
             },
             token: [1; 32],
+            server_key: Some(self.server.public_key().to_vec()),
             server_signature: signature.to_vec(),
         }
         .encode()

@@ -20,7 +20,7 @@ use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
     interaction,
-    lifecycle::{PROTOCOL, description_bytes, welcome_bytes},
+    lifecycle::{PROTOCOL, sign_description, welcome_bytes},
     outcome::{self, Disposition, ObservationLabel, Shown, Value as Data},
     outcome_query::{OutcomeQuery, Settled, SettledState},
     payload::{evidence, server},
@@ -379,9 +379,7 @@ impl Pattern {
     fn discover(&self, offers: &[&str]) {
         let mut body = json!({"identity":key(99).did().as_str(),"socket":"/ws","offers":offers});
         let host = self.listener.local_addr().unwrap().to_string();
-        body["signature"] = json!(hex::encode(
-            key(99).try_sign(&description_bytes(&host, &body)).unwrap()
-        ));
+        sign_description(&key(99), &host, &mut body).unwrap();
         let (mut stream, _) = self.listener.accept().unwrap();
         for line in BufReader::new(&stream).lines() {
             if line.unwrap().is_empty() {
@@ -443,7 +441,7 @@ impl Pattern {
         let elevated = !scope.reads.unwrap().is_empty();
         let principal = did(signer);
         let signature = key(99)
-            .try_sign(&welcome_bytes(&open.client_nonce, &principal))
+            .try_sign_bare(&welcome_bytes(&open.client_nonce, &principal))
             .unwrap();
         let binding = peer_session::binding(&key(99), &key(signer), &open.client_nonce);
         let welcome = Control::Welcome {
@@ -460,6 +458,7 @@ impl Pattern {
                 events_per_second: 10,
             },
             token: [1; 32],
+            server_key: Some(key(99).public_key().to_vec()),
             server_signature: signature.to_vec(),
         }
         .encode()

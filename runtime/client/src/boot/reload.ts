@@ -4,7 +4,7 @@ import type {
   PendingEventsStore,
   UnconfirmedAction,
 } from "../host/pending-events.ts";
-import { verifyPrincipalSignature } from "../identity/mod.ts";
+import { verifyDescription } from "../identity/mod.ts";
 import type { EndSession } from "../protocol/mod.ts";
 import { loadBuild } from "./manifest.ts";
 
@@ -21,18 +21,11 @@ export async function newestBuild(
     redirect: "error",
   });
   if (!response.ok) throw new Error("Server description unavailable");
-  const { signature, ...description } = await response.json();
-  const bytes = new TextEncoder().encode(
-    "cf-row/description\0" + base.host + "\0" + JSON.stringify(description),
-  );
+  // deno-lint-ignore no-explicit-any
+  const description: any = verifyDescription(base.host, await response.json());
   if (
-    (identity !== undefined && description.identity !== identity) ||
-    typeof description.identity !== "string" || typeof signature !== "string" ||
-    !verifyPrincipalSignature(
-      description.identity,
-      bytes,
-      Uint8Array.fromHex(signature),
-    )
+    description === undefined ||
+    (identity !== undefined && description.identity !== identity)
   ) throw new Error("Invalid server description signature");
   const path = description.builds?.[0]?.manifest;
   if (

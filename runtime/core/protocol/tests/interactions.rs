@@ -32,8 +32,7 @@ fn c1_interactions() {
             14 | 15 => {
                 let session = Session::decode(&f).unwrap();
                 assert_eq!(session.session_anchor, anchor);
-                use commonfabric_core_identity::verify_principal_signature;
-                use commonfabric_core_protocol::lifecycle::{open_bytes, welcome_bytes};
+                use commonfabric_core_protocol::lifecycle::{open_bytes, verify_welcome};
                 let server = v["serverDid"].as_str().unwrap();
                 match Control::decode(&f).unwrap() {
                     Control::Open(o) => {
@@ -52,12 +51,15 @@ fn c1_interactions() {
                     }
                     Control::Welcome {
                         principal,
+                        server_key,
                         server_signature,
                         ..
                     } => {
-                        verify_principal_signature(
+                        verify_welcome(
                             server,
-                            &welcome_bytes(&[2; 16], &principal),
+                            &[2; 16],
+                            &principal,
+                            server_key.as_deref().unwrap(),
                             &server_signature,
                         )
                         .unwrap();

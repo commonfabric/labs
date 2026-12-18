@@ -40,19 +40,19 @@ describe("reload", { ignore: unitOnly }, () => {
             builds: [{ ...info, manifest: path }],
             identity: key.did,
           };
-          const signature = key.sign(new TextEncoder().encode(
+          const signature = key.signBare(new TextEncoder().encode(
             "cf-row/description\0" + authority + "\0" +
               JSON.stringify(description),
           )).toHex();
           await page.route("**/.well-known/cf-server", (route) =>
-            route.fulfill({ json: { ...description, signature } }));
+            route.fulfill({
+              json: { ...description, key: key.publicKey.toHex(), signature },
+            }));
           const reads: string[] = [];
           await page.route("**/assets/*/*", (route) => {
             const name = new URL(route.request().url()).pathname;
             reads.push(name);
-            const file = files.find((f) =>
-              f.path === name
-            );
+            const file = files.find((f) => f.path === name);
             if (!file && name !== path) return route.abort();
             return route.fulfill({
               path: dir + "/public" + name,

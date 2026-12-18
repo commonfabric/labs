@@ -81,7 +81,7 @@ describe("presence protocol", () => {
       retryWindowMs: 7n,
       limits,
       token: new Uint8Array(32),
-      serverSignature: new Uint8Array(5261),
+      serverSignature: new Uint8Array(3309),
     };
     const presence = {
       maxPresenceBytes: 256,

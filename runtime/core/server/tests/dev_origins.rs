@@ -403,14 +403,7 @@ fn a_listed_host_origin_opens_a_session_bound_to_the_server_authority() {
         assert_eq!(reply.all("access-control-allow-origin"), [origin]);
         assert!(reply.varies_by_origin());
         let mut body: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
-        let signature = body.as_object_mut().unwrap().remove("signature").unwrap();
-        let identity = body["identity"].as_str().unwrap().to_owned();
-        commonfabric_core_identity::verify_principal_signature(
-            &identity,
-            &commonfabric_core_server::lifecycle::description_bytes(&address, &body),
-            &hex::decode(signature.as_str().unwrap()).unwrap(),
-        )
-        .unwrap();
+        commonfabric_core_server::lifecycle::verify_description(&address, &mut body).unwrap();
 
         for path in SHARED {
             let method = if path.starts_with("/api/") {
