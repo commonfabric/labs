@@ -294,7 +294,9 @@ export async function membersPanel(
     }
     const name = membershipSubject(subject.value);
     const label = name === "everyone" ? "Everyone" : name;
-    const line = element("p", label + " · " + roles[role.value] + " ");
+    const line = element("p");
+    line.className = "member";
+    line.append(element("span", label + " · " + roles[role.value]));
     action(line, "Revoke", async () => {
       await review(
         spaceVerbs.revoke,
@@ -312,9 +314,12 @@ export async function membersPanel(
   role.setAttribute("aria-label", "Role");
   role.add(new Option("Reader", "1"));
   role.add(new Option("Writer", "2"));
-  panel.append(person, role);
+  const grant = element("div");
+  grant.className = "grant";
+  grant.append(person, role);
+  panel.append(grant);
   const warning = "Recipients can read everything available to space members.";
-  action(panel, "Grant", async () => {
+  action(grant, "Grant", async () => {
     const principal = person.value.trim();
     const value = Number(role.value);
     await review(
@@ -393,23 +398,28 @@ export async function membersPanel(
       await refresh();
     });
   }
-  const note = element("input");
-  note.placeholder = "Invitation note";
-  note.setAttribute("aria-label", "Invitation note");
-  note.maxLength = 500;
-  const names = ["Space name", "Inviter name"].map((label) => {
+  const fields = element("div");
+  fields.className = "invite";
+
+  function field(name: string, placeholder = "Optional") {
+    const label = element("label", name);
     const input = element("input");
-    input.placeholder = label + " (optional)";
-    input.setAttribute("aria-label", label);
+    input.placeholder = placeholder;
+    label.append(input);
+    fields.append(label);
     return input;
-  });
-  const minutes = element("input");
+  }
+
+  const note = field("Invitation note");
+  note.maxLength = 500;
+  const spaceName = field("Space name");
+  const inviterName = field("Inviter name");
+  const minutes = field("Lifetime in minutes", "60");
   minutes.type = "number";
   minutes.min = "0";
   minutes.step = "any";
   minutes.value = "60";
-  minutes.setAttribute("aria-label", "Lifetime in minutes");
-  panel.append(note, ...names, minutes, " minutes ");
+  panel.append(fields);
   const issue = async (addressed: boolean) => {
     const principal = addressed ? person.value.trim() : "";
     const addressee = addressed ? spaceDigest(principal) : undefined;
@@ -429,8 +439,8 @@ export async function membersPanel(
     const value = role.value === "2" ? 2 : 1;
     const text = note.value;
     const claims = {
-      spaceName: names[0].value || undefined,
-      inviterName: names[1].value || undefined,
+      spaceName: spaceName.value || undefined,
+      inviterName: inviterName.value || undefined,
     };
     const args = inviteArguments({
       ...claims,
@@ -478,6 +488,9 @@ export async function membersPanel(
       secret?.fill(0);
     }
   };
-  action(panel, "Create addressed invitation", () => issue(true));
-  action(panel, "Make single-use link", () => issue(false));
+  const actions = element("div");
+  actions.className = "invite";
+  action(actions, "Create addressed invitation", () => issue(true));
+  action(actions, "Make single-use link", () => issue(false));
+  panel.append(actions);
 }
