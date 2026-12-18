@@ -332,7 +332,7 @@ impl Shared {
             let Some(id) = crate::auth::decode_hex(&job.file_name().to_string_lossy()) else {
                 continue;
             };
-            let Some(mut turn) = self.available(id) else {
+            let Ok(mut turn) = self.available(id) else {
                 continue;
             };
             let time = now();

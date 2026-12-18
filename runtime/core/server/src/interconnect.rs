@@ -1,0 +1,636 @@
+//! The host's end of the router interconnect, `cf-crrt/1`: one mutually
+//! authenticated QUIC connection from each router, carrying one
+//! bidirectional stream per routed session.
+//!
+//! A router authenticates its client's `open`
+//! ([`crate::lifecycle::chain::verify_routed_open`]) and opens a stream for
+//! each space the client reaches on this host. It starts the stream with a
+//! [`StreamOpenHeader`] naming the client's principal, the space and the
+//! epoch the router believes the host serves it at. The host serves the
+//! stream as one session of that principal acting as itself, confined to
+//! that space, and only while its [`InterconnectGate`] admits the space at
+//! that epoch. The host trusts the header because only a router holding a
+//! certificate from the configured client roots can connect.
+//!
+//! After the header each direction is a sequence of frames, a `u32`
+//! little-endian length and then that many bytes. Towards the host a frame
+//! is one CRAB v1 message. Towards the router it is a [`HostMsg`]: a CRAB
+//! message, or a refusal of the whole stream, which is the stream's last
+//! frame. The layout is the one `cf-crab-wire`'s `link` module defines on
+//! the router.
+
+use std::{
+    collections::BTreeMap,
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+};
+
+use commonfabric_core_identity::MlDsa65Did;
+use commonfabric_core_store::events::PrincipalId;
+use futures_util::future::BoxFuture;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::watch,
+};
+
+pub use crate::protocol::MAX_FRAME_BYTES;
+
+/// The ALPN protocol of the interconnect.
+pub const ALPN: &[u8] = b"cf-crrt/1";
+
+/// The magic and version that start every stream.
+pub const STREAM_MAGIC: &[u8; 5] = b"CRRT\x01";
+
+/// The largest frame towards the router: a CRAB message and its tag.
+pub const MAX_HOST_FRAME: usize = MAX_FRAME_BYTES + 1;
+
+/// The QUIC application error code with which the host stops reading a
+/// stream it refused or could not serve.
+pub const REFUSED: u32 = 1;
+
+/// The bytes before a header's space identifier.
+const FIXED_HEADER: usize = 62;
+
+const TAG_CRAB: u8 = 0;
+const TAG_STALE_EPOCH: u8 = 1;
+const TAG_GATE_CLOSED: u8 = 2;
+
+/// Why bytes are not a well-formed interconnect header or frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WireError {
+    /// The bytes end before the header or frame does.
+    Truncated,
+    /// The stream does not start with [`STREAM_MAGIC`].
+    Magic,
+    /// The space is not a canonical space DID.
+    Space,
+    /// A frame is longer than its direction allows.
+    Oversized,
+    /// A host frame's tag or refusal is malformed.
+    HostFrame,
+}
+
+impl std::fmt::Display for WireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Truncated => "Truncated interconnect header or frame",
+            Self::Magic => "Not a `CRRT\\x01` stream",
+            Self::Space => "Stream space is not a canonical space DID",
+            Self::Oversized => "Oversized interconnect frame",
+            Self::HostFrame => "Malformed host frame",
+        })
+    }
+}
+
+impl std::error::Error for WireError {}
+
+impl From<WireError> for io::Error {
+    fn from(error: WireError) -> Self {
+        let kind = match error {
+            WireError::Truncated => io::ErrorKind::UnexpectedEof,
+            _ => io::ErrorKind::InvalidData,
+        };
+        io::Error::new(kind, error)
+    }
+}
+
+/// What a router writes at the start of a stream, before any of its
+/// client's messages: `CRRT\x01`, the session (16 bytes), the principal
+/// (32 bytes), the epoch (`u64` little-endian), then the space's DID as a
+/// length byte and its UTF-8 text.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct StreamOpenHeader {
+    /// The router's client session, for diagnostics. Each stream is a
+    /// session of its own on the host.
+    pub session_id: [u8; 16],
+    /// The principal the router verified, acting as itself: the digest its
+    /// `did:peer:3` carries, which is SHA-256 of its `did:peer:2` key.
+    pub principal: PrincipalId,
+    /// The one space the stream acts on, by its canonical DID. The gate
+    /// names the space by this text.
+    pub space: MlDsa65Did,
+    /// The epoch the router believes the host serves the space at.
+    pub target_epoch: u64,
+}
+
+impl StreamOpenHeader {
+    pub fn encode(&self) -> Vec<u8> {
+        let space = self.space.as_str().as_bytes();
+        let mut out = Vec::with_capacity(FIXED_HEADER + space.len());
+        out.extend(STREAM_MAGIC);
+        out.extend(self.session_id);
+        out.extend(self.principal.0);
+        out.extend(self.target_epoch.to_le_bytes());
+        out.push(u8::try_from(space.len()).expect("A space DID is 57 bytes"));
+        out.extend(space);
+        out
+    }
+
+    /// Decodes the header at the start of `bytes`, returning it and its
+    /// length.
+    pub fn decode(bytes: &[u8]) -> Result<(Self, usize), WireError> {
+        let fixed: &[u8; FIXED_HEADER] = bytes
+            .get(..FIXED_HEADER)
+            .ok_or(WireError::Truncated)?
+            .try_into()
+            .expect("Fixed header length");
+        if &fixed[..5] != STREAM_MAGIC {
+            return Err(WireError::Magic);
+        }
+        let end = FIXED_HEADER + usize::from(fixed[61]);
+        let space = bytes.get(FIXED_HEADER..end).ok_or(WireError::Truncated)?;
+        let space = std::str::from_utf8(space)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .ok_or(WireError::Space)?;
+        Ok((
+            Self {
+                session_id: fixed[5..21].try_into().expect("16 bytes"),
+                principal: PrincipalId(fixed[21..53].try_into().expect("32 bytes")),
+                target_epoch: u64::from_le_bytes(fixed[53..61].try_into().expect("8 bytes")),
+                space,
+            },
+            end,
+        ))
+    }
+
+    /// Reads a header from the start of a stream.
+    pub async fn read(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Self> {
+        let mut bytes = vec![0; FIXED_HEADER];
+        r.read_exact(&mut bytes).await?;
+        if &bytes[..5] != STREAM_MAGIC {
+            return Err(WireError::Magic.into());
+        }
+        bytes.resize(FIXED_HEADER + usize::from(bytes[61]), 0);
+        r.read_exact(&mut bytes[FIXED_HEADER..]).await?;
+        Ok(Self::decode(&bytes)?.0)
+    }
+}
+
+/// Why a gate refuses a stream or a write. It mirrors the write gate of the
+/// control plane that places spaces on hosts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GateRefusal {
+    /// The stream's epoch is older than the host's for the space.
+    StaleEpoch { current: u64 },
+    /// The host's gate for the space is closed: it is not the space's
+    /// active owner, the space is sealed for a transition, or the host has
+    /// no view of it at all.
+    GateClosed { current: Option<u64> },
+}
+
+impl std::fmt::Display for GateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleEpoch { current } => write!(f, "Stale epoch: the host serves {current}"),
+            Self::GateClosed { current: Some(at) } => write!(f, "Gate closed at epoch {at}"),
+            Self::GateClosed { current: None } => f.write_str("Gate closed: no view of the space"),
+        }
+    }
+}
+
+impl std::error::Error for GateRefusal {}
+
+/// A frame from the host to the router.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HostMsg {
+    /// One CRAB v1 message.
+    Crab(Vec<u8>),
+    /// The host refused the whole stream; nothing follows.
+    Refused(GateRefusal),
+}
+
+impl HostMsg {
+    /// The tag byte, then the CRAB message, or the refusal's epoch
+    /// (`u64` little-endian), preceded for `GateClosed` by 0 for none or 1.
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Crab(message) => [&[TAG_CRAB], message.as_slice()].concat(),
+            Self::Refused(GateRefusal::StaleEpoch { current }) => {
+                [[TAG_STALE_EPOCH].as_slice(), &current.to_le_bytes()].concat()
+            }
+            Self::Refused(GateRefusal::GateClosed { current: None }) => vec![TAG_GATE_CLOSED, 0],
+            Self::Refused(GateRefusal::GateClosed {
+                current: Some(current),
+            }) => [[TAG_GATE_CLOSED, 1].as_slice(), &current.to_le_bytes()].concat(),
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let epoch = |b: &[u8]| {
+            b.try_into()
+                .map(u64::from_le_bytes)
+                .map_err(|_| WireError::HostFrame)
+        };
+        let refused = |r| Ok(Self::Refused(r));
+        match bytes {
+            [TAG_CRAB, message @ ..] => Ok(Self::Crab(message.to_vec())),
+            [TAG_STALE_EPOCH, rest @ ..] => refused(GateRefusal::StaleEpoch {
+                current: epoch(rest)?,
+            }),
+            [TAG_GATE_CLOSED, 0] => refused(GateRefusal::GateClosed { current: None }),
+            [TAG_GATE_CLOSED, 1, rest @ ..] => refused(GateRefusal::GateClosed {
+                current: Some(epoch(rest)?),
+            }),
+            _ => Err(WireError::HostFrame),
+        }
+    }
+}
+
+/// Writes one frame.
+pub async fn write_frame(w: &mut (impl AsyncWrite + Unpin), payload: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(payload.len()).map_err(|_| WireError::Oversized)?;
+    w.write_all(&len.to_le_bytes()).await?;
+    w.write_all(payload).await
+}
+
+/// Reads one frame of at most `max` bytes, or `None` at a clean end of
+/// the stream between frames.
+pub async fn read_frame(
+    r: &mut (impl AsyncRead + Unpin),
+    max: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut len = [0u8; 4];
+    let mut got = 0;
+    while got < len.len() {
+        match r.read(&mut len[got..]).await? {
+            0 if got == 0 => return Ok(None),
+            0 => return Err(WireError::Truncated.into()),
+            n => got += n,
+        }
+    }
+    let len = u32::from_le_bytes(len) as usize;
+    if len > max {
+        return Err(WireError::Oversized.into());
+    }
+    let mut payload = vec![0; len];
+    r.read_exact(&mut payload).await?;
+    Ok(Some(payload))
+}
+
+/// A gate's admission of one write, held until the write has committed,
+/// failed or been abandoned. Holds whatever guard the gate counts by, and
+/// drops it with itself.
+#[must_use = "dropping a permit tells the gate that its write has settled"]
+pub struct WritePermit(#[expect(dead_code, reason = "held for its drop")] Box<dyn Send>);
+
+impl WritePermit {
+    pub fn new(guard: impl Send + 'static) -> Self {
+        Self(Box::new(guard))
+    }
+}
+
+impl std::fmt::Debug for WritePermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WritePermit")
+    }
+}
+
+/// Decides whether this host may act on a space. A server that accepts
+/// routers holds one gate for every path to its spaces: a routed stream is
+/// admitted at its epoch, and everything else at whatever epoch the host
+/// serves the space.
+///
+/// Admission and refusal are ordered: once a gate refuses a space, every
+/// write it admitted there holds a [`WritePermit`] until it settles. A host
+/// therefore seals the space, awaits [`drained`](Self::drained), and then
+/// takes its final cut, after which nothing commits.
+pub trait InterconnectGate: Send + Sync + 'static {
+    /// Whether a stream at `epoch` may stay open on `space`, a canonical
+    /// space DID. The answer admits nothing.
+    fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal>;
+
+    /// Admits one request of a stream at `epoch` on `space`.
+    fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal>;
+
+    /// Admits one write to `space` that no routed stream carries, such as a
+    /// request on the session socket or a connector's response.
+    fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal>;
+
+    /// Changes whenever the gate's answer for `space` may have changed, so an
+    /// idle stream is refused too. Its sender lives as long as the gate.
+    fn changes(&self, space: &str) -> watch::Receiver<()>;
+
+    /// Resolves once no admitted write to `space` is outstanding. It means
+    /// something only while the gate refuses the space, since an open gate
+    /// goes on admitting.
+    fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()>;
+}
+
+/// An [`InterconnectGate`] the operator sets directly, one space at a time.
+/// Epochs only grow, including across [`forget`](Self::forget).
+#[derive(Default)]
+pub struct GateTable(Mutex<BTreeMap<String, GateSlot>>);
+
+struct GateSlot {
+    /// Whether the gate is open, and the epoch the host serves the space
+    /// at; `None` while the host has no view of the space.
+    view: Option<(bool, u64)>,
+    /// The newest epoch the gate has opened at.
+    high_water: u64,
+    changed: watch::Sender<()>,
+    /// How many permits are outstanding.
+    writes: watch::Sender<usize>,
+}
+
+impl Default for GateSlot {
+    fn default() -> Self {
+        Self {
+            view: None,
+            high_water: 0,
+            changed: watch::Sender::new(()),
+            writes: watch::Sender::new(0),
+        }
+    }
+}
+
+impl GateSlot {
+    fn closed(&self) -> GateRefusal {
+        GateRefusal::GateClosed {
+            current: self.view.map(|(_, current)| current),
+        }
+    }
+
+    fn check(&self, epoch: u64) -> Result<(), GateRefusal> {
+        match self.view {
+            Some((true, current)) if current == epoch => Ok(()),
+            Some((_, current)) if current > epoch => Err(GateRefusal::StaleEpoch { current }),
+            _ => Err(self.closed()),
+        }
+    }
+
+    fn admit(&self) -> WritePermit {
+        struct Counted(watch::Sender<usize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.send_modify(|writes| *writes -= 1);
+            }
+        }
+        self.writes.send_modify(|writes| *writes += 1);
+        WritePermit::new(Counted(self.writes.clone()))
+    }
+}
+
+impl GateTable {
+    /// Opens `space` at `epoch`.
+    ///
+    /// # Panics
+    ///
+    /// If `epoch` is older than one the table has ever opened `space` at.
+    pub fn open(&self, space: &str, epoch: u64) {
+        self.slot(space, |slot| {
+            let newest = slot.high_water;
+            assert!(
+                epoch >= newest,
+                "Gate epochs only grow: {epoch} after {newest}"
+            );
+            slot.high_water = epoch;
+            slot.view = Some((true, epoch));
+            slot.changed.send_replace(());
+        });
+    }
+
+    /// Closes `space` at its current epoch.
+    pub fn seal(&self, space: &str) {
+        self.slot(space, |slot| {
+            if let Some((open, _)) = &mut slot.view {
+                *open = false;
+            }
+            slot.changed.send_replace(());
+        });
+    }
+
+    /// Forgets `space`: the host no longer has any view of it. The table
+    /// still refuses to reopen it at an older epoch.
+    pub fn forget(&self, space: &str) {
+        self.slot(space, |slot| {
+            slot.view = None;
+            slot.changed.send_replace(());
+        });
+    }
+
+    /// How many admitted writes to `space` have not settled.
+    pub fn in_flight(&self, space: &str) -> usize {
+        self.slots()
+            .get(space)
+            .map_or(0, |slot| *slot.writes.borrow())
+    }
+
+    fn slots(&self) -> MutexGuard<'_, BTreeMap<String, GateSlot>> {
+        // A refused `open` panics before it changes its slot, so a poisoned
+        // table still holds a whole answer for every space.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn slot<T>(&self, space: &str, act: impl FnOnce(&mut GateSlot) -> T) -> T {
+        act(self.slots().entry(space.to_owned()).or_default())
+    }
+
+    /// Answers for `space` from its slot. Clients choose the spaces they ask
+    /// about, so a space without a slot is refused without adding one.
+    fn ask<T>(
+        &self,
+        space: &str,
+        answer: impl FnOnce(&GateSlot) -> Result<T, GateRefusal>,
+    ) -> Result<T, GateRefusal> {
+        self.slots()
+            .get(space)
+            .map_or(Err(GateRefusal::GateClosed { current: None }), answer)
+    }
+}
+
+impl InterconnectGate for GateTable {
+    fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal> {
+        self.ask(space, |slot| slot.check(epoch))
+    }
+
+    fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal> {
+        self.ask(space, |slot| slot.check(epoch).map(|()| slot.admit()))
+    }
+
+    fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
+        self.ask(space, |slot| match slot.view {
+            Some((true, _)) => Ok(slot.admit()),
+            _ => Err(slot.closed()),
+        })
+    }
+
+    fn changes(&self, space: &str) -> watch::Receiver<()> {
+        self.slot(space, |slot| slot.changed.subscribe())
+    }
+
+    fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()> {
+        let writes = self.slots().get(space).map(|slot| slot.writes.subscribe());
+        Box::pin(async move {
+            if let Some(mut writes) = writes {
+                // The table keeps every slot, so the sender outlives the wait.
+                let _ = writes.wait_for(|writes| *writes == 0).await;
+            }
+        })
+    }
+}
+
+/// aws-lc-rs restricted to CNSA 2.0 Level 5: key exchange
+/// `SECP384R1MLKEM1024` or `MLKEM1024` only, and `TLS13_AES_256_GCM_SHA384`
+/// first.
+///
+/// `TLS13_AES_128_GCM_SHA256` stays in the list, second, only because
+/// QUIC protects its Initial packets with it (RFC 9001 section 5.2, under
+/// keys anyone can derive from the client's connection ID) and rustls
+/// makes no QUIC connection without it among the provider's suites. That
+/// also makes it negotiable, so [`server_config`] never lets it be chosen:
+/// the server picks by its own order, and refuses a `ClientHello` that
+/// does not offer AES-256.
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs;
+    Arc::new(rustls::crypto::CryptoProvider {
+        cipher_suites: vec![
+            aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+            aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+        ],
+        kx_groups: vec![
+            aws_lc_rs::kx_group::SECP384R1MLKEM1024,
+            aws_lc_rs::kx_group::MLKEM1024,
+        ],
+        ..aws_lc_rs::default_provider()
+    })
+}
+
+/// The server's certificate, given only to a `ClientHello` that offers
+/// `TLS13_AES_256_GCM_SHA384`: any other is refused with
+/// `access_denied`, before a suite is chosen.
+#[derive(Debug)]
+struct OffersAes256(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for OffersAes256 {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        hello
+            .cipher_suites()
+            .contains(&rustls::CipherSuite::TLS13_AES_256_GCM_SHA384)
+            .then(|| self.0.clone())
+    }
+}
+
+/// Transport settings: the per-stream and per-connection receive windows
+/// bound what one stream can have in flight, and so the memory one stalled
+/// session can pin.
+pub fn transport(
+    stream_window: u32,
+    connection_window: u32,
+    max_streams: u32,
+) -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .stream_receive_window(quinn::VarInt::from_u32(stream_window))
+        .receive_window(quinn::VarInt::from_u32(connection_window))
+        .max_concurrent_bidi_streams(quinn::VarInt::from_u32(max_streams))
+        .max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    transport
+}
+
+/// The host's server configuration: TLS 1.3 with [`ALPN`], always
+/// `TLS13_AES_256_GCM_SHA384` and [`crypto_provider`]'s key exchange,
+/// requiring a client certificate that chains to `client_roots`, since the
+/// host trusts the header each stream starts with.
+pub fn server_config(
+    chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    key: rustls::pki_types::PrivateKeyDer<'static>,
+    client_roots: rustls::RootCertStore,
+    transport: quinn::TransportConfig,
+) -> crate::HostResult<quinn::ServerConfig> {
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(client_roots),
+        crypto_provider(),
+    )
+    .build()?;
+    let provider = crypto_provider();
+    let certified = rustls::sign::CertifiedKey::from_der(chain, key, &provider)?;
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(Arc::new(OffersAes256(Arc::new(certified))));
+    tls.alpn_protocols = vec![ALPN.to_vec()];
+    // AES-256 first, whatever the client prefers.
+    tls.ignore_client_order = true;
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+/// A bound interconnect endpoint and the gate that every path to the
+/// server's spaces answers to. A server given one with
+/// [`crate::auth::Auth::with_interconnect`] accepts routers on it until
+/// shutdown.
+pub struct Interconnect {
+    pub(crate) endpoint: quinn::Endpoint,
+    pub(crate) gate: Arc<dyn InterconnectGate>,
+    pub(crate) spaces: SpaceControl,
+}
+
+impl Interconnect {
+    /// Binds `address` with `config`. Needs a Tokio runtime.
+    pub fn bind(
+        address: SocketAddr,
+        config: quinn::ServerConfig,
+        gate: Arc<dyn InterconnectGate>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            endpoint: quinn::Endpoint::server(config, address)?,
+            gate,
+            spaces: SpaceControl::default(),
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    /// Acts on the spaces of the server that accepts this interconnect.
+    pub fn spaces(&self) -> SpaceControl {
+        self.spaces.clone()
+    }
+}
+
+/// Acts on the spaces of the server that accepts an [`Interconnect`], from
+/// when it starts serving them until it stops. Every clone acts on the same
+/// server.
+#[derive(Clone, Default)]
+pub struct SpaceControl(Arc<OnceLock<Weak<crate::directory::Shared>>>);
+
+impl SpaceControl {
+    pub(crate) fn attach(&self, directory: &Arc<crate::directory::Shared>) {
+        let _ = self.0.set(Arc::downgrade(directory));
+    }
+
+    /// Closes every file the server holds open for `space`, a canonical
+    /// space DID, leaving its database checkpointed, so that the space's
+    /// own files hold all of it: its record, its data directory and its
+    /// restore journal.
+    ///
+    /// Only for a space the gate refuses. Eviction waits until
+    /// [`drained`](InterconnectGate::drained), and then until the space's
+    /// writer is free. The server forgets the space as if it had exited:
+    /// the next request the gate admits reopens it from its files,
+    /// recovering it first if it had effects still to deliver, and any
+    /// session subscribed to it must subscribe again.
+    pub async fn evict_space(&self, space: &str) -> crate::HostResult<()> {
+        let id = space
+            .parse::<MlDsa65Did>()
+            .ok()
+            .filter(|did| did.as_str() == space)
+            .ok_or("Not a canonical space DID")?
+            .digest();
+        let directory = self
+            .0
+            .get()
+            .ok_or("The interconnect's server has not started")?
+            .upgrade()
+            .ok_or("The interconnect's server has stopped")?;
+        directory.evict(id).await
+    }
+}

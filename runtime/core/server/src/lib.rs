@@ -25,6 +25,8 @@ pub mod files;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod interconnect;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod launch;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "session/lifecycle.rs"]

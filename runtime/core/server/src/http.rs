@@ -1079,9 +1079,11 @@ pub async fn serve_directory(
     if data.starts_with(&public) || public.starts_with(&data) {
         return Err("Space files must be private".into());
     }
-    let directory =
-        tokio::task::spawn_blocking(move || crate::directory::Directory::open(&data, policy))
-            .await??;
+    let gate = auth.interconnect.as_ref().map(|i| i.gate.clone());
+    let directory = tokio::task::spawn_blocking(move || {
+        crate::directory::Directory::gated(&data, policy, gate)
+    })
+    .await??;
     serve(listener, public, auth, directory, compile, shutdown).await
 }
 
@@ -1107,6 +1109,13 @@ pub async fn serve(
     let builds = Builds::load(&static_dir, &auth.deployment.config, None)?;
     if !auth.dev_reload {
         auth.deployment.config.builds.clone_from(&builds.listed);
+    }
+    let interconnect = auth.interconnect.take();
+    if let Some(interconnect) = &interconnect {
+        if !directory.shared.answers_to(&interconnect.gate) {
+            return Err("The directory must answer to the interconnect's gate".into());
+        }
+        interconnect.spaces.attach(&directory.shared);
     }
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
@@ -1168,6 +1177,13 @@ pub async fn serve(
         .layer(middleware::from_fn_with_state(state.clone(), cross_origin))
         .with_state(state.clone());
     eprintln!("Compiled-row server listening on {}", state.address);
+    if let Some(interconnect) = interconnect {
+        eprintln!(
+            "Accepting routers on {}",
+            interconnect.endpoint.local_addr()?
+        );
+        connections.spawn(accept_routers(state.clone(), interconnect));
+    }
     let mut shutdown = pin!(shutdown);
     let mut http = JoinSet::new();
     loop {
@@ -1217,6 +1233,46 @@ async fn accepted_streams_disable_nagle() {
         .unwrap();
     let (stream, _) = accept_stream(&mut listener).await;
     assert!(stream.nodelay().unwrap());
+}
+
+/// Accepts routers on the interconnect until shutdown, which closes every
+/// connection and so ends their streams.
+async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect::Interconnect) {
+    let crate::interconnect::Interconnect { endpoint, gate, .. } = interconnect;
+    loop {
+        let incoming = tokio::select! {
+            _ = state.stopping.cancelled() => break,
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => break,
+            },
+        };
+        let connection = router_connection(state.clone(), gate.clone(), incoming);
+        state.connections.spawn(connection);
+    }
+    endpoint.close(quinn::VarInt::from_u32(0), b"shutdown");
+}
+
+/// Serves each stream a router opens as a session of its own.
+async fn router_connection(
+    state: Arc<HttpState>,
+    gate: Arc<dyn crate::interconnect::InterconnectGate>,
+    incoming: quinn::Incoming,
+) {
+    let Ok(connection) = incoming.await else {
+        return;
+    };
+    while let Ok((send, mut recv)) = connection.accept_bi().await {
+        let (state, gate) = (state.clone(), gate.clone());
+        state.clone().connections.spawn(async move {
+            match crate::interconnect::StreamOpenHeader::read(&mut recv).await {
+                Ok(header) => socket::routed(state, gate, header, send, recv).await,
+                Err(_) => {
+                    let _ = recv.stop(quinn::VarInt::from_u32(crate::interconnect::REFUSED));
+                }
+            }
+        });
+    }
 }
 
 /// Serves one HTTP connection with graceful shutdown until its task is aborted.
@@ -1634,7 +1690,9 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     let Ok(bytes) = axum::body::to_bytes(request.into_body(), limit).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let turn = directory.turn(space).await;
+    let Ok(turn) = directory.turn(space).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     match state
         .lookup(move || directory.upload(turn, &peer, media, &bytes))
         .await
@@ -1693,7 +1751,7 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
         path: request.path,
     };
     let directory = state.directory.shared.clone();
-    let turn = directory.turn(decode(&request.space)?).await;
+    let turn = directory.turn(decode(&request.space)?).await.ok()?;
     let (media, bytes) = state
         .lookup(move || directory.fetch(turn, &peer, at))
         .await
@@ -1761,7 +1819,9 @@ async fn bootstrap(
         return StatusCode::NOT_FOUND.into_response();
     };
     let directory = state.directory.shared.clone();
-    let turn = directory.turn(id).await;
+    let Ok(turn) = directory.turn(id).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     match state.lookup(move || directory.bootstrap(turn, &peer)).await {
         Ok(Some(body)) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),
