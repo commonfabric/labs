@@ -279,7 +279,8 @@ fn main() {
                 _ => def.ty,
             };
             let kind = match &plan.types[ty.0 as usize] {
-                TypeDef::String | TypeDef::Principal => "text",
+                TypeDef::String => "text",
+                TypeDef::Principal => "principal",
                 TypeDef::Bool => "bool",
                 TypeDef::Number => "number",
                 TypeDef::Int | TypeDef::Time | TypeDef::Date => "int",
