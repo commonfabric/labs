@@ -329,6 +329,7 @@ pub fn fixture() -> ExecutablePlan {
     }
 }
 
+#[allow(dead_code)]
 pub fn seek_plan() -> ExecutablePlan {
     let mut plan = fixture();
     plan.templates.clear();
