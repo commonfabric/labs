@@ -104,23 +104,26 @@ export type CfcDocumentLabels = {
 
 /**
  * The index of each stored label map's entries, by the identity of the
- * entries array the metadata reader returns. That array is the stored one, or
- * one the reader memoizes per stored label map, so a document whose labels
- * have not changed finds its index again, and one whose labels have changed
- * does not.
+ * entries array the metadata reader returns, for as long as something else
+ * holds the index. That array is the stored one, or one the reader memoizes
+ * per stored label map, so a document whose labels have not changed finds its
+ * index again, and one whose labels have changed does not. The reference is
+ * weak because an index holds its trie, and `ConsumedLabelIndex` bounds how
+ * many tries it keeps; a trie kept for as long as its document is held would
+ * outweigh the document.
  */
-const labelIndexByEntries = new WeakMap<object, CfcDocumentLabels>();
+const labelIndexByEntries = new WeakMap<object, WeakRef<CfcDocumentLabels>>();
 
 /** Helper for `readCfcDocumentLabels()`, which indexes `metadata`. */
 const documentLabelIndex = (metadata: CfcMetadata): CfcDocumentLabels => {
   const stored = metadata.labelMap.entries;
-  const cached = labelIndexByEntries.get(stored);
+  const cached = labelIndexByEntries.get(stored)?.deref();
   if (cached !== undefined) return cached;
   const index = {
     index: new ConsumedLabelIndex(stored),
     entries: stored.map(viewEntryOf),
   };
-  labelIndexByEntries.set(stored, index);
+  labelIndexByEntries.set(stored, new WeakRef(index));
   return index;
 };
 

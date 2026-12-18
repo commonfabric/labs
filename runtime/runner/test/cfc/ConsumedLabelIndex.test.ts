@@ -1,7 +1,11 @@
 import { expect } from "@std/expect";
 
 import { canonicalizeLogicalPath } from "../../src/cfc/canonical.ts";
-import { ConsumedLabelIndex } from "../../src/cfc/consumed-label-index.ts";
+import {
+  CONSUMED_LABEL_INDEX_ENTRIES,
+  CONSUMED_LABEL_INDEX_LISTS,
+  ConsumedLabelIndex,
+} from "../../src/cfc/consumed-label-index.ts";
 import { isPrefix } from "../../src/cfc/path-prefix-index.ts";
 import type { LabelMapEntry } from "../../src/cfc/types.ts";
 import { PATH_INDEX_GRID, pathIndexCorpus } from "./path-index-corpus.ts";
@@ -227,6 +231,50 @@ describe("ConsumedLabelIndex", () => {
       expect(unselected.overlapping([])).not.toBe(first.overlapping([]));
       expect(unselected.overlapping([]).map((item) => item.entry))
         .toEqual(entries);
+    });
+
+    it("keeps the tries of at most `CONSUMED_LABEL_INDEX_LISTS` lists, and indexes a list that left to the same answers", () => {
+      const lists = Array.from(
+        { length: CONSUMED_LABEL_INDEX_LISTS + 8 },
+        (_, list) =>
+          [["a"], ["a", String(list)], ["a", "*"], ["b", "*", "c"]].map(entry),
+      );
+      const queries = [[], ["a"], ["a", "0"], ["a", "*"], ["b", "x", "c"]];
+      const answers = (index: ConsumedLabelIndex) =>
+        queries.flatMap((query) => [
+          index.overlapping(query).map((item) => item.ordinal),
+          index.overlapping(query, false).map((item) => item.ordinal),
+        ]);
+      const first = new ConsumedLabelIndex(lists[0]!);
+      const expected = answers(first);
+
+      for (const list of lists) new ConsumedLabelIndex(list);
+      expect(ConsumedLabelIndex.accessForTestingOnly.size).toBe(
+        CONSUMED_LABEL_INDEX_LISTS,
+      );
+
+      const again = new ConsumedLabelIndex(lists[0]!);
+      expect(again.overlapping([])).not.toBe(first.overlapping([]));
+      expect(answers(again)).toEqual(expected);
+    });
+
+    it("keeps the tries of lists holding at most `CONSUMED_LABEL_INDEX_ENTRIES` entries in all", () => {
+      // The lists are held to the end, since a list that is collected leaves
+      // the table on its own.
+      const length = CONSUMED_LABEL_INDEX_ENTRIES / 4;
+      const lists = Array.from(
+        { length: 6 },
+        (_, list) =>
+          Array.from(
+            { length },
+            (_, item) => entry(["a", String(list), String(item)], item),
+          ),
+      );
+
+      for (const list of lists) new ConsumedLabelIndex(list);
+
+      expect(ConsumedLabelIndex.accessForTestingOnly.size).toBe(4);
+      expect(lists).toHaveLength(6);
     });
 
     it("keeps a selection keyed by the empty string apart from no selection", () => {
