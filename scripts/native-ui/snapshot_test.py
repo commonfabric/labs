@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import select
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -10,7 +9,7 @@ from pathlib import Path
 
 from lab import D
 from snapshot import chunks, sample
-from wire import read
+from wire import Lines, read
 
 
 def send(p, value):
@@ -18,9 +17,7 @@ def send(p, value):
 
 
 def receive(p):
-    if not select.select([p.stdout], [], [], 60)[0]:
-        raise TimeoutError("No native frame")
-    line = p.stdout.readline()
+    line = p.lines.get(60)
     if not line:
         raise RuntimeError("Native stream ended")
     return json.loads(line)
@@ -36,6 +33,7 @@ def start(stack, *args):
     proc = stack.enter_context(
         subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     )
+    proc.lines = Lines(proc.stdout)
     stack.callback(proc.terminate)
     return proc
 

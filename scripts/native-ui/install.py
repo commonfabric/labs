@@ -25,7 +25,6 @@ providers = {
 }
 catalog = {
     "sources": providers,
-    "trusted": {},
     "external": {
         target["board"]: {
             "android": [adapters["presentation"]],
@@ -47,9 +46,25 @@ catalog = {
 }
 apps = [("topics", "presentation"), ("card", "card"), ("studio", "control")]
 if "--verify" in sys.argv:
+    # Compile a fresh declaration after all hosts are built. A wording
+    # change must work without updating a digest in any host or server.
+    authored = D / "snapshot/scripts/native-ui"
+    variant = E / "office"
+    variant.mkdir()
+    source = (authored / "authored/Light.tsx").read_text()
+    (E / "Office.tsx").write_text(source.replace("Lock this light", "Keep office brightness"))
+    sp.run(
+        ["deno", "run", "--frozen", "--allow-env", "--allow-read", "--allow-write",
+         "lower.ts", E / "Office.tsx", variant / "main.tsx"],
+        cwd=authored,
+        check=True,
+    )
+    adapters["office"] = save("office")
+    assert adapters["office"] != adapters["control"]
     for alias in ("desk", "office", "mobile"):
-        providers[alias] = create(lamp, {"level": 20, "presenter": adapters["control"]})
-        apps.append((alias, "control"))
+        app = "office" if alias == "office" else "control"
+        providers[alias] = create(lamp, {"level": 20, "presenter": adapters[app]})
+        apps.append((alias, app))
 for alias, app in apps:
     source = providers[alias]
     lineage = adapters[app]
@@ -68,7 +83,6 @@ for alias, app in apps:
             else [] if alias == "card" else ["setLevel", "lock"]
         ),
     }
-    catalog["trusted"].setdefault(lineage, grant)
     if alias in ("topics", "card"):
         directory = json.loads((D / "directory.json").read_text())
         window = {

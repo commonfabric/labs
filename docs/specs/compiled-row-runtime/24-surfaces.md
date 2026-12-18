@@ -275,6 +275,19 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Tell a deleted space from a removed access | Not served | SPACE-23 returns the refusal of a missing space for both. |
 | Find the deployment that holds a space that moved | Not served | ADDR-19 keeps no forwarding, and a product that moves a space writes the new address where members read it. |
 
+## Native presentation hosts
+
+The [proposed presentation profile](09-client-and-rendering.md#native-presentations-proposal)
+uses a row client (CONN-1). A terminal and a phone may subscribe to different
+outputs of the same presentation.
+
+| Need | Requirements | How |
+| --- | --- | --- |
+| Follow a target output | READ-14, CLIENT-89 | The host follows a labeled data export and applies deltas in order. |
+| Remove content after revocation | CLIENT-21, CLIENT-22 | A live host drops withdrawn rows and cached controls. |
+| Show a cached widget | CLIENT-89 | The proposed host accepts public snapshots only, since it cannot recall an operating system's cached copy. |
+| Confirm a reviewed action across two pattern plans | Not served | LABEL-103 places the template in the handler's plan. Q22 leaves evidence from native controls open. |
+
 ## Weaver
 
 The native Weaver reaches the engine in two ways. It calls CFS, which is
@@ -380,6 +393,7 @@ is undecided.
 | Find a space that moved through its earlier address | CFS and Loom | ADDR-19. A forwarding record is an open question of module 18. |
 | Cancel an event that was sent | The agent harness | CALL-26. Work over many events is stopped by a verb its pattern exports. |
 | Tell a deleted space from one the principal may not open | The shell, CFS and Loom | SPACE-23, ADDR-15. A ruling module 21 lists. |
+| Confirm a reviewed action across two pattern plans | Native presentation hosts | LABEL-103, CLIENT-65, CLIENT-70, CLIENT-73 and Q22. |
 | Confirm a pattern's reviewed action in a native control | Weaver | CLIENT-65 and CLIENT-73 require the shell. The proposed `native` surface in SPACE-25 covers only the space instance. |
 | Print a rendered view from a row client | The command line | READ-12. |
 | Keep and publish versions of a pattern outside a space | The command line | FOLLOW-1 publishes from a space. A place outside one is open in module 13, "Finding a pattern". |

@@ -1,7 +1,6 @@
 """Check the compiler graph against installed exports once, at install time."""
 
 from wire import *
-import hashlib
 
 
 def require(condition, reason):
@@ -104,33 +103,30 @@ def register(grant, alias, catalog):
                 advertised[slots[target]] == call("describe", grant["address"])["lineage"],
                 "Untrusted announcement",
             )
+    # Resolve the fixture space from its canonical peer DID, excluding system spaces.
     folder = D / "native"
-    folder.mkdir(exist_ok=True, mode=0o700)
-    if "lock" in grant["verbs"]:
-        pins = json.loads((E / "trusted/endorsements.json").read_text())
+    if not folder.exists():
+        alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        digest = 0
+        for char in grant["address"].split("/")[3].removeprefix("did:peer:3z"):
+            digest = digest * 58 + alphabet.index(char)
+        raw = digest.to_bytes(34, "big")
+        require(raw[:2] == bytes([18, 32]), "Invalid space digest")
+        key = raw[2:].hex()
+        store = Path(env["HOME"]) / "spaces/data" / key[:2] / key[2:4] / key / "space.sqlite"
+        require(store.is_file(), "Missing fixture space")
+        registrations = store.with_name("presentations")
+        registrations.mkdir(mode=0o700, exist_ok=True)
+        folder.symlink_to(registrations, target_is_directory=True)
+    if "mounts" in graph:
+        verb = graph["reviewVerb"]
+        require(verb in grant["verbs"] and verb in original, "Unknown reviewed verb")
+        require(all(b["verb"] != verb for b in graph["actions"].values()),
+                "Reviewed verb in ordinary control")
         for _, slot in routes:
-            raw = graph["mounts"][slot]
-            require(
-                hashlib.sha256(raw.encode()).hexdigest() == pins[slot],
-                "Template requires endorsement",
-            )
-            spec = json.loads(raw)
-            require(
-                spec["slot"] == slot
-                and spec["verb"] == "lock"
-                and spec["version"] == 1,
-                "Invalid trusted mount",
-            )
-            require(
-                all(b["verb"] != spec["verb"] for b in graph["actions"].values()),
-                "Reviewed verb in ordinary control",
-            )
-        approval = dict(
-            templates=pins, source=grant["source"], providerPlan=grant["providerPlan"]
-        )
-        (folder / ("approved-" + grant["source"].split("cfrow1:")[-1])).write_text(
-            json.dumps(approval)
-        )
+            spec = json.loads(graph["mounts"][slot])
+            require(spec["slot"] == slot and spec["verb"] == verb and spec["version"] == 1,
+                    "Invalid trusted mount")
     (folder / grant["address"].split("cfrow1:")[-1]).write_text(
         json.dumps(dict(grant, graph=graph))
     )
@@ -140,7 +136,7 @@ def register(grant, alias, catalog):
                 dict(
                     slot=slot,
                     grant=grant,
-                    template=pins[slot] if "lock" in grant["verbs"] else None,
+                    template=graph.get("mounts", {}).get(slot),
                     follow=local[slot]["address"],
                     web=original["[UI]"]["address"],
                     verbs={v: original[v]["address"] for v in grant["verbs"]},

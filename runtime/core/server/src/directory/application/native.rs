@@ -242,24 +242,34 @@ fn compose(
     deps: &mut BTreeSet<[u8; 32]>,
     capture: &mut Option<(J, String)>,
 ) -> Option<Option<Vec<Datum>>> {
-    if !cfg!(feature = "native-lab") {
-        return Some(None);
-    }
-    let Some(dir) = std::env::var_os("CF_NATIVE") else {
-        return Some(None);
-    };
     let Some(output) = installed.plan.interface.outputs.get(&req.view) else {
         return Some(None);
     };
     let name = String::from_utf16(&output.name.current.to_utf16()).ok()?;
-    if !matches!(
-        name.as_str(),
-        "[UIterminal]" | "[UIswift]" | "[UIgpu]" | "[UIandroid]" | "[UIwidget]" | "webPanel"
-    ) {
+    let symbol = name.strip_prefix('[').and_then(|key| key.strip_suffix(']'));
+    if name != "webPanel"
+        && !symbol
+            .is_some_and(|key| commonfabric_core_compiler::PRESENTATION_SYMBOLS.contains(&key))
+    {
         return Some(None);
     }
-    let file = std::path::PathBuf::from(&dir).join(hex(&p.policy.instance));
-    let cfg: J = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    // Only the installer can add a presentation to this space. A client
+    // cannot choose another provider, plan or template in the request.
+    let file = live
+        .core
+        .store()
+        .path()
+        .with_file_name("presentations")
+        .join(hex(&p.policy.instance));
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        // An ordinary data export may also be named webPanel.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && name == "webPanel" => {
+            return Some(None);
+        }
+        Err(_) => return None,
+    };
+    let cfg: J = serde_json::from_slice(&bytes).ok()?;
     let g = &cfg["graph"];
     let source = cfg["source"].as_str()?;
     let (base, key) = source.rsplit_once('/')?;
@@ -314,13 +324,13 @@ fn compose(
         }
         for key in keys {
             let row = nested.world.rows.get_mut(&key)?;
-            if cfg["test_shape"] == true {
-                row.existence = nested.labels.observe(&row.existence, &restriction).ok()?;
-            } else {
-                for field in row.fields.values_mut() {
-                    field.label = nested.labels.observe(&field.label, &restriction).ok()?;
-                }
-            }
+            restrict_fixture_row(
+                &mut nested.labels,
+                &mut row.existence,
+                row.fields.values_mut(),
+                &restriction,
+                cfg["test_shape"] == true,
+            )?;
         }
     }
     let (caller, display) = nested
@@ -498,13 +508,9 @@ fn compose(
         use commonfabric_core_identity::sha256;
         // Both reads belong to the provider. Never take the displayed level or
         // the identity of the write from presenter text or event arguments.
-        let file = std::path::PathBuf::from(dir).join(format!("approved-{}", hex(&addr)));
-        let approval: J = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
         let digest = hex(&sha256(raw.as_bytes()));
-        if approval["templates"][&name] != digest
-            || approval["source"] != source
-            || approval["providerPlan"] != cfg["providerPlan"]
-            || cursor.is_some()
+        if cursor.is_some()
+            || !cfg["verbs"].as_array()?.contains(&g["reviewVerb"])
             || !g["lets"].as_array()?.is_empty()
         {
             return None;
@@ -522,7 +528,8 @@ fn compose(
         })
         .ok()??;
         if pd.plan.relations[&relation].scope != commonfabric_core_ir::plan::Scope::PerSpace
-            || spec["action"] != contract.action
+            || spec["verb"] != g["reviewVerb"]
+            || spec["version"] != 1
             || spec["slot"] != name
         {
             return None;
@@ -569,9 +576,9 @@ fn compose(
           "presenter":hex(&p.policy.instance),"wrapper":cfg["plan"],"view":req.view.0.to_string(),
           "provider":hex(&addr),"plan":cfg["providerPlan"],"verb":verb.0.to_string(),
           "owner":hex(client::session_key(addr,relation,0).id.as_bytes()),
-          "contract":ReviewTarget::template_hash(export.handler,&contract),"action":contract.action});
+          "contract":ReviewTarget::template_hash(export.handler,&contract),"action":contract.action,"surface":contract.trusted_pattern});
         if adjustable {
-            *capture = Some((shown.clone(), approval["providerPlan"].as_str()?.to_owned()));
+            *capture = Some((shown.clone(), cfg["providerPlan"].as_str()?.to_owned()));
         }
         let descriptor = json!({"manifest":raw,"shown":shown,"locked":locked}).to_string();
         view.insert(
@@ -632,4 +639,68 @@ fn compose(
         return None;
     }
     Some(Some(vec![data]))
+}
+
+// Applying a restriction to row membership and applying one to all its
+// values must be distinguishable here even when both deliveries are refused.
+fn restrict_fixture_row<'a>(
+    labels: &mut LabelDictionary,
+    existence: &mut TimedLabel,
+    fields: impl Iterator<Item = &'a mut Datum>,
+    restriction: &TimedLabel,
+    shape: bool,
+) -> Option<()> {
+    if shape {
+        *existence = labels.observe(existence, restriction).ok()?;
+    } else {
+        for field in fields {
+            field.label = labels.observe(&field.label, restriction).ok()?;
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_kernel::{Atom, Label};
+
+    #[test]
+    fn fixture_restricts_only_the_selected_dimension() {
+        let mut labels = LabelDictionary::new();
+        let restriction = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        for shape in [true, false] {
+            let mut existence = labels.public();
+            let mut field = Datum::new(Value::Bool(false), labels.public());
+            restrict_fixture_row(
+                &mut labels,
+                &mut existence,
+                std::iter::once(&mut field),
+                &restriction,
+                shape,
+            )
+            .unwrap();
+            assert_eq!(
+                labels
+                    .resolve(&existence)
+                    .unwrap()
+                    .confidentiality()
+                    .is_empty(),
+                !shape
+            );
+            assert_eq!(
+                labels
+                    .resolve(&field.label)
+                    .unwrap()
+                    .confidentiality()
+                    .is_empty(),
+                shape
+            );
+        }
+    }
 }

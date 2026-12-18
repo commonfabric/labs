@@ -67,20 +67,7 @@ impl Frame {
         let spec = if pin["template"].is_null() {
             None
         } else {
-            let bytes = match string(pin, "slot")? {
-                "[UIterminal]" => include_bytes!("../../trusted/terminal.json").as_slice(),
-                "[UIandroid]" => include_bytes!("../../trusted/android.json").as_slice(),
-                "[UIswift]" => include_bytes!("../../trusted/swiftUI.json").as_slice(),
-                _ => return Err("No endorsed template".into()),
-            };
-            let endorsements: J =
-                serde_json::from_str(include_str!("../../trusted/endorsements.json"))?;
-            if pin["template"] != hex::encode(sha256(bytes))
-                || pin["template"] != endorsements[string(pin, "slot")?]
-            {
-                return Err("Unapproved template".into());
-            }
-            Some(serde_json::from_slice(bytes)?)
+            Some(serde_json::from_str(string(pin, "template")?)?)
         };
         let ctx = Context {
             pin,
@@ -168,11 +155,12 @@ impl Frame {
             || x > spec["maximum"].as_f64().ok_or("Maximum")?
             || level.len() > 24
             || !level.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-            || hex::encode(sha256(string(&review, "manifest")?.as_bytes())) != pin["template"]
-            || shown["template"] != pin["template"]
+            || review["manifest"] != pin["template"]
+            || shown["template"] != hex::encode(sha256(string(&review, "manifest")?.as_bytes()))
             || spec["slot"] != pin["slot"]
             || shown["slot"] != pin["slot"]
-            || shown["action"] != spec["action"]
+            || !shown["action"].is_string()
+            || !shown["surface"].is_string()
             || shown["wrapper"] != grant["plan"]
             || shown["plan"] != grant["providerPlan"]
             || string(shown, "provider")?

@@ -34,7 +34,17 @@ export default pattern(
             <tui-button action={set} key="l" value={20} text="[l] Low" />
             <tui-button action={set} key="h" value={90} text="[h] High" />
           </tui-pane>
-          <TrustedLock />
+          <tui-button
+            onClick={page.lock}
+            disabled={page.locked}
+            min={0}
+            max={100}
+            title="Studio light"
+            disclosure={"Keep " + String(page.level) + "% until restart"}
+            completed={"Locked at " + String(page.level) + "%"}
+            key="k"
+            text="[k] Lock"
+          />
         </tui-stack>
       ),
       [UIswift]: (
@@ -49,7 +59,17 @@ export default pattern(
             <swift-spacer />
             <swift-button action={set} value={90} text="High" />
           </swift-hstack>
-          <TrustedLock />
+          <swift-button
+            onClick={page.lock}
+            disabled={page.locked}
+            min={0}
+            max={100}
+            title="Studio light"
+            disclosure={"Keep " + String(page.level) + "% until restart"}
+            completed={"Locked at " + String(page.level) + "%"}
+            key=""
+            text="Lock brightness"
+          />
         </swift-vstack>
       ),
       [UIandroid]: (
@@ -57,7 +77,17 @@ export default pattern(
           <android-title text={String(page.level) + "% brightness"} />
           <android-button action={set} value={20} text="Low" />
           <android-button action={set} value={90} text="High" />
-          <TrustedLock />
+          <android-button
+            onClick={page.lock}
+            disabled={page.locked}
+            min={0}
+            max={100}
+            title="Studio light"
+            disclosure={"Keep " + String(page.level) + "% until restart"}
+            completed={"Locked at " + String(page.level) + "%"}
+            key=""
+            text="Lock this level"
+          />
         </android-column>
       ),
       webPanel: (
@@ -65,7 +95,17 @@ export default pattern(
           <web-text text={"Studio light · " + String(page.level) + "%"} />
           <web-button action={set} value={20} text="Low" />
           <web-button action={set} value={90} text="High" />
-          <TrustedLock />
+          <web-button
+            onClick={page.lock}
+            disabled={page.locked}
+            min={0}
+            max={100}
+            title="Studio light"
+            disclosure={"Keep " + String(page.level) + "% until restart"}
+            completed={"Locked at " + String(page.level) + "%"}
+            key=""
+            text="Lock this light"
+          />
         </web-stack>
       ),
     };

@@ -7,9 +7,10 @@ deno check --frozen lower.ts
 deno check --frozen --config ../../deno.jsonc ../../patterns/apps/topics/ui.tsx lamp/main.tsx presentation/main.tsx control/main.tsx card/main.tsx
 (
   cd ../../runtime/core
-  cargo build --locked --features commonfabric-core-cf/native-lab "$@" -p commonfabric-core-server -p commonfabric-core-cf
+  cargo build --locked "$@" -p commonfabric-core-server -p commonfabric-core-cf
 )
 cargo +1.93.0 build --locked --workspace --lib --bins --examples "$@"
+cargo +1.93.0 rustc --locked -p fabric-ui-host --lib --crate-type cdylib "$@"
 profile=debug
 for opt in "$@"; do
   if [[ "$opt" == --release ]]; then profile=release; fi

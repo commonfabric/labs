@@ -30,6 +30,8 @@ private struct Package: Decodable {
     let extent, smallExtent, offset, smallOffset: [Float]?
     let line, smallLine, lines, smallLines: Int?
     let color, muted, highlight: String?
+    let font, smallFont, secondary, smallSecondary, shadow: String?
+    let blur: CGFloat?
   }
   struct Design: Decodable {
     let layout: Layout
@@ -193,7 +195,33 @@ private struct Params {
       let renderer = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format)
       func top(_ y: CGFloat, _ height: CGFloat) -> CGFloat { y }
     #endif
+    // The scene uses CSS pixel sizes, optional numeric weight and a short
+    // fallback list. Use the first family available on the current platform.
+    func font(_ spec: String?) -> LabelFont {
+      let parts = (spec ?? "").split(separator: " ")
+      guard let i = parts.firstIndex(where: { $0.hasSuffix("px") }),
+        let size = Double(parts[i].dropLast(2)), (1...256).contains(size)
+      else { return LabelFont.systemFont(ofSize: 12) }
+      let weight: LabelFont.Weight = i > 0 && parts[0] == "500" ? .medium : .regular
+      let families = parts.dropFirst(i + 1).joined(separator: " ").split(separator: ",")
+      for family in families {
+        let name = family.trimmingCharacters(in: .whitespaces)
+        switch name {
+        case "ui-monospace", "monospace":
+          return LabelFont.monospacedSystemFont(ofSize: CGFloat(size), weight: weight)
+        case "-apple-system", "BlinkMacSystemFont", "sans-serif":
+          return LabelFont.systemFont(ofSize: CGFloat(size), weight: weight)
+        default:
+          if let native = LabelFont(name: name, size: CGFloat(size)) { return native }
+        }
+      }
+      return LabelFont.systemFont(ofSize: CGFloat(size), weight: weight)
+    }
     func drawText() {
+      let shadow = NSShadow()
+      shadow.shadowOffset = .zero
+      shadow.shadowColor = pass.shadow.map { color($0) }
+      shadow.shadowBlurRadius = pass.blur ?? 0
       let paragraph = NSMutableParagraphStyle()
       paragraph.alignment = .center
       let step = CGFloat((small ? pass.smallLine : pass.line) ?? 15)
@@ -201,7 +229,7 @@ private struct Params {
       paragraph.maximumLineHeight = step
       paragraph.minimumLineHeight = step
       let attributes: [NSAttributedString.Key: Any] = [
-        .font: LabelFont.systemFont(ofSize: small ? 11 : 14, weight: .medium),
+        .font: font(small ? pass.smallFont : pass.font), .shadow: shadow,
         .foregroundColor: color(active ? pass.highlight : pass.color), .paragraphStyle: paragraph,
       ]
       let title = node.text as NSString
@@ -221,7 +249,7 @@ private struct Params {
         in: CGRect(x: 2, y: top(used + 1, step + 1), width: w - 4, height: step + 1),
         withAttributes: [
           .foregroundColor: color(pass.muted),
-          .font: LabelFont.monospacedSystemFont(ofSize: small ? 9 : 11, weight: .regular),
+          .font: font(small ? pass.smallSecondary : pass.secondary), .shadow: shadow,
           .paragraphStyle: paragraph,
         ])
     }

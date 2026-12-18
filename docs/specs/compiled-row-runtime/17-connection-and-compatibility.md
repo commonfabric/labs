@@ -35,7 +35,9 @@ named features.
   is sent and predicts nothing. The `cf` command, the file-system mount,
   the agent harness, a background service, and a native application that
   shows rows are row clients. The server accepts the same messages from
-  both and runs them the same way.
+  both and runs them the same way. The proposed
+  [native presentations](09-client-and-rendering.md#native-presentations-proposal)
+  use row clients, including when several renderers share a Rust decoder.
 - **CONN-2.** Everything a row client is sent is in the one byte encoding of
   [SERVER-9](11-server-host.md#transport), which is published with a file of
   vectors. A decoder in each language a shipped client is written in (Rust,

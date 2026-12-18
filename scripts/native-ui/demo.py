@@ -84,8 +84,8 @@ def constellation():
         except KeyboardInterrupt:
             pass
         finally:
-            stop(ui)
             (Path.cwd().parent / "close").touch()
+            stop(ui)
             browser.wait(timeout=15)
 
 
@@ -130,7 +130,7 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
     shutil.copy(base / "presentation/main.tsx.assets", work / "scene.assets")
     for script in base.glob("*.py"):
         shutil.copy(script, work / script.name)
-    for folder in ["lamp", "presentation", "card", "control", "trusted", "client"]:
+    for folder in ["lamp", "presentation", "card", "control", "client"]:
         shutil.copytree(base / folder, work / folder)
     os.chdir(work)
     if seed and gpu and options.count is None:

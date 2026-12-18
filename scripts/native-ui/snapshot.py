@@ -3,7 +3,7 @@
 import json
 from collections import Counter
 from pathlib import Path
-from wire import dispatch, one, read
+from wire import FuelLimit, dispatch, one, read
 
 
 def sample(path, count):
@@ -25,6 +25,17 @@ def chunks(text):
     return parts[0], parts[1:]
 
 
+def commit_batch(address, rows):
+    try:
+        dispatch(address, {"rows": rows})
+    except FuelLimit:
+        if len(rows) == 1:
+            raise
+        mid = len(rows) // 2
+        commit_batch(address, rows[:mid])
+        commit_batch(address, rows[mid:])
+
+
 def replay(board, rows):
     def send(verb, items):
         batch = []
@@ -33,13 +44,13 @@ def replay(board, rows):
             row = dict(enumerate(item))
             cost = len(json.dumps(row, ensure_ascii=False).encode("utf-16le", errors="surrogatepass"))
             if batch and (len(batch) == 40 or size + cost > 360000):
-                dispatch(board + "/" + verb, {"rows": batch})
+                commit_batch(board + "/" + verb, batch)
                 batch = []
                 size = 0
             batch.append(row)
             size += cost
         if batch:
-            dispatch(board + "/" + verb, {"rows": batch})
+            commit_batch(board + "/" + verb, batch)
         print(f"Committed {len(items)} rows via {verb}", flush=True)
 
     send("file", [(t["author"]["name"], *chunks(t["body"]), t["title"]) for t in rows])

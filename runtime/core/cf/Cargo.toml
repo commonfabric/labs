@@ -5,8 +5,6 @@ edition = "2024"
 publish = false
 
 [features]
-# Only the loopback lab browser bridge runs a session as a trusted UI host.
-native-lab = ["commonfabric-core-server/native-lab"]
 embed-assets = ["commonfabric-core-server/embed-assets"]
 
 [[bin]]

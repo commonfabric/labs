@@ -1,6 +1,10 @@
 //! A host owns one signed lease and the activation state of its current frame.
 mod ffi;
 mod frame;
+mod frames;
+#[cfg(test)]
+mod refusals;
+pub use frames::Frames;
 
 use commonfabric_core_client::{
     Client, Credentials, Delivery, Edit, Journal, Label, Read, Result, parse_lenient, random,
@@ -8,17 +12,12 @@ use commonfabric_core_client::{
 use commonfabric_core_identity::SigningKey;
 use frame::{Action, Frame, fill};
 use serde_json::{Value as J, json};
-use std::{
-    fs, io,
-    path::Path,
-    sync::{Arc, mpsc},
-    thread,
-};
+use std::{fs, io, path::Path, sync::Arc, thread};
 use tokio::sync::{mpsc as channel, oneshot};
 use zeroize::Zeroizing;
 
 pub struct Stream {
-    pub frames: mpsc::Receiver<J>,
+    pub frames: Frames,
     events: channel::Sender<J>,
     stop: oneshot::Sender<()>,
 }
@@ -36,6 +35,7 @@ impl Stream {
             return Err(io::Error::other("Invalid app"));
         }
         let slot = match target {
+            "web" => "webPanel",
             "android" => "[UIandroid]",
             "widget" => "[UIwidget]",
             "terminal" => "[UIterminal]",
@@ -50,7 +50,7 @@ impl Stream {
         if pin["slot"] != slot {
             return Err(io::Error::other("Unexpected slot"));
         }
-        let (tx, frames) = mpsc::sync_channel(8);
+        let (tx, frames) = frames::channel();
         let (events, rx) = channel::channel(8);
         let (stop, exit) = oneshot::channel();
         let root = base.to_owned();
@@ -95,14 +95,11 @@ impl Stream {
     }
 }
 
-async fn drive(
+async fn connect(
     base: &Path,
-    env: J,
-    pin: J,
-    mut events: channel::Receiver<J>,
-    frames: mpsc::SyncSender<J>,
-    mut cursor: u64,
-) -> Result<()> {
+    env: &J,
+    scope: Option<commonfabric_core_identity::Scope>,
+) -> Result<Client> {
     let setting = |key: &str| env[key].as_str().ok_or("Missing session configuration");
     let server = setting("CF_SERVER")?;
     server
@@ -113,7 +110,7 @@ async fn drive(
     let creds = Credentials {
         signer: SigningKey::from_seed(bytes.as_slice().try_into()?),
         chain: vec![],
-        scope: None,
+        scope,
         deployment: Some(setting("CF_DEPLOYMENT")?.parse()?),
     };
     let mut client = Client::connect(
@@ -124,6 +121,18 @@ async fn drive(
     )
     .await?;
     client.manual_recovery();
+    Ok(client)
+}
+
+async fn drive(
+    base: &Path,
+    env: J,
+    pin: J,
+    mut events: channel::Receiver<J>,
+    frames: frames::Publisher,
+    mut cursor: u64,
+) -> Result<()> {
+    let mut client = connect(base, &env, None).await?;
     let address = parse_lenient(pin["follow"].as_str().ok_or("Missing view")?, None)?;
     let salt = random::<32>()?;
     let trace = |op: &str, id: u64| {
@@ -213,7 +222,7 @@ fn deliver(
     receipt: &J,
     pin: &J,
     salt: &[u8; 32],
-    frames: &mpsc::SyncSender<J>,
+    frames: &frames::Publisher,
     frame: &mut Frame,
     generation: u64,
 ) -> Result<()> {
@@ -235,9 +244,7 @@ fn deliver(
             return Err("Expected a read-only widget".into());
         }
         *frame = next;
-        frames
-            .try_send(json!({"root":root,"cursor":generation}))
-            .map_err(|_| "Renderer unavailable")?;
+        frames.publish(json!({"root":root,"cursor":generation}))?;
     }
     Ok(())
 }

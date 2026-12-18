@@ -346,7 +346,7 @@ impl Client {
         .await
     }
 
-    /// Experimental trusted shell entry point. The local host supplies the
+    /// Trusted shell entry point. The local host supplies the
     /// exact reviewed descriptor and receipt after activation in its own UI.
     pub async fn mounted_gesture(
         &mut self,
@@ -373,11 +373,12 @@ impl Client {
         let presenter = shown["presenter"].as_str().ok_or("Missing presenter")?;
         if self.branch.is_some()
             || msg["locked"] != false
-            || pin["template"] != hex::encode(hash)
-            || shown["template"] != pin["template"]
+            || pin["template"] != raw
+            || shown["template"] != hex::encode(hash)
             || shown["slot"] != pin["slot"]
             || spec["slot"] != pin["slot"]
-            || spec["action"] != shown["action"]
+            || !shown["action"].is_string()
+            || !shown["surface"].is_string()
             || spec["verb"] != t.export.name
             || pin["verbs"][&t.export.name] != address.to_string()
             || shown["verb"].as_str() != Some(t.export.id.to_string().as_str())
@@ -412,9 +413,19 @@ impl Client {
         let digest = hex::encode(sha256(&serde_json::to_vec(
             &values.iter().collect::<Vec<_>>(),
         )?));
-        let payload=json!({"plan_hash":shown["plan"],"template_hash":shown["contract"],"action_node":shown["action"],
-            "instance":provider,"owning_row":shown["owner"],"positions":{"space":position},"disclosed_digest":digest,
-            "user_inputs":{},"nonce":hex::encode(id),"gesture_time":m.created_at_ms as u64}).to_string();
+        let payload = json!({
+            "plan_hash": shown["plan"],
+            "template_hash": shown["contract"],
+            "action_node": shown["action"],
+            "instance": provider,
+            "owning_row": shown["owner"],
+            "positions": {"space": position},
+            "disclosed_digest": digest,
+            "user_inputs": {},
+            "nonce": hex::encode(id),
+            "gesture_time": m.created_at_ms as u64
+        })
+        .to_string();
         let mut path = sub.to_le_bytes().to_vec();
         path.extend(view.to_le_bytes());
         path.extend(payload.as_bytes());

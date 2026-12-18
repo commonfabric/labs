@@ -55,7 +55,7 @@ def check_presentation(alias, targets):
     try:
         for addr in addrs:
             check(response(addr, outside))
-            check(response(addr, env, {"forged": 3}))
+            check(response(addr, env, arg={"forged": 3}))
         print(
             "Unrelated signer and forged cursor parameter rejected on all Topics targets"
         )

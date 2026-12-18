@@ -1,7 +1,30 @@
 """Installer and test utilities. Native sessions do not import these helpers."""
 
 from lab import *
-import atexit, secrets, select
+import atexit, secrets, select, queue, threading
+
+
+class Lines:
+    """Wait for complete lines, including those already buffered by TextIO."""
+
+    def __init__(self, stream):
+        self.lines = queue.Queue()
+
+        def pump():
+            try:
+                for line in stream:
+                    self.lines.put(line)
+            finally:
+                self.lines.put("")
+
+        threading.Thread(target=pump, daemon=True).start()
+
+    def get(self, timeout):
+        try:
+            return self.lines.get(timeout=timeout)
+        except queue.Empty as exc:
+            raise TimeoutError("No native frame") from exc
+
 
 
 class FuelLimit(RuntimeError):
@@ -46,7 +69,9 @@ class Session:
                 and detail.get("Limit", {}).get("limit") == "fuel"
             ):
                 raise FuelLimit("Batch exceeded the operation budget")
-            raise RuntimeError(f"Session {op} failed ({reply.get('status', 'missing status')})")
+            message = reply.get("message")
+            reason = f" {message[:240]!r}" if isinstance(message, str) else ""
+            raise RuntimeError(f"Session {op} failed ({reply.get('status', 'missing status')}){reason}")
         return data["reply"]
 
 
@@ -69,8 +94,10 @@ def u(n):
 
 
 def encode(x):
-    if x is None or isinstance(x, bool):
-        raise ValueError("Expected numeric, string or structured demo arguments")
+    if x is None:
+        return bytes([6])
+    if isinstance(x, bool):
+        return bytes([1, int(x)])
     if isinstance(x, list):
         return bytes([8]) + u(len(x)) + b"".join(map(encode, x))
     if isinstance(x, str):

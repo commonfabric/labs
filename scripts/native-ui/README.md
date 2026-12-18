@@ -30,12 +30,13 @@ verbs. A test fixture can tighten the transient provider projection before query
 evaluation. A subsequent write checks that the two streams close on loss of
 access. On separate lights, the test drives a Ratatui activation, a SwiftUI
 activation, an Android template activation through the Rust host and a web
-bridge request. The mobile test follows a widget, opens an item, posts a reply
-and checks the widget update. It runs on the Mac without a simulator. It also
-checks that ordinary calls, changed disclosures, template replacements, switched
-providers, stale frames, other sessions, read-only access and restricted fields
-cannot complete the lock. The temporary directory and snapshots disappear on
-exit.
+bridge request. The test compiles a second web button label after building
+the\nhosts and checks the newly installed wording before activation. The mobile
+test follows a widget, opens an item, posts a reply and checks the widget
+update. It runs on the Mac without a simulator. It also checks that ordinary
+calls, changed disclosures, template replacements, switched providers, stale
+frames, other sessions, read-only access and restricted fields cannot complete
+the lock. The temporary directory and snapshots disappear on exit.
 
 ## Mobile apps and home screen widgets
 
@@ -190,47 +191,49 @@ carries that SHA-256 digest. CSS belongs to the browser host.
   `host/` opens the signed client directly. Ratatui uses its Rust API. SwiftUI
   uses the C interface and Android calls the same functions through JNI. The
   library decodes deliveries and resolves opaque control handles against the
-  current frame. The browser experiment still uses `render.py` and `cf session`.
-  Python also launches the disposable server and installs fixtures.
+  current frame. The light web panel uses this same host through its C
+  interface. The WebGL scene uses `render.py` and `cf session` for ordinary
+  interactions. Python also launches the disposable server and installs
+  fixtures.
 - Ordinary controls carry arguments for a new signed event. The server withholds
   those controls when the composition sees confidential data.
 
 ## One reviewed action
 
-The light provider protects its locked field with
-`TrustedActionWriteWithIntegrity`. The presenter mounts `<TrustedLock />` once
-under each root. The lowering pass places the bytes of the matching template
-from `trusted/` in its graph. The web example uses the named output `webPanel`
-and a local web renderer. The original `[UI]` still points to the provider. The
-regular browser shell does not handle this experiment.
+The [light provider](lamp/main.tsx) declares the protected write with
+`TrustedActionWriteWithIntegrity` and binds its web button to the same handler.
+The [presentation](authored/Light.tsx) returns `...page` and adds platform
+buttons with `onClick={page.lock}`, a numeric disclosure and a disabled state.
+`webPanel` is the demo's loopback panel. The original `[UI]` stays on the
+provider. The regular browser shell does not render these extra outputs.
 
-The installer checks each template against the separately maintained SHA-256
-pins in `trusted/endorsements.json`. It registers the approved fixture provider
-and the presenter plans. The shell checks its own pin, reserves the control and
-binds activation to a single displayed frame. The native host keeps gesture
-receipts and template pins in Rust. The web bridge and protocol tests use the
-experimental session operation `gesture`. Only the `native-lab` build in
-`prepare.sh` enables the server extension and the signing operation. The trusted
-bridge starts a dedicated session with `CF_NATIVE_SHELL` set to its local
-registration. Never expose this signing channel to patterns. The bridge loads
-its pins once when the session starts. The server refuses mounted reviews if the
-deployment configures its own reviewed actions for the provider or a plan
-allowlist.
+The lowering pass extracts the target's wording and field bindings from JSX. The
+installer records the compiled graph beside the disposable space store in
+`presentations/` and supplies the selected declaration to each host. An author
+can edit the wording and reinstall without adding a hash to a client or server.
+The provider's installed write policy supplies the action and surface. The
+renderer reserves the control, and only the Rust host holds its receipt. The
+browser sends an opaque activation token. The CLI session cannot sign a review
+supplied on standard input.
 
 A single signed interaction binds the presenter subscription, view, delivery,
-platform template, provider contract, row, disclosure and event ID. The server
-retains the disclosure bytes that match the signed snapshot digest. With
-`CF_NATIVE` set, the server checks the live receipt, repeats the composition
-under the caller at admission and requires the same disclosed terms. The
-existing CFC review verifier checks the write and the sequencer records the
-claim. An expired receipt requires reopening the view. A stale review can leave
-a pending entry in the disposable CLI journal.
+platform template, provider contract, row, disclosure and event ID. The template
+digest identifies what was displayed. It conveys no approval of the author. The
+server checks the live receipt, recomputes the disclosure under the caller, and
+requires the same terms. The CFC review verifier checks the write and the
+sequencer records the claim. Configured deployment review rules take precedence.
+A stale receipt requires a fresh display and gesture.
 
-This experiment supports one zero-argument action over a public numeric value
-and a boolean guard on one space-scoped row. A confidential disclosure fails
-closed. The installer, local renderer, signing process and their files are
-trusted. The protocol cannot prove that the signer drew the approved pixels or
-that someone pressed the control. Production use needs authenticated
-installation metadata, an isolated trusted surface, protected signing keys,
-review renewal and labeled capture support. Use fictional data for the trusted
-action.
+This prototype lets any pattern author declare an action. Its trusted local
+installer binds a presentation to one provider and both plan versions. Only a
+zero-argument action over a public numeric value and a boolean guard on one
+space-scoped row is supported. A confidential disclosure fails closed. Use
+fictional data and disposable signing keys on loopback. The negative tests
+exercise invalid receipts inside a test build of the host.
+
+Cross-pattern confirmation is a
+[proposed client profile](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md#native-presentations-proposal).
+The prototype cannot prove what pixels a person saw. Release requires an
+isolated review surface, protected keys and a way to verify statements signed by
+trusted publishers over each target binding and its provider contract. Publisher
+verification and the cross-plan trust ruling remain open.

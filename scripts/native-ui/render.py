@@ -1,7 +1,7 @@
 """Decode native nodes and dispatch an action only if the current tree offers it."""
 
 from lab import *
-import secrets, threading, queue, hashlib, re
+import secrets, threading, queue
 
 
 def decode(raw):
@@ -17,6 +17,8 @@ def decode(raw):
             )
     if not all(isinstance(x, str) for x in [action, key, kind, style, text]):
         raise ValueError("Invalid label")
+    if kind.startswith("trusted-"):
+        raise ValueError("Unexpected trusted control")
     return dict(
         action=action,
         children=children,
@@ -52,68 +54,6 @@ def fill(value, event, viewer):
     return value
 
 
-def shell(tree, cfg, receipt):
-    # Strip the marker before rendering. Ordinary nodes can never select the
-    # review opcode. Only this host can mint a current frame's activation key.
-    def ordinary(node):
-        if node["kind"].startswith("trusted-"):
-            raise ValueError("Unexpected trusted mount")
-        if cfg.get("template") and node["key"] and node["key"] == template["key"]:
-            raise ValueError("Reserved gesture")
-        for child in node["children"]:
-            ordinary(child)
-
-    if not cfg.get("template"):
-        ordinary(tree)
-        return None
-    markers = [c for c in tree["children"] if c["kind"] == "trusted-slot"]
-    (marker,) = markers
-    tree["children"].remove(marker)
-    review = json.loads(marker["action"])
-    shown = review["shown"]
-    raw = review["manifest"]
-    template = json.loads(raw)
-    ordinary(tree)
-    grant = cfg["grant"]
-    pin = json.loads((E / "trusted/endorsements.json").read_text())[cfg["slot"]]
-    if not (
-        hashlib.sha256(raw.encode()).hexdigest()
-        == cfg["template"]
-        == shown["template"]
-        == pin
-        and template["slot"] == cfg["slot"] == shown["slot"]
-        and shown["provider"] == grant["source"].split("cfrow1:")[-1]
-        and shown["presenter"] == grant["address"].split("cfrow1:")[-1]
-        and shown["wrapper"] == grant["plan"]
-        and shown["plan"] == grant["providerPlan"]
-        and shown["action"] == template["action"]
-        and re.fullmatch(r"[0-9]{1,3}(?:[.][0-9]+)?", shown["level"])
-    ):
-        raise ValueError("Unapproved review")
-    for key in ["render_seq", "position", "user_position", "sub_id"]:
-        review[key] = receipt[key]
-    token = "" if review["locked"] else secrets.token_hex(32)
-    detail = (
-        template["completed"].replace("{level}", shown["level"])
-        if review["locked"]
-        else template["text"].replace("{level}", shown["level"])
-    )
-    caption = template["title"] + " · " + detail
-    button = template["label"] if token else ""
-    panel = dict(
-        kind="trusted-" + template["kind"],
-        children=[],
-        key=template["key"],
-        size=4,
-        style=caption,
-        text=button,
-        value=0,
-        action=token,
-    )
-    tree["children"].append(panel)
-    return (token, review, cfg["verbs"][template["verb"]])
-
-
 def stream(app, target, focus="0"):
     if focus != "0" and target not in ("gpu", "web"):
         raise ValueError("Unexpected focus")
@@ -121,7 +61,7 @@ def stream(app, target, focus="0"):
         raise ValueError("Unknown target")
     cfg = json.loads((D / f"{app}-{target}.json").read_text())
     if cfg.get("template"):
-        env["CF_NATIVE_SHELL"] = str(D / f"{app}-{target}.json")
+        raise ValueError("Reviewed controls require the Rust host")
     inbox = queue.Queue(maxsize=16)
 
     def pump(src, kind):
@@ -156,7 +96,7 @@ def stream(app, target, focus="0"):
             count=1,
             parameters=struct.pack("<IBd", 1, 3, int(focus)).hex(),
         )
-        tree = review = None
+        tree = None
         pending = set()
         deferred = False
         try:
@@ -170,20 +110,10 @@ def stream(app, target, focus="0"):
                     if not tree or not msg["action"] or not matches(tree, msg):
                         raise ValueError("Invalid control")
                     seq += 1
-                    if review and msg["action"] == review[0]:
-                        pending.add(seq)
-                        send(
-                            id=seq,
-                            op="gesture",
-                            address=review[2],
-                            event=secrets.token_hex(32),
-                            review=review[1],
-                        )
-                        review = None
-                    elif msg["action"] == "select":
+                    if msg["action"] == "select":
                         send(id=sub, op="cancel")
                         sub = seq
-                        tree = review = None
+                        tree = None
                         pending.clear()
                         deferred = False
                         send(
@@ -195,8 +125,6 @@ def stream(app, target, focus="0"):
                         )
                     else:
                         b = json.loads(msg["action"])
-                        if review and cfg["verbs"][b["verb"]] == review[2]:
-                            raise ValueError("Review required")
                         pending.add(seq)
                         send(
                             id=seq,
@@ -232,7 +160,6 @@ def stream(app, target, focus="0"):
                         raise RuntimeError("View removed")
                     (node,) = edit["fields"].values()
                     tree = decode(node)
-                    review = shell(tree, cfg, reply)
                     changed = True
                 if not tree:
                     raise RuntimeError("View unavailable")

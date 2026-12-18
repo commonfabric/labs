@@ -13,6 +13,10 @@ import {
 
 import { constellation } from "./Constellation.tsx";
 
+// The host fills this display name at activation. The signed session
+// establishes the principal independently of this text.
+declare const viewer: string;
+
 // The public contract names the nested slots that describe returns by position.
 interface Summary {
   author: string;
@@ -88,7 +92,6 @@ export default pattern(
     const stars = windowOf(items, "number", selected, 7);
     const detail = page.detail({ number: selected, start: 0 });
     const topic = detail.threads[0];
-    // The target dialect binds viewer to the name in the host registration.
     const rename = (text: string) =>
       page.update({
         author: viewer,

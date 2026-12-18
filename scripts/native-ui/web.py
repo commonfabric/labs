@@ -2,7 +2,26 @@
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from lab import *
+import ctypes as c
 import secrets, threading
+
+
+def bindings():
+    name = "libfabric_ui_host" + (".dylib" if sys.platform == "darwin" else ".so")
+    lib = c.CDLL(str(D / "build/debug" / name))
+    for symbol, result, *arguments in [
+        ("ui_open", c.c_void_p, c.c_char_p, c.c_char_p, c.c_char_p, c.c_uint64),
+        ("ui_next", c.c_void_p, c.c_void_p),
+        ("ui_release", None, c.c_void_p),
+        ("ui_event", c.c_bool, c.c_void_p, c.c_char_p, c.c_size_t),
+        ("ui_stop", None, c.c_void_p),
+        ("ui_close", None, c.c_void_p),
+    ]:
+        fn = getattr(lib, symbol)
+        fn.restype = result
+        fn.argtypes = arguments
+    return lib
+
 
 path = "/" + secrets.token_urlsafe(24) + "/"
 nonce = secrets.token_urlsafe(24)
@@ -15,7 +34,11 @@ closed = False
 def listen():
     global frame, closed
     try:
-        for line in host.stdout:
+        while ptr := lib.ui_next(host):
+            try:
+                line = c.string_at(ptr) + b"\n"
+            finally:
+                lib.ui_release(ptr)
             with ready:
                 frame = line
                 ready.notify_all()
@@ -82,21 +105,30 @@ class Display(BaseHTTPRequestHandler):
                 for n in options
             ):
                 return self.send_error(409)
-            host.stdin.write(json.dumps(event).encode() + b"\n")
-            host.stdin.flush()
+            data = json.dumps(dict(action=event["action"], value=event["value"], text="")).encode()
+            if not lib.ui_event(host, data, len(data)):
+                return self.send_error(409)
         self.send_response(204)
         self.end_headers()
 
 
 if __name__ == "__main__":
-    with ThreadingHTTPServer(("127.0.0.1", 0), Display) as server, sp.Popen(
-        [sys.executable, "render.py", sys.argv[1], "web"], stdin=sp.PIPE, stdout=sp.PIPE
-    ) as host:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Display) as server:
+        lib = bindings()
+        host = lib.ui_open(os.fsencode(D), sys.argv[1].encode(), b"web", 0)
+        if not host:
+            raise RuntimeError("Web subscription unavailable")
         authority = "127.0.0.1:" + str(server.server_port)
         origin = "http://" + authority
-        threading.Thread(target=listen, daemon=True).start()
+        reader = threading.Thread(target=listen)
+        reader.start()
         print(origin + path, flush=True)
         try:
             server.serve_forever()
         finally:
-            host.stdin.close()
+            with ready:
+                closed = True
+                ready.notify_all()
+            lib.ui_stop(host)
+            reader.join()
+            lib.ui_close(host)

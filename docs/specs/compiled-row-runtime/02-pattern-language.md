@@ -665,6 +665,15 @@ ends.
 
 ### Views
 
+The [native presentation proposal](09-client-and-rendering.md#native-presentations-proposal)
+adds optional target outputs alongside the web view. In the prototype a
+separate presenter returns `...page` and writes overrides such as
+`[UIterminal]` and `[UIswift]`. The lowering pass preserves the original web
+view and compiles the overrides to ordinary data outputs. The provider
+declares its protected write once. Each target can bind its own button to
+the exported verb. Cross-plan confirmation remains a proposal under LANG-121
+and LANG-122.
+
 - **LANG-52.** A view is JSX in the record a pattern returns, as the
   record's `[UI]` property. It uses the existing `cf-*` components and
   their two-way bindings, such as `$value`. A JSX expression is a _view

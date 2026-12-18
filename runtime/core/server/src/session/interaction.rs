@@ -499,9 +499,7 @@ impl Renders {
         now: u64,
         validity: u64,
     ) -> Option<Render> {
-        if !cfg!(feature = "native-lab")
-            || std::env::var_os("CF_NATIVE").is_none()
-            || r.instance_handle == event.instance
+        if r.instance_handle == event.instance
             || r.row_handle != event.instance
             || event.owning_row.is_some()
             || r.action_node != 0

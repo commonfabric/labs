@@ -116,7 +116,7 @@ fn draw(
         }
         "trusted-tui-button" => {
             let body = format!("{}     {}", string(n, "style"), string(n, "text"));
-            let panel = Block::bordered().title(" Fabric · verified ").cyan();
+            let panel = Block::bordered().title(" Fabric · action details ").cyan();
             f.render_widget(
                 Paragraph::new(
                     if area.width >= 78

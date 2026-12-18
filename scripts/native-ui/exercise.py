@@ -34,13 +34,13 @@ class Pair:
                 )
             )
         self.t, self.s = self.clients
+        self.outputs = [Lines(p.stdout) for p in self.clients]
 
     def frame(self, key, expected, swiftExpected=None):
         self.index += 1
         images = []
-        for i, p in enumerate(self.clients):
-            assert select.select([p.stdout], [], [], 15)[0], ("No push", key, i)
-            raw = p.stdout.readline()
+        for i, lines in enumerate(self.outputs):
+            raw = lines.get(15)
             assert raw, ("Stopped", key, i)
             result = json.loads(raw)
             images.append(result if i == 0 else " ".join(result))

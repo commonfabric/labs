@@ -49,6 +49,8 @@ export default pattern((s: PatternState<Light>) => {
       <section>
         <h1>Studio light</h1>
         <p>{s.level}% brightness</p>
+        <p>Keep {s.level}% until restart</p>
+        <button type="button" onClick={lock(s)}>Lock this light</button>
         <p>{s.locked ? "Locked" : "Adjustable"}</p>
         <button type="button" onClick={() => set({ level: 20 })}>Low</button>
         <button type="button" onClick={() => set({ level: 90 })}>High</button>

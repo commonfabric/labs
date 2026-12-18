@@ -7,7 +7,7 @@ use std::{
 };
 
 struct UiHost {
-    frames: Mutex<mpsc::Receiver<J>>,
+    frames: Mutex<Frames>,
     events: channel::Sender<J>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
 }

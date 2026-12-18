@@ -51,7 +51,6 @@ with tempfile.TemporaryDirectory(dir=BASE) as tmp:
             env,
             CF_SIGNING_SEED_FILE=tmp + "/seed",
             TOKIO_WORKER_THREADS="2",
-            CF_NATIVE=str(BASE / "native"),
         ),
         stderr=sp.PIPE,
         text=True,

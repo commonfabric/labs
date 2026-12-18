@@ -105,7 +105,10 @@
       if (n.kind === "web-button") return button(n);
       if (n.kind !== "trusted-web-button") throw Error("Unknown control");
       const panel = create("aside", "");
-      panel.append(create("small", "✓ Fabric · verified"), create("p", n.style));
+      panel.append(
+        create("small", "Fabric · action details"),
+        create("p", n.style),
+      );
       if (n.action) panel.append(button(n));
       return panel;
     }));

@@ -2099,16 +2099,15 @@ impl Execution<'_> {
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
                 // System decisions are always present. Leave a provider with
                 // deployment review rules entirely on its configured path.
-                let lab = cfg!(feature = "native-lab")
-                    && settings.is_some_and(|policy| {
-                        let plan = crate::auth::hex(&installed.hash.0);
-                        policy.endorsed_plans.is_empty()
-                            && !policy
-                                .reviewed_actions
-                                .iter()
-                                .any(|action| action.plan == plan)
-                    });
-                let mounted = if lab
+                let can_mount = settings.is_some_and(|policy| {
+                    let plan = crate::auth::hex(&installed.hash.0);
+                    policy.endorsed_plans.is_empty()
+                        && !policy
+                            .reviewed_actions
+                            .iter()
+                            .any(|action| action.plan == plan)
+                });
+                let mounted = if can_mount
                     && template.is_none()
                     && target.is_some()
                     && message.evidence.is_some()

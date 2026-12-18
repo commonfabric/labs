@@ -189,7 +189,7 @@ struct Render: View {
         case "swift-spacer": Spacer()
         case "trusted-swift-button":
             VStack(alignment: .leading, spacing: 9) {
-                Label("Fabric · verified", systemImage: "checkmark.shield.fill").font(.caption.bold())
+                Label("Fabric · action details", systemImage: "doc.text").font(.caption.bold())
                 Text(node.style).fixedSize(horizontal: false, vertical: true)
                 if !node.action.isEmpty {
                     Button(node.text) { send(Event(node)) }.buttonStyle(.borderedProminent)

@@ -122,6 +122,95 @@ for (const decl of file.statements) {
 const digest = components.size ? bundleScene() : undefined;
 const sceneTags = ["gpu-surface", "gpu-point"];
 const mounts: Record<string, string> = {};
+let reviewVerb: string | undefined;
+
+// A reviewed button binds a provider verb directly. The provider's write
+// policy supplies its action and surface. Keep the disclosure declarative.
+function reviewButton(tag: ts.JsxSelfClosingElement, kind: string) {
+  const fields = new Map<string, ts.Expression>();
+  for (const a of tag.attributes.properties) {
+    if (!ts.isJsxAttribute(a) || !a.initializer) {
+      throw Error("Expected explicit attribute");
+    }
+    const value = ts.isJsxExpression(a.initializer)
+      ? a.initializer.expression
+      : a.initializer;
+    const key = a.name.getText();
+    if (!value || fields.has(key)) {
+      throw Error("Missing or duplicate attribute");
+    }
+    fields.set(key, value);
+  }
+  function take(key: string) {
+    const expr = fields.get(key);
+    if (!expr) throw Error("Missing " + key);
+    fields.delete(key);
+    return expr;
+  }
+  function literal(key: string) {
+    const expr = take(key);
+    if (!ts.isStringLiteral(expr)) throw Error("Expected literal " + key);
+    return expr.text;
+  }
+  function bound(key: string) {
+    const expr = take(key);
+    if (!ts.isNumericLiteral(expr)) throw Error("Expected number");
+    return Number(expr.text);
+  }
+  function member(expr: ts.Expression, type: string) {
+    if (
+      !ts.isPropertyAccessExpression(expr) ||
+      expr.expression.getText() !== "page" ||
+      methods.get(expr.name.text)?.getText() !== type
+    ) throw Error("Invalid provider binding");
+    return expr.name.text;
+  }
+  function caption(key: string) {
+    const expr = take(key);
+    const plus = ts.SyntaxKind.PlusToken;
+    if (
+      !ts.isBinaryExpression(expr) || expr.operatorToken.kind !== plus ||
+      !ts.isStringLiteral(expr.right) || !ts.isBinaryExpression(expr.left) ||
+      expr.left.operatorToken.kind !== plus ||
+      !ts.isStringLiteral(expr.left.left) ||
+      !ts.isCallExpression(expr.left.right) ||
+      expr.left.right.expression.getText() !== "String" ||
+      expr.left.right.arguments.length !== 1 ||
+      [expr.left.left.text, expr.right.text].some((s) => s.includes("{level}"))
+    ) {
+      throw Error("Expected one numeric disclosure");
+    }
+    return {
+      field: member(expr.left.right.arguments[0], "number"),
+      text: expr.left.left.text + "{level}" + expr.right.text,
+    };
+  }
+  const verb = member(take("onClick"), "Verb<void>");
+  const disclosure = caption("disclosure");
+  const completed = caption("completed");
+  const spec = {
+    version: 1,
+    slot: active,
+    kind,
+    verb,
+    field: disclosure.field,
+    title: literal("title"),
+    text: disclosure.text,
+    label: literal("text"),
+    key: literal("key"),
+    disabledBy: member(take("disabled"), "boolean"),
+    completed: completed.text,
+    minimum: bound("min"),
+    maximum: bound("max"),
+  };
+  if (
+    fields.size || disclosure.field !== completed.field ||
+    (reviewVerb && reviewVerb !== verb) ||
+    spec.minimum > spec.maximum || !spec.label
+  ) throw Error("Incompatible reviewed control");
+  reviewVerb = verb;
+  return JSON.stringify(spec);
+}
 let active = "";
 let root: ts.Node;
 function emit(n: ts.Node, tags?: string[]): string {
@@ -140,29 +229,17 @@ function emit(n: ts.Node, tags?: string[]): string {
   if (tags && (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n))) {
     const tag = ts.isJsxElement(n) ? n.openingElement : n;
     const kind = tag.tagName.getText(file);
-    if (kind === "TrustedLock") {
+    if (
+      tag.attributes.properties.some((a) =>
+        ts.isJsxAttribute(a) && a.name.getText() === "onClick"
+      )
+    ) {
       if (
-        ["[UIgpu]", "[UIwidget]"].includes(active) ||
-        !ts.isJsxSelfClosingElement(n) ||
-        tag.attributes.properties.length ||
-        n.parent !== root || mounts[active] || actions.review
-      ) throw Error("Expected one direct, unmodified trusted mount");
-      const platform = active === "[UIterminal]"
-        ? "terminal"
-        : active === "[UIswift]"
-        ? "swiftUI"
-        : active === "[UIandroid]"
-        ? "android"
-        : "web";
-      const raw = Deno.readTextFileSync("trusted/" + platform + ".json");
-      const spec = JSON.parse(raw);
-      if (
-        spec.slot !== active ||
-        methods.get(spec.verb)?.getText() !== "Verb<void>" ||
-        methods.get(spec.field)?.getText() !== "number" ||
-        methods.get(spec.disabledBy)?.getText() !== "boolean"
-      ) throw Error("Incompatible trusted action");
-      mounts[active] = raw;
+        !tags.includes(kind) || !kind.endsWith("-button") ||
+        !ts.isJsxSelfClosingElement(n) || n.parent !== root || mounts[active] ||
+        actions.review
+      ) throw Error("Expected one direct reviewed button");
+      mounts[active] = reviewButton(n, kind);
       return '({kind:"trusted-slot",action:view.bind_review,key:"",children:false,size:3,style:"",text:"",value:0})';
     }
     if (!tags.includes(kind)) throw Error("Unsupported tag " + kind);
@@ -440,7 +517,7 @@ if (mounted && Object.keys(mounts).length !== outputs.length) {
   throw Error("Missing trusted template");
 }
 const plan = {
-  ...(mounted ? { mounts } : {}),
+  ...(mounted ? { mounts, reviewVerb } : {}),
   version: 1,
   forward: true,
   lets,
