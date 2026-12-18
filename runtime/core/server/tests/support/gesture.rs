@@ -444,21 +444,22 @@ impl Harness {
                 .to_string()
                 .encode_utf16()
                 .collect::<Vec<_>>();
-            let instance = *mint(
+            let occurrence = mint(
                 &store.space_identity().unwrap(),
                 &Cause::State {
                     owner: store.configured_instance(reader.header.lineage).unwrap(),
                     site: SiteId(site),
                     partition: Partition::User(&user),
                 },
-            )
-            .as_bytes();
+            );
             let name = link.root.split_once('#').unwrap().1;
             let owner = store.configured_instance(provider.header.lineage).unwrap();
             let view = plan.updated_lock.views.active[&format!("{}.[UI]", link.root)];
             providers.insert(name.to_string(), (*owner.as_bytes(), view));
+            // The user partition owns the occurrence. Its interface names
+            // the installed provider, whose membership the directory checks.
             let row = InterfaceRow {
-                instance,
+                instance: *owner.as_bytes(),
                 plan: hash.0,
                 existence: 0,
                 allow_skip: false,
@@ -475,7 +476,7 @@ impl Harness {
                 .write(|w| {
                     w.put_interface(
                         Id::from_bytes(collection),
-                        Id::from_bytes(instance),
+                        occurrence,
                         &row,
                         &[(FieldId(title), Kind::Text)].into(),
                         &[],
