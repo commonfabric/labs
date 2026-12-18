@@ -98,12 +98,27 @@ pub(super) struct Frame {
     pub(super) return_allocations: Allocations,
     pub inline_callback: bool,
     pub in_loop: bool,
+    // Snapshot-backed mappers must leave their source collections unchanged.
+    pub(super) array_from_sources: Set<usize>,
     // Sibling blocks reuse value slots, so collection identities span the function.
     pub(super) next_allocation: Rc<Cell<usize>>,
     // A field has its own identity. An array index or map key can select
     // any of the values stored in the collection.
     heap: Map<usize, Allocation>,
     pub ready: Set<InputId>,
+}
+
+pub(super) fn allocates_collection(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::ArrayNew { .. }
+            | Operation::ArrayConcat { .. }
+            | Operation::ArraySlice { .. }
+            | Operation::SetValues { .. }
+            | Operation::MapEntries { .. }
+            | Operation::SetNew { .. }
+            | Operation::MapNew { .. }
+    )
 }
 
 impl Frame {
@@ -123,6 +138,7 @@ impl Frame {
             return_allocations: Allocations::empty(),
             inline_callback: false,
             in_loop: false,
+            array_from_sources: Set::new(),
             ready: Set::new(),
             next_allocation: Rc::default(),
             heap: Map::new(),
@@ -164,15 +180,8 @@ impl Frame {
         let id = ValueId(self.types.len() as u32);
         self.types.push(ty);
         let allocations = match operation {
-            Operation::RecordNew { .. }
-            | Operation::UnionNew { .. }
-            | Operation::ArrayNew { .. }
-            | Operation::ArrayConcat { .. }
-            | Operation::ArraySlice { .. }
-            | Operation::SetValues { .. }
-            | Operation::MapEntries { .. }
-            | Operation::SetNew { .. }
-            | Operation::MapNew { .. } => self.fresh_allocation(),
+            Operation::RecordNew { .. } | Operation::UnionNew { .. } => self.fresh_allocation(),
+            ref op if allocates_collection(op) => self.fresh_allocation(),
             Operation::OptionalNone => Allocations::empty(),
             _ => Allocations::default(),
         };
@@ -1663,6 +1672,7 @@ impl<'a> Lower<'a, '_> {
             return_allocations: Allocations::empty(),
             inline_callback: f.inline_callback,
             in_loop: f.in_loop,
+            array_from_sources: f.array_from_sources.clone(),
             ready: f.ready.clone(),
             next_allocation: f.next_allocation.clone(),
             heap: f.heap.clone(),
@@ -2227,6 +2237,7 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<Option<Value>> {
         // Calls have separate value slots but share the caller's allocations.
         inner.next_allocation = f.next_allocation.clone();
+        inner.array_from_sources = f.array_from_sources.clone();
         inner.heap = std::mem::take(&mut f.heap);
         let mut arguments = vec![];
         let captures = self.graph.captures(&key, body)?;

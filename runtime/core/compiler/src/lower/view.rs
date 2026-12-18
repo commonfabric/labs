@@ -2536,29 +2536,88 @@ pub(super) fn compact(
     Ok(ids)
 }
 
+fn collection_target(op: &Operation) -> Option<ValueId> {
+    use Operation::*;
+    match op {
+        ArrayPush { array, .. }
+        | ArraySet { array, .. }
+        | ArrayPop { array }
+        | ArrayShift { array }
+        | ArraySplice { array, .. }
+        | ArrayReverse { array }
+        | ArrayFill { array, .. }
+        | ArraySort { array, .. } => Some(*array),
+        MapSet { map, .. } | MapDelete { map, .. } | MapClear { map } => Some(*map),
+        SetAdd { set, .. } | SetDelete { set, .. } | SetClear { set } => Some(*set),
+        _ => None,
+    }
+}
+
+// The loop guard leaves with the current accumulator, even for empty input.
+fn loop_result(body: &Block) -> Option<&ValueId> {
+    body.instructions.iter().find_map(|i| {
+        if let Operation::If { yes, .. } = &i.operation
+            && let Exit::Branch { target } = &yes.body.exit
+            && target.kind == BranchKind::Leave
+            && let [result] = target.arguments.as_slice()
+        {
+            return yes.arguments.get(result.0 as usize);
+        }
+        None
+    })
+}
+
+// An unused arm can still write through a captured alias. Only collections
+// allocated inside the arm are private, including in nested builder loops.
+fn writes_captured(block: &Block, mut private: Set<ValueId>) -> bool {
+    use Operation::*;
+    let mut next = block.parameters.len() as u32;
+    for ins in &block.instructions {
+        let forwarded = |args: &[ValueId]| {
+            args.iter()
+                .enumerate()
+                .filter(|(_, arg)| private.contains(arg))
+                .map(|(i, _)| ValueId(i as u32))
+                .collect::<Set<_>>()
+        };
+        let writes = |arm: &Arm| writes_captured(&arm.body, forwarded(&arm.arguments));
+        let mut private_result = false;
+        let observable = match &ins.operation {
+            Block { arm } => writes(arm),
+            If { yes, no, .. } => writes(yes) || writes(no),
+            Switch { arms, default, .. } => arms.values().chain(default.as_deref()).any(writes),
+            Loop { initial, body } => {
+                let mut locals = forwarded(initial);
+                // A reducer can replace its accumulator with a captured value.
+                if let Exit::Branch { target } = &body.exit {
+                    locals.retain(|id| target.arguments.get(id.0 as usize) == Some(id));
+                }
+                private_result = loop_result(body).is_some_and(|id| locals.contains(id));
+                writes_captured(body, locals)
+            }
+            op => collection_target(op).is_some_and(|id| !private.contains(&id)),
+        };
+        if observable {
+            return true;
+        }
+        if ins.result.is_some() {
+            if private_result
+                || function::allocates_collection(&ins.operation)
+                || matches!(ins.operation, MapSet { .. } | SetAdd { .. })
+            {
+                private.insert(ValueId(next));
+            }
+            next += 1;
+        }
+    }
+    false
+}
+
 // A later read can observe a mutation even when the result of the
 // enclosing conditional or loop is unused.
 fn mutates_collection(op: &Operation, live: &Set<ValueId>) -> bool {
     use Operation::*;
-    let writes = |op: &Operation| {
-        matches!(
-            op,
-            ArrayPush { .. }
-                | ArraySet { .. }
-                | ArrayPop { .. }
-                | ArrayShift { .. }
-                | ArraySplice { .. }
-                | ArrayReverse { .. }
-                | ArrayFill { .. }
-                | ArraySort { .. }
-                | MapSet { .. }
-                | MapDelete { .. }
-                | MapClear { .. }
-                | SetAdd { .. }
-                | SetDelete { .. }
-                | SetClear { .. }
-        )
-    };
+    let writes = |arm: &Arm| writes_captured(&arm.body, Set::new());
     match op {
         // `toReversed` and `toSorted` operate on private copies. Only
         // a read of the copy or the result can observe the reordering.
@@ -2574,29 +2633,17 @@ fn mutates_collection(op: &Operation, live: &Set<ValueId>) -> bool {
                     .get(id.0 as usize)
                     .is_some_and(|arg| live.contains(arg))
             };
-            let returned = body.instructions.iter().find_map(|i| {
-                if let If { yes, .. } = &i.operation
-                    && let Exit::Branch { target } = &yes.body.exit
-                    && target.kind == BranchKind::Leave
-                    && let [result] = target.arguments.as_slice()
-                {
-                    return yes.arguments.get(result.0 as usize);
-                }
-                None
-            });
+            let returned = loop_result(body);
             body.contains_op(|op| match op {
                 ArrayPush { array, .. } => used(array),
                 SetAdd { set, .. } if Some(set) == returned => used(set),
-                _ => writes(op),
+                _ => collection_target(op).is_some(),
             })
         }
-        Block { arm } => arm.body.contains_op(writes),
-        If { yes, no, .. } => yes.body.contains_op(writes) || no.body.contains_op(writes),
-        Switch { arms, default, .. } => arms
-            .values()
-            .chain(default.as_deref())
-            .any(|a| a.body.contains_op(writes)),
-        _ => writes(op),
+        Block { arm } => writes(arm),
+        If { yes, no, .. } => writes(yes) || writes(no),
+        Switch { arms, default, .. } => arms.values().chain(default.as_deref()).any(writes),
+        _ => collection_target(op).is_some(),
     }
 }
 

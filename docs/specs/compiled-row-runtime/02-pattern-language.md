@@ -1561,6 +1561,10 @@ not in this table is a compile error that names the method.
 | Search | `searchText`, `nearest`, `embed`, and `toVector`, as [Search](15-search.md) defines them | Reading a vector's components by index, and an option that names an index, a tokenizer setting, or a number of candidates |
 | Dates | The context's coarse time and date values, and the date arithmetic of the operation library | `Date.now`, `new Date()` with no argument, and any method that reads the host's time zone or locale |
 
+A `for ... of` loop over a local array reads its length before each step and
+visits elements appended during the loop. An `Array.from` mapper over a
+`Map` or `Set` cannot mutate that collection, including through an alias.
+
 Whether a string is segmented by grapheme, and by which pinned Unicode
 version, is an open question below.
 

@@ -1,4 +1,4 @@
-//! Iterates snapshots with a block-local index. The loop's leave edge carries
+//! Iterates arrays with a block-local index. The loop's leave edge carries
 //! the accumulated result, including the empty input case.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
@@ -9,6 +9,7 @@ struct WalkOptions {
     reverse: bool,
     fold_start: Option<i64>,
     passes_source: bool,
+    live_length: bool,
 }
 
 impl<'a> Lower<'a, '_> {
@@ -58,17 +59,23 @@ impl<'a> Lower<'a, '_> {
             reverse,
             fold_start,
             passes_source,
+            live_length,
         } = options;
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(f.fail("expected an array"));
         };
         let int = self.ty(TypeDef::Int);
         let bool_ty = self.ty(TypeDef::Bool);
-        let len = f.push(
-            int,
-            Operation::ArrayLen { array: array.id },
-            array.trace.clone(),
-        );
+        // Iterators observe appends. Array methods such as `map` visit
+        // only the indices below the length at the start of the call.
+        let length = |frame: &mut Frame| {
+            frame.push(
+                int,
+                Operation::ArrayLen { array: array.id },
+                array.trace.clone(),
+            )
+        };
+        let len = (!live_length).then(|| length(f));
         let cursor = self.literal(
             f,
             TypeDef::Int,
@@ -90,6 +97,7 @@ impl<'a> Lower<'a, '_> {
             }
             v
         });
+        let len = len.unwrap_or_else(|| length(&mut inner));
         let done = inner.push(
             bool_ty,
             Operation::IntCompare {
@@ -253,11 +261,20 @@ impl<'a> Lower<'a, '_> {
             return Err(f.fail("use a loop binding"));
         };
         let rows = self.expr(f, &st.right)?;
-        self.iterate(f, rows, None, |this, inner, v| {
-            this.bind_value(inner, &decl.declarations[0].id, v)?;
-            this.statement(inner, &st.body)?;
-            Ok(inner.branch.clone())
-        })?;
+        self.walk(
+            f,
+            rows,
+            None,
+            WalkOptions {
+                live_length: true,
+                ..Default::default()
+            },
+            |this, inner, v, _, _| {
+                this.bind_value(inner, &decl.declarations[0].id, v)?;
+                this.statement(inner, &st.body)?;
+                Ok((inner.branch.clone(), None))
+            },
+        )?;
         Ok(())
     }
 
@@ -1071,12 +1088,14 @@ impl<'a> Lower<'a, '_> {
         };
         let mut args = args.as_slice();
         let mut name = name.as_str();
+        let mut snapshot_sources = Set::new();
         if from {
             args = &args[1..];
             if matches!(
                 self.plan.types[array.ty.0 as usize],
                 TypeDef::Set { .. } | TypeDef::Map { .. }
             ) {
+                snapshot_sources = array.allocations.ids.clone();
                 array = self.collection_snapshot(f, array);
                 if args.is_empty() {
                     return Ok(array);
@@ -1190,6 +1209,14 @@ impl<'a> Lower<'a, '_> {
             // Argument evaluation can write through an alias of the receiver.
             f.refresh(&mut array);
             if matches!(name, "set" | "add" | "delete") {
+                if !array.allocations.ids.is_disjoint(&f.array_from_sources) {
+                    return Err(self.graph.error(
+                        &f.file,
+                        c.span,
+                        "PLAN-61",
+                        "An `Array.from` mapper cannot mutate its source `Map` or `Set`.",
+                    ));
+                }
                 f.collection_write(&mut array);
             }
             if matches!(name, "set" | "add") {
@@ -1660,8 +1687,10 @@ impl<'a> Lower<'a, '_> {
                 reverse,
                 fold_start: reduce.then_some(i64::from(args.len() == 1)),
                 passes_source,
+                live_length: false,
             },
             |this, inner, item, index, acc| {
+                inner.array_from_sources.extend(&snapshot_sources);
                 inner.snapshots.extend(snapshots.clone());
                 let index_search = matches!(name, "findIndex" | "findLastIndex");
                 let mut position = None;

@@ -4970,6 +4970,66 @@ fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
 }
 
 #[test]
+fn projection_drops_branch_local_set_from_unrelated_output() {
+    use commonfabric_core_ir::plan::{InputId, ViewInput};
+    let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+    export const App = pattern((s: PatternState<{flag: boolean; key: string; count: number}>) => {
+        const n = s.flag ? EXPR : 0;
+        return { n, count: s.count };
+    });"#;
+    for expr in ["new Set([s.key]).size", "new Set([s.key]).add(s.key).size"] {
+        let (compiled, plan) = accepted(&request(&source.replace("EXPR", expr)));
+        let binding = |name: &str| ViewInput::Binding {
+            input: InputId(
+                compiled.updated_lock.exports.active[&format!("input:entry#App.{name}")],
+            ),
+        };
+        let inputs = |name: &str| {
+            let (id, _) = plan
+                .interface
+                .outputs
+                .iter()
+                .find(|(_, output)| output.name.current == name.into())
+                .unwrap();
+            &plan.queries[&plan.views[id].query].inputs
+        };
+        assert_eq!(inputs("count"), &[binding("count")].into());
+        assert_eq!(inputs("n"), &[binding("flag"), binding("key")].into());
+    }
+}
+
+#[test]
+fn array_from_mapper_cannot_mutate_its_map_or_set() {
+    let source = |body: &str| {
+        request(
+            &r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+        export const App = pattern((s: PatternState<{}>) => {
+            BODY
+            return { values };
+        });"#
+                .replace("BODY", body),
+        )
+    };
+    for body in [
+        "const m = new Map<number, number>(); m.set(1, 10); m.set(2, 20);
+         const values = Array.from(m, ([k, v]) => { m.delete(2); return v; });",
+        "const set = new Set([1, 2]); const alias = set;
+         const values = Array.from(set, n => { alias.add(3); return n; });",
+        "const set = new Set([1, 2]);
+         const remove = (xs: Set<number>) => { xs.delete(2); };
+         const values = Array.from(set, n => { if (n === 1) remove(set); return n; });",
+    ] {
+        let error = refused(&source(body), "PLAN-61");
+        assert!(error.message.contains("`Array.from` mapper"), "{error:?}");
+    }
+    accepted(&source(
+        "const set = new Set([1, 2]); const other = new Set<number>();
+         const values = Array.from(set, n => { other.add(n); return n; });
+         set.delete(2);",
+    ));
+}
+
+#[test]
 fn projection_keeps_a_conditional_delete_with_an_unused_result() {
     let source = r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
     export default pattern((s: PatternState<{remove: boolean}>) => {

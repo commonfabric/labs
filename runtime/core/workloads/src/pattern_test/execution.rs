@@ -1828,6 +1828,28 @@ export const add = test("create a row", t => {
 }
 
 #[test]
+fn both_engines_visit_appended_items_in_for_of() {
+    check_created_titles(
+        r#"const xs = [1];
+  let seen = 0;
+  for (const n of xs) {
+    seen += n;
+    if (n === 1) xs.push(2);
+  }
+  s.items.push({ titles: [seen === 3 ? "open" : "missing"] });"#,
+    );
+}
+
+#[test]
+fn both_engines_use_the_initial_length_for_array_map() {
+    check_created_titles(
+        r#"const xs = [1];
+  const mapped = xs.map(n => { if (n === 1) xs.push(2); return n; });
+  s.items.push({ titles: [xs.length === 2 && mapped.length === 1 ? "open" : "missing"] });"#,
+    );
+}
+
+#[test]
 fn both_engines_match_signed_zero_in_union_keyed_sets_and_maps() {
     check_created_titles(
         r#"const set = new Set<number | string>();
