@@ -1,10 +1,12 @@
 /** One-use root prompts for device registration and delegation changes. */
 
 import {
+  type Deployment,
   DeviceIdentity,
   generateRecoveryPhrase,
   readKeyFile,
   type RecordStatement,
+  registerHome,
   type RootPrompt,
   signingKeyFromRecoveryPhrase,
   signingKeyFromSeed,
@@ -296,7 +298,7 @@ export function deviceLogin(
 ) {
   let pending = initial;
   let active: ReturnType<typeof identityDialog> | undefined;
-  let remember: RecordStatement | undefined;
+  let remember: { server: Deployment; record: RecordStatement } | undefined;
   let now = () => BigInt(Date.now());
 
   function discardPending() {
@@ -315,7 +317,7 @@ export function deviceLogin(
     discardPending();
     pending = link;
     if (remember) {
-      signIn(remember).then((device) => {
+      signIn(remember.server, remember.record).then((device) => {
         if (device) location.reload();
       }).catch(report);
     }
@@ -331,7 +333,7 @@ export function deviceLogin(
   }
 
   /** Starts the delegation lifetime only once the user supplies a signer. */
-  async function signIn(record: RecordStatement) {
+  async function signIn(server: Deployment, record: RecordStatement) {
     try {
       const current = await DeviceIdentity.restore(localStorage, now);
       const renewing = !!current && pending.kind === "absent";
@@ -344,6 +346,7 @@ export function deviceLogin(
       if (renewing && root.did !== current.principal) {
         throw new Error("Renew access with the original identity.");
       }
+      await registerHome(server, root);
       return await DeviceIdentity.link(
         localStorage,
         () => Promise.resolve(root),
@@ -360,10 +363,10 @@ export function deviceLogin(
   return {
     dispose,
     discardPending,
-    async authenticate(record: RecordStatement, clock?: () => bigint) {
-      if (clock) now = clock;
-      remember = record;
-      const device = await signIn(record) ??
+    async authenticate(server: Deployment, record: RecordStatement) {
+      if (server.now) now = server.now;
+      remember = { server, record };
+      const device = await signIn(server, record) ??
         await DeviceIdentity.restore(localStorage, now);
       if (!device) throw new Error("Sign-in canceled");
       return device;

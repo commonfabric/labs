@@ -54,7 +54,11 @@ export { didFromDigest, RowDriver };
 
 /** Creates a new key for a space, retaining only its signed genesis. */
 export function newSpace(principal: string, root?: string) {
-  const key = new SigningKey();
+  return signGenesis(new SigningKey(), principal, root);
+}
+
+/** Signs a genesis with the key that names its space. */
+export function signGenesis(key: SigningKey, principal: string, root?: string) {
   const genesis = {
     ...(root ? { root } : {}),
     space: spaceDigest(key.did),

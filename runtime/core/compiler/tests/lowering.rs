@@ -5886,16 +5886,26 @@ fn t_lang_29_guest_board() {
 
 #[test]
 fn guest_private_input_cannot_drive_a_public_write() {
-    for (binding, verb) in [("increment(s)", "{by:number}"), ("s.count", "number")] {
+    for (binding, verb, input) in [
+        ("increment(s)", "{by:number}", "s.note"),
+        ("s.count", "number", "s.note"),
+        ("s.count", "number", "first([s.note])"),
+        ("s.count", "number", "hasPositive([s.note])"),
+    ] {
         let mut req = guest_request();
         let source = GUEST.replace("type Default", "type Confidential,type CurrentPrincipal,type Default")
             .replace("count:Default<number,0>",r#"count:Default<number,0>; note:Confidential<Default<number,0>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>"#)
-            .replace("count={s.count}", "count={s.note}").replace("increment(s)",binding);
+            .replace("count={s.count}", &format!("count={{{input}}}"))
+            .replace("const Board", r#"
+function first(xs:number[]):number { for(const x of xs) { return x; } return 0; }
+function hasPositive(xs:number[]):number { for(const x of xs) { if(x > 0) return 1; } return 0; }
+const Board"#)
+            .replace("increment(s)",binding);
         req.modules.insert(req.entry.clone(), source);
         let contract = req.modules["contract.ts"].replace("{by:number}", verb);
         req.modules.insert("contract.ts".into(), contract);
         let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
-            panic!("accepted {binding}")
+            panic!("accepted {input} for {binding}")
         };
         assert!(
             errors
@@ -7860,4 +7870,13 @@ export default pattern((s: PatternState<{pointer: Presence<Point>}>) => ({
         "the projected records already match the guest contract"
     );
     assert!(plan.interface.queries.is_empty());
+}
+
+#[test]
+fn mixed_optional_chain() {
+    accepted(&request(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+type State = { a?: { b: { c: string } } };
+export default pattern((s: PatternState<State>) => ({ value: s.a?.b.c ?? "absent" }));"#,
+    ));
 }

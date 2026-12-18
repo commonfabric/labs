@@ -8,7 +8,14 @@ import {
   type SpaceRequest,
 } from "@commonfabric/row-client/protocol";
 
-import type { DeviceIdentity } from "./device-identity.ts";
+import { directorySocket } from "../../../row-client/src/host/transport.ts";
+import type { SigningKey } from "../../../row-client/src/identity/mod.ts";
+import {
+  type DeviceIdentity,
+  RowDriver,
+  signGenesis,
+  spaceDigest,
+} from "./device-identity.ts";
 import { type Deployment, sessionSocket } from "./reload.ts";
 
 /** Starts control handling before the first challenge and keeps it through renewal. */
@@ -86,20 +93,60 @@ export async function connectDevice(
   const driver = device.driver(socket, did);
   // Genesis has its own request IDs on the driver's sequence.
   let requestId = 0xffff_ffff;
-  async function exchange(request: Extract<SpaceRequest, { kind: "create" }>) {
-    let index = driver.messages.length;
-    socket.send(encodeSpaceMessage(request));
-    while (true) {
-      const reply = await driver.receive(index++);
-      if (!("requestId" in reply) || reply.requestId !== request.requestId) {
-        continue;
-      }
-      if (reply.kind === "created") return reply;
-      if (reply.kind === "refusal") throw new Error("Space operation refused");
-    }
-  }
+  const exchange = (request: Extract<SpaceRequest, { kind: "create" }>) =>
+    exchangeGenesis(socket, driver, request);
   return { socket, driver, exchange, nextRequest: () => requestId-- };
 }
 
 /** A connection owns one driver's subscription and request sequence. */
 export type DeviceConnection = Awaited<ReturnType<typeof connectDevice>>;
+
+/** Matches the creation result on a socket that can also carry view updates. */
+async function exchangeGenesis(
+  socket: WebSocket,
+  driver: RowDriver,
+  request: Extract<SpaceRequest, { kind: "create" }>,
+) {
+  let index = driver.messages.length;
+  socket.send(encodeSpaceMessage(request));
+  while (true) {
+    const reply = await driver.receive(index++);
+    if (!("requestId" in reply) || reply.requestId !== request.requestId) {
+      continue;
+    }
+    if (reply.kind === "created") return reply;
+    if (reply.kind === "refusal") throw new Error("Space operation refused");
+  }
+}
+
+/**
+ * Establishes the local revocation authority before issuing a device link.
+ * Only this short-lived session signs as the principal.
+ */
+export async function registerHome(
+  { base, identity }: Deployment,
+  key: SigningKey,
+) {
+  const space = spaceDigest(key.did);
+  const { socket, homeRoot } = await directorySocket(base.href, identity);
+  let driver: RowDriver | undefined;
+  try {
+    driver = await RowDriver.authenticate(socket, space, key, identity);
+    const result = await driver.resolve(`cf://${base.host}/${key.did}/~space`);
+    if (result.kind === "notFound") {
+      const reply = await exchangeGenesis(socket, driver, {
+        kind: "create",
+        requestId: 2,
+        genesis: signGenesis(key, key.did, homeRoot),
+      });
+      if (reply.result.kind === "created" && reply.result.space === space) {
+        return;
+      }
+      // Another tab can win creation between resolution and genesis.
+    }
+    await driver.spaceInstance();
+  } finally {
+    if (driver) await driver.close();
+    else socket.close();
+  }
+}

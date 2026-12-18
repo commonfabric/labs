@@ -1,6 +1,10 @@
 /** Browser host for the native directory's compiled counter template. */
 
-import { DeviceIdentity, type RowSession } from "@commonfabric/lib-shell/row";
+import {
+  DeviceIdentity,
+  registerHome,
+  type RowSession,
+} from "@commonfabric/lib-shell/row";
 import {
   bindWasmCore,
   decodeClientMessage,
@@ -156,10 +160,13 @@ const boot = bootRowShell({
   },
   async join(request) {
     try {
+      const root = new SigningKey(
+        Uint8Array.fromHex(await globalThis.promptRoot()),
+      );
+      await registerHome({ base: new URL(location.origin), identity }, root);
       const device = await DeviceIdentity.link(
         localStorage,
-        async () =>
-          new SigningKey(Uint8Array.fromHex(await globalThis.promptRoot())),
+        () => Promise.resolve(root),
         BigInt(Date.now() + 120000),
         (verb, bytes) => globalThis.recordLink(verb, bytes.toBase64()),
       );

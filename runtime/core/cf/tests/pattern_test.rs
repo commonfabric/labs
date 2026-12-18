@@ -2733,3 +2733,21 @@ export const check = test("optional", t => {
     );
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+#[test]
+fn mixed_optional_chain() {
+    let dir = scenario(
+        r#"import {pattern,type PatternState} from "@commonfabric/pattern-language";
+type State = { a?: { b: { c: { d:string } } } };
+export default pattern((s: PatternState<State>) => ({ value: s.a?.b.c.d ?? "absent" }));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+import App from "./main.tsx";
+export const check = test("mixed chain", t => {
+  const ada = t.owner("Ada");
+  const empty = App({});
+  const full = App({a:{b:{c:{d:"plum"}}}});
+  return [ada.sees(empty.value,"absent"), ada.sees(full.value,"plum")];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}

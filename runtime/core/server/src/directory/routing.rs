@@ -1276,6 +1276,9 @@ impl Shared {
         compiler: &CompilePool,
     ) -> HostResult<Option<super::source::Work>> {
         use super::source::Work;
+        if turn.slot.fenced() {
+            return Ok(None);
+        }
         if let Request::View(ClientMessage::Event(m), _) = request {
             let id = turn.id;
             if options.branch.is_some()
@@ -1915,11 +1918,30 @@ impl Shared {
         self: &Arc<Self>,
         waves: &mut Waves,
         home: SpaceId,
-        ranks: Ranks,
+        mut ranks: Ranks,
         rule_targets: BTreeSet<SpaceId>,
-        pending: Vec<PendingRule>,
+        mut pending: Vec<PendingRule>,
         peer: Option<Arc<Peer>>,
     ) {
+        if self.fenced(home) {
+            return;
+        }
+        // Leave damaged branches and their descendants in the durable queue.
+        // Independent branches of the same cut can still settle.
+        let mut blocked = BTreeSet::new();
+        for group in &mut ranks {
+            group.retain(|&id, inputs| {
+                if self.fenced(id) || !inputs.is_disjoint(&blocked) {
+                    blocked.insert(id);
+                    return false;
+                }
+                true
+            });
+        }
+        pending.retain(|item| !blocked.contains(&item.consumer));
+        if ranks.iter().all(BTreeMap::is_empty) {
+            return;
+        }
         let mut participants = BTreeSet::new();
         if !rule_targets.is_empty() {
             participants.insert(home);
@@ -1935,10 +1957,16 @@ impl Shared {
                 predecessor.cancelled().await;
             }
             let cut = pending.first().map(|item| item.cut);
-            let status = cut.map(|cut| directory.current_cut(cut)).transpose();
+            let status = cut.map_or(Ok(Some(true)), |cut| directory.current_cut(cut));
             let mut failed = status.is_err();
             let current = match status {
-                Ok(current) => current.unwrap_or(true),
+                Ok(Some(current)) => current,
+                Ok(None) => {
+                    // The source was fenced while waiting for a prior wave.
+                    ranks.clear();
+                    pending.clear();
+                    false
+                }
                 Err(error) => {
                     eprintln!("Cannot verify queued rule cut: {error}");
                     false
@@ -2044,15 +2072,22 @@ impl Shared {
         });
     }
 
-    fn current_cut(&self, cut: RuleCut) -> HostResult<bool> {
+    fn current_cut(&self, cut: RuleCut) -> HostResult<Option<bool>> {
+        if self.fenced(cut.source) {
+            return Ok(None);
+        }
         if let Some(head) = self.heads.get(cut.source) {
             let p = head.root.positions();
-            return Ok((p.generation, p.space_position) == (cut.generation, cut.position));
+            return Ok(Some(
+                (p.generation, p.space_position) == (cut.generation, cut.position),
+            ));
         }
         let path = super::layout::locate(&self.root.join("data"), cut.source)?;
         let read = commonfabric_core_store::binding::ParkedRead::open(path.join("space.sqlite"))?;
         let p = read.head();
-        Ok((p.generation, p.space_position) == (cut.generation, cut.position))
+        Ok(Some(
+            (p.generation, p.space_position) == (cut.generation, cut.position),
+        ))
     }
 
     fn fire_queued(&self, live: Live, turn: RuleTurn) -> HostResult<Live> {
@@ -6898,6 +6933,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Independent,
         Deferred,
         Restart,
+        DamagedSource,
+        DamagedConsumer,
         QueueFailure,
         EngineWrite(EngineCase),
         StaleAuthority,
@@ -6929,6 +6966,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
     #[tokio::test]
     async fn deferred_cut_retains_its_writer_until_recovery_records_refusal() -> HostResult<()> {
         check_rule_delivery(false, Role::Writer, AuthorityCase::Deferred).await
+    }
+
+    #[tokio::test]
+    async fn damaged_source_keeps_its_pending_rule_without_blocking_healthy_effects()
+    -> HostResult<()> {
+        check_rule_delivery(false, Role::Writer, AuthorityCase::DamagedSource).await
+    }
+
+    #[tokio::test]
+    async fn damaged_consumer_keeps_its_pending_rule_without_blocking_healthy_effects()
+    -> HostResult<()> {
+        check_rule_delivery(false, Role::Writer, AuthorityCase::DamagedConsumer).await
     }
 
     #[tokio::test]
@@ -7131,8 +7180,14 @@ export const Work=pattern((s:PatternState<State>)=>{
         let deferred = matches!(case, AuthorityCase::Deferred);
         let independent = matches!(case, AuthorityCase::Independent) || deferred;
         let engine_write = matches!(case, AuthorityCase::EngineWrite(_));
-        let restart =
-            engine_write || matches!(case, AuthorityCase::Restart | AuthorityCase::QueueFailure);
+        let restart = engine_write
+            || matches!(
+                case,
+                AuthorityCase::Restart
+                    | AuthorityCase::QueueFailure
+                    | AuthorityCase::DamagedSource
+                    | AuthorityCase::DamagedConsumer
+            );
         if deferred {
             let budget = &mut plan.rules.values_mut().next().unwrap().budget;
             budget.effects = 1;
@@ -7393,6 +7448,11 @@ export const Work=pattern((s:PatternState<State>)=>{
                 upper: vec![],
             }],
         };
+        let damage = match case {
+            AuthorityCase::DamagedSource => Some((hub, hub, consumer)),
+            AuthorityCase::DamagedConsumer => Some((subscriber, consumer, subscriber)),
+            _ => None,
+        };
         if independent || restart {
             let first = peer.session.principal;
             let second = if deferred {
@@ -7579,6 +7639,15 @@ export const Work=pattern((s:PatternState<State>)=>{
                     assert!(shared.catalog.pending_rules(None)?.is_empty());
                     db.execute_batch("DROP TRIGGER refuse_queue")?;
                 } else {
+                    if let Some((damaged, from, to)) = damage {
+                        shared.catalog.mark_open(damaged, damaged)?;
+                        shared.catalog.queue_rules(
+                            from,
+                            (0, 1),
+                            &RuleWriter::new(first, None),
+                            &[to].into(),
+                        )?;
+                    }
                     shared.catalog.queue_rules(
                         source,
                         (0, 1),
@@ -7704,6 +7773,9 @@ export const Work=pattern((s:PatternState<State>)=>{
                 store.set_member(Subject::Principal(first), Some(Role::Reader))?;
                 store.park()?;
             }
+            if let Some((damaged, _, _)) = damage {
+                std::fs::write(path(damaged), b"damaged")?;
+            }
             let reopened =
                 super::super::Directory::with_effects(dir.path(), Default::default(), effects)?;
             if engine_write {
@@ -7715,7 +7787,13 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
             reopened.shared.tasks.close();
             reopened.shared.tasks.wait().await;
-            assert!(reopened.shared.catalog.pending_rules(None)?.is_empty());
+            let pending = reopened.shared.catalog.pending_rules(None)?;
+            if let Some((_, from, to)) = damage {
+                assert_eq!(pending.len(), 1);
+                assert_eq!((pending[0].cut.source, pending[0].consumer), (from, to));
+            } else {
+                assert!(pending.is_empty());
+            }
             let turn = reopened.shared.turn(consumer).await;
             let live = turn.slot.live.as_ref().expect("startup scheduled consumer");
             if deferred {

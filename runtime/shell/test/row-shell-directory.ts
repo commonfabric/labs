@@ -111,7 +111,7 @@ export function installBuild(entry: string) {
 /** Installs the conformance root on a stopped directory and instantiates it as owner. */
 export async function withDirectory(
   owner: SigningKey,
-  _guest: string,
+  guest: string,
   run: (
     deployment: Installed,
     manifest: ReturnType<typeof buildManifest>,
@@ -142,7 +142,7 @@ export async function withDirectory(
     await Deno.writeTextFile(
       dir + "/creation.json",
       JSON.stringify({
-        creators: { [owner.did]: 1 },
+        creators: { [guest]: 1, [owner.did]: guest === owner.did ? 2 : 1 },
         invitation_lifetime_ms: 120000,
         invitation_by_secret: true,
       }),

@@ -233,7 +233,9 @@ async function withPatterns(
       "127.0.0.1:0",
       "--creator-key",
       key,
-      ...(enableSenders ? ["--any-creator-limit", "1"] : []),
+      // A new writer registers a personal space before linking a device.
+      "--any-creator-limit",
+      "1",
     ]);
     const reviewed = new Map<string, { lock: string; hash: string }>();
     if (enableSenders || reviewedSources.length) {

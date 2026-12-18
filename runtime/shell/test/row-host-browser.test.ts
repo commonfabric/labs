@@ -583,6 +583,7 @@ async function compiledGuest(page: Page, links = false) {
       owner.did,
       async (deployment) => {
         const { url, identity } = deployment;
+        await createSpace(url, identity, owner, undefined, undefined, owner);
         const lineage = crypto.getRandomValues(new Uint8Array(32)).toHex();
         const { space } = await createSpace(url, identity, owner, lineage);
         const driver = await RowDriver.connectDirectory(
@@ -779,7 +780,7 @@ addEventListener("message",function listen(event) {
           presence_flush_interval_ms: 16,
         },
         creation: {
-          creators: { [owner.did]: 2 },
+          creators: { [owner.did]: 3 },
           invitation_lifetime_ms: 120000,
           invitation_by_secret: true,
         },

@@ -1259,9 +1259,14 @@ impl Shared {
         {
             return false;
         }
-        self.registry
-            .lock()
-            .is_ok_and(|registry| !registry.slots.get(&id).is_some_and(|slot| slot.fenced))
+        !self.fenced(id)
+    }
+
+    /// A fenced slot stays resident even without a writer or reader.
+    pub(super) fn fenced(&self, id: SpaceId) -> bool {
+        self.registry.lock().map_or(true, |registry| {
+            registry.slots.get(&id).is_some_and(|slot| slot.fenced)
+        })
     }
 
     pub(super) fn parking_signal(&self) -> Option<mpsc::SyncSender<()>> {

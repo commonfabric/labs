@@ -1282,6 +1282,9 @@ impl super::Directory {
                     .reader
                     .read(|s| s.predecessor_settled(actor, target, &prior))?);
             }
+            if shared.fenced(space) {
+                return Ok(false);
+            }
             let file =
                 super::layout::locate(&shared.root.join("data"), space)?.join("space.sqlite");
             if !file.try_exists()? {
