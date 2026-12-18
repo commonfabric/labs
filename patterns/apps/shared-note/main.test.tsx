@@ -49,6 +49,17 @@ import {
   writeOwnProfile,
 } from "./test-profile.ts";
 
+/** Whether the composer is open under `root`; it is built only while open. */
+const composerShown = (root: unknown): boolean =>
+  findNodeById(root, "shared-note-composer") !== undefined;
+
+/** Clicks the composer's Comment button, which posts the draft. */
+const clickPost = (root: unknown): void =>
+  fireClick(
+    findNodeById(root, "shared-note-post-button"),
+    "the composer's Comment button",
+  );
+
 const MARKDOWN =
   "---\ntitle: Preserve this\n---\n# Team 😀\n\n- [ ] task\n\n```ts\nconst x = `${literal}`;\n```\n";
 
@@ -330,25 +341,31 @@ export default pattern(() => {
   const assert_selection_enables_comment = assert(() =>
     commentDisabled(note[UI]) === false &&
     commentDisabled(guest[UI]) === true &&
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "none"
+    !composerShown(note[UI])
   );
   // Each write lands in its own step: a click in the same step as the write
   // of the draft it reads would read the draft as it was.
   const action_open_composer = action(() => clickButton(note[UI], "Comment"));
   const assert_composer_open = assert(() =>
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "flex" &&
+    composerShown(note[UI]) &&
     !hasText(findNodeById(note[UI], "shared-note-composer"), QUOTE)
   );
+  // The draft holds less than the field shows, as it does while a write is
+  // still on its way; Ctrl or Cmd with Enter posts what the field shows.
   const action_type_comment = action(() =>
     setBound(
       findNodeById(note[UI], "shared-note-comment-draft"),
       "$value",
-      "Needs a date",
+      "Needs a",
     )
   );
-  const action_post_comment = action(() => clickButton(note[UI], "Post"));
+  const action_submit_comment = action(() =>
+    fireEvent(
+      findNodeById(note[UI], "shared-note-comment-draft"),
+      "oncf-submit",
+      { type: "cf-submit", detail: { value: "Needs a date", name: "" } },
+    )
+  );
   const assert_comment_posted = assert(() => {
     const [comment] = listed(comments.get());
     const range = rangeIn(note.commentAnchors, comment?.id);
@@ -359,8 +376,7 @@ export default pattern(() => {
       comment.replies.get().length === 0 &&
       equals(comment.authorProfile, adaProfile) &&
       range?.from === quoteFrom && range?.to === quoteFrom + QUOTE.length &&
-      styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-        "none";
+      !composerShown(note[UI]);
   });
   const assert_editor_marks_the_comment = assert(() => {
     const highlights = highlightsOf(note[UI]);
@@ -426,15 +442,13 @@ export default pattern(() => {
       findNodeById(borrowed[UI], "shared-note-comment-notice"),
       "Choose a Fabric profile of your own",
     ) &&
-    styleOf(findNodeById(borrowed[UI], "shared-note-composer"), "display") ===
-      "none"
+    !composerShown(borrowed[UI])
   );
   const assert_stale_selection_refused = assert(() =>
     listed(comments.get()).length === 1 &&
     anchoredCount(note.commentAnchors) === 1 &&
     commentDisabled(note[UI]) === true &&
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "none"
+    !composerShown(note[UI])
   );
   // An agent comments on text it names, which the body holds once.
   const AGENT_QUOTE = "Preserve this";
@@ -632,9 +646,7 @@ export default pattern(() => {
       "Title?",
     )
   );
-  const action_post_heading_comment = action(() =>
-    clickButton(note[UI], "Post")
-  );
+  const action_post_heading_comment = action(() => clickPost(note[UI]));
   const assert_comment_lands_where_the_text_moved = assert(() => {
     const titled = listed(comments.get()).find((c) => c.body === "Title?");
     const range = rangeIn(note.commentAnchors, titled?.id);
@@ -662,8 +674,7 @@ export default pattern(() => {
   );
   const assert_moved_selection_refused = assert(() =>
     commentDisabled(note[UI]) === true &&
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "none" &&
+    !composerShown(note[UI]) &&
     !listed(comments.get()).some((c) => c.status === "draft")
   );
   const action_editor_restates_the_selection = action(() =>
@@ -680,9 +691,7 @@ export default pattern(() => {
       "Why pin?",
     )
   );
-  const action_post_pinned_comment = action(() =>
-    clickButton(note[UI], "Post")
-  );
+  const action_post_pinned_comment = action(() => clickPost(note[UI]));
   // A selection kept against the body as it was, then an edit ahead of it
   // that the editor has not reported the selection against yet: the range
   // no longer holds the selected text, and the composer refuses it.
@@ -700,8 +709,7 @@ export default pattern(() => {
     clickButton(note[UI], "Comment")
   );
   const assert_range_from_before_the_edit_refused = assert(() =>
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "none" &&
+    !composerShown(note[UI]) &&
     hasText(
       findNodeById(note[UI], "shared-note-comment-notice"),
       "The note changed under your selection",
@@ -713,8 +721,7 @@ export default pattern(() => {
     const range = rangeIn(note.commentAnchors, pinned?.id);
     return range !== undefined &&
       content.get().slice(range.from, range.to) === PINNED &&
-      styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-        "none";
+      !composerShown(note[UI]);
   });
   // The person selects other text while the composer is open: the composer
   // stays on the text it was opened on, which its anchors hold, and the post
@@ -737,8 +744,7 @@ export default pattern(() => {
     )
   );
   const assert_composer_keeps_its_selection = assert(() => {
-    const composer = findNodeById(note[UI], "shared-note-composer");
-    return styleOf(composer, "display") === "flex" &&
+    return composerShown(note[UI]) &&
       highlightsOf(note[UI])?.some((h) =>
           h.kind === "active" &&
           listed(comments.get()).some((c) =>
@@ -767,7 +773,7 @@ export default pattern(() => {
       "Again?",
     )
   );
-  const action_post_second_look = action(() => clickButton(note[UI], "Post"));
+  const action_post_second_look = action(() => clickPost(note[UI]));
   const assert_post_lands_on_the_composer_text = assert(() => {
     const again = listed(comments.get()).find((c) => c.body === "Again?");
     const range = rangeIn(note.commentAnchors, again?.id);
@@ -780,8 +786,7 @@ export default pattern(() => {
   );
   const action_cancel_composer = action(() => clickButton(note[UI], "Cancel"));
   const assert_cancel_removes_the_anchor = assert(() =>
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "none" &&
+    !composerShown(note[UI]) &&
     anchoredCount(note.commentAnchors) === listed(comments.get()).length &&
     !listed(comments.get()).some((c) => c.status === "draft")
   );
@@ -819,9 +824,7 @@ export default pattern(() => {
       "From tab two",
     )
   );
-  const action_post_in_another_tab = action(() =>
-    clickButton(otherTab[UI], "Post")
-  );
+  const action_post_in_another_tab = action(() => clickPost(otherTab[UI]));
   const action_type_in_first_tab = action(() =>
     setBound(
       findNodeById(note[UI], "shared-note-comment-draft"),
@@ -829,15 +832,14 @@ export default pattern(() => {
       "Tab one",
     )
   );
-  const action_post_in_first_tab = action(() => clickButton(note[UI], "Post"));
+  const action_post_in_first_tab = action(() => clickPost(note[UI]));
   const assert_first_tab_post_refused = assert(() => {
     const posted = listed(comments.get()).find((c) =>
       c.body === "From tab two"
     );
     return posted !== undefined && posted.status === "posted" &&
       !listed(comments.get()).some((c) => c.body === "Tab one") &&
-      styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-        "flex" &&
+      composerShown(note[UI]) &&
       hasText(
         findNodeById(note[UI], "shared-note-comment-notice"),
         "posted or discarded in another tab",
@@ -851,8 +853,7 @@ export default pattern(() => {
     listed(comments.get()).some((c) =>
       c.body === "From tab two" && c.status === "posted"
     ) &&
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "none" &&
+    !composerShown(note[UI]) &&
     anchoredCount(note.commentAnchors) === listed(comments.get()).length
   );
   // A draft discarded in another tab takes its anchor with it, and the first
@@ -894,8 +895,7 @@ export default pattern(() => {
     clickButton(note[UI], "Cancel")
   );
   const assert_composer_closed_after_discard = assert(() =>
-    styleOf(findNodeById(note[UI], "shared-note-composer"), "display") ===
-      "none" &&
+    !composerShown(note[UI]) &&
     listed(comments.get()).some((c) => c.body === "From tab two")
   );
 
@@ -951,7 +951,7 @@ export default pattern(() => {
       { action: action_open_composer },
       { assertion: assert_composer_open },
       { action: action_type_comment },
-      { action: action_post_comment },
+      { action: action_submit_comment },
       { assertion: assert_comment_posted },
       { assertion: assert_editor_marks_the_comment },
       { assertion: assert_reply_needs_a_profile },

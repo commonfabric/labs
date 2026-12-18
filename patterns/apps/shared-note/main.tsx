@@ -558,10 +558,23 @@ const highlightOf = (id: string, kind?: string): NoteHighlight => ({
 /** The `display` of an element a session shows or hides. */
 type NoteDisplay = "block" | "flex" | "none";
 
-/** What one session sees of a comment's row. */
+/** What one session sees of a comment's card. */
 interface RowDisplay {
   row: NoteDisplay;
   border: string;
+  borderBottom: string;
+  radius: string;
+  shadow: string;
+  layer: string;
+
+  /** How many lines of the comment show, or `none` for all of them. */
+  clamp: string;
+
+  /** Whether the line under the comment shows. */
+  more: NoteDisplay;
+
+  /** Whether the replies show. */
+  thread: NoteDisplay;
 }
 
 /**
@@ -577,7 +590,7 @@ interface ActionsDisplay {
 }
 
 /**
- * How many places in the panel's order one comment takes: its row, then the
+ * How many places in the margin's order one comment takes: its card, then the
  * actions on it.
  */
 const PLACES_PER_COMMENT = 2;
@@ -822,15 +835,28 @@ interface CloseComposerState {
 }
 
 /** Discards the draft being written, with its anchors, and closes the composer. */
-const closeComposer = handler<unknown, CloseComposerState>(
-  (_, { discardVerb, composing, draft, notice }) => {
-    const id = composing.get();
-    if (id !== "") discardVerb.send({ id });
-    composing.set("");
-    draft.set("");
-    notice.set("");
-  },
+const shutComposer = (
+  { discardVerb, composing, draft, notice }: CloseComposerState,
+): void => {
+  const id = composing.get();
+  if (id !== "") discardVerb.send({ id });
+  composing.set("");
+  draft.set("");
+  notice.set("");
+};
+
+/** Closes the composer from its Cancel button, as {@link shutComposer} does. */
+const closeComposer = handler<unknown, CloseComposerState>((_, state) =>
+  shutComposer(state)
 );
+
+/** Closes the composer when Escape is pressed in it. */
+const closeComposerOnEscape = handler<
+  { detail: { key?: string } },
+  CloseComposerState
+>((event, state) => {
+  if (event.detail.key === "Escape") shutComposer(state);
+});
 
 /** What posting from the composer works on. */
 export interface PostCommentState extends ActivityState {
@@ -844,18 +870,36 @@ export interface PostCommentState extends ActivityState {
 }
 
 /**
- * Posts the draft being written, with the composer's text as its body. A
- * draft discarded or posted elsewhere meanwhile, from another tab, is no
- * longer this composer's to post: the composer says so and stays open with
- * the text, which Cancel then closes.
+ * What starts a post: a click, whose `detail` is a count, or a `cf-submit`
+ * from the composer, whose `detail` carries the text it holds.
  */
-const postComment = handler<unknown, PostCommentState>((_, state) => {
+export interface PostEvent {
+  detail?: number | { value?: string };
+}
+
+/**
+ * The text a `cf-submit` event carries, as `detail.value`, or `undefined` for
+ * an event that carries none, such as a click.
+ */
+const submittedText = ({ detail }: PostEvent): string | undefined => {
+  return typeof detail === "object" ? detail.value : undefined;
+};
+
+/**
+ * Posts the draft being written, with the composer's text as its body: the
+ * text a `cf-submit` from the composer carries, which is what the person sees
+ * when they press it, and otherwise the draft. A draft discarded or posted
+ * elsewhere meanwhile, from another tab, is no longer this composer's to
+ * post: the composer says so and stays open with the text, which Cancel then
+ * closes.
+ */
+const postComment = handler<PostEvent, PostCommentState>((event, state) => {
   if (ownProfile(state.myProfile) === undefined) {
     state.notice.set(NO_PROFILE);
     return;
   }
   const id = state.composing.get();
-  const body = state.draft.get().trim();
+  const body = (submittedText(event) ?? state.draft.get()).trim();
   if (id === "" || body === "") {
     state.notice.set("Write a comment to post it.");
     return;
@@ -1042,6 +1086,244 @@ const selectHighlight = handler<{ detail: { id: string } }, SelectState>(
   (event, state) => selectId(event.detail.id, state),
 );
 
+/** Selects no comment, closing the one selected. */
+const closeSelected = handler<unknown, SelectState>((_, state) =>
+  selectId("", state)
+);
+
+/** Opens the comments drawer, or closes it. */
+const toggleDrawer = handler<unknown, { drawerOpen: Writable<boolean> }>(
+  (_, { drawerOpen }) => drawerOpen.set(!drawerOpen.get()),
+);
+
+/**
+ * Adds the person `id` to those the drawer is narrowed to, or takes them out
+ * again. The drawer then lists the threads every picked person wrote in.
+ */
+const togglePerson = handler<
+  unknown,
+  { id: string; picked: Writable<string[]> }
+>((_, { id, picked }) => {
+  const current = picked.get();
+  picked.set(
+    current.includes(id)
+      ? current.filter((person) => person !== id)
+      : [...current, id],
+  );
+});
+
+/** How long ago something written at `at` was, from `now`, in milliseconds. */
+const agoLabel = (at: number, now: number | undefined): string => {
+  if (now === undefined) return "";
+  const seconds = (now - at) / 1000;
+  if (seconds < 60) return "now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h`;
+  return new Date(at).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+  });
+};
+
+/** What a thread's card and its drawer row say about it beyond its text. */
+interface ThreadFacts {
+  /** How long ago the comment was written. */
+  posted: string;
+
+  /**
+   * The card's line under an unselected comment: whether it is resolved,
+   * and its replies with how long ago the last came. Empty for none.
+   */
+  more: string;
+
+  /** The drawer row's line: how long ago anyone last wrote, and replies. */
+  foot: string;
+
+  /** When anyone last wrote in the thread, in milliseconds. */
+  latestAt: number;
+
+  /** The principals who wrote in the thread, its author first, each once. */
+  people: string[];
+
+  /** The profiles of {@link people}, in the same order. */
+  faces: ProfileCell[];
+}
+
+/** One person the drawer can be narrowed to. */
+interface PersonPick {
+  id: string;
+  profile: ProfileCell;
+
+  /** The accessible name of the button that picks them. */
+  label: string;
+
+  /** Whether the drawer is narrowed to them. */
+  pressed: boolean;
+
+  /** Whether the drawer is narrowed to others and not to them. */
+  dimmed: boolean;
+}
+
+/** What every comment card looks like, selected or not. */
+const CARD_STYLE = {
+  padding: "0.5rem 0.6rem",
+  background: "var(--cf-theme-color-surface)",
+  borderRadius: "var(--cf-theme-border-radius)",
+  fontSize: "0.8rem",
+  cursor: "pointer",
+};
+
+/** The shadow under a card that is not selected. */
+const CARD_SHADOW =
+  "0 1px 3px color-mix(in srgb, var(--cf-theme-color-text) 12%, transparent)";
+
+/** The shadow under the selected card, which lifts it above the others. */
+const ACTIVE_CARD_SHADOW =
+  "0 4px 14px color-mix(in srgb, var(--cf-theme-color-text) 22%, transparent)";
+
+/**
+ * The editor beside the drawer, with room in its margin for a card, and its
+ * marks in the accent color.
+ */
+const EDITOR_STYLE = {
+  flex: "1 1 30rem",
+  minWidth: "0",
+  minHeight: "20rem",
+  "--cf-code-editor-margin-basis": "19rem",
+  "--cf-code-editor-highlight":
+    "color-mix(in srgb, var(--cf-theme-color-accent) 22%, transparent)",
+  "--cf-code-editor-highlight-edge": "var(--cf-theme-color-accent)",
+  "--cf-code-editor-highlight-active":
+    "color-mix(in srgb, var(--cf-theme-color-accent) 45%, transparent)",
+};
+
+/** The words a card quotes from the note: muted, monospace, ruled on the left. */
+const QUOTE_STYLE = {
+  display: "-webkit-box",
+  webkitBoxOrient: "vertical",
+  webkitLineClamp: "3",
+  overflow: "hidden",
+  paddingLeft: "0.5rem",
+  borderLeft: "2px solid var(--cf-theme-color-border)",
+  color: "var(--cf-theme-color-text-muted)",
+  fontFamily: "var(--cf-theme-font-mono)",
+  fontSize: "0.9em",
+  whiteSpace: "pre-wrap",
+};
+
+/** What a row of the comments drawer is drawn from. */
+interface DrawerRowInput {
+  /** The stored comment the row is about. */
+  comment: Cell<CommentRecord>;
+
+  /** What every viewer sees of each thread, by comment id. */
+  facts: Record<string, ThreadFacts>;
+
+  /** Each comment's range of the body, by comment id. */
+  ranges: Record<string, { from: number; to: number }>;
+
+  selectedId: Writable<string>;
+  replyDraft: Writable<string>;
+}
+
+/**
+ * One thread in the comments drawer: what is said about it, the text it is
+ * on, the comment, and who wrote in it. Clicking the row, or its Open button
+ * from the keyboard, selects the comment beside its text.
+ */
+const DrawerRow = pattern<DrawerRowInput, { [UI]: VNode }>(
+  ({ comment, facts, ranges, selectedId, replyDraft }) => {
+    const row = computed(() => {
+      const record = comment.get();
+      const id = record?.id ?? "";
+      const range = ranges[id];
+      return {
+        id,
+        where: [
+          record?.resolved.get() ? "resolved" : "",
+          range !== undefined && range.to <= range.from
+            ? "text no longer in note"
+            : "",
+        ].filter((part) => part !== "").join(" · "),
+        foot: facts[id]?.foot ?? "",
+        faces: facts[id]?.faces ?? [],
+      };
+    });
+    return {
+      [UI]: (
+        <cf-vstack
+          gap="1"
+          data-drawer-comment-id={row.id}
+          style={{
+            ...CARD_STYLE,
+            fontSize: "0.78rem",
+            border: "1px solid var(--cf-theme-color-border)",
+            boxShadow: CARD_SHADOW,
+          }}
+          onClick={selectComment({ id: row.id, selectedId, replyDraft })}
+        >
+          <cf-text variant="caption" tone="muted" truncate>
+            {row.where}
+          </cf-text>
+          <cf-cfc-authorship
+            $value={comment.key("quote")}
+            $author={comment.key("authorProfile")}
+            verifyTextIntegrity
+            compact
+            style={{ minWidth: "0", maxWidth: "100%" }}
+          >
+            <cf-text
+              block
+              truncate
+              style={{
+                fontFamily: "var(--cf-theme-font-mono)",
+                fontSize: "0.7rem",
+              }}
+            >
+              {comment.key("quote")}
+            </cf-text>
+          </cf-cfc-authorship>
+          <cf-cfc-authorship
+            $value={comment.key("body")}
+            $author={comment.key("authorProfile")}
+            verifyTextIntegrity
+            compact
+          >
+            <cf-text
+              block
+              style={{
+                display: "-webkit-box",
+                webkitBoxOrient: "vertical",
+                webkitLineClamp: "2",
+                overflow: "hidden",
+              }}
+            >
+              {comment.key("body")}
+            </cf-text>
+          </cf-cfc-authorship>
+          <cf-hstack gap="2" align="center">
+            <cf-hstack gap="1">
+              {row.faces.map((face) => (
+                <cf-profile-badge variant="circle" size="xs" $profile={face} />
+              ))}
+            </cf-hstack>
+            <cf-text variant="caption" tone="muted">{row.foot}</cf-text>
+            <cf-button
+              size="sm"
+              variant="ghost"
+              aria-label="Open this comment beside its text"
+              style={{ marginLeft: "auto" }}
+              onClick={selectComment({ id: row.id, selectedId, replyDraft })}
+            >
+              Open
+            </cf-button>
+          </cf-hstack>
+        </cf-vstack>
+      ),
+    };
+  },
+);
+
 /** What the note's body and comments are built from, with the viewer given. */
 export interface SharedNoteCoreInput {
   /** The body, which the editor and the verbs edit. */
@@ -1063,9 +1345,13 @@ export interface SharedNoteCoreInput {
   activity: ActivityCell;
 }
 
-/** The body's editor with its comments panel, and the verbs. */
+/** The body's editor with its comment cards and drawer, and the verbs. */
 export interface SharedNoteCoreOutput {
   [UI]: VNode;
+
+  /** The button that opens and closes the comments drawer, for a header. */
+  commentsToggle: VNode;
+
   commentAnchors: FieldAnchors | undefined;
   appendLine: Stream<LineEvent>;
   prependLine: Stream<LineEvent>;
@@ -1187,6 +1473,9 @@ export const SharedNoteCore = pattern<
       : [...marks, highlightOf(writing, "active")];
   });
   const openCount = computed(() => openIds.length);
+  const countDisplay = computed((): NoteDisplay =>
+    openIds.length === 0 ? "none" : "flex"
+  );
   const hasProfile = computed(() => myProfile?.get() !== undefined);
   const noProfile = computed(() => !hasProfile);
   const commentDisabled = computed((): PerSession<boolean> => {
@@ -1198,8 +1487,16 @@ export const SharedNoteCore = pattern<
   // shown or hidden through a per-session `display` prop. Each element shown
   // this way also carries a static `hidden`, which keeps it out of view until
   // its display has a value.
-  const composerDisplay = computed((): PerSession<NoteDisplay> =>
-    composing.get() === "" ? "none" : "flex"
+  // The composer is built when it opens, so its text field, which takes the
+  // focus as it first draws, takes it from the editor: what is typed next
+  // goes to the comment and not over the selected text.
+  const composerOpen = computed((): PerSession<boolean> =>
+    composing.get() !== ""
+  );
+  // The editor shows the Comment button at the selection; while a comment is
+  // being written there is no second one to start.
+  const tipDisplay = computed((): PerSession<NoteDisplay> =>
+    composing.get() === "" ? "flex" : "none"
   );
   const noticeDisplay = computed((): PerSession<NoteDisplay> =>
     notice.get() === "" ? "none" : "block"
@@ -1210,15 +1507,70 @@ export const SharedNoteCore = pattern<
     const writing = composing.get();
     return writing === "" ? "" : fromAnchorOf(writing);
   });
+  const composerPlaceholder = computed(() =>
+    participantName === "" ? "Comment" : `Comment as ${participantName}`
+  );
   // The viewer's principal, or empty for a viewer whose profile names none.
   const viewer = computed((): string =>
     myProfile === undefined ? "" : profileOwnerOf(myProfile) ?? ""
   );
 
+  // A clock that moves once a minute, for how long ago each thing was said.
+  const clock = wish<number>({ query: "#now/60" });
+
+  // What every viewer sees alike of each thread, by id: derived once here
+  // rather than in each card and row, since each would read every comment.
+  const threadFacts = computed(() => {
+    const now = clock.result;
+    const facts: Record<string, ThreadFacts> = {};
+    for (const comment of comments.get()) {
+      if (comment === undefined) continue;
+      const replies = comment.replies.get() ?? [];
+      const people: string[] = [];
+      const faces: ProfileCell[] = [];
+      for (
+        const profile of [
+          comment.authorProfile,
+          ...replies.map((reply) => reply.authorProfile),
+        ]
+      ) {
+        const person = profileOwnerOf(profile);
+        if (person === undefined || people.includes(person)) continue;
+        people.push(person);
+        faces.push(profile);
+      }
+      const last = replies.at(-1);
+      const latestAt = replies.reduce(
+        (latest, reply) => Math.max(latest, reply.postedAt),
+        comment.postedAt,
+      );
+      const count = replies.length === 1
+        ? "1 reply"
+        : `${replies.length} replies`;
+      facts[comment.id] = {
+        posted: agoLabel(comment.postedAt, now),
+        more: [
+          comment.resolved.get() ? "Resolved" : "",
+          last === undefined
+            ? ""
+            : `${count} · last ${agoLabel(last.postedAt, now)}`,
+        ].filter((part) => part !== "").join(" · "),
+        foot: [
+          agoLabel(latestAt, now),
+          replies.length === 0 ? "" : count,
+        ].filter((part) => part !== "").join(" · "),
+        latestAt,
+        people,
+        faces,
+      };
+    }
+    return facts;
+  });
+
   // The actions on the selected comment are one set of controls for the
-  // panel, placed under that comment's row, rather than a hidden set in
-  // every row: a row's controls are built again for every comment on every
-  // load. They are shown while the selected comment's row is.
+  // margin, placed under that comment's card, rather than a hidden set in
+  // every card: a card's controls are built again for every comment on every
+  // load. They are shown while the selected comment's card is, as its foot.
   const actions = computed((): PerSession<ActionsDisplay> => {
     const id = selectedId.get();
     const record = comments.get().find((comment) => comment?.id === id);
@@ -1236,12 +1588,134 @@ export const SharedNoteCore = pattern<
     };
   });
 
+  // The drawer lists the posted comments, the threads with the latest writing
+  // first, narrowed to those resolved or not as the viewer chose and to those
+  // every picked person wrote in. It holds rows only while it is open, so a
+  // session that never opens it builds none.
+  const drawerOpen = new Writable.perSession(false);
+  const picked = new Writable.perSession<string[]>([]);
+  // Everyone who wrote in a posted thread, each once, in the order the
+  // threads are listed.
+  const writers = computed(() => {
+    const people: string[] = [];
+    for (const comment of comments.get()) {
+      if (comment === undefined || comment.status !== "posted") continue;
+      for (const person of threadFacts[comment.id]?.people ?? []) {
+        if (!people.includes(person)) people.push(person);
+      }
+    }
+    return people;
+  });
+  // The people the drawer is narrowed to. A pick of someone who no longer
+  // wrote in any posted thread has no face to take it back with, so it
+  // narrows nothing.
+  const wanted = computed((): PerSession<string[]> =>
+    picked.get().filter((person) => writers.includes(person))
+  );
+  const drawerDisplay = computed((): PerSession<NoteDisplay> =>
+    drawerOpen.get() ? "flex" : "none"
+  );
+  // Each row is a link to the stored comment, so the row reads the record
+  // where it is. The list's type is the record's, without its author's
+  // label: a list declaring that label could be written only by the
+  // comment's author, and CFC refuses it from this derivation.
+  const drawerRows = computed((): PerSession<Cell<CommentRecord>[]> => {
+    if (!drawerOpen.get()) return [];
+    const resolvedToo = showResolved.get();
+    return comments.get()
+      .filter((comment) =>
+        comment !== undefined && comment.status === "posted" &&
+        (resolvedToo || !comment.resolved.get()) &&
+        wanted.every((person) =>
+          threadFacts[comment.id]?.people.includes(person)
+        )
+      )
+      .sort((a, b) =>
+        (threadFacts[b.id]?.latestAt ?? 0) - (threadFacts[a.id]?.latestAt ?? 0)
+      )
+      .map((comment): Cell<CommentRecord> => comments.elementById(comment.id));
+  });
+  const drawerEmpty = computed((): PerSession<NoteDisplay> =>
+    drawerRows.length === 0 ? "block" : "none"
+  );
+  // Why the drawer lists nothing: no thread is posted, every one is resolved
+  // and hidden, or none has every picked person in it.
+  const drawerEmptyText = computed((): PerSession<string> => {
+    const threads = comments.get().filter((comment) =>
+      comment !== undefined && comment.status === "posted"
+    );
+    const resolvedToo = showResolved.get();
+    if (threads.length === 0) {
+      return "No comments yet. Select text in the note to start one.";
+    }
+    if (!resolvedToo && threads.every((comment) => comment.resolved.get())) {
+      return "No open comments. Check Show resolved to see the resolved ones.";
+    }
+    return resolvedToo
+      ? "No thread has all of these people in it."
+      : "No open thread has all of these people in it.";
+  });
+  // Everyone who wrote in a posted thread, to narrow the drawer by, once
+  // there are two people to tell apart.
+  const drawerPeople = computed((): PerSession<PersonPick[]> => {
+    if (!drawerOpen.get()) return [];
+    const seen: string[] = [];
+    const people: PersonPick[] = [];
+    for (const comment of comments.get()) {
+      if (comment === undefined || comment.status !== "posted") continue;
+      const facts = threadFacts[comment.id];
+      if (facts === undefined) continue;
+      facts.people.forEach((id, at) => {
+        if (seen.includes(id)) return;
+        seen.push(id);
+        const profile = facts.faces[at];
+        const name = profile.get()?.name?.trim() ?? "";
+        people.push({
+          id,
+          profile,
+          label: name === ""
+            ? "Show threads this person wrote in"
+            : `Show threads ${name} wrote in`,
+          pressed: wanted.includes(id),
+          dimmed: wanted.length > 0 && !wanted.includes(id),
+        });
+      });
+    }
+    return people.length < 2 ? [] : people;
+  });
+
+  const toggleVariant = computed((): PerSession<"solid" | "outline"> =>
+    drawerOpen.get() ? "solid" : "outline"
+  );
+  const commentsToggle = (
+    <cf-button
+      id="shared-note-comments-toggle"
+      size="sm"
+      variant={toggleVariant}
+      onClick={toggleDrawer({ drawerOpen })}
+    >
+      <cf-hstack gap="1" align="center">
+        <span>Comments</span>
+        <cf-badge
+          size="xs"
+          color="accent"
+          hidden
+          style={{ display: countDisplay }}
+        >
+          {openCount}
+        </cf-badge>
+      </cf-hstack>
+    </cf-button>
+  );
+
   // The comments are the editor's children, which it shows in a margin
-  // beside the text: the header at the top, and each row and the composer
+  // beside the text: the notice at the top, and each card and the composer
   // beside the text it comments on, which `data-anchor` names. The selected
-  // comment's actions name no anchor, and sit under its row. The margin keeps
-  // the header in view as the note scrolls, so the rows pass behind it, and
-  // the composer, open only while the header's button is disabled, in front.
+  // comment's actions name no anchor, and sit under its card. The margin keeps
+  // the notice in view as the note scrolls, so the cards pass behind it, and
+  // the composer and the selected card in front of the others. The Comment
+  // button goes to the editor's `selection` slot, which shows it at the
+  // selection.
   const view = (
     <cf-vstack gap="3">
       {hasError ? <cf-text role="alert">{error}</cf-text> : null}
@@ -1265,357 +1739,529 @@ export const SharedNoteCore = pattern<
           </cf-vstack>
         )
         : null}
-      <cf-code-editor
-        $value={content}
-        collaborative
-        participantName={participantName}
-        language="text/markdown"
-        mode="prose"
-        wordWrap
-        tabIndent
-        placeholder="Start writing…"
-        highlights={highlights}
-        oncf-error={reportError({ error })}
-        oncf-collaboration-reconcile={preserveUnsentText({ recovery })}
-        oncf-presence-error={reportPresenceError({ presenceNotice })}
-        oncf-presence-join={clearPresenceNotice({ presenceNotice })}
-        oncf-selection-change={trackSelection({ content, selection })}
-        oncf-highlight-click={selectHighlight({ selectedId, replyDraft })}
-        oncf-edit={markEdited({ edited })}
-        oncf-blur={reportEdit({ edited, title, activity })}
-        style={{ minHeight: "20rem" }}
-      >
-        <cf-vstack
-          gap="2"
-          id="shared-note-comments-header"
-          style={{
-            zIndex: "1",
-            background: "var(--cf-theme-color-surface)",
-            paddingBottom: "0.5rem",
-          }}
+      <cf-hstack gap="0" align="start" wrap>
+        <cf-code-editor
+          $value={content}
+          collaborative
+          participantName={participantName}
+          language="text/markdown"
+          mode="prose"
+          wordWrap
+          tabIndent
+          placeholder="Start writing…"
+          highlights={highlights}
+          oncf-error={reportError({ error })}
+          oncf-collaboration-reconcile={preserveUnsentText({ recovery })}
+          oncf-presence-error={reportPresenceError({ presenceNotice })}
+          oncf-presence-join={clearPresenceNotice({ presenceNotice })}
+          oncf-selection-change={trackSelection({ content, selection })}
+          oncf-highlight-click={selectHighlight({ selectedId, replyDraft })}
+          oncf-edit={markEdited({ edited })}
+          oncf-blur={reportEdit({ edited, title, activity })}
+          style={EDITOR_STYLE}
         >
-          <cf-hstack gap="2" align="center" justify="between" wrap>
-            <cf-text variant="heading-sm">Comments ({openCount})</cf-text>
-            <cf-button
-              id="shared-note-comment-button"
-              size="sm"
-              disabled={commentDisabled}
-              onClick={openComposer(composer)}
-            >
-              Comment
-            </cf-button>
-          </cf-hstack>
-          <cf-checkbox $checked={showResolved}>Show resolved</cf-checkbox>
+          <cf-button
+            slot="selection"
+            id="shared-note-comment-button"
+            size="sm"
+            color="primary"
+            disabled={commentDisabled}
+            hidden
+            style={{
+              display: tipDisplay,
+              boxShadow:
+                "0 2px 8px color-mix(in srgb, var(--cf-theme-color-text) 25%, transparent)",
+            }}
+            onClick={openComposer(composer)}
+          >
+            Comment
+          </cf-button>
           <cf-text
             id="shared-note-comment-notice"
-            role="status"
+            role="alert"
             hidden
-            style={{ display: noticeDisplay }}
+            style={{
+              display: noticeDisplay,
+              zIndex: "1",
+              padding: "0.25rem 0",
+              background: "var(--cf-theme-color-surface)",
+              color: "var(--cf-theme-color-error)",
+              fontSize: "0.75rem",
+            }}
           >
             {notice}
           </cf-text>
-        </cf-vstack>
-        <cf-vstack
-          gap="2"
-          id="shared-note-composer"
-          hidden
-          data-anchor={composerAnchor}
-          style={{
-            display: composerDisplay,
-            zIndex: "2",
-            background: "var(--cf-theme-color-surface)",
-          }}
-        >
-          <cf-textarea
-            id="shared-note-comment-draft"
-            aria-label="Comment"
-            placeholder="Write a comment…"
-            $value={draft}
-            rows={3}
-          />
-          <cf-hstack gap="2">
-            <cf-button
-              id="shared-note-post-button"
-              size="sm"
-              onClick={postComment({
-                comments,
-                myProfile,
-                title,
-                activity,
-                composing,
-                draft,
-                selectedId,
-                replyDraft,
-                notice,
-              })}
-            >
-              Post
-            </cf-button>
-            <cf-button
-              size="sm"
-              variant="ghost"
-              onClick={closeComposer({
-                discardVerb,
-                composing,
-                draft,
-                notice,
-              })}
-            >
-              Cancel
-            </cf-button>
-          </cf-hstack>
-        </cf-vstack>
-        {comments.map((comment) => {
-          const id = comment.id;
-          // A row's derived values are two reactive nodes, one for what
-          // every viewer sees and one for what this session sees. Each
-          // node a row holds is started again for every comment on every
-          // load, so a value of its own is a cost paid per comment.
-          const placed = computed(() => {
-            const range = rangeOf[comment.id];
-            const gone = range !== undefined && range.to <= range.from;
-            const draft = comment.status === "draft";
-            const draftDisplay: NoteDisplay = draft ? "flex" : "none";
-            return {
-              anchor: fromAnchorOf(comment.id),
-              order: placeOf[comment.id] ?? 0,
-              gone,
-              // The editor marks the text of an open comment, and of the
-              // draft being written, which is not listed. A listed draft,
-              // a resolved comment, and a comment whose text an edit
-              // deleted mark nothing, so their rows name the text.
-              quoted: gone || draft || comment.resolved.get(),
-              draftDisplay,
-            };
-          });
-          const shown = computed((): PerSession<RowDisplay> => {
-            const mine = viewer !== "" &&
-              principalOf(
-                  comments.elementById(comment.id),
-                  "authored-by",
-                ) === viewer;
-            const selected = selectedId.get() === comment.id;
-            const resolved = comment.resolved.get();
-            return {
-              // A draft is listed only to its author, and not while the
-              // composer is writing it.
-              row: comment.status === "draft"
-                ? mine && composing.get() !== comment.id ? "flex" : "none"
-                : !resolved || showResolved.get()
-                ? "flex"
-                : "none",
-              border: selected
-                ? "3px solid var(--cf-theme-color-primary)"
-                : "3px solid var(--cf-theme-color-border)",
-            };
-          });
-          return (
-            <cf-vstack
-              gap="1"
-              hidden
-              data-comment-id={id}
-              data-anchor={placed.anchor}
-              style={{
-                display: shown.row,
-                order: placed.order,
-                padding: "0.5rem",
-                borderLeft: shown.border,
-              }}
-              onClick={selectComment({ id, selectedId, replyDraft })}
-            >
-              <cf-hstack gap="2" align="center" wrap>
-                <cf-profile-badge
-                  variant="chip"
-                  size="sm"
-                  $profile={comment.authorProfile}
-                />
-              </cf-hstack>
-              {
-                // The mark in the editor shows what a comment is about,
-                // so the row names its text, the author's quote, only
-                // while nothing marks it.
-                placed.quoted
-                  ? (
-                    <cf-hstack gap="2" align="center" wrap>
-                      <cf-cfc-authorship
-                        $value={comment.quote}
-                        $author={comment.authorProfile}
-                        verifyTextIntegrity
-                        style={{ minWidth: "0", maxWidth: "100%" }}
-                      >
-                        <cf-text
-                          variant="caption"
-                          tone="muted"
-                          style={{
-                            display: "block",
-                            fontStyle: "italic",
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                            textDecoration: placed.gone
-                              ? "line-through"
-                              : "none",
-                          }}
-                        >
-                          {comment.quote}
-                        </cf-text>
-                      </cf-cfc-authorship>
-                      {placed.gone
-                        ? (
-                          <cf-text variant="caption" tone="muted">
-                            text no longer in note
-                          </cf-text>
-                        )
-                        : null}
-                    </cf-hstack>
-                  )
-                  : null
-              }
-              <cf-cfc-authorship
-                $value={comment.body}
-                $author={comment.authorProfile}
-                verifyTextIntegrity
-              >
-                <cf-text block style={{ whiteSpace: "pre-wrap" }}>
-                  {comment.body}
-                </cf-text>
-              </cf-cfc-authorship>
-              {comment.replies.map((reply) => (
-                <cf-hstack
-                  gap="2"
-                  align="start"
-                  style={{ paddingLeft: "1rem" }}
-                >
-                  <cf-profile-badge
-                    variant="chip"
-                    size="xs"
-                    $profile={reply.authorProfile}
-                  />
-                  <cf-cfc-authorship
-                    $value={reply.body}
-                    $author={reply.authorProfile}
-                    verifyTextIntegrity
-                  >
-                    <cf-text block style={{ whiteSpace: "pre-wrap" }}>
-                      {reply.body}
-                    </cf-text>
-                  </cf-cfc-authorship>
-                </cf-hstack>
-              ))}
-              <cf-hstack
+          {composerOpen
+            ? (
+              <cf-vstack
                 gap="2"
-                align="center"
-                wrap
-                hidden
-                style={{ display: placed.draftDisplay }}
+                id="shared-note-composer"
+                data-anchor={composerAnchor}
+                style={{
+                  ...CARD_STYLE,
+                  zIndex: "2",
+                  cursor: "auto",
+                  border: "1px solid var(--cf-theme-color-accent)",
+                  boxShadow: ACTIVE_CARD_SHADOW,
+                }}
               >
-                <cf-text variant="caption" tone="muted">
-                  Draft
-                </cf-text>
-                <cf-button
-                  size="sm"
-                  onClick={resumeDraft({
+                <cf-textarea
+                  id="shared-note-comment-draft"
+                  aria-label="Comment"
+                  placeholder={composerPlaceholder}
+                  $value={draft}
+                  rows={2}
+                  autofocus
+                  timingStrategy="immediate"
+                  oncf-submit={postComment({
                     comments,
-                    id,
+                    myProfile,
+                    title,
+                    activity,
+                    composing,
+                    draft,
+                    selectedId,
+                    replyDraft,
+                    notice,
+                  })}
+                  oncf-keydown={closeComposerOnEscape({
+                    discardVerb,
                     composing,
                     draft,
                     notice,
                   })}
+                />
+                <cf-hstack gap="2" justify="end">
+                  <cf-button
+                    size="sm"
+                    variant="ghost"
+                    onClick={closeComposer({
+                      discardVerb,
+                      composing,
+                      draft,
+                      notice,
+                    })}
+                  >
+                    Cancel
+                  </cf-button>
+                  <cf-button
+                    id="shared-note-post-button"
+                    size="sm"
+                    color="primary"
+                    onClick={postComment({
+                      comments,
+                      myProfile,
+                      title,
+                      activity,
+                      composing,
+                      draft,
+                      selectedId,
+                      replyDraft,
+                      notice,
+                    })}
+                  >
+                    Comment
+                  </cf-button>
+                </cf-hstack>
+              </cf-vstack>
+            )
+            : null}
+          {comments.map((comment) => {
+            const id = comment.id;
+            // A card's derived values are two reactive nodes, one for what
+            // every viewer sees and one for what this session sees. Each
+            // node a card holds is started again for every comment on every
+            // load, so a value of its own is a cost paid per comment.
+            const placed = computed(() => {
+              const range = rangeOf[comment.id];
+              const gone = range !== undefined && range.to <= range.from;
+              const draft = comment.status === "draft";
+              const draftDisplay: NoteDisplay = draft ? "flex" : "none";
+              const facts = threadFacts[comment.id];
+              return {
+                anchor: fromAnchorOf(comment.id),
+                order: placeOf[comment.id] ?? 0,
+                gone,
+                // The editor marks the text of an open comment, and of the
+                // draft being written, which is not listed. A listed draft,
+                // a resolved comment, and a comment whose text an edit
+                // deleted mark nothing, so their cards quote the text.
+                quoted: gone || draft || comment.resolved.get(),
+                draftDisplay,
+                posted: facts?.posted ?? "",
+                more: facts?.more ?? "",
+              };
+            });
+            const shown = computed((): PerSession<RowDisplay> => {
+              const mine = viewer !== "" &&
+                principalOf(
+                    comments.elementById(comment.id),
+                    "authored-by",
+                  ) === viewer;
+              const selected = selectedId.get() === comment.id;
+              const resolved = comment.resolved.get();
+              const row: NoteDisplay = comment.status === "draft"
+                // A draft is listed only to its author, and not while the
+                // composer is writing it.
+                ? mine && composing.get() !== comment.id ? "flex" : "none"
+                : !resolved || showResolved.get()
+                ? "flex"
+                : "none";
+              const quiet: NoteDisplay = selected || placed.more === ""
+                ? "none"
+                : "block";
+              const thread: NoteDisplay = selected ? "flex" : "none";
+              return {
+                row,
+                // The selected card runs on into its actions below it.
+                border: selected
+                  ? "1px solid var(--cf-theme-color-accent)"
+                  : "1px solid var(--cf-theme-color-border)",
+                borderBottom: selected
+                  ? "0"
+                  : "1px solid var(--cf-theme-color-border)",
+                radius: selected
+                  ? "var(--cf-theme-border-radius) var(--cf-theme-border-radius) 0 0"
+                  : "var(--cf-theme-border-radius)",
+                shadow: selected ? ACTIVE_CARD_SHADOW : CARD_SHADOW,
+                layer: selected ? "2" : "auto",
+                // An unselected card shows two lines of the comment.
+                clamp: selected ? "none" : "2",
+                more: quiet,
+                thread,
+              };
+            });
+            return (
+              <cf-vstack
+                gap="1"
+                hidden
+                data-comment-id={id}
+                data-anchor={placed.anchor}
+                style={{
+                  ...CARD_STYLE,
+                  display: shown.row,
+                  order: placed.order,
+                  border: shown.border,
+                  borderBottom: shown.borderBottom,
+                  borderRadius: shown.radius,
+                  boxShadow: shown.shadow,
+                  zIndex: shown.layer,
+                }}
+                onClick={selectComment({ id, selectedId, replyDraft })}
+              >
+                {
+                  // The mark in the editor shows what a comment is about,
+                  // so the card quotes its text, the author's quote, only
+                  // while nothing marks it.
+                  placed.quoted
+                    ? (
+                      <cf-vstack gap="1">
+                        <cf-cfc-authorship
+                          $value={comment.quote}
+                          $author={comment.authorProfile}
+                          verifyTextIntegrity
+                          compact
+                          style={{ minWidth: "0", maxWidth: "100%" }}
+                        >
+                          <cf-text
+                            block
+                            style={{
+                              ...QUOTE_STYLE,
+                              textDecoration: placed.gone
+                                ? "line-through"
+                                : "none",
+                            }}
+                          >
+                            {comment.quote}
+                          </cf-text>
+                        </cf-cfc-authorship>
+                        {placed.gone
+                          ? (
+                            <cf-text variant="caption" tone="muted">
+                              text no longer in note
+                            </cf-text>
+                          )
+                          : null}
+                      </cf-vstack>
+                    )
+                    : null
+                }
+                <cf-hstack gap="2" align="center">
+                  <cf-profile-badge
+                    variant="chip"
+                    size="sm"
+                    $profile={comment.authorProfile}
+                  />
+                  <cf-text variant="caption" tone="muted">
+                    {placed.posted}
+                  </cf-text>
+                </cf-hstack>
+                <cf-cfc-authorship
+                  $value={comment.body}
+                  $author={comment.authorProfile}
+                  verifyTextIntegrity
+                  compact
                 >
-                  Continue
-                </cf-button>
-                <cf-button
-                  size="sm"
-                  variant="ghost"
-                  onClick={actOnComment({ verb: discardVerb, id })}
+                  <cf-text
+                    block
+                    style={{
+                      whiteSpace: "pre-wrap",
+                      overflowWrap: "anywhere",
+                      display: "-webkit-box",
+                      webkitBoxOrient: "vertical",
+                      webkitLineClamp: shown.clamp,
+                      overflow: "hidden",
+                    }}
+                  >
+                    {comment.body}
+                  </cf-text>
+                </cf-cfc-authorship>
+                <cf-text
+                  variant="caption"
+                  tone="muted"
+                  hidden
+                  style={{ display: shown.more }}
                 >
-                  Discard
-                </cf-button>
-              </cf-hstack>
-            </cf-vstack>
-          );
-        })}
-        <cf-hstack
+                  {placed.more}
+                </cf-text>
+                <cf-vstack
+                  gap="1"
+                  hidden
+                  style={{ display: shown.thread }}
+                >
+                  {comment.replies.map((reply) => (
+                    <cf-vstack
+                      gap="1"
+                      style={{
+                        paddingTop: "0.35rem",
+                        borderTop: "1px solid var(--cf-theme-color-border)",
+                      }}
+                    >
+                      <cf-hstack gap="2" align="center">
+                        <cf-profile-badge
+                          variant="chip"
+                          size="xs"
+                          $profile={reply.authorProfile}
+                        />
+                        <cf-text variant="caption" tone="muted">
+                          {computed(() =>
+                            agoLabel(reply.postedAt, clock.result)
+                          )}
+                        </cf-text>
+                      </cf-hstack>
+                      <cf-cfc-authorship
+                        $value={reply.body}
+                        $author={reply.authorProfile}
+                        verifyTextIntegrity
+                        compact
+                      >
+                        <cf-text
+                          block
+                          style={{
+                            whiteSpace: "pre-wrap",
+                            overflowWrap: "anywhere",
+                          }}
+                        >
+                          {reply.body}
+                        </cf-text>
+                      </cf-cfc-authorship>
+                    </cf-vstack>
+                  ))}
+                </cf-vstack>
+                <cf-hstack
+                  gap="2"
+                  align="center"
+                  wrap
+                  hidden
+                  style={{ display: placed.draftDisplay }}
+                >
+                  <cf-text variant="caption" tone="muted">
+                    Draft
+                  </cf-text>
+                  <cf-button
+                    size="sm"
+                    onClick={resumeDraft({
+                      comments,
+                      id,
+                      composing,
+                      draft,
+                      notice,
+                    })}
+                  >
+                    Continue
+                  </cf-button>
+                  <cf-button
+                    size="sm"
+                    variant="ghost"
+                    onClick={actOnComment({ verb: discardVerb, id })}
+                  >
+                    Discard
+                  </cf-button>
+                </cf-hstack>
+              </cf-vstack>
+            );
+          })}
+          <cf-vstack
+            gap="2"
+            hidden
+            id="shared-note-comment-actions"
+            style={{
+              ...CARD_STYLE,
+              display: actions.bar,
+              order: actions.order,
+              cursor: "auto",
+              zIndex: "2",
+              // Drawn as the foot of the selected card: up against it,
+              // across the gap the editor's margin leaves between its
+              // children, inside the same border.
+              marginTop: "calc(-1 * var(--cf-code-editor-margin-gap, 0.5rem))",
+              border: "1px solid var(--cf-theme-color-accent)",
+              borderTop: "0",
+              borderRadius:
+                "0 0 var(--cf-theme-border-radius) var(--cf-theme-border-radius)",
+              boxShadow: ACTIVE_CARD_SHADOW,
+            }}
+          >
+            <cf-input
+              aria-label="Reply"
+              placeholder="Reply…"
+              $value={replyDraft}
+              disabled={noProfile}
+              timingStrategy="immediate"
+              oncf-submit={replyToSelected({
+                comments,
+                myProfile,
+                verb: replyVerb,
+                selectedId,
+                replyDraft,
+                notice,
+              })}
+              style={{ minWidth: "0" }}
+            />
+            <cf-hstack gap="1" align="center" justify="end" wrap>
+              <cf-button
+                size="sm"
+                variant="ghost"
+                hidden
+                style={{ display: actions.resolve }}
+                onClick={actOnSelected({ verb: resolveVerb, selectedId })}
+              >
+                Resolve
+              </cf-button>
+              <cf-button
+                size="sm"
+                variant="ghost"
+                hidden
+                style={{ display: actions.reopen }}
+                onClick={actOnSelected({ verb: reopenVerb, selectedId })}
+              >
+                Reopen
+              </cf-button>
+              <cf-button
+                size="sm"
+                variant="ghost"
+                hidden
+                style={{ display: actions.delete }}
+                onClick={actOnSelected({ verb: deleteVerb, selectedId })}
+              >
+                Delete
+              </cf-button>
+              <cf-button
+                size="sm"
+                variant="ghost"
+                onClick={closeSelected({ selectedId, replyDraft })}
+              >
+                Close
+              </cf-button>
+              <cf-button
+                size="sm"
+                color="primary"
+                disabled={noProfile}
+                onClick={replyToSelected({
+                  comments,
+                  myProfile,
+                  verb: replyVerb,
+                  selectedId,
+                  replyDraft,
+                  notice,
+                })}
+              >
+                Reply
+              </cf-button>
+            </cf-hstack>
+          </cf-vstack>
+        </cf-code-editor>
+        <cf-vstack
           gap="2"
-          align="center"
-          wrap
+          id="shared-note-comments-drawer"
+          aria-label="Comments"
           hidden
-          id="shared-note-comment-actions"
           style={{
-            display: actions.bar,
-            order: actions.order,
-            // Drawn as the foot of the selected row: up against it,
-            // across the gap the editor's margin leaves between its
-            // children, under the same border.
-            marginTop: "-0.5rem",
-            padding: "0 0.5rem 0.5rem",
-            borderLeft: "3px solid var(--cf-theme-color-primary)",
+            display: drawerDisplay,
+            flex: "0 0 20rem",
+            maxWidth: "100%",
+            padding: "0 0 0 0.9rem",
+            marginLeft: "0.9rem",
+            borderLeft: "1px solid var(--cf-theme-color-border)",
+            boxSizing: "border-box",
           }}
         >
-          <cf-input
-            aria-label="Reply"
-            placeholder="Reply…"
-            $value={replyDraft}
-            disabled={noProfile}
-            timingStrategy="immediate"
-            oncf-submit={replyToSelected({
-              comments,
-              myProfile,
-              verb: replyVerb,
-              selectedId,
-              replyDraft,
-              notice,
-            })}
-            style={{ flex: "1 1 8rem", minWidth: "0" }}
-          />
-          <cf-button
-            size="sm"
-            disabled={noProfile}
-            onClick={replyToSelected({
-              comments,
-              myProfile,
-              verb: replyVerb,
-              selectedId,
-              replyDraft,
-              notice,
-            })}
-          >
-            Reply
-          </cf-button>
-          <cf-button
-            size="sm"
-            variant="ghost"
+          <cf-text variant="heading-sm">Comments</cf-text>
+          <cf-hstack gap="1" wrap>
+            {drawerPeople.map((person) => (
+              <cf-button
+                size="sm"
+                variant="ghost"
+                aria-pressed={person.pressed}
+                aria-label={person.label}
+                title={person.label}
+                onClick={togglePerson({ id: person.id, picked })}
+                style={{
+                  padding: "0",
+                  borderRadius: "var(--cf-theme-border-radius-full)",
+                  opacity: person.dimmed ? "0.4" : "1",
+                  outline: person.pressed
+                    ? "2px solid var(--cf-theme-color-primary)"
+                    : "none",
+                  outlineOffset: "2px",
+                }}
+              >
+                <cf-profile-badge
+                  variant="circle"
+                  size="sm"
+                  noNavigate
+                  $profile={person.profile}
+                />
+              </cf-button>
+            ))}
+          </cf-hstack>
+          <cf-checkbox $checked={showResolved}>Show resolved</cf-checkbox>
+          <cf-text
+            id="shared-note-drawer-empty"
+            variant="caption"
+            tone="muted"
             hidden
-            style={{ display: actions.resolve }}
-            onClick={actOnSelected({ verb: resolveVerb, selectedId })}
+            style={{ display: drawerEmpty }}
           >
-            Resolve
-          </cf-button>
-          <cf-button
-            size="sm"
-            variant="ghost"
-            hidden
-            style={{ display: actions.reopen }}
-            onClick={actOnSelected({ verb: reopenVerb, selectedId })}
-          >
-            Reopen
-          </cf-button>
-          <cf-button
-            size="sm"
-            variant="ghost"
-            hidden
-            style={{ display: actions.delete }}
-            onClick={actOnSelected({ verb: deleteVerb, selectedId })}
-          >
-            Delete
-          </cf-button>
-        </cf-hstack>
-      </cf-code-editor>
+            {drawerEmptyText}
+          </cf-text>
+          {drawerRows.map((comment) => (
+            <DrawerRow
+              comment={comment}
+              facts={threadFacts}
+              ranges={rangeOf}
+              selectedId={selectedId}
+              replyDraft={replyDraft}
+            />
+          ))}
+        </cf-vstack>
+      </cf-hstack>
     </cf-vstack>
   );
 
   return {
     [UI]: view,
+    commentsToggle,
     commentAnchors: anchors,
     appendLine: appendLine({ content, title, activity }),
     prependLine: prependLine({ content, title, activity }),
@@ -1677,6 +2323,7 @@ export default pattern<SharedNoteInput, SharedNoteOutput>(
             placeholder="Untitled note"
             style={{ flex: "1 1 16rem", minWidth: "0" }}
           />
+          {note.commentsToggle}
           {hasProfile
             ? <cf-profile-badge variant="chip" $profile={profile.result} />
             : (

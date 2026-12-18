@@ -110,17 +110,24 @@ Space membership controls access through the host's ordinary sharing flow.
 
 ## Comments
 
-Selecting text in the editor enables the Comment button. Opening the composer
-starts a draft comment and anchors the selected text at once, and marks that
-text for the person writing. Post completes the draft, and Cancel deletes it
-with its anchors. A draft left open when its author goes away stays listed to
-that author alone, with Continue and Discard, and marks nothing for anyone else.
-A draft keeps its place in the note; the text typed into the composer is kept
-only while the composer is open in that tab. The editor marks each open
-comment's text; clicking a mark selects its comment, and clicking a comment
-selects it and marks its text more strongly. A selected comment shows a reply
-field and Resolve or Reopen, and, to its author, Delete. Resolved comments are
-hidden unless "Show resolved" is checked, and mark no text.
+Selecting text in the editor shows a Comment button just below the end of the
+selection, which the editor places from its `selection` slot
+(`runtime/ui/src/v2/components/cf-code-editor/docs/selection-tip.md`). From the
+keyboard, the note indents on Tab, so Ctrl+M (Shift+Alt+M on macOS) first makes
+Tab move the focus, and Tab then reaches the button. Pressing it opens the
+composer, which starts a draft comment and anchors the selected text at once,
+and marks that text for the person writing. The composer takes the focus as it
+opens, so what the person types next goes to the comment and not over the text
+they selected. The composer's Comment button, or Ctrl or Cmd with Enter,
+completes the draft, and Cancel or Escape deletes it with its anchors. A draft
+left open when its author goes away stays listed to that author alone, with
+Continue and Discard, and marks nothing for anyone else. A draft keeps its place
+in the note; the text typed into the composer is kept only while the composer is
+open in that tab. The editor marks each open comment's text; clicking a mark
+selects its comment, and clicking a comment selects it and marks its text more
+strongly. A selected comment shows its replies, a reply field, Resolve or
+Reopen, Close, and, to its author, Delete. Resolved comments are hidden unless
+"Show resolved" is checked in the Comments drawer, and mark no text.
 
 A comment never stores a position. Each comment has two anchors on the body,
 `<id>:from` where its text starts and `<id>:to` where it ends. An anchor is a
@@ -136,21 +143,38 @@ the anchors, refusing a selection an edit has moved since. From then on
 everything typed while the person writes moves the anchors with their text.
 `commentAnchors` gives every comment's two anchors.
 
-The comments sit in the editor's margin, under the header with the Comment
-button, each beside the line where its text starts, and the composer beside the
-text it is about. Where two comments would overlap, the lower one moves down,
-and the selected comment keeps its place beside its text where the comments
-above it have room to move up. The selected comment's reply field and actions
-sit under it. Where the note is too narrow for the margin beside the text, the
-comments sit below it, in the order their text appears in the body.
+Each comment is a card in the editor's margin, beside the line where its text
+starts, and the composer is a card beside the text it is about. A card shows the
+comment's author, how long ago it was written, and the first two lines of the
+comment, with a line under it saying whether it is resolved and how many replies
+it has, and how long ago the last came. The selected card shows the whole
+comment and its replies, with the reply field and actions as its foot, and lifts
+above the others. Where two cards would overlap, the lower one moves down, and
+the selected card keeps its place beside its text where the cards above it have
+room to move up. Where the note is too narrow for the margin beside the text,
+the cards sit below it, in the order their text appears in the body.
 
-The mark in the editor shows what a comment is about, so the row of a marked
-comment shows the comment, not its text. A row whose comment marks nothing — a
+The Comments button in the header, with the count of open comments, opens a
+drawer beside the note listing every posted comment, the threads with the latest
+writing first. A row shows whether the comment is resolved or its text is gone,
+the text it is on, the start of the comment, the faces of everyone who wrote in
+the thread, how long ago anyone last wrote, and how many replies it has.
+Clicking a row, or its Open button from the keyboard, selects its comment. Once
+two or more people have written, their faces head the drawer, and picking faces
+narrows it to the threads every picked person wrote in. A picked person who no
+longer wrote in any posted thread, their comments deleted, has no face to take
+the pick back with, so the pick narrows nothing. Where it lists nothing, the
+drawer says why: the note has no comments, its comments are all resolved and
+Show resolved is unchecked, or no thread has every picked person in it. The
+drawer builds its rows only while it is open in that tab.
+
+The mark in the editor shows what a comment is about, so the card of a marked
+comment shows the comment, not its text. A card whose comment marks nothing — a
 draft, a resolved comment, or a comment whose text an edit deleted — also shows
 its quote, the text its author selected, which the comment stores. A comment
 whose text an edit deleted sits beside where its text was, and after the rest
-where the comments are below the note, and shows its quote struck through,
-beside "text no longer in note".
+where the cards are below the note, and shows its quote struck through, beside
+"text no longer in note". The drawer shows every comment's quote.
 
 Comments and replies are labeled `authored-by` the person each was written for,
 by the runtime, and only the handlers their write policies name can write them,

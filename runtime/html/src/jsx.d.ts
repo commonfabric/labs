@@ -3673,6 +3673,7 @@ interface CFCFCAuthorshipAttributes<T> extends CFHTMLAttributes<T> {
   "badgePlacement"?: "start" | "end";
   "data-badge-placement"?: "start" | "end";
   "kind"?: string;
+  "compact"?: boolean;
   "verifyTextIntegrity"?: boolean;
   "allowLiteralText"?: boolean;
   "requiredTextIntegrity"?: unknown | readonly unknown[];
