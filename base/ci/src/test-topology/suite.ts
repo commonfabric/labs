@@ -270,8 +270,8 @@ export interface Judged {
  * The paths a change reaches something by: a unit whose runner cannot be
  * pointed at a path, a repository gate, a package whose coverage is being
  * measured. Everything a change makes mandatory beyond the diff naming a
- * unit outright is decided from one of these, so that one vocabulary
- * answers the question wherever it comes up.
+ * unit, or a test file a unit runs, outright is decided from one of these,
+ * so that one vocabulary answers the question wherever it comes up.
  *
  * An entry is a glob over repository-relative paths, as `@std/path` reads
  * one: `*` stands for any run of characters within one segment of a path,
@@ -407,6 +407,29 @@ export function reachedByChange(
     !dropped.some((entry) => entry.test(at)) &&
     taken.some((entry) => entry.test(at))
   );
+}
+
+/**
+ * The units of `suite` a change touches: each one the suite maps the change
+ * onto, and each one whose own path, or one of the files `sourcesOf` says it
+ * runs, the change names. A unit that holds a directory's tests is touched
+ * by a change to any of those tests, as a unit that is one test file is
+ * touched by a change to that file.
+ */
+export function unitsTouched(
+  suite: Pick<Suite, "units" | "unitsForChange" | "sourcesOf">,
+  changed: ReadonlySet<string>,
+): Set<Unit> {
+  const touched = new Set<Unit>(suite.unitsForChange?.(changed) ?? []);
+  for (const unit of suite.units) {
+    if (
+      changed.has(unit) ||
+      (suite.sourcesOf?.(unit) ?? []).some((file) => changed.has(file))
+    ) {
+      touched.add(unit);
+    }
+  }
+  return touched;
 }
 
 /**
