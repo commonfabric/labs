@@ -18,7 +18,7 @@ use commonfabric_core_exec::{
     client::{self, BrowserSession},
     eval::Evaluator,
     outbox::{OutboxCheck, OutboxRequest, OutboxResponse, ResponseEvent},
-    runtime::{Change, Destination, WritePolicy, apply_rows},
+    runtime::{Change, Destination, WritePolicy, apply_rows, setter_field},
     space_instance::{PrincipalId, Role, SpaceInstance},
 };
 use commonfabric_core_ir::plan::*;
@@ -269,24 +269,7 @@ impl Live {
             return None;
         }
         let (key, mut row) = overlay.upserts.pop()?;
-        let definition = &plan.handlers[&handler];
-        let body = &plan.functions[definition.function.0 as usize].body;
-        let field = body
-            .instructions
-            .iter()
-            .find_map(|inst| match inst.operation {
-                Operation::RowSet { field, .. } => Some(field),
-                Operation::FieldSet { reference, .. } => {
-                    let input = definition.state.get(&ParameterId(reference.0))?;
-                    match plan.types[plan.inputs[input].ty.0 as usize] {
-                        TypeDef::Reference {
-                            kind: RefKind::Writable { field, .. },
-                        } => Some(field),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            })?;
+        let field = setter_field(&plan, handler)?;
         Some(Setter {
             relation: key.relation,
             id: row.id,

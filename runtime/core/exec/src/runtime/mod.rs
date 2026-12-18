@@ -138,3 +138,24 @@ pub struct FaultObservation {
 
 /// A kernel lookup or join failed. The caller must refuse the entire run.
 pub type PolicyError = commonfabric_core_kernel::KernelFault;
+
+/// Returns the single field updated by a local setter handler, if any.
+pub fn setter_field(plan: &ExecutablePlan, handler: HandlerId) -> Option<FieldId> {
+    let definition = plan.handlers.get(&handler)?;
+    let body = &plan.functions.get(definition.function.0 as usize)?.body;
+    body.instructions
+        .iter()
+        .find_map(|inst| match inst.operation {
+            Operation::RowSet { field, .. } => Some(field),
+            Operation::FieldSet { reference, .. } => {
+                let input = definition.state.get(&ParameterId(reference.0))?;
+                match plan.types.get(plan.inputs.get(input)?.ty.0 as usize)? {
+                    TypeDef::Reference {
+                        kind: RefKind::Writable { field, .. },
+                    } => Some(*field),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+}
