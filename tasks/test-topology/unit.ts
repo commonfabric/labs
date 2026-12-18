@@ -52,9 +52,8 @@ import { packageDirOf, withoutPackageParent } from "../package-layout.ts";
 import { readWorkspaceMembers } from "../workspace-tests.ts";
 
 /**
- * Cell packages kept in the workspace for the Deno harness and porting.
- * Their tests stay outside the lanes. The native workflow owns the harness
- * row adapter and the server controls under the runner.
+ * Cell packages kept in the workspace for porting. Their tests stay outside
+ * the lanes. The native workflow owns the server controls under the runner.
  */
 export const FROZEN_CELL_PACKAGES: ReadonlySet<string> = new Set([
   "base/api",
@@ -68,8 +67,6 @@ export const FROZEN_CELL_PACKAGES: ReadonlySet<string> = new Set([
   "base/spec-model",
   "base/static",
   "base/ts-transformers",
-  "runtime/agent-runner",
-  "runtime/cf-harness",
   "runtime/generated-patterns",
   "runtime/html",
   "runtime/memory",

@@ -18,15 +18,15 @@ import {
   type ResultValue,
   spaceArguments,
   spaceVerbs,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
-import { RowUnavailable } from "../../../row-client/src/driver/mod.ts";
+import { RowUnavailable } from "../../../client/src/driver/mod.ts";
 import {
   decodeStatement,
   type SignedStatement,
   verifyStatement,
-} from "../../../row-client/src/identity/mod.ts";
-import { writeValue } from "../../../row-client/src/protocol/outcome.ts";
+} from "../../../client/src/identity/mod.ts";
+import { writeValue } from "../../../client/src/protocol/outcome.ts";
 import type { PersonalDirectory } from "./directory.ts";
 import { joinRowSpace, leaveRowSpace } from "./leave.ts";
 import { committed, reviewMembership, reviewRows } from "./members.ts";

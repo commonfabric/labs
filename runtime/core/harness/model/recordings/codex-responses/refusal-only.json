@@ -1,7 +1,7 @@
 {
   "about": "A response whose only content is a refusal, which is the response's text.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-codex-responses.test.ts, \"Codex Responses client surfaces refusal-only output\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses client surfaces refusal-only output\"",
   "format": "codex-responses",
   "request": {
     "session": "run-refusal",

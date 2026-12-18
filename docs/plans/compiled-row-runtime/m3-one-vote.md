@@ -173,7 +173,7 @@ screen. A defect in any layer shows here, at a size where it can be found.
       that it also applies locally.
 - **Read first.** Client and rendering: the browser host, pending events,
   templates and holes.
-- **Files owned.** `runtime/row-client/`.
+- **Files owned.** `runtime/client/`.
 - **Rules.** The local application runs the same handler plan in the core.
   When the server's outcome arrives, the pending event is dropped and the
   view is recomputed from authoritative rows. A refused event is undone on

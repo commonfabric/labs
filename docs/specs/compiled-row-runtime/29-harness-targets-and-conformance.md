@@ -203,9 +203,8 @@ kit is the set of tests that can.
   that first shows it may differ.
 - **HTEST-16.** An expectation about a request is stated over the request
   as the model service's format defines it, with identifiers and times
-  left out. A scenario that states a behavior today's harness also has is
-  marked so, and holds for today's harness under a table that maps each
-  tool name that changed. The table is part of the kit.
+  left out. A scenario marks whether it retains baseline behavior. The
+  kit records the mapping from baseline tool names to current names.
 - **HTEST-17.** The conformance statement that
   [the conformance document](../agent-harness/03-conformance.md) requires is
   written from the kit's result: the classes claimed, the scenarios behind
@@ -370,10 +369,9 @@ behavior are in modules 26 to 28.
   the recorded usage. A counter absent from a recording is absent from the
   result, and a count of cached tokens is neither added to nor taken from
   the count of input tokens.
-- **T-HTEST-7. Behavior that is kept.** Each scenario marked as a behavior
-  today's harness has passes against today's harness through an adapter
-  and the table of HTEST-16, and the record lists the scenarios that are
-  not so marked with the requirement that changes each.
+- **T-HTEST-7. Behavior that is kept.** The kit checks retained scenarios
+  for current tool names and checks that each changed scenario names the
+  requirement that changes it. The binary runs the first tier under HTEST-14.
 - **T-HTEST-8. Interruption.** HTEST-15 holds for every scenario of the
   first tier, and a harness built to skip the sync before a tool call, for
   this test, fails it.

@@ -49,7 +49,7 @@ was last checked against the code.
 | [`connectionAuth`](#connectionauth) | Memory hello capability | advertised by a host that verifies `connection.auth`; toolshed does under `sharedMemoryConnection` | Bernhard Seefeld (2026-09-29) | retain as protocol negotiation until signed `session.open` retires | optional capability |
 | [`sessionOpenProofs`](#sessionopenproofs) | Memory hello capability; toolshed withholds it under `MEMORY_ACL_DELEGATIONS=false` or `0` | on | Robin McCollum (2026-10-26) | retain as protocol negotiation while deployments may contain servers that admit no chain | implemented end to end and on by default; a profile space owns itself and its owner's runtime presents the chain Home records |
 | [`agentBuiltin`](#agentbuiltin) | `EXPERIMENTAL_AGENT_BUILTIN` env, or `RuntimeOptions.experimental` | on | Bernhard Seefeld (agent requests stage 3) | delete the flag after the default-on posture soaks | implemented, on by default |
-| [`cfcEnforcementMode`](#cfcenforcementmode)                                 | `RuntimeOptions.cfcEnforcementMode` (`CF_CFC_MODE` in the cf-harness / fuse)                                                                    | `enforce-strict`                                                                     | Bernhard Seefeld (#3263)                              | the ladder stays; the default is at its top rung                                                                                                                                                                                  | implemented, on by default at the strictest rung                                |
+| [`cfcEnforcementMode`](#cfcenforcementmode)                                 | `RuntimeOptions.cfcEnforcementMode`                                                                    | `enforce-strict`                                                                     | Bernhard Seefeld (#3263)                              | the ladder stays; the default is at its top rung                                                                                                                                                                                  | implemented, on by default at the strictest rung                                |
 | [`cfcFlowLabels`](#cfcflowlabels)                                           | `RuntimeOptions.cfcFlowLabels`                                                                                                                  | `persist`                                                                            | Bernhard Seefeld (#4011)                              | move toward `persist`                                                                                                                                                                                                             | implemented, on by default at `persist`                                         |
 | [`cfcWriteFloor`](#cfcwritefloor)                                           | `RuntimeOptions.cfcWriteFloor`                                                                                                                  | `enforce`                                                                            | Bernhard Seefeld (#4479)                              | move toward `enforce`                                                                                                                                                                                                             | implemented, on by default at `enforce`                                         |
 | [`cfcTriggerReadGating`](#cfctriggerreadgating)                             | `RuntimeOptions.cfcTriggerReadGating`                                                                                                           | `true`                                                                               | Bernhard Seefeld (#4488)                              | move toward `true`                                                                                                                                                                                                                | implemented, on by default                                                      |
@@ -1033,7 +1033,7 @@ holds the measurements and the conditions for revisiting.
   writes wherever it writes version 2 today.
 - **Status on 2026-12-08.** Implemented, off by default. Every reader in the
   tree interprets version 3: the runner's metadata reader, the memory
-  engine's commit and anchor readers, cf-harness's space-label reader, and
+  engine's commit and anchor readers, and
   `cf inspect`. A build without those readers fails closed on a version-3
   envelope and has no setting that changes that, so a deployment turns the
   flag on only when no such build reads its spaces. The memory connection's
@@ -1180,12 +1180,7 @@ rollout begins. So the place to advance a CFC rollout across the whole fleet is
 that one function, not each call site. A few presets accept
 per-environment overrides: `patternTest` and `unitTest` take a laxer
 `cfcEnforcementMode`, and `browserWorker` and `remoteClient` take
-host-controlled `cfcEnforcementMode` and `cfcFlowLabels` — the shell supplies
-the former's from its initialization data, and cf-harness supplies the
-latter's for its fabric session from `--fabric-cfc-enforcement-mode`
-(the enforcing rungs: `enforce-explicit` or `enforce-strict`) and
-`--fabric-cfc-flow-labels`, with `CF_HARNESS_FABRIC_CFC_ENFORCEMENT_MODE` and
-`CF_HARNESS_FABRIC_CFC_FLOW_LABELS` as their environment defaults.
+host-controlled `cfcEnforcementMode` and `cfcFlowLabels`.
 `remoteClient` takes a host-controlled `cfcWriteFloor` on top of those two,
 which `PiecesController.initialize` forwards and the pattern multi-runtime
 harness routes on to each worker runtime, per session or for the whole
@@ -1224,15 +1219,7 @@ The bundle names no enforcement mode, so a runtime taking it keeps the core's
 `cfcPrefixProvenanceStats` alone. What it adds over the core pins is the
 deployment configuration — the standard prompt-caveat policy records and the
 per-sink confidentiality ceilings — plus `cfcDeclaredMonotonicity` at
-`enforce`. It is opt-in per runtime, never a fleet
-flip: cf-harness exposes it for its fabric session as `--fabric-cfc-posture`
-(`CF_HARNESS_FABRIC_CFC_POSTURE`); toolshed publishes whatever CFC posture its
-Runtime resolved on `/api/meta` (`lib/cfc-posture.ts`), so a deployment's
-enforcement is readable rather than indistinguishable from the default. The
-cf-harness console is the one surface that opts in by default — it exists to
-show CFC working, so its fabric session takes the bundle unless
-`--fabric-cfc-posture none` says otherwise, and it prints the posture it
-resolved at startup.
+`enforce`. The bundle is opt-in per runtime.
 
 Every surface that publishes a posture publishes the same record,
 `cfcPostureReport` in `runtime/runner/src/cfc/posture-report.ts`: each dial's
@@ -1250,16 +1237,8 @@ of ceilings can no longer read as coverage. And the record carries its own
 stamps `resolved`; `projectedCfcPostureReport(options)` computes what a runtime
 built with those options will resolve, before it exists, and stamps
 `projected`. Those are the only two ways to build a record, so neither can be
-mislabelled. Toolshed's `/api/meta` publishes `resolved`. The cf-harness
-console and run state publish `projected`: the session's runtime is built
-lazily on the first `run_pattern` and may never be built at all, and a host may
-supply its own session factory, so what those surfaces know at the time they
-publish is what the run expects to be at. A projection goes through the same
-`presetCfcOptions` and `resolveCfcDials` the Runtime itself resolves from —
-the same resolution, not a second statement of it — but the field says what it
-is. `deno task cfc-audit --expected-posture` compares a published record
-against a written-down profile, and fails a deployment that publishes a
-projection; see the cf-harness README.
+mislabeled. A projection uses the same `presetCfcOptions` and
+`resolveCfcDials` as the runtime.
 
 Every value that resolution returns is a rung of its own dial.
 `resolveCfcDials` checks each stated value against the same table of rungs the
@@ -1279,8 +1258,7 @@ a deployment a posture it never stated, so the construction fails. That check
 reaches every host, whether its dials come from a preset, a worker
 initialization message, a command line, or the CFC section of a JSON manifest.
 
-The interactive `cf-harness` and the `fuse` mount expose the enforcement mode
-through `CF_CFC_MODE` for testing. Because these dials are keys of
+Because these dials are keys of
 `RuntimeOptions`, the exhaustive `RUNTIME_OPTION_KEYS` registry in the same file
 makes adding a new one a compile error until it is classified across every
 preset. The staging plan is tracked in the CFC design docs under
@@ -1290,10 +1268,7 @@ the per-epic implementation notes).
 ### `cfcEnforcementMode`
 
 - **Toggle via.** `RuntimeOptions.cfcEnforcementMode`, pinned for first-party
-  processes in `coreOptions` (see the category note). The cf-harness and fuse
-  read `CF_CFC_MODE` as an override, and cf-harness's fabric session names its
-  own runtime's rung through `--fabric-cfc-enforcement-mode` /
-  `CF_HARNESS_FABRIC_CFC_ENFORCEMENT_MODE`.
+  processes in `coreOptions` (see the category note).
 - **Added by.** Bernhard Seefeld, in "Implement runner commit-boundary" (#3263,
   2026-04-14).
 - **Purpose.** The master strictness ladder for commit-boundary CFC enforcement.
@@ -1322,9 +1297,7 @@ the per-epic implementation notes).
 ### `cfcFlowLabels`
 
 - **Toggle via.** `RuntimeOptions.cfcFlowLabels`; per-environment through the
-  `remoteClient` and `browserWorker` preset params (cf-harness's fabric
-  session exposes the former as `--fabric-cfc-flow-labels` /
-  `CF_HARNESS_FABRIC_CFC_FLOW_LABELS`).
+  `remoteClient` and `browserWorker` preset parameters.
 - **Added by.** Bernhard Seefeld, in "S16 default transition — flow-label
   propagation" (#4011, 2026-06-10).
 - **Purpose.** Controls flow-label propagation at the commit boundary. Values
@@ -1458,7 +1431,7 @@ the per-epic implementation notes).
   floor. Version-1 envelopes remain readable indefinitely.
 - **Status on 2026-12-09.** Implemented, on by default. Every reader in the
   tree interprets versions 2 and 3: the runner's metadata reader, the memory
-  engine's commit and anchor readers, cf-harness's space-label reader, and
+  engine's commit and anchor readers, and
   `cf inspect`. A reader built before 2026-09-15 fails closed on a version-2
   envelope and has no setting that changes that, so while one shares a
   space with a newer build, the newer build's writers are what must write
@@ -3170,7 +3143,6 @@ enable them by constructing the `Runtime` with the option set (which is how the
 tests exercise them). To advance a CFC dial for every first-party process at
 once, change its value in `coreOptions` in
 [`runtime/runner/src/runtime-presets.ts`](../../runtime/runner/src/runtime-presets.ts).
-For the enforcement mode in the interactive tools, use `CF_CFC_MODE`.
 
 ## Verifying flags are working
 
@@ -3447,9 +3419,6 @@ general configuration reference is
 [`docs/development/CONFIGURATION.md`](./CONFIGURATION.md). Recorded so a future
 sweep does not mistake them for missing experimental flags:
 
-- **`CF_CFC_MODE`** — sets `cfcEnforcementMode` in the cf-harness and the fuse
-  mount. It is the way to drive the enforcement dial in those tools, not a
-  separate flag.
 - **Shell debugging and preference toggles** (localStorage):
   `forwardWorkerConsole` (forward the web worker's console to the main thread),
   `telemetryEnabled` (browser OpenTelemetry), `showDebuggerView`,

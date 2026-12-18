@@ -19,7 +19,7 @@ import {
   storedSchemaOf,
 } from "@commonfabric/state-inspector";
 
-import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { SigningKey } from "../../client/src/identity/mod.ts";
 import { type Declaration, immutable, snapshot } from "./source.ts";
 import type { Space } from "./transition.ts";
 

@@ -1,11 +1,14 @@
 //! The exact executable hashes and field IDs of the bundled row patterns.
 
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
 use commonfabric_core_compiler::{
-    CompileRequest, CompileResponse, CompiledPlan, LockMode, compile_in_process,
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock, compile_in_process,
+    lock::Edits as LockEdits,
 };
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable};
-use std::sync::LazyLock;
 
 use super::Surface;
 use crate::auth::hex;
@@ -19,10 +22,15 @@ pub struct Pattern {
     pub request: CompileRequest,
     pub compiled: CompiledPlan,
     pub plan: ExecutablePlan,
+    lock_edits: BTreeMap<String, LockEdits>,
 }
 
 impl Pattern {
-    fn compile(modules: &[(&str, &str)], lineage: Option<[u8; 32]>) -> Self {
+    fn compile(
+        modules: &[(&str, &str)],
+        lineage: Option<[u8; 32]>,
+        lock_edits: BTreeMap<String, LockEdits>,
+    ) -> Self {
         let request = CompileRequest {
             entry: "main.tsx".into(),
             modules: modules
@@ -46,7 +54,47 @@ impl Pattern {
             request,
             compiled: *compiled,
             plan,
+            lock_edits,
         }
+    }
+
+    /// Selects only the declared lock edits whose targets remain active in `lock`.
+    pub(super) fn edits_for(&self, lock: &PlanLock) -> BTreeMap<String, LockEdits> {
+        let mut applicable = BTreeMap::new();
+        for (section, edits) in &self.lock_edits {
+            let active = match section.as_str() {
+                "relations" => Some(&lock.relations.active),
+                "derivedSites" => Some(&lock.derived_sites.active),
+                "handlers" => Some(&lock.handlers.active),
+                "views" => Some(&lock.views.active),
+                "templates" => Some(&lock.templates.active),
+                "exports" => Some(&lock.exports.active),
+                "policies" => Some(&lock.policies.active),
+                other => other
+                    .strip_prefix("fields/")
+                    .and_then(|id| id.parse::<u32>().ok())
+                    .and_then(|id| lock.fields.get(&id).map(|ns| &ns.active)),
+            };
+            let Some(active) = active else {
+                continue;
+            };
+            let renames: Vec<_> = edits
+                .renames
+                .iter()
+                .filter(|(from, to)| active.contains_key(from) && !active.contains_key(to))
+                .cloned()
+                .collect();
+            let retire: Vec<_> = edits
+                .retire
+                .iter()
+                .filter(|name| active.contains_key(*name))
+                .cloned()
+                .collect();
+            if !renames.is_empty() || !retire.is_empty() {
+                applicable.insert(section.clone(), LockEdits { renames, retire });
+            }
+        }
+        applicable
     }
 
     pub fn hash(&self) -> PlanHash {
@@ -93,16 +141,18 @@ pub static HOME_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
             ),
         ],
         Some(HOME_LINEAGE),
+        BTreeMap::new(),
     )
 });
 pub static PROPOSALS: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::compile(
         &[("main.tsx", PROPOSALS_SOURCE)],
         Some(content_hash(br#"["Proposals"]"#)),
+        BTreeMap::new(),
     )
 });
 pub static REQUESTS: LazyLock<Pattern> =
-    LazyLock::new(|| Pattern::compile(&[("main.tsx", REQUESTS_SOURCE)], None));
+    LazyLock::new(|| Pattern::compile(&[("main.tsx", REQUESTS_SOURCE)], None, BTreeMap::new()));
 
 mod publication;
 pub(crate) use publication::publish;

@@ -121,10 +121,8 @@ Whether Deno can be left out entirely depends on the step:
   that lowers standard decorators, and the manifest's writer in Rust. This
   proposal leaves that work for after the cutover, and nothing here waits
   for it.
-- **To run the agent harness: not yet.** The harness is a binary in Rust
-  (D48) that needs no Deno. The program in `runtime/cf-harness` runs on
-  Deno until that binary replaces it
-  (["The agent harness"](#the-agent-harness)).
+- **To run the agent harness: yes.** The Rust binary runs without Deno
+  (D48, [The agent harness](#the-agent-harness)).
 - **To run the mount: no.** It uses the TypeScript row client on Deno, as
   D35 proposes.
 
@@ -213,93 +211,19 @@ person under a delegation
 ([the agent harness](../../specs/compiled-row-runtime/24-surfaces.md#the-agent-harness)).
 It is a binary in Rust, `cf-harness`, on the engine's client library
 ([module 26](../../specs/compiled-row-runtime/26-agent-harness.md), D48).
-Until [the harness lane](harness-lane.md)'s gate holds, the program in
-`runtime/cf-harness` is what runs, on Deno with the TypeScript row client.
-Both take the settings below
-([RUN-21](../../specs/compiled-row-runtime/28-harness-runs-and-records.md)).
 
-### How a run selects this engine
-
-| Option | Cost |
-| --- | --- |
-| A separate entry: `--backend row run.json` | It is a second program. It takes a file with a fixed list of operations and starts no model, so the harness's model loop cannot reach a row server through it. |
-| A selector on the ordinary run: `--fabric-backend row`, with `CF_HARNESS_FABRIC_BACKEND` as its default | The setting repeats what the target already states, it can disagree with the server it is pointed at, and it is one more name to remove at the cutover. |
-| No selector. The target selects: a run whose `--fabric-space` is an address of this engine opens a row session | The harness has to tell the two kinds of target apart, and it refuses a target whose server is not of this engine. |
-
-**Pick: no selector.** An address of this engine holds its server
-([D24](../../specs/compiled-row-runtime/README.md#decisions)), so the address
-is enough to select the client. The harness reads the server description at
-the address's authority
-([CONN-3](../../specs/compiled-row-runtime/17-connection-and-compatibility.md#the-server-description))
-and fails with a message when there is none. It does not fall back to the
-other client. This is the rule
-[the execution document](execution.md) already states for an adapter in a
-tool: the tool selects it only when it connects to a server of this engine.
-At the cutover the other branch is deleted and no setting is left over.
-
-The address selects the client. The agent's own key, the person's
-delegation and the deployment identifier establish the session. The run
-takes these settings.
-
-| Setting | Default from | What it carries |
-| --- | --- | --- |
-| `--fabric-space ADDRESS` | `CF_HARNESS_FABRIC_SPACE` | The target: a space's address ending in an instance, a bound name, `~root`, or `~space`. `--fabric-api-url` is refused beside it, because the address holds the authority. |
-| `--fabric-identity FILE` | `CF_HARNESS_FABRIC_IDENTITY` | The agent's own key, in the form `cf keygen` writes. A key file of the runtime being replaced is refused with a message. |
-| `--fabric-delegation FILE` (repeatable) | `CF_HARNESS_FABRIC_DELEGATION` | The `acts-for` chain from the person to the agent, in issuer order, each file as `cf delegation issue --out` writes it. It is the same input as `cf --delegation`. |
-| `--fabric-deployment DID` (required) | `CF_HARNESS_FABRIC_DEPLOYMENT` | The deployment's identifier. The session refuses a server whose description states another. `cf --deployment` carries the same value and is optional there. It is required here because no person is present to see which server a run reached. |
-| `--max-confidentiality JSON` | none | The run's read ceiling. The row session states it as its bound on reads when it opens ([IDENT-17](../../specs/compiled-row-runtime/22-identity-and-delegation.md)). |
-
-The directory that holds proposals for a person's review
-([EFFECT-45](../../specs/compiled-row-runtime/10-effects-and-agents.md)) is a
-directory under the harness's home, and is not a setting.
-
-A run on a row session builds its tools from what the target's interface
-describes, and the tools that are fixed for the runtime being replaced are
-absent from it.
-
-### What a developer types
-
-`bin/cf dev --agent` also makes an agent key and an `acts-for` link from
-the developer's key, scoped to the spaces of the development deployment and
-expiring in a day, and prints the four environment variables. By hand it is:
+For a local session, start `bin/cf dev --agent` and use the printed
+`CF_HARNESS_FABRIC_*` exports in the agent's environment. Keep the person's
+signing key separate. See [Starting a local deployment](../../development/cf.md#start-a-local-deployment)
+for the delegation and the [harness binary](../../../runtime/core/harness/cf-harness/README.md#run)
+for profile selection and session lifetime.
 
 ```bash
-cf keygen ~/.cf/agent.key
+cf-harness run --profile NAME PROMPT
 ```
 
-```bash
-cf delegation issue HOME AGENT_DID --acts-for --expires MS \
-  --out ~/.cf/agent.link
-```
-
-```bash
-CF_HARNESS_FABRIC_SPACE=ADDRESS \
-CF_HARNESS_FABRIC_DEPLOYMENT=DID \
-CF_HARNESS_FABRIC_IDENTITY=~/.cf/agent.key \
-CF_HARNESS_FABRIC_DELEGATION=~/.cf/agent.link \
-deno task run -- --model-provider NAME --prompt TEXT
-```
-
-Run the third command from `runtime/cf-harness`. The address selects the
-row client for the ordinary harness run. With the binary, the same
-settings start `cf-harness run`
-([RUN-1](../../specs/compiled-row-runtime/28-harness-runs-and-records.md)).
-
-### Deno when the harness and the mount run
-
-The owner's direction is that Deno is used at most to bundle the browser's
-files (D43). The agent harness is a binary in Rust (D48), so a machine that
-runs agents needs no Deno once that binary runs them. Until then the
-program in `runtime/cf-harness` needs Deno while it runs. The mount has no
-ruling and stays a Deno program as D35 proposes.
-
-### The file of operations
-
-The entry `--backend row run.json` is not kept as a way to launch the
-harness. `cf` sends each of its operations with `--delegation`. What it
-exercises that `cf` does not, the harness's own checks before a result
-reaches a model, is covered by the adapter's tests, and the file of
-operations moves beside them as a test driver.
+The Fabric provider checks deployment identity and delegation. The mount
+uses the TypeScript client on Deno (D35).
 
 ## Names at cutover
 
@@ -352,7 +276,6 @@ cf home setup patterns/system/home/main.tsx
 | A development signer in the shell | CLIENT-13 |
 | A flag or an environment variable that selects the harness's client | It repeats what the address states and can disagree with the server |
 | `--backend row run.json` as the harness's entry | It starts no model |
-| The harness in Rust, now | A rewrite of a product that nothing on this path waits on |
 
 ## Work this needs, in order
 
@@ -380,13 +303,12 @@ behind it.
    sign-in the shell has today. Whether a deployment needs another is for
    the client module to state before the shell ships.
 8. **The agent harness's ordinary run opens a row session** from the
-   settings above, and its model loop gets its tools from the adapter.
+   settings above, and its model loop gets its tools from the Fabric provider.
 9. **The tests that start a server pass, and continuous integration runs
    them.** The [compiled row workflow](../../../.github/workflows/compiled-row-core.yml)
    builds the native server and browser files, runs the shell's browser,
-   asset and entry tests, and runs the harness adapter tests. The asset
-   test starts the server with the packaged files and loads the shell in
-   Chrome. The harness package's test task also runs the adapter tests.
+   asset and entry tests, and runs the harness scenarios against the Rust
+   binary. The asset test loads the packaged shell in Chrome.
 10. **`bin/cf`, `cf dev`, and the entry in `ports.json` exist**, and
     the documents state one port.
 11. **One command line is left for this engine.** The `cf row` group inside
@@ -409,8 +331,7 @@ changes.
   command line's executable. D36 records independent sessions on one
   connection.
 - **D35 and D48 on Deno.** The mount runs on Deno by proposal. The agent
-  harness is a binary in Rust, and the program it replaces runs on Deno
-  until then.
+  harness runs as a Rust binary.
 - **D43.** Deno may bundle the browser files at build time. The server,
   command line and browser run without it.
 - **CONN-25.** Every shell route serves a listed build's page, which loads
@@ -426,7 +347,7 @@ changes.
 - **[Module 24](../../specs/compiled-row-runtime/24-surfaces.md#the-agent-harness).**
   The harness selects the client by address and pins the deployment.
 - **[C.16](contracts-lane.md#c16-the-agent-harness).** The ordinary model
-  loop runs on a row session and the package test task covers the adapter.
+  loop runs on a row session through the Fabric provider.
 - **[M12](m12-cutover.md#m125-removal).** The command, wrapper, settings,
   state directory, routes and pattern tree change names together.
 - **[Module 11](../../specs/compiled-row-runtime/11-server-host.md#open-questions).**

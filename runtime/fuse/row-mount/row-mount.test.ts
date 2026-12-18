@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 import { FakeTime } from "@std/testing/time";
 
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import {
   type Bytes,
   decodeClientMessage,
@@ -19,10 +19,10 @@ import {
   type InterfaceExport,
   type SavePattern,
   type SubscribeMessage,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { didFromDigest } from "../../row-client/src/identity/mod.ts";
+import { didFromDigest } from "../../client/src/identity/mod.ts";
 import { readCeiling } from "./connection.ts";
 import { O_WRONLY } from "../platform.ts";
 import linuxPlatform from "../platform-linux.ts";

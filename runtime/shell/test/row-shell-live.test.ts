@@ -4,7 +4,7 @@ import { savedDevice } from "../../lib-shell/test/device.fixture.ts";
 import { expect } from "@std/expect";
 import { fromFileUrl, join, resolve } from "@std/path";
 
-import { binaryRecords } from "@commonfabric/row-client/host";
+import { binaryRecords } from "@commonfabric/client/host";
 import {
   connectDevice,
   DeviceIdentity,
@@ -13,7 +13,7 @@ import {
   RowSession,
 } from "@commonfabric/lib-shell/row";
 import { deriveProtocolEventId } from "@commonfabric/pattern-language/home-steps";
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import {
   type Bytes,
   decodeResolution,
@@ -32,34 +32,35 @@ import {
   type ResultValue,
   spaceArguments,
   spaceVerbs,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   addArguments,
   committed,
   receive,
-} from "../../row-client/conformance/matrix.ts";
-import { provision } from "../../row-client/demo/serve.ts";
-import { run, withServer } from "../../row-client/integration/browser.ts";
+} from "../../client/conformance/matrix.ts";
+import { readValue } from "../../client/src/protocol/outcome.ts";
+import { provision } from "../../client/demo/serve.ts";
+import { run, withServer } from "../../client/integration/browser.ts";
 import {
   browserSupport,
   type buildManifest,
-} from "../../row-client/src/boot/manifest.ts";
+} from "../../client/src/boot/manifest.ts";
 import {
   authenticateSocket,
   bindBootstrapKey,
   querySocketOutcome,
   signSocketInvocation,
   WebSocketRowTransport,
-} from "../../row-client/src/host/transport.ts";
+} from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
   didFromDigest,
   didFromPublicKey,
   parseDid,
   SigningKey,
-} from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/identity/mod.ts";
 import {
   acceptRowOffer,
   bootRowShell,

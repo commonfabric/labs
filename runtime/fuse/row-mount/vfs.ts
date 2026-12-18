@@ -4,7 +4,7 @@ import {
   type Authority,
   formatAddress,
   parseAddressStrict,
-} from "@commonfabric/row-client/address";
+} from "@commonfabric/client/address";
 import {
   type Bytes,
   type Column,
@@ -17,10 +17,10 @@ import {
   type ReasonClass,
   type RowDelivery,
   type SourceBundle,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
-import { parseDid } from "../../row-client/src/identity/mod.ts";
+import { parseDid } from "../../client/src/identity/mod.ts";
 import { journal, type Write } from "./journal.ts";
 import { MountError, MountSession, type RowPeer } from "./peer.ts";
 import { argumentsFor, json, visible } from "./values.ts";

@@ -1,7 +1,7 @@
 {
   "about": "A message with a usage that reports cached and reasoning tokens. No price table is configured, so no cost is estimated.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-compatible-gateway-chat.test.ts, \"chat responses preserve cache and reasoning usage\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-chat.test.ts, \"chat responses preserve cache and reasoning usage\"",
   "format": "chat-completions",
   "entry": {
     "stream": false

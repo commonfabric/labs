@@ -15,15 +15,15 @@ import {
   decodeServerMessage,
   FrameReader,
   FrameWriter,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
-import { provision } from "../../../../runtime/row-client/demo/serve.ts";
+import { provision } from "../../../../runtime/client/demo/serve.ts";
 import {
   connectDirectory,
   openSession,
   type SessionSigners,
-} from "../../../../runtime/row-client/demo/session.ts";
-import { signSocketInvocation } from "../../../../runtime/row-client/src/host/transport.ts";
+} from "../../../../runtime/client/demo/session.ts";
+import { signSocketInvocation } from "../../../../runtime/client/src/host/transport.ts";
 
 /** Public fields of a board export needed by the four creation verbs. */
 export interface SnapshotTopic {

@@ -3,11 +3,11 @@
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
 import type { ACL } from "@commonfabric/memory/acl";
-import type { ResultValue } from "@commonfabric/row-client/protocol";
+import type { ResultValue } from "@commonfabric/client/protocol";
 import { decodedLinkOf, getAtPath } from "@commonfabric/state-inspector";
 
-import { RowUnavailable } from "../../row-client/src/driver/mod.ts";
-import type { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { RowUnavailable } from "../../client/src/driver/mod.ts";
+import type { SigningKey } from "../../client/src/identity/mod.ts";
 import type { Member } from "./directory.ts";
 import type { TransitionIdentity } from "./identity.ts";
 import { carryMaps } from "./maps.ts";
@@ -27,7 +27,10 @@ export interface ViewerResult {
   matches: number;
   role: Member["role"] | "outsider";
   represents?: string;
+
+  /** Carried personal notes whose name and text this viewer cannot read. */
   unchecked: string[];
+
   differences: {
     file: string;
     id: string;
@@ -165,7 +168,7 @@ export async function compareViews(
           }
           // A temporary role cannot stand in for the recipient's identity.
           if (!allowed || recipient.did !== key.did) {
-            result.matches++;
+            result.unchecked.push(id);
             continue;
           }
           const name = getAtPath(row.document?.value, map.fields.name.path);

@@ -12,7 +12,7 @@ of each section.
 | Toolshed (server) | [`runtime/toolshed/env.ts`](../../runtime/toolshed/env.ts) |
 | Shell (browser, build-time) | [`runtime/shell/felt.config.ts`](../../runtime/shell/felt.config.ts), [`runtime/shell/src/lib/env.ts`](../../runtime/shell/src/lib/env.ts) |
 | CLI | [`runtime/cli/launcher.ts`](../../runtime/cli/launcher.ts), [`runtime/cli/mod.ts`](../../runtime/cli/mod.ts) |
-| cf-harness | [`runtime/cf-harness/src/cli.ts`](../../runtime/cf-harness/src/cli.ts), [`runtime/cf-harness/src/provenance.ts`](../../runtime/cf-harness/src/provenance.ts) |
+| cf-harness | [Configuration and home](../../runtime/core/harness/cf-harness/README.md) |
 | Integration tests | [`runtime/integration/env.ts`](../../runtime/integration/env.ts) |
 | Experimental flags | [`docs/development/EXPERIMENTAL_OPTIONS.md`](./EXPERIMENTAL_OPTIONS.md) |
 
@@ -27,7 +27,7 @@ Required only if you're running the toolshed.
 
 | Var | Default | Notes |
 |---|---|---|
-| `ENV` | `development` | `development`, `production`, or `test`. `ENV=test` is required by the test runner, and marks a unit-suite run in cf-harness provenance. |
+| `ENV` | `development` | `development`, `production`, or `test`. `ENV=test` is required by the test runner. |
 | `HOST` | `0.0.0.0` | Bind address. |
 | `PORT` | `8000` | Server port. Also overridable via the `--port=N` CLI arg (used by `deno --watch`, which doesn't forward env vars). |
 | `LOG_LEVEL` | `info` | One of `fatal`, `error`, `warn`, `info`, `debug`, `trace`, `silent`. |
@@ -168,7 +168,7 @@ The toolshed-embedded memory service has two modes:
 | `MEMORY_DIR` | `./cache/memory/` (as a `file://` URL) | **Directory mode** — one SQLite file per space. Default; backwards-compatible. |
 | `DB_PATH` | _(unset)_ | **Single-file mode** — absolute path to one SQLite database holding every space, instead of a file per space. Takes precedence over `MEMORY_DIR`. Validated as an absolute path. |
 | `MEMORY_URL` | `http://localhost:8000` | Where this server's own runtime and its scripts reach the memory service. A host-internal address that is never published to clients; `MEMORY_PUBLIC_URL` is the one they get. Under [routed Mode A](../history/specs/memory-v2/routed-mode-a.md) it must name a route that honors per-space affinity, one that sends `?space=<DID>` to the toolshed owning that space, such as a loopback-only proxy route to the toolsheds' direct listeners; the toolshed's own runtime reaches it with dedicated connections whatever `EXPERIMENTAL_SHARED_MEMORY_CONNECTION` says (rollout steps 4 and 5 of the spec), and so do the scripts, which build their Runtime without the flag. Under `SERVER_EXECUTION_OWNER_ROUTING`, on by default, the serving loop's writes into other spaces (its event appends, foreign wave batches, access-list changes and the genesis of a space it creates) and the lifecycle verbs' registration deliveries go to those spaces' owners through it too, and so do the loop's read sessions in other spaces; all of that relies on that same affinity, since a route that does not send `?space=<DID>` to the owning toolshed lands them on a process that does not own the space ([the registry](EXPERIMENTAL_OPTIONS.md#server_execution_owner_routing)). |
-| `MEMORY_PUBLIC_URL` | _(empty)_ | Where this deployment's clients open Memory, for a deployment that puts a memory router in front of its toolsheds ([routed Mode A](../history/specs/memory-v2/routed-mode-a.md)). Set the same value on every toolshed. An HTTP or HTTPS origin, such as `https://memory.example.com`; anything else refuses startup, and an `http://` origin that is not loopback is warned about, since a shell served over https cannot open its socket. The toolshed publishes it as `memoryUrl` on `/api/meta`, which `cf`, the pieces controller (FUSE mounts, cf-harness) and the GitHub and agents hosts read beside the experimental posture. A compiled toolshed also puts it in a `<meta name="cf-deployment">` element in every `index.html` it serves, whose content is JSON of the shape `{"memoryUrl": <origin> | null, "experimental": {...} | null}`: the memory URL, `null` when it is unset, and the flags the shell adopts from its deployment (`SHELL_DEPLOYMENT_FLAGS`, the `"deployment"` entries of `SHELL_FLAG_SOURCES`, among them `serverExecution`, `webViewScopedReplication` and `sharedMemoryConnection`), out of the posture `/api/meta` publishes, `null` before a Runtime exists. The page is built on its first request, once. The shell reads the element at startup. A shell whose page has no element (a development shell proxied through `SHELL_URL` or served by felt), or whose page came from another origin than its API URL (a CDN copy), reads both from its API URL's `/api/meta` instead, in one request. A 404, 405 or 410 from `/api/meta` means the server publishes no meta document, as an older server does, so the client opens Memory on the API URL without a warning or a retry. A client that cannot read `/api/meta` for any other reason warns and opens Memory on the API URL. It tries up to three times when the failure is transient (a connection failure, 408, 429, 502, 503 or 504), and once otherwise. A request stays outstanding until the server responds, which is logged at error level at five seconds. The whole read, retries included, ends at 60 seconds, and a server that says nothing is therefore asked once. The health check that follows has the same bound. A redirect off the API URL's deployment (anything but its own origin, or the same host on https where the API URL names http) gives no memory URL, with a warning naming where it ended; the posture is still read from it, as before. Only Memory moves: the HTTP APIs, patterns, LLM requests and the health check stay on the API URL. The health check does not ask the memory host, so it does not report an unreachable one: that shows up as a Memory connection that keeps reconnecting. While a client has a memory URL, a site-table row or other host hint naming the API host's own origin or the memory URL is the default route, and one naming any other origin opens that space's Memory where that origin's deployment serves it: the client reads `/api/meta` on the hinted origin once and keeps the answer for the runtime's lifetime, up to 64 origins. A published `memoryUrl` is where that space's Memory opens, while its HTTP work goes to the hinted origin; an origin publishing none serves Memory itself; one publishing this client's own memory URL is a sibling toolshed of this deployment behind the same router, so its HTTP work goes to the hinted origin while its Memory takes the default route. The first route a space is given this way is fixed for the runtime's lifetime; a later hint naming another origin is refused as `known-different-host`. A hint whose origin cannot be read (any failure other than a 404, 405 or 410, a redirect off its deployment, or a published value that is not an HTTP or HTTPS origin) is refused as `foreign-host-unread`, warned about once per origin, and leaves the space on no route rather than on this deployment's router; one past the 64 origins as `foreign-host-limit`. Empty: clients open Memory on the API host. |
+| `MEMORY_PUBLIC_URL` | _(empty)_ | Where this deployment's clients open Memory, for a deployment that puts a memory router in front of its toolsheds ([routed Mode A](../history/specs/memory-v2/routed-mode-a.md)). Set the same value on every toolshed. An HTTP or HTTPS origin, such as `https://memory.example.com`; anything else refuses startup, and an `http://` origin that is not loopback is warned about, since a shell served over https cannot open its socket. The toolshed publishes it as `memoryUrl` on `/api/meta`, which `cf`, the pieces controller and the GitHub and agents hosts read beside the experimental posture. A compiled toolshed also puts it in a `<meta name="cf-deployment">` element in every `index.html` it serves, whose content is JSON of the shape `{"memoryUrl": <origin> | null, "experimental": {...} | null}`: the memory URL, `null` when it is unset, and the flags the shell adopts from its deployment (`SHELL_DEPLOYMENT_FLAGS`, the `"deployment"` entries of `SHELL_FLAG_SOURCES`, among them `serverExecution`, `webViewScopedReplication` and `sharedMemoryConnection`), out of the posture `/api/meta` publishes, `null` before a Runtime exists. The page is built on its first request, once. The shell reads the element at startup. A shell whose page has no element (a development shell proxied through `SHELL_URL` or served by felt), or whose page came from another origin than its API URL (a CDN copy), reads both from its API URL's `/api/meta` instead, in one request. A 404, 405 or 410 from `/api/meta` means the server publishes no meta document, as an older server does, so the client opens Memory on the API URL without a warning or a retry. A client that cannot read `/api/meta` for any other reason warns and opens Memory on the API URL. It tries up to three times when the failure is transient (a connection failure, 408, 429, 502, 503 or 504), and once otherwise. A request stays outstanding until the server responds, which is logged at error level at five seconds. The whole read, retries included, ends at 60 seconds, and a server that says nothing is therefore asked once. The health check that follows has the same bound. A redirect off the API URL's deployment (anything but its own origin, or the same host on https where the API URL names http) gives no memory URL, with a warning naming where it ended; the posture is still read from it, as before. Only Memory moves: the HTTP APIs, patterns, LLM requests and the health check stay on the API URL. The health check does not ask the memory host, so it does not report an unreachable one: that shows up as a Memory connection that keeps reconnecting. While a client has a memory URL, a site-table row or other host hint naming the API host's own origin or the memory URL is the default route, and one naming any other origin opens that space's Memory where that origin's deployment serves it: the client reads `/api/meta` on the hinted origin once and keeps the answer for the runtime's lifetime, up to 64 origins. A published `memoryUrl` is where that space's Memory opens, while its HTTP work goes to the hinted origin; an origin publishing none serves Memory itself; one publishing this client's own memory URL is a sibling toolshed of this deployment behind the same router, so its HTTP work goes to the hinted origin while its Memory takes the default route. The first route a space is given this way is fixed for the runtime's lifetime; a later hint naming another origin is refused as `known-different-host`. A hint whose origin cannot be read (any failure other than a 404, 405 or 410, a redirect off its deployment, or a published value that is not an HTTP or HTTPS origin) is refused as `foreign-host-unread`, warned about once per origin, and leaves the space on no route rather than on this deployment's router; one past the 64 origins as `foreign-host-limit`. Empty: clients open Memory on the API host. |
 | `MEMORY_MINIMUM_CLIENT_GENERATION` | `0` | Client retirement is disabled. Only unset or the exact string `0` is accepted; every other value refuses startup. No setting enables retirement. See [client attribution](../../runtime/memory/README.md#client-attribution). |
 | `MEMORY_ACL_MODE` | `enforce` | Space ACL policy: `off`, `observe`, or `enforce`. `observe` logs ordinary access shortfalls, while malformed ACLs, fresh-space genesis violations, and any shortfall of OWNER (an ACL write, a disk-source registration) still fail closed. Under `enforce` the server says so in each `session.open` result (`accessListsEnforced`), and under anything else a pattern reclassification releases nothing ([EXPERIMENTAL_OPTIONS.md](EXPERIMENTAL_OPTIONS.md#cfcpatternreclassification)). |
 | `MEMORY_SYNC_CID_REFERENCES` | `true` | Whether this deployment's memory server offers `cid:` schema documents by reference ([`syncCidReferencesV1`](EXPERIMENTAL_OPTIONS.md#synccidreferencesv1)). A client takes them only when its runtime opts in (`EXPERIMENTAL_SYNC_CID_REFERENCES`, or `RuntimeOptions.experimental`), so the offer changes nothing for a client that has not. `false` or `0` turns the offer off, and every client then gets every body; `true` or `1` keeps it; any other value refuses startup. |
@@ -232,7 +232,7 @@ Off by default; flip `OTEL_ENABLED=true` to start exporting.
 | Var | Default | Notes |
 |---|---|---|
 | `OTEL_ENABLED` | `false` | |
-| `OTEL_SERVICE_NAME` | `toolshed` | Also read by cf-harness, independently of `OTEL_ENABLED`, to name the service that launched it. |
+| `OTEL_SERVICE_NAME` | `toolshed` | Service name reported to OpenTelemetry. |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` | |
 | `OTEL_TRACES_SAMPLER` | `always_on` | |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | |
@@ -397,39 +397,11 @@ Passed before the CLI args; rarely needed:
 
 ## cf-harness
 
-Environment reading for the harness lives in
-[`runtime/cf-harness/src/cli.ts`](../../runtime/cf-harness/src/cli.ts), which
-resolves the gateway, model, sandbox, and credential settings, and in
-[`runtime/cf-harness/src/provenance.ts`](../../runtime/cf-harness/src/provenance.ts),
-which reads the variables below.
-[`runtime/cf-harness/README.md`](../../runtime/cf-harness/README.md) is the
-reference for the full set.
-
-### Provenance
-
-Every request the harness sends to the LLM gateway says what caused it, so
-gateway traffic can be read by the workload behind it. These variables govern
-what it reports;
-[`docs/features/gateway-request-provenance.md`](../features/gateway-request-provenance.md)
-states the invariants.
-
-| Var | Default | Notes |
-|---|---|---|
-| `CF_HARNESS_PRINCIPAL` | _(generated)_ | Declares the label naming this machine. Generated on first use and kept in `$CF_HARNESS_HOME/principal` otherwise. |
-| `CF_HARNESS_INTEGRATION` | _(unset)_ | Set to `1` to report the invoker as `integration-test`. Nothing else reads it. |
-
-The invoker is read from the environment rather than declared: `ENV=test`
-marks the unit suite, `GITHUB_ACTIONS` or `CI` a continuous-integration run,
-`OTEL_SERVICE_NAME` a service, and a Loom run manifest a Loom dispatch.
-`CF_HARNESS_INTEGRATION` is the exception, declared by hand. A test run keeps
-no principal, so it never writes to the harness home.
-
-The harness also reads variables it does not define: `OTEL_SERVICE_NAME` for
-the service that launched it, `ENV=test` to recognize the unit suite,
-`GITHUB_ACTIONS` and `CI` for a continuous-integration run, and `CLAUDECODE` and
-`CODEX_SANDBOX` for the coding-agent session it is running inside.
-
----
+The [harness binary](../../runtime/core/harness/cf-harness/README.md) resolves
+its home from `--home` or `CF_HARNESS_HOME`. See the
+[model gateway](../../runtime/core/harness/model/README.md#configuration)
+for provider credentials and
+[request attribution](../features/gateway-request-provenance.md).
 
 ## Integration tests
 

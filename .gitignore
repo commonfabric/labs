@@ -75,4 +75,4 @@ tasks/.write-lcov-uncompiled.*.ts
 
 # A Weaver user's own patterns (skills/weaver-patterns)
 /my-patterns/
-/runtime/row-client/integration/native/target/
+/runtime/client/integration/native/target/

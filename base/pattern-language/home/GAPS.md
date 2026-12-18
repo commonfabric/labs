@@ -56,7 +56,7 @@ Execution refused phase=delivery step=first_views plan=56f27607d011 view=2904606
 ```
 
 The stock client's `resolveFirst` also fails on the rows at
-`runtime/row-client/src/boot/assets.ts:227` with `Core ABI call failed`, cause
+`runtime/client/src/boot/assets.ts:227` with `Core ABI call failed`, cause
 `invalid_arguments`. Chrome navigation to this separate probe fails with
 `net::ERR_HTTP_RESPONSE_CODE_FAILURE`. These diagnostics are separate from the
 five-plan Home run.
@@ -75,7 +75,7 @@ bash "$chat/run.sh" browser read
 work="$PWD/$chat/.work"
 export CARGO_TARGET_DIR="$work/target" TMPDIR="$work" PATH="$work/bin:$PATH"
 bash "$h/test/verify.sh"
-deno run -A --frozen runtime/row-client/scripts/build-browser.ts \
+deno run -A --frozen runtime/client/scripts/build-browser.ts \
   "$PWD/$h/main.tsx" "$work/home" \
   --bootstrap "$PWD/$h/test/fixture.json"
 deno run -A --frozen "$h/test/browser.ts" "$work/home"
@@ -86,7 +86,7 @@ command exits nonzero while first delivery fails. Remove the generated `.work`
 directory after testing.
 
 ```sh
-deno run -A --frozen runtime/row-client/scripts/build-browser.ts \
+deno run -A --frozen runtime/client/scripts/build-browser.ts \
   "$PWD/$h/test/open.tsx" "$work/open"
 deno run -A --frozen "$h/test/delivery.ts" "$work/open" \
   "$CARGO_TARGET_DIR/debug/commonfabric-row-server"

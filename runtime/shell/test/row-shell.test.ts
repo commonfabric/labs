@@ -7,23 +7,23 @@ import {
   hostProofBytes,
   RowSession,
 } from "@commonfabric/lib-shell/row";
-import { interaction } from "@commonfabric/row-client";
+import { interaction } from "@commonfabric/client";
 import {
   type Bytes,
   decodeResolution,
   encodeMessage,
   encodeResolution,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { bindSigningSocket } from "../../row-client/src/host/transport.ts";
+import { bindSigningSocket } from "../../client/src/host/transport.ts";
 import {
   decodeDelegation,
   parseDid,
   SigningKey,
   verifyChain,
   verifyPrincipalSignature,
-} from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/identity/mod.ts";
 import { sendRowAction } from "../src/row/entry.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {

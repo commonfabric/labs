@@ -5404,18 +5404,9 @@ export class Runner {
         symbol: durableEntryRef.symbol,
       }, rawMetaWriteAuthorization);
     }
-    // The instantiation observer is a session-side reporting channel, not a
-    // durable write, so it deliberately does NOT share the durable stamp's
-    // keyless gate: it reports the SESSION pointer, `keyless:` included.
-    // Reporting the session-synthetic identity is exactly how a harness's
-    // stranded-piece guard (cf-harness `run_pattern` via `keylessSince`)
-    // learns that the piece it just materialized is session-bound — under
-    // the never-durable contract such a piece gets the no-pattern-meta
-    // verdict instead of a durable pointer, but it is exactly as unopenable
-    // by any other runtime, and suppressing the report would make that
-    // guard fail open. No consumer uses the reported identity as a load or
-    // update key; the recorders match on the cell hash and treat the
-    // identity as evidence.
+    // The observer reports session-only pointers so a host can detect a
+    // piece that another runtime cannot open. The durable stamp excludes
+    // these pointers.
     if (entryRef) {
       this.#runtime.onPatternInstantiated?.({
         identity: entryRef.identity,

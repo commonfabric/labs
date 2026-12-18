@@ -24,7 +24,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - [ ] **Goal.** Browser tests for what a person sees, written before the
       host that passes them.
 - **Role.** Tester.
-- **Files owned.** `runtime/row-client/integration/`.
+- **Files owned.** `runtime/client/integration/`.
 - **Tests to write.**
   - A list reordered on the server keeps each row's element, focus, and
     sub-pattern state.
@@ -50,7 +50,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
       its holes from rows, and applies row deltas to the smallest region.
 - **Read first.** Client and rendering: "Templates and holes",
   "Sub-patterns in lists".
-- **Files owned.** `runtime/row-client/src/render/`.
+- **Files owned.** `runtime/client/src/render/`.
 
 ### M8.3 Bindings for existing components
 
@@ -58,7 +58,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
       receives values and sends events through a handle, with no component
       reading a cell.
 - **Read first.** Client and rendering: bindings.
-- **Files owned.** `runtime/row-client/src/bindings/`. Changes to
+- **Files owned.** `runtime/client/src/bindings/`. Changes to
   components in `runtime/ui/` are limited to what the binding needs.
 - **Rules.** The list of components and what each needed is recorded, so
   M11 knows the size of the rest. A text field's binding meets the three
@@ -77,7 +77,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
       server's outcome replaces them. Any other event is sent and shown as
       in flight until the server's frame arrives (CLIENT-49, CLIENT-50).
 - **Read first.** Client and rendering: "Pending events".
-- **Files owned.** `runtime/row-client/src/pending/`.
+- **Files owned.** `runtime/client/src/pending/`.
 - **Rules.** The local run uses the same plan and the same core as the
   server. No prediction is written by hand. A handler whose result depends
   on rows the client does not hold is not predicted, and the view shows the
@@ -88,7 +88,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - [ ] **Goal.** The option chosen in M5.8, built for every pattern.
 - **Read first.** Client and rendering: "The first screen", "The browser
   host".
-- **Files owned.** `runtime/row-client/src/boot/`.
+- **Files owned.** `runtime/client/src/boot/`.
 - **Tests.** T-CLIENT-15, measured on a cold browser profile. The size of
   the WebAssembly build and its start time are within the module's budget.
   The JavaScript the browser loads before the first screen of each
@@ -112,7 +112,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
   [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
 - **Read first.** Client and rendering: "Trusted actions". Labels and
   policy: LABEL-25 to LABEL-28.
-- **Files owned.** `runtime/row-client/src/trusted/`, the matching checks
+- **Files owned.** `runtime/client/src/trusted/`, the matching checks
   in `runtime/core/kernel/` under the correspondence gate, and the D52
   signer-table, speculative `live_root`, `apply_provisional`, and burst-seal
   hooks in `runtime/core/store/`, `runtime/core/exec/`, and
@@ -161,7 +161,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
       that carry a version, and presence rooms relayed by the server host.
 - **Needs.** M8.3, M8.4, and [M5.13](m5-rows-and-composition.md).
 - **Read first.** Client and rendering: "A shared editor".
-- **Files owned.** `runtime/row-client/src/bindings/editor/`, and the
+- **Files owned.** `runtime/client/src/bindings/editor/`, and the
   presence relay in `runtime/core/server/src/presence/`. Changes to
   `runtime/ui/src/v2/components/cf-code-editor/` are limited to what the
   binding needs.
@@ -181,7 +181,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
   events, the first screen, and the trusted surface of R4's confirmation,
   as well as the shared editor.
 - **Files owned.** The browser suite under
-  `runtime/row-client/test/chat-extensions/`.
+  `runtime/client/test/chat-extensions/`.
 - **Rules.** A browser per person, through the proxy, with Bea's
   connection delayed by a varying amount in the S scenarios. No session
   reloads where a scenario says so. The suite waits on events and never
@@ -196,7 +196,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
       no source it did not ask for.
 - **Needs.** [M7.12](m7-compiler.md).
 - **Read first.** Client and rendering: CLIENT-86 and CLIENT-87.
-- **Files owned.** `runtime/row-client/src/source/`.
+- **Files owned.** `runtime/client/src/source/`.
 - **Tests.** T-CLIENT-22.
 
 ### M8.12 Presence
@@ -210,7 +210,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - **Read first.** Client and rendering: "Presence". Server host:
   "Presence". Labels and policy: LABEL-106. Pattern language: LANG-130 to
   LANG-132.
-- **Files owned.** `runtime/row-client/src/presence/`, and the relay in
+- **Files owned.** `runtime/client/src/presence/`, and the relay in
   `runtime/core/server/src/presence/`, which M8.9 hands over.
 - **Rules.** The relay holds nothing but the latest value of each entry,
   and keeps a set of changed entries for each receiver and no queue.
@@ -230,7 +230,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - **Read first.** Client and rendering: "Guest frames". Pattern language:
   LANG-133 to LANG-135. Compiler and plan: PLAN-104. Labels and policy:
   LABEL-107.
-- **Files owned.** `runtime/row-client/src/guest/`, the guest module and
+- **Files owned.** `runtime/client/src/guest/`, the guest module and
   the host for tests under `base/pattern-language/guest/`, and the
   file route in `runtime/core/server/src/files/`. Changes to
   `runtime/ui/src/v2/components/cf-iframe/` are limited to what the
@@ -255,7 +255,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
   language: LANG-138 to LANG-140. Labels and policy: LABEL-109.
   Addresses: ADDR-11, ADDR-16, and ADDR-21.
 - **Files owned.** The link binding and the title in
-  `runtime/row-client/src/`, the requests a mount hands its application
+  `runtime/client/src/`, the requests a mount hands its application
   in `runtime/lib-shell/src/row/mount.ts`, and the shell's handling of
   them in `runtime/shell/src/row/`.
 - **Rules.** The mount sets no location, history entry, or title, and

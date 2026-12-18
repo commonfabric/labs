@@ -5,7 +5,7 @@ import { basename, dirname, join } from "@std/path";
 
 import { tableNames } from "@commonfabric/state-inspector";
 
-import { SigningKey } from "../row-client/src/identity/mod.ts";
+import { SigningKey } from "../client/src/identity/mod.ts";
 import { confirmMembers } from "./cli.ts";
 import { type Options, runTransition, TransitionFailure } from "./mod.ts";
 import { corpus } from "./src/load-probe.ts";

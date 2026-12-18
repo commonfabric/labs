@@ -5,15 +5,12 @@ import { fromFileUrl, join } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
 import { spaceDigest, verifiedBuild } from "@commonfabric/lib-shell/row";
-import {
-  type BuildManifest,
-  decodeServerMessage,
-} from "@commonfabric/row-client";
+import { type BuildManifest, decodeServerMessage } from "@commonfabric/client";
 import {
   decodeClientMessage,
   readSpaceArguments,
   spaceVerbs,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { withStuckNet } from "@commonfabric/test-support/stuck-net";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -23,15 +20,12 @@ import {
   root,
   run,
   withServer,
-} from "../../row-client/integration/browser.ts";
-import { buildFixture } from "../../row-client/scripts/native-fixture.ts";
-import { compileRust } from "../../row-client/scripts/rust-compiler.ts";
-import { spaceDatabase } from "../../row-client/scripts/space-path.ts";
-import { decodeSigned } from "../../row-client/src/trusted/interaction.ts";
-import {
-  didFromPublicKey,
-  SigningKey,
-} from "../../row-client/src/identity/mod.ts";
+} from "../../client/integration/browser.ts";
+import { buildFixture } from "../../client/scripts/native-fixture.ts";
+import { compileRust } from "../../client/scripts/rust-compiler.ts";
+import { spaceDatabase } from "../../client/scripts/space-path.ts";
+import { decodeSigned } from "../../client/src/trusted/interaction.ts";
+import { didFromPublicKey, SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { publishFiles } from "./row-shell-directory.ts";
 
@@ -52,7 +46,7 @@ async function seed(
 ) {
   const { fixture } = await buildFixture(
     dir,
-    fromFileUrl(new URL("../../row-client/demo/fixtures.rs", import.meta.url)),
+    fromFileUrl(new URL("../../client/demo/fixtures.rs", import.meta.url)),
   );
   const { lock, plans } = compiled;
   const state = lock.relations.active["entry#Home/PerSpace"];

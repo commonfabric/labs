@@ -3,14 +3,14 @@
 import { expect } from "@std/expect";
 import { join, resolve } from "@std/path";
 
-import { openLocalSession } from "../../../../runtime/row-client/demo/session.ts";
-import { withServer } from "../../../../runtime/row-client/integration/browser.ts";
-import { resolveFirst } from "../../../../runtime/row-client/src/boot/assets.ts";
+import { openLocalSession } from "../../../../runtime/client/demo/session.ts";
+import { withServer } from "../../../../runtime/client/integration/browser.ts";
+import { resolveFirst } from "../../../../runtime/client/src/boot/assets.ts";
 import {
   decodeServerMessage,
   encodeMessage,
   type ServerMessage,
-} from "../../../../runtime/row-client/src/protocol/mod.ts";
+} from "../../../../runtime/client/src/protocol/mod.ts";
 
 const dir = resolve(Deno.args[0]);
 const { plans } = JSON.parse(

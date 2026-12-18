@@ -115,12 +115,8 @@
  * |                            | elsewhere                                        |
  * | onPatternInstantiated      | delta (patternTest, remoteClient) — the vintage  |
  * |                            | capture learns which patterns a run materialized |
- * |                            | and where; cf-harness's client session learns    |
- * |                            | whether the piece `run_pattern` created carries  |
- * |                            | a session-only pattern pointer. Observation      |
- * |                            | only: a runtime behaves identically whether or   |
- * |                            | not one is installed, and no serving runtime     |
- * |                            | (productionServer, browserWorker) is offered one |
+ * |                            | and where. This observer receives session-only  |
+ * |                            | pointers as well as durable ones.                |
  * | trustSnapshotProvider      | delta (remoteClient, browserWorker)              |
  * | spaceHostMap               | delta (browserWorker only — federation routing   |
  * |                            | is decided by the shell host)                    |
@@ -404,12 +400,8 @@ export interface PresetCfcParams {
  * The CFC options a preset composes for `params`: the core pin, then the
  * named posture bundle where one is selected, then the host dials over both.
  *
- * Exported because a host sometimes has to know the posture of a runtime it
- * has not built yet — cf-harness records the posture of a session whose
- * runtime is built lazily, and its console prints one at startup. Reading it
- * from here (and resolving what remains through `resolveCfcDials`) is what
- * keeps that projection from being a second, drifting statement of the same
- * resolution.
+ * A host can use this with `resolveCfcDials()` to report a session's
+ * posture before it constructs the runtime.
  */
 export const presetCfcOptions = (
   params: PresetCfcParams,
@@ -576,11 +568,7 @@ export interface RemoteClientPresetParams extends CoreParams {
   errorHandlers?: ErrorHandler[];
   navigateCallback?: NavigateCallback;
 
-  /**
-   * Records what this client materializes; cf-harness's fabric session passes
-   * one so `run_pattern` can tell whether the piece it created carries a
-   * session-only pattern pointer.
-   */
+  /** Records what this client materializes, including session-only pointers. */
   onPatternInstantiated?: PatternInstantiationObserver;
 
   /** Shared compiled-module-byte cache (integration suites). */
@@ -594,7 +582,7 @@ export interface RemoteClientPresetParams extends CoreParams {
 
   /**
    * Host-controlled rollout dial, on the browserWorker precedent: a client
-   * host (cf-harness's fabric session) may raise enforcement for one session
+   * host may raise enforcement for one session
    * without moving the fleet posture in `coreOptions`.
    */
   cfcEnforcementMode?: CfcEnforcementMode;

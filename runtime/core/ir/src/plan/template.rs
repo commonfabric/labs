@@ -164,6 +164,7 @@ tagged! {
         2 => Handle { name: Text },
         3 => Constant { value: ConstantId },
         4 => Payload { name: Text },
+        5 => GuestRow { name: Text, collection: FieldId },
     }
 }
 

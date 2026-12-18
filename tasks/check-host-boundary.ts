@@ -28,7 +28,7 @@ const crates = [
 ];
 const packageRoots = [
   ...crates.map((crate) => `runtime/core/${crate}/src`),
-  "runtime/row-client/src",
+  "runtime/client/src",
 ];
 const shellRoots = ["runtime/lib-shell/src/row", "runtime/shell/src/row"];
 
@@ -52,7 +52,7 @@ const commonRules = [
 // The verifier, evaluator and scalar ABI projection work with instructions
 // directly. Hosts receive handles and must leave function bodies to the core.
 const host =
-  /^runtime\/(?:row-client|(?:lib-)?shell\/src\/row|core\/(?:cf|client|address|identity|server|wasm|protocol|abi\/src\/browser))\//;
+  /^runtime\/(?:client|(?:lib-)?shell\/src\/row|core\/(?:cf|client|address|identity|server|wasm|protocol|abi\/src\/browser))\//;
 const hostRules = [
   ...commonRules,
   /(?:interpret|evaluate|execute)_?plan\b|\bssa\b/i,
@@ -121,7 +121,7 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
     if (path === "runtime/core/exec/src/client/views.rs") {
       source = source.replace('b"highlights" | b"profiles"', 'b"highlights"');
     }
-    if (path === "runtime/row-client/src/bindings/collaborative.ts") {
+    if (path === "runtime/client/src/bindings/collaborative.ts") {
       source = source.replace('case "profiles":', 'case "":');
     }
     const rules = host.test(path) ? hostRules : commonRules;

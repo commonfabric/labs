@@ -8,7 +8,7 @@ import {
   FrameWriter,
   type ResultValue,
   type RowDelivery,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import type { Membership } from "./leave.ts";
 
@@ -41,8 +41,9 @@ export interface DirectoryPort {
   invoke(name: string, args: Bytes, eventId?: string): Promise<EventOutcome>;
 }
 
-// Permanent row relation IDs declared by the protocol. Structural event and
-// projected record fields follow the compiler's lexical order.
+// Permanent row relation IDs declared by Home's compiled plan (`describe`
+// exposes each reference field's TypeId, not its RelationId). Structural event
+// and projected record fields follow the compiler's lexical order.
 const runs = 2201290825;
 const offers = 2105535614;
 
@@ -233,7 +234,10 @@ export function personalDirectory(port: DirectoryPort) {
     record: (run: Run, entry: Membership, id: string) =>
       write(
         "recordSpace",
-        payload(entry.membershipId, entry.role, { relation: runs, id: run.id }),
+        payload(entry.membershipId, entry.role, {
+          relation: runs,
+          id: run.id,
+        }),
         id,
       ),
     remove: (run: Run, id: string) =>

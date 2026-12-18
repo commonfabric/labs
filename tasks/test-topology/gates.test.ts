@@ -142,6 +142,8 @@ describe("the repository's gate suites", () => {
       .toEqual(["check-iframe-bundles"]);
     expect(reached("base/pattern-language/deno.jsonc"))
       .toContain("check-iframe-bundles");
+    expect(reached("patterns/showcase/guest-actions.mts"))
+      .toContain("check-iframe-bundles");
     expect(reached("base/pattern-language/guest/connect.ts"))
       .toContain("check-iframe-bundles");
     // Every file the CFC rule governs reaches the gate scanning it, by
@@ -412,12 +414,17 @@ describe("the repository's gate suites", () => {
     // A module other packages import reaches their groups too, and no
     // group it imports from.
     const shared = typecheck.unitsForChange!(
-      new Set(["runtime/runner/src/cell.ts"]),
+      new Set(["runtime/runner/src/index.ts"]),
     );
     expect(shared).toContain("runner");
-    expect(shared).toContain("cf-harness");
-    expect(shared).not.toContain("shell");
+    expect(shared).toContain("piece");
     expect(shared).not.toContain("js-values");
+    const protocol = typecheck.unitsForChange!(
+      new Set(["runtime/client/src/protocol/mod.ts"]),
+    );
+    expect(protocol).toContain("client");
+    expect(protocol).toContain("shell");
+    expect(protocol).not.toContain("runner");
     // A path no group checks makes nothing mandatory, rather than making
     // every group mandatory or throwing.
     expect(typecheck.unitsForChange!(new Set(["README.md"]))).toEqual([]);

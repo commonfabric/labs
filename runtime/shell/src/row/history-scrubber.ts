@@ -7,7 +7,7 @@ import {
   type EventOutcome,
   type RowDelivery,
   type SubscribeMessage,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import {
   type ConfirmRecovery,
@@ -16,8 +16,8 @@ import {
   type RowDriver,
   RowUnavailable,
   type SpaceBranch,
-} from "../../../row-client/src/driver/mod.ts";
-import { confirmRecovery } from "../../../row-client/src/trusted/confirmation.ts";
+} from "../../../client/src/driver/mod.ts";
+import { confirmRecovery } from "../../../client/src/trusted/confirmation.ts";
 
 /** Operations used by the toolbar on the same session as the app. */
 type Client = Pick<

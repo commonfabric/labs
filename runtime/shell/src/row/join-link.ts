@@ -1,7 +1,7 @@
 /** A single-use invitation whose fragment never enters the event journal. */
 
-import { parseAddressStrict } from "@commonfabric/row-client/address";
-import type { Bytes } from "@commonfabric/row-client/protocol";
+import { parseAddressStrict } from "@commonfabric/client/address";
+import type { Bytes } from "@commonfabric/client/protocol";
 
 type Invitation = {
   address: string;

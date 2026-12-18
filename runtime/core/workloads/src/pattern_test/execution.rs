@@ -1116,7 +1116,7 @@ impl Runner<'_> {
         index: usize,
         handler: HandlerId,
         arg: Datum,
-        review: Option<&UiContract>,
+        review: Option<gesture::Surface>,
     ) -> Result<Disposition> {
         let Some(role) = self.role(actor) else {
             return Ok(refused(ReasonClass::NotFound));
@@ -1191,6 +1191,7 @@ impl Runner<'_> {
             owning_row: None,
         };
         let positions = review
+            .as_ref()
             .map(|_| self.store.reader()?.read(|s| s.image_positions()))
             .transpose()
             .map_err(debug)?;
@@ -1252,61 +1253,79 @@ impl Runner<'_> {
         // the mock files themselves from the test's typed expressions.
         commonfabric_core_abi::Core::pending_arguments(payload, &self.labels.public())
             .ok_or("invalid event payload")?;
-        let evidence = if let (Some(surface), Some(nonce), Some(positions)) =
-            (review, nonce, positions)
-        {
-            let signer = &self.actors[self.session_principals[actor]];
-            use commonfabric_core_exec::cfc::ReviewTarget;
-            let Ok(Some((relation, contract))) = ReviewTarget::resolve(&plan, handler, |input| {
-                let (row, field) = snap.world.inputs.get(&input)?;
-                Some(FieldUse {
-                    relation: row.relation,
-                    field: *field,
-                })
-            }) else {
-                self.store.0.admission_mut().release(&admission);
-                return Ok(refused(ReasonClass::Evidence));
+        let evidence =
+            if let (Some(surface), Some(nonce), Some(positions)) = (review, nonce, positions) {
+                let signer = &self.actors[self.session_principals[actor]];
+                use commonfabric_core_exec::cfc::ReviewTarget;
+                let (binding, target, claimed) = match surface {
+                    gesture::Surface::Template { hash, node, owner } => (
+                        gesture::ActionTarget {
+                            plan: plan.hash(),
+                            handler,
+                            instance: instance.id,
+                            owner,
+                            template: commonfabric_core_exec::cfc::review_hex(&hash),
+                            action: node.to_string(),
+                        },
+                        gesture::Verification::Template(plan.hash(), handler, ingress),
+                        None,
+                    ),
+                    gesture::Surface::Named(surface) => {
+                        let Ok(Some((relation, contract))) =
+                            ReviewTarget::resolve(&plan, handler, |input| {
+                                let (row, field) = snap.world.inputs.get(&input)?;
+                                Some(FieldUse {
+                                    relation: row.relation,
+                                    field: *field,
+                                })
+                            })
+                        else {
+                            self.store.0.admission_mut().release(&admission);
+                            return Ok(refused(ReasonClass::Evidence));
+                        };
+                        let row = client::session_key(
+                            instance.id,
+                            relation,
+                            partition(plan.relations[&relation].scope, snap.partition),
+                        );
+                        if !snap.world.rows.contains_key(&row) {
+                            self.store.0.admission_mut().release(&admission);
+                            return Ok(refused(ReasonClass::Evidence));
+                        }
+                        let target = ReviewTarget {
+                            plan: plan.hash(),
+                            handler,
+                            instance: instance.id,
+                            row,
+                            contract,
+                            ingress,
+                        };
+                        ((&target).into(), target.into(), Some(surface))
+                    }
+                };
+                let mut challenge = gesture::Review::issue(
+                    signer,
+                    actor,
+                    binding,
+                    nonce,
+                    &positions,
+                    self.time as u64,
+                    payload,
+                );
+                let signed = challenge.sign(signer, claimed)?;
+                let evidence = signed.encode_evidence();
+                if evidence.is_empty()
+                    || challenge
+                        .verify(signer, &mut snap.session, target, &signed, self.time as u64)
+                        .is_err()
+                {
+                    self.store.0.admission_mut().release(&admission);
+                    return Ok(refused(ReasonClass::Evidence));
+                }
+                Some(evidence)
+            } else {
+                None
             };
-            let row = client::session_key(
-                instance.id,
-                relation,
-                partition(plan.relations[&relation].scope, snap.partition),
-            );
-            if !snap.world.rows.contains_key(&row) {
-                self.store.0.admission_mut().release(&admission);
-                return Ok(refused(ReasonClass::Evidence));
-            }
-            let target = ReviewTarget {
-                plan: plan.hash(),
-                handler,
-                instance: instance.id,
-                row,
-                contract,
-                ingress,
-            };
-            let mut challenge = gesture::Review::issue(
-                signer,
-                actor,
-                &target,
-                nonce,
-                &positions,
-                self.time as u64,
-                payload,
-            );
-            let signed = challenge.sign(signer, surface)?;
-            let evidence = signed.encode_evidence();
-            if evidence.is_empty()
-                || challenge
-                    .verify(signer, &mut snap.session, target, &signed, self.time as u64)
-                    .is_err()
-            {
-                self.store.0.admission_mut().release(&admission);
-                return Ok(refused(ReasonClass::Evidence));
-            }
-            Some(evidence)
-        } else {
-            None
-        };
         let bindings = Default::default();
         let authority = Default::default();
         let eval = Evaluator::new(

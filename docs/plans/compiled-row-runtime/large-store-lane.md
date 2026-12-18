@@ -83,7 +83,7 @@ changes the text index after LS.6 has.
   LABEL-33, LABEL-34.
 - **Files owned.** The budget detail in `runtime/core/store/src/schema/`,
   the refusal message in `runtime/core/protocol/`, and their codecs in
-  `runtime/row-client/src/protocol/`.
+  `runtime/client/src/protocol/`.
 - **Tests.** T-CALL-8, T-READ-4.
 
 ### LS.3 A request loads what it reads

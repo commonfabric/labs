@@ -7,11 +7,10 @@ on:
     paths:
       - "bin/cf"
       - "runtime/core/**"
-      - "runtime/row-client/**"
+      - "runtime/client/**"
       - "runtime/shell/**"
       - "runtime/lib-shell/**"
       - "runtime/ui/**"
-      - "runtime/cf-harness/**"
       - "patterns/**"
       - "runtime/transition/**"
       - "runtime/state-inspector/**"
@@ -84,7 +83,7 @@ jobs:
         if: github.event_name == 'pull_request'
         working-directory: .
         run: |
-          if git diff --quiet HEAD^1 HEAD -- bin/cf runtime/core runtime/row-client \
+          if git diff --quiet HEAD^1 HEAD -- bin/cf runtime/core runtime/client \
             patterns runtime/transition runtime/state-inspector runtime/fuse \
             runtime/runner/bench/server-controls \
             tasks/check-iframe-bundles.ts tasks/iframe-guest-bundles.ts tasks/pattern-files.ts \
@@ -95,7 +94,7 @@ jobs:
             docs/plans/compiled-row-runtime .github/workflows/compiled-row-core.yml; then
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
             if git diff --quiet HEAD^1 HEAD -- runtime/shell runtime/lib-shell runtime/ui \
-              runtime/cf-harness deno.jsonc deno.lock; then
+              deno.jsonc deno.lock; then
               echo "skip_browser=true" >> "$GITHUB_OUTPUT"
             fi
           fi
@@ -139,6 +138,11 @@ jobs:
         working-directory: .
         run: deno test -A --frozen base/pattern-language/test/table-parity.test.ts --shuffle=$(deno task -q test-seed)
 
+      - name: 🧪 Run showcase model tests
+        if: *build
+        working-directory: .
+        run: deno test -A --frozen --shuffle=$(deno task -q test-seed) patterns/showcase/iframe-*/*.test.mts
+
       - name: 🔎 Compare both ABI builds and reject the UTF-16 mutant
         if: *build
         run: bash tests/two_builds/run.sh
@@ -173,9 +177,6 @@ jobs:
         if: *build
         run: cargo test --locked -p commonfabric-core-workloads
 
-  # The harness kit's scenarios of kept behavior run against today's harness,
-  # which Deno runs (T-HTEST-7). The job has its own check for changes, since
-  # a change to today's harness alone leaves the builds of `rust` out.
   harness-kit:
     timeout-minutes: 30
     runs-on: ubuntu-24.04
@@ -190,32 +191,28 @@ jobs:
         if: github.event_name == 'pull_request'
         working-directory: .
         run: |
-          if git diff --quiet HEAD^1 HEAD -- runtime/cf-harness runtime/core/harness \
-            base runtime/runner runtime/memory runtime/piece runtime/html runtime/navigation \
-            runtime/row-client runtime/pattern-index runtime/state-inspector \
-            runtime/core/Cargo.toml runtime/core/Cargo.lock deno.jsonc deno.lock \
+          if git diff --quiet HEAD^1 HEAD -- runtime/core \
             docs/specs/agent-harness 'docs/specs/compiled-row-runtime/2[6-9]-*.md' \
             .github/workflows/compiled-row-core.yml; then
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: 🔧 Set up Deno for today's harness
-        if: &kit steps.harness.outputs.unchanged != 'true'
-        uses: ./.github/actions/deno-setup
-        with:
-          cache: "false"
-
       - name: 🔧 Install the workspace toolchain
-        if: *kit
+        if: &kit steps.harness.outputs.unchanged != 'true'
         run: rustup show
 
-      - name: 🧪 Run the harness kit against today's harness
+      - name: 🧪 Run the harness kit against the Rust binary
         if: *kit
-        run: cargo test --locked -p harness-kit --test t_htest_7 -- --ignored
+        run: |
+          cargo test --locked -p harness-kit
+          cargo test --locked -p harness-binary --test scenarios
 
-      # `cargo test --workspace` runs the scenarios against the binary. The
-      # harnesses with a defect built in, the interruption sweep, and the
-      # check of a release need builds of their own.
+      - name: 🧪 Test the Fabric provider against a signed deployment
+        if: *kit
+        run: |
+          cargo build --locked -p commonfabric-core-cf --bin cf
+          cargo test --locked -p harness-binary --test fabric -- --include-ignored
+
       - name: 🧪 Run the harness kit against harnesses with defects
         if: *kit
         run: cargo test --locked -p harness-binary --features faults --test faults
@@ -250,7 +247,7 @@ jobs:
       - &browser-chrome
         name: 🔧 Verify Playwright and its stable Chrome channel
         if: *browser
-        working-directory: runtime/row-client
+        working-directory: runtime/client
         run: |
           deno run -A --frozen playwright-core --version
           if ! test -x /opt/google/chrome/chrome; then
@@ -281,11 +278,15 @@ jobs:
           runtime/core/target/debug/cf test patterns/ --seed "$(deno task -q test-seed)"
           runtime/core/target/debug/cf test runtime/core/workloads/mail/main.test.ts --seed "$(deno task -q test-seed)"
 
+      - name: 🧪 Exercise showcase guests in Chrome
+        if: *browser
+        run: deno test -A --frozen --shuffle=$(deno task -q test-seed) patterns/showcase/iframe-guests.test.mts
+
       - name: 🧪 Run native client browser and unit tests
         if: *browser
         run: |
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
-            runtime/row-client/
+            runtime/client/
 
       - name: 🧪 Run the shell against the native server and packaged assets
         if: *browser
@@ -295,10 +296,6 @@ jobs:
             runtime/shell/test/row-host-browser.test.ts \
             runtime/shell/test/row-assets.test.ts \
             runtime/shell/test/row-entry.test.ts
-
-      - name: 🧪 Run the harness row adapter
-        if: *browser
-        run: deno test -A --frozen runtime/cf-harness/src/row-adapter/ --shuffle=$(deno task -q test-seed)
 
   transition-and-scale:
     timeout-minutes: 60

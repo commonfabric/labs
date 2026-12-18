@@ -4,7 +4,7 @@ import { expect } from "@std/expect";
 import { dirname, join } from "@std/path";
 
 import { didFromDigest } from "@commonfabric/lib-shell/row";
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import {
   decodeRows,
   type EventOutcome,
@@ -13,18 +13,18 @@ import {
   spaceArguments,
   spaceVerbs,
   type StructuralType,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome, run } from "../../row-client/integration/browser.ts";
-import { instantiate } from "../../row-client/integration/directory.ts";
+import { chrome, run } from "../../client/integration/browser.ts";
+import { instantiate } from "../../client/integration/directory.ts";
 import {
   type MergeOutcome,
   RowDriver,
   RowUnavailable,
   type SpaceBranch,
-} from "../../row-client/src/driver/mod.ts";
-import { parseDid, SigningKey } from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/driver/mod.ts";
+import { parseDid, SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { HistoryScrubberController, type HistoryView } from "../src/row/mod.ts";
 import { outputText } from "../src/row/projected-rows.ts";

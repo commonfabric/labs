@@ -6,7 +6,7 @@ import {
 } from "@commonfabric/data-model";
 import type { decodeExecutablePlan } from "@commonfabric/pattern-compiler";
 
-import { FrameWriter } from "@commonfabric/row-client/protocol";
+import { FrameWriter } from "@commonfabric/client/protocol";
 import { decodedLinkOf, getAtPath } from "@commonfabric/state-inspector";
 
 import type { TransitionIdentity } from "./identity.ts";

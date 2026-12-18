@@ -120,9 +120,8 @@ Each of these gates fails CI on its own, and none of them run as part of
 - `deno task check-test-topology` checks each test surface against the lane
   suites and their explicit exclusions. `FROZEN_CELL_PACKAGES` in
   `tasks/test-topology/unit.ts` keeps Cell tests and measured sets out of
-  the lanes while Deno resolves the harness imports. The compiled row
-  workflow runs the harness kit, row adapter, native patterns and browser
-  tests. The workspace type check still covers the harness.
+  the lanes. The compiled row workflow runs the Rust harness kit, signed
+  deployment tests, native patterns and browser tests.
 - `deno task check-action-pins` checks the release named beside each external
   action against its pinned commit.
 - `deno task check-ruling-markers` validates compiled row ruling markers.

@@ -72,7 +72,7 @@
 import { dirname, fromFileUrl } from "@std/path";
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+import { parseAddressStrict } from "@commonfabric/client/address";
 import { parseCellReference } from "@commonfabric/runner/shared";
 
 import { repositoryFiles } from "./repository-files.ts";

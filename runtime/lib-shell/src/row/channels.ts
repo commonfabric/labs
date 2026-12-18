@@ -1,7 +1,7 @@
 /** Closed message vocabularies for isolated guests and embedding hosts. */
 
 import { isPlainObject } from "@commonfabric/js-values/types";
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+import { parseAddressStrict } from "@commonfabric/client/address";
 
 import type {
   DeviceIdentity,

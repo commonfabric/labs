@@ -11,7 +11,7 @@ import {
   FrameReader,
   FrameWriter,
   type SavePattern,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 /** One write held until a terminal response. File handles are process-local. */
 export type Write = EventMessage | (SavePattern & { clientEventId: string });

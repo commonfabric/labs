@@ -474,7 +474,7 @@ The following repository commands and test paths launch a browser:
 - The root `deno task test` command, which reaches browser-backed workspace
   package tests.
 - The unfiltered root `deno task integration` command. With no target, it
-  includes browser tests from `shell` and `row-client`. Unfiltered runs for either package also launch Chrome.
+  includes browser tests from `shell` and `client`. Unfiltered runs for either package also launch Chrome.
 - A filtered integration run when the selected test launches a browser. A
   package name associated with browser tests does not by itself establish that
   a filtered test launches one.
@@ -613,12 +613,18 @@ Deno's V8 coverage profile.
 
 ### Running integration tests
 
-Use `deno task integration [package] [file filter]`. The shell and row-client
+Use `deno task integration [package] [file filter]`. The shell and client
 suites build the native binaries and browser assets, then manage their own
 test servers. For example, `deno task integration shell row-shell-browser`
-runs the Chrome reload test. Use `cf-harness` for deployment integration
-with `API_URL`, `generated-patterns` for generated modules and
+runs the Chrome reload test. Use `generated-patterns` for generated modules and
 `pattern-tests` for the compiled patterns under `patterns/`.
+
+For a signed harness deployment, run these commands in `runtime/core/`.
+
+```sh
+cargo build --locked -p commonfabric-core-cf --bin cf
+cargo test --locked -p harness-binary --test fabric -- --include-ignored
+```
 
 ### The ON topology in one process
 

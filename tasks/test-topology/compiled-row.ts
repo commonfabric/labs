@@ -6,8 +6,7 @@
 const native = [
   "base/pattern-language/test/table-parity.test.ts",
   "base/pattern-compiler/test/",
-  "runtime/row-client/",
-  "runtime/cf-harness/src/row-adapter/",
+  "runtime/client/",
   "runtime/shell/test/row-assets.test.ts",
   "runtime/shell/test/row-entry.test.ts",
   "runtime/shell/test/row-shell-browser.test.ts",
@@ -22,7 +21,11 @@ const native = [
 
 /** The native workflow runs Deno files, pattern modules and a Wasm driver. */
 export function compiledRowTest(path: string) {
-  if (path.startsWith("patterns/")) return /\.test\.tsx?$/.test(path);
+  if (path.startsWith("patterns/")) {
+    return /\.test\.tsx?$/.test(path) ||
+      /^patterns\/showcase\/iframe-[^/]*\/[^/]*\.test\.mts$/.test(path) ||
+      path === "patterns/showcase/iframe-guests.test.mts";
+  }
   return path === "runtime/core/wasm/collaborative.test.mjs" ||
     /(?:^|[/._])test\.[cm]?[jt]sx?$/.test(path) &&
       native.some((entry) =>

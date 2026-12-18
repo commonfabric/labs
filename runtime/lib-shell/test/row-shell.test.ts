@@ -1,6 +1,6 @@
 import { boundWelcome, savedDevice } from "./device.fixture.ts";
-import type { PendingEvents } from "../../row-client/src/host/pending-events.ts";
-import { binaryRecords } from "@commonfabric/row-client/host";
+import type { PendingEvents } from "../../client/src/host/pending-events.ts";
+import { binaryRecords } from "@commonfabric/client/host";
 import { expect } from "@std/expect";
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -13,15 +13,15 @@ import {
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
   assetPath,
   browserSupport,
   buildManifest,
-} from "../../row-client/src/boot/manifest.ts";
-import { RowDisconnected } from "../../row-client/src/driver/connection.ts";
+} from "../../client/src/boot/manifest.ts";
+import { RowDisconnected } from "../../client/src/driver/connection.ts";
 import {
   decodeDelegation,
   decodeRevocation,
@@ -32,7 +32,7 @@ import {
   verifyChain,
   verifyPrincipalSignature,
   verifyRevocation,
-} from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/identity/mod.ts";
 import {
   createRoom,
   DeviceIdentity,

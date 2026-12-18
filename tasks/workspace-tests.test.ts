@@ -699,7 +699,7 @@ test("the workspace's capable members are read from their manifests", async () =
     const member of [
       "./runtime/navigation",
       "./tasks",
-      "./runtime/row-client",
+      "./runtime/client",
       "./runtime/runner",
       "./base/api",
       "./base/identity",

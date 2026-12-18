@@ -19,7 +19,7 @@ import {
   decodeControl,
   FrameWriter,
   type ResultValue,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import {
   afterAll,
   beforeAll,
@@ -36,14 +36,11 @@ import {
   parseDid,
   SigningKey,
   verifyControl,
-} from "../../row-client/src/identity/mod.ts";
-import { createSpace } from "../../row-client/integration/directory.ts";
-import { RowDriver } from "../../row-client/src/driver/mod.ts";
-import { sessionSocket } from "../../row-client/src/host/transport.ts";
-import {
-  spaceDatabase,
-  spacePath,
-} from "../../row-client/scripts/space-path.ts";
+} from "../../client/src/identity/mod.ts";
+import { createSpace } from "../../client/integration/directory.ts";
+import { RowDriver } from "../../client/src/driver/mod.ts";
+import { sessionSocket } from "../../client/src/host/transport.ts";
+import { spaceDatabase, spacePath } from "../../client/scripts/space-path.ts";
 import { inspectCompiledRowSpace } from "../../state-inspector/row/reader.ts";
 import { buildDecoder } from "../../state-inspector/row/native.ts";
 import { directory } from "../src/directory.ts";
@@ -585,8 +582,8 @@ describe("runTransition()", () => {
       );
       expect(report.viewers.flatMap((v) => v.differences)).toEqual([]);
       expect(
-        report.viewers.slice(0, 4).map((v) => [v.matches, v.unchecked.length]),
-      ).toEqual([[21, 0], [21, 0], [21, 0], [8, 0]]);
+        report.viewers.slice(0, 4).map((v) => [v.matches, v.unchecked]),
+      ).toEqual([19, 19, 19, 6].map((n) => [n, ["local", "note"]]));
       expect(report.viewers.every((v) => v.viewer !== v.represents)).toBe(true);
       await reopen(options, report, async (url) => {
         const server = { url, server: report.server };
@@ -1074,6 +1071,7 @@ describe("runTransition()", () => {
           { did: owner.did, role: "OWNER" },
           current.acl,
         );
+        expect(result.unchecked).toEqual([]);
         expect(result.differences).toEqual([{
           file: "board.sqlite",
           id: "a-post",

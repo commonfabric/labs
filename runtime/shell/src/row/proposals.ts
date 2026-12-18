@@ -4,13 +4,13 @@ import type {
   DeviceConnection,
   DeviceIdentity,
 } from "@commonfabric/lib-shell/row";
-import { interaction } from "@commonfabric/row-client";
+import { interaction } from "@commonfabric/client";
 import {
   decodeRows,
   type Positions,
   type ResultValue,
   spaceArguments,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import { action, element } from "./controls.ts";
 import { committed, reviewRows } from "./members.ts";

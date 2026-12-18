@@ -354,7 +354,13 @@ impl Runner<'_> {
                         .ok_or("missing verb")?;
                     let (handler, ty) = (verb.handler, verb.argument_row_type);
                     let arg = self.event(*actor, target, ty, event)?;
-                    self.send(*actor, target.instance, handler, arg, review.as_ref())?
+                    self.send(
+                        *actor,
+                        target.instance,
+                        handler,
+                        arg,
+                        review.as_ref().map(gesture::Surface::Named),
+                    )?
                 };
                 match (outcome, &result) {
                     (Outcome::Refused(want), Disposition::Refused { reason })

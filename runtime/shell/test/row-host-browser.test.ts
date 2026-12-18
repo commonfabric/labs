@@ -20,7 +20,7 @@ import {
   decodeControl,
   encodeControl,
   spaceArguments,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
@@ -29,13 +29,13 @@ import {
   playwrightInstalled,
   webkit,
   type WebSocketRoute,
-} from "../../row-client/integration/browser.ts";
+} from "../../client/integration/browser.ts";
 import {
   createSpace,
   instantiate,
-} from "../../row-client/integration/directory.ts";
-import { newestBuild } from "../../row-client/src/boot/reload.ts";
-import { RowDriver } from "../../row-client/src/driver/mod.ts";
+} from "../../client/integration/directory.ts";
+import { newestBuild } from "../../client/src/boot/reload.ts";
+import { RowDriver } from "../../client/src/driver/mod.ts";
 import {
   didFromDigest,
   encodeDelegation,
@@ -44,7 +44,7 @@ import {
   issueDelegation,
   SigningKey,
   signRevocation,
-} from "../../row-client/src/identity/mod.ts";
+} from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import {
   installBuild,

@@ -1,10 +1,7 @@
 # The harness lane
 
-Part of [the implementation plan](README.md). It builds the agent harness
-in Rust, as a client of the engine, in the layers the specification names,
-and it replaces `runtime/cf-harness` and `runtime/agent-runner` at the
-cutover. It also builds the kit that decides whether a harness conforms,
-before the harness.
+The [implementation plan](README.md) assigns the Rust harness and its
+conformance kit to this lane. The harness uses the engine's native client.
 
 Specification:
 [The agent harness](../../specs/compiled-row-runtime/26-agent-harness.md),
@@ -12,18 +9,10 @@ Specification:
 [Harness runs and records](../../specs/compiled-row-runtime/28-harness-runs-and-records.md),
 [Harness targets and conformance](../../specs/compiled-row-runtime/29-harness-targets-and-conformance.md),
 and [the agent harness specifications](../../specs/agent-harness/README.md),
-which stay the authority on behavior. What today's harness does is recorded
-in
+which govern behavior. For the baseline, see
 [ledger G](../../history/development/2026-12-14-agent-harness-inventory/ledger-g-agent-harness.md).
 
-## Why this is a lane and not a package of the contracts lane
-
-[C.16](contracts-lane.md) moves today's harness onto the engine by an
-adapter. That keeps a TypeScript program of 95,000 lines whose loop knows
-each tool by name, whose label arithmetic is the replaced runner's, and
-which needs Deno wherever an agent runs (G-001, G-002, G-052). The owner
-asked on 2026-12-14 for the harness in Rust, with the deployment and CFS
-changing at the cutover and nothing kept compatible across it.
+## Dependencies
 
 Most of this lane needs little of the engine. The records, the kit, the
 loop, the gateway, the store, the control protocol, the sandbox provider,
@@ -32,18 +21,16 @@ and the web provider need the Cargo workspace (M0.4), the kernel crate
 builds. The Fabric provider, the
 knowledge provider, and the worker wait on the engine.
 
-Two things are built before any code of the harness. The controls and
-floors (H.0) fix the targets against measurements. The kit, with the
-scenarios for behavior that is kept passing against today's harness (H.2),
-states that behavior as tests before the code that has to keep it exists.
+The controls and floors (H.0) fix the targets against measurements. The
+kit (H.2) tests the first tier against the Rust binary.
 
 ## Work packages
 
 | Package | Needs | Owns |
 | --- | --- | --- |
-| H.0 Controls and floors | Today's harness, the plan's reference machine | The measurement scripts and their record |
+| H.0 Controls and floors | The reference machine | The measurement scripts and their record |
 | H.1 Records | M0.4 | `harness-records` and the committed schemas |
-| H.2 The kit and the scenarios for behavior that is kept | H.1 | The kit, the scripted gateway, the kit's tool endpoint, the scenarios, an adapter for today's harness |
+| H.2 The kit and the scenarios for behavior that is kept | H.1 | The kit, the scripted gateway, the kit's tool endpoint, the scenarios |
 | H.3 The store and the loop | H.1, M1.7, and the kernel's row of H.16 | `harness-store`, `harness-loop` |
 | H.4 The model gateway | H.1, and the gateway's trait, which is the first thing H.3 merges | `harness-model` |
 | H.5 Commands, the control protocol, and external tools | H.2, H.3, H.4 | `cf-harness`, `harness-external-tools`, profiles |
@@ -59,8 +46,8 @@ states that behavior as tests before the code that has to keep it exists.
 | H.15 Targets, the statement, and removal | Every package above | The figures, the conformance statement, the list of what M12.5 removes |
 | H.16 What the engine adds | The lanes that own the modules named | Nine changes to the engine's specification and crates |
 
-H.0, H.1, and H.16 start together. H.3 starts when H.2's scenarios for
-behavior that is kept pass against today's harness. H.6, H.12, and H.14
+H.0, H.1, and H.16 start together. H.3 uses H.2's scenarios.
+H.6, H.12, and H.14
 own different files and run at the same time, and so do H.7 and H.9. Two
 packages never write the same file.
 
@@ -81,10 +68,8 @@ has parts that need different providers, each package names its part.
 - **Files owned.** `runtime/core/harness/floors/`, a scripted gateway
   sufficient for controls, and the record under
   `docs/history/development/performance/`.
-- **Rules.** Today's harness is driven through its chat service on standard
-  input and output, with its gateway address set to the scripted gateway.
-  Nothing in `runtime/cf-harness` is changed to make it measurable. An
-  operation with no counterpart is listed as having none.
+- **Rules.** Use the recorded controls for the reference machine and
+  measure the binary with the kit's `floors` command.
 - **Done when.** The record holds a control or "no counterpart", and a
   floor, for every row of HTEST-2 and HTEST-3, and the owner has ruled on
   each changed figure.
@@ -113,29 +98,19 @@ has parts that need different providers, each package names its part.
 
 - [ ] **Goal.** The conformance kit of HTEST-8 to HTEST-12 and HTEST-14 to
       HTEST-16, with the scripted gateway, the kit's tool endpoint, the
-      coverage script, and a scenario for each behavior of today's harness
-      that this design keeps, each passing against today's harness through
-      an adapter.
+      coverage script, and scenarios for retained behavior.
 - **Read first.** Harness targets and conformance: "The conformance kit",
   "Coverage of the contract". Verification: "Rules every test follows".
   Ledger G: G-091.
-- **Files owned.** `runtime/core/harness/kit/`, with its scenarios and the
-  adapter that presents today's harness to the kit.
-- **Rules.** A scenario states what a model is shown as a request in the
-  model service's format. The adapter is part of the kit and is deleted at
-  H.15. The table of HTEST-16 lists each tool name that changes, such as
-  `finish_task` to `finish`. A behavior of today's harness that this
-  design changes gets a scenario that is not marked as kept, with the
-  requirement that changes it. The tests of `test/prompt-loop.test.ts`,
-  `test/tools-execution.test.ts`,
-  `test/interactive-chat-service.test.ts`,
-  `test/sandbox-runtime-default.test.ts`, and `test/cfc-properties/` are
-  read first, because they hold most of the behavior.
+- **Files owned.** `runtime/core/harness/kit/` and its scenarios.
+- **Rules.** State model requests in the service's wire format. Retained
+  scenarios use the tool names of HTEST-16. Each changed scenario names
+  the requirement that changes it.
 - **Tests.** T-HTEST-7.
 - **Done when.** Every clause of the agent harness specifications is
   listed by a scenario or has a stated other check, the coverage script
   runs in continuous integration, and the scenarios marked as kept pass
-  against today's harness.
+  against the Rust binary.
 
 ### H.3 The store and the loop
 
@@ -162,10 +137,10 @@ has parts that need different providers, each package names its part.
 ### H.4 The model gateway
 
 - [ ] **Goal.** The adapters of AGENT-21, with retry, usage, attribution,
-      and the credential flows today's harness has.
+      and the configured credential flows.
 - **Read first.** The agent harness: "The model gateway". The agent harness
   specifications: sections 2 and 11.
-  `runtime/cf-harness/docs/OPENAI_CODEX_PROTOCOL.md`.
+  `runtime/core/harness/model/README.md`.
 - **Files owned.** `runtime/core/harness/model/`.
 - **Rules.** No request is sent to a model service in a test. An adapter
   and a wire format are chosen by configuration.
@@ -202,8 +177,7 @@ has parts that need different providers, each package names its part.
 - [ ] **Goal.** The shell and file tools under `runsc`, on Linux and on
       macOS, with what a process read returned as a label.
 - **Read first.** Tool providers: "The sandbox provider". The agent harness
-  specifications: section 6. `runtime/cf-harness/README.md`, "The sandbox's
-  network" and "Sandbox runtimes". Ledger G: G-026.
+  specifications: section 6. Ledger G: G-026.
 - **Files owned.** `runtime/core/harness/sandbox/`.
 - **Rules.** The flags, the bundle, and the two file descriptors are those
   today's driver uses, so the `runsc` fork and its policy do not change.
@@ -216,9 +190,7 @@ has parts that need different providers, each package names its part.
 ### H.7 The Fabric provider
 
 - [ ] **Goal.** A session reaches the engine as TOOL-13 to TOOL-20 say.
-      This package takes over the goal of C.16, and the adapter in
-      `runtime/cf-harness/src/row-adapter/` is its reference for what the
-      protocol needs (G-046).
+      This package covers C.16 (G-046).
 - **Read first.** Tool providers: "The Fabric provider". The agent harness:
   "What this asks of the engine". Surfaces: "The agent harness". Identity
   and delegation: "Acting for a principal". Invocation and outcomes: "What
@@ -248,8 +220,8 @@ has parts that need different providers, each package names its part.
   `runtime/core/harness/audit/`, and the list of paths in
   `tasks/check-cfc-correspondence.ts` and in the repository's `AGENTS.md`
   that name the harness's label code (G-093).
-- **Rules.** Each of G-053 to G-058 gets a scenario that fails against
-  today's harness and passes against this one.
+- **Rules.** Each of G-053 to G-058 has a scenario that checks the Rust
+  binary against the required behavior.
 - **Tests.** The cases of T-AGENT-5 and T-AGENT-6 that pass a value
   between the sandbox and a space, T-RUN-6, T-RUN-9, and HTEST-13 over
   every scenario.
@@ -261,8 +233,7 @@ has parts that need different providers, each package names its part.
 - [ ] **Goal.** Fetch as TOOL-27 to TOOL-29 say, and skills as TOOL-30 to
       TOOL-32 say.
 - **Read first.** Tool providers: "The web provider", "The skills
-  provider". `runtime/cf-harness/docs/SKILLS_SUPPORT_SPEC.md`. Ledger G:
-  G-027.
+  provider". Ledger G: G-027.
 - **Files owned.** `runtime/core/harness/web/`,
   `runtime/core/harness/skills/`.
 - **Tests.** T-TOOL-8, T-TOOL-12.
@@ -286,7 +257,7 @@ has parts that need different providers, each package names its part.
 - [ ] **Goal.** Browsing tasks as TOOL-35 to TOOL-38 say, with the roles as
       child profiles.
 - **Read first.** Tool providers: "The browsing provider".
-  `runtime/cf-harness/README.md`, "A browser host" and "Browser sessions".
+  `runtime/core/harness/browsing/README.md`.
 - **Files owned.** `runtime/core/harness/browsing/`, and the kit's browser
   host.
 - **Rules.** This package states which tier holds its scenarios.
@@ -323,7 +294,7 @@ has parts that need different providers, each package names its part.
 - [ ] **Goal.** The console's pages as a caller of the control protocol
       (RUN-22).
 - **Read first.** Harness runs and records: "The console".
-  `runtime/cf-harness/console/README.md`. Ledger G: G-062.
+  `runtime/harness-console/README.md`. Ledger G: G-062.
 - **Files owned.** `runtime/harness-console/`.
 - **Rules.** The pages' types are generated from the committed schemas.
   Deno bundles the pages when they are built and is not needed to serve
@@ -336,12 +307,8 @@ has parts that need different providers, each package names its part.
       statement, and the list of removals for M12.5.
 - **Read first.** Harness targets and conformance: "The gate".
   [M12](m12-cutover.md).
-- **Files owned.** The record of figures, the conformance statement, and
-  the list of what the cutover removes: `runtime/cf-harness`,
-  `runtime/agent-runner`, the harness's export of `runtime/pattern-index`,
-  the runner's record of an agent run, and the kit's adapter for today's
-  harness. This package removes none of them and does not wait on M12.
-  [M12.5](m12-cutover.md) removes them, and it waits on Gate H.
+- **Files owned.** The record of figures and the conformance statement.
+  [M12.5](m12-cutover.md) tracks the remaining cutover work.
 - **Tests.** T-HTEST-3, T-HTEST-4.
 - **Done when.** The gate of module 29 holds and a person has decided.
 
@@ -396,11 +363,8 @@ CFS changes at the cutover, and this lane gives it what to change against
 ## The gate
 
 **Gate H.** [Decision and H.0 figures](../../history/development/performance/2026-12-18-watershed-harness-floors.md).
-The conditions of
-[the gate of module 29](../../specs/compiled-row-runtime/29-harness-targets-and-conformance.md#the-gate)
-hold, the result is recorded, and a person decides. M12.5 of
-[the cutover](m12-cutover.md) waits on this gate and does not remove
-today's harness before it.
+The [gate of module 29](../../specs/compiled-row-runtime/29-harness-targets-and-conformance.md#the-gate)
+is cleared. The Rust binary runs the harness scenarios in CI.
 
 ## Changes this asks of the specification and the plan
 
@@ -421,10 +385,6 @@ made:
   AGENT-34.
 - **Module 08, "Rulings needed".** Add the five rows of the agent harness
   module.
-- **C.16.** Replace its goal with a pointer to H.7, or keep it as the
-  adapter that H.7 reads and M12 deletes.
-- **M9.6.** "The harness's adapter" becomes the Fabric provider of H.7 and
-  the worker of H.13.
 - **M12.** Add the removals H.15 lists to what M12.5 removes, and make
   M12.5 wait on Gate H.
 - **The pattern index.** `runtime/pattern-index` indexes patterns of

@@ -22,8 +22,8 @@ import {
   root,
   run,
   withServer,
-} from "../../row-client/integration/browser.ts";
-import { SigningKey } from "../../row-client/src/identity/mod.ts";
+} from "../../client/integration/browser.ts";
+import { SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 
 /** Chrome page with an empty profile for each sign-in. */

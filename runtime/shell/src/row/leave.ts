@@ -7,7 +7,7 @@ import {
   invitationKey,
   spaceArguments,
   spaceVerbs,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
 import type { PersonalDirectory } from "./directory.ts";
 

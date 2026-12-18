@@ -1,7 +1,7 @@
 {
   "about": "A status of 429 with a `retry-after` that cannot be read: the request may be sent again after the entry's own delay.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-codex-responses.test.ts, \"Codex Responses quota errors are concise and do not retain response bodies\"",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-codex-responses.test.ts, \"Codex Responses quota errors are concise and do not retain response bodies\"",
   "format": "codex-responses",
   "request": {
     "session": "run-quota",

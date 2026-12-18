@@ -23,7 +23,6 @@ pub mod schema;
 pub mod sign_in;
 pub mod sweep;
 pub mod temp;
-pub mod today;
 pub mod toy;
 pub mod wire;
 pub mod worlds;

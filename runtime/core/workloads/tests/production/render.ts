@@ -5,9 +5,9 @@ import {
   bindWasmCore,
   FrameReader,
   Renderer,
-} from "../../../../row-client/src/mod.ts";
-import { readCoreReply } from "../../../../row-client/src/protocol/binary.ts";
-import { testDom } from "../../../../row-client/test/dom.ts";
+} from "../../../../client/src/mod.ts";
+import { readCoreReply } from "../../../../client/src/protocol/binary.ts";
+import { testDom } from "../../../../client/test/dom.ts";
 
 const bytes = await Deno.readFile(
   "runtime/core/target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm",

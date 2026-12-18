@@ -36,12 +36,12 @@ labels, current facts and the correct operation identity.
   or a digest mismatch prevent the action. A replacement disclosure requires
   authorization.
 - **Text and attribution.**
-  [Row controls](../../../runtime/row-client/src/bindings/controls.ts) and
+  [Row controls](../../../runtime/client/src/bindings/controls.ts) and
   [UI registration](../../../runtime/ui/src/v2/row-components.ts) select
   elements. The trusted text registry is empty. There are no approved visible
   text sinks or chrome exceptions inside a strict boundary. Text nodes,
   Markdown, attributes and component properties in the
-  [renderer](../../../runtime/row-client/src/render/sinks.ts) are ordinary
+  [renderer](../../../runtime/client/src/render/sinks.ts) are ordinary
   display output. Template holes and row identifiers do not carry a verified
   source-cell reference and label through every component. No
   `authored-by(subject)` guarantee or trusted badge follows from that output.

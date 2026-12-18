@@ -32,8 +32,7 @@ import { LABS_LOCAL } from "./local-recording.ts";
 
 export const ALL_PACKAGES = [
   "shell",
-  "row-client",
-  "cf-harness",
+  "client",
   "generated-patterns",
   "pattern-tests",
 ];
@@ -404,7 +403,7 @@ async function integrate(
     try {
       const rootDir = host.cwd();
       const packages = pkg ? [pkg] : ALL_PACKAGES;
-      if (packages.some((name) => name === "shell" || name === "row-client")) {
+      if (packages.some((name) => name === "shell" || name === "client")) {
         const built = await host.run([
           "cargo",
           "build",

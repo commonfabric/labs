@@ -64,10 +64,8 @@ A conformance statement MUST include:
   credential-owner bindings before provider traffic.
 - Historical plans and migration notes are not conformance evidence.
 
-## Current first profile
+## Rust implementation
 
-The first implementation profile is maintained beside `@commonfabric/cf-harness`
-in the `labs` repository. It currently characterizes Core batch, Delegation,
-Interactive, and CFC transport separately so that experimental interactive
-support or reduced-assurance CFC integrations do not overstate the mature batch
-runtime.
+See the [conformance statement](../compiled-row-runtime/conformance-statement.md)
+and the [scenario kit](../../../runtime/core/harness/kit/README.md) for the
+claims, evidence and remaining deviations.

@@ -64,6 +64,13 @@ function denoTask(name: string): string[] {
 /** The pattern directories that hold a guest bundle. */
 export const IFRAME_BUNDLE_PATTERNS: readonly string[] = [
   "patterns/examples/guest-counter/",
+  "patterns/examples/guest-list/",
+  "patterns/showcase/iframe-firebreak-commons/",
+  "patterns/showcase/iframe-impossible-machine/",
+  "patterns/showcase/iframe-orbital-salvage-yard/",
+  "patterns/showcase/iframe-ring-loops/",
+  "patterns/showcase/iframe-shared-tape-lab/",
+  "patterns/showcase/iframe-signal-atlas/",
 ];
 
 /** The workspace packages whose sources the guest bundles inline. */
@@ -136,7 +143,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       "tasks/check-ruling-markers.ts",
       "runtime/core/",
       ...HARNESS_FIXTURE_EXCLUSIONS,
-      "runtime/row-client/",
+      "runtime/client/",
       "runtime/lib-shell/src/row/",
       "runtime/shell/src/row/",
       "base/pattern-language/",
@@ -150,7 +157,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     reachedBy: [
       "tasks/check-host-boundary.ts",
       "runtime/core/",
-      "runtime/row-client/src/",
+      "runtime/client/src/",
       "runtime/lib-shell/src/row/",
       "runtime/shell/src/row/",
     ],
@@ -168,12 +175,8 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       "runtime/core/",
       "!runtime/core/cf/",
       ...HARNESS_FIXTURE_EXCLUSIONS,
-      "runtime/row-client/src/",
+      "runtime/client/src/",
       "base/pattern-compiler/src/",
-      "runtime/cf-harness/console/display-ceiling.ts",
-      "runtime/cf-harness/src/cfc-*.ts",
-      "runtime/cf-harness/src/contracts/",
-      "runtime/cf-harness/src/sandbox/runsc-cfc-result.ts",
       "runtime/html/src/worker/display-fit.ts",
       "runtime/html/src/worker/display-fit-atoms.ts",
       "runtime/html/src/worker/reconciler.ts",
@@ -275,6 +278,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     // directories holding a bundle.
     reachedBy: [
       ...IFRAME_BUNDLE_PATTERNS,
+      "patterns/showcase/guest-actions.mts",
       "base/pattern-language/deno.jsonc",
       "base/pattern-language/guest/",
       ...IFRAME_BUNDLE_PACKAGES.flatMap((member) => [

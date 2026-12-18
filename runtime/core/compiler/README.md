@@ -88,8 +88,8 @@ Other literal input types, inputs with no type, textareas and selects supply
 `onPointerMove` supplies `x` and `y`. Other native events, including clicks and
 form submissions, supply no fields. A component supplies only the fields of its
 own declared gesture. The
-[host's event contract](../../row-client/README.md#event-arguments) also applies
-to optional handler fields and named event interfaces. Requesting a rendered
+[host's event contract](../../client/README.md#event-arguments) also applies to
+optional handler fields and named event interfaces. Requesting a rendered
 property, an echoed value or an undeclared field is a compile error.
 
 The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-chip` and

@@ -1,7 +1,7 @@
 {
   "about": "A usage with every counter, and an estimate from the entry's price table. The prices are the ones today's harness holds for the model, with a cache write at 1.25 times the input.",
   "origin": "constructed",
-  "source": "runtime/cf-harness/test/openai-compatible-gateway-responses.test.ts, \"Responses usage includes cache details and an estimated cost\"; the prices from runtime/cf-harness/src/model/usage.ts",
+  "source": "Deno cf-harness at 9bc5d13b2b, test/openai-compatible-gateway-responses.test.ts, \"Responses usage includes cache details and an estimated cost\"; the prices from Deno cf-harness at 9bc5d13b2b, src/model/usage.ts",
   "format": "responses",
   "entry": {
     "prices": {

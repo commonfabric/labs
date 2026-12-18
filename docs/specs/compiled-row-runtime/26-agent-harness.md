@@ -49,7 +49,7 @@ records what today's harness does. The table says where each part goes.
 | `src/sandbox/` | Rewritten as the sandbox provider. The contract with `runsc` is kept ([27](27-tool-providers.md#the-sandbox-provider)) |
 | `src/skills/`, `src/skills-sh/`, `src/research/`, `src/docs-corpus/`, `src/pattern-index/`, `src/browsing/` | Rewritten as providers. Research and the browsing agents become child profiles (AGENT-44) |
 | `src/loom-*.ts`, `src/tools/loom-*.ts`, `src/tools/weaver-action.ts`, `src/client-actions/`, the Loom run manifest | Removed from this repository. CFS supplies the same tools through [the external tools protocol](27-tool-providers.md#external-tools) |
-| `src/cli.ts`, `src/interactive-chat-*.ts`, `src/loom-local-host*.ts`, `runtime/agent-runner` | Replaced by the binary's commands and one protocol ([28](28-harness-runs-and-records.md)) |
+| `src/cli.ts`, `src/interactive-chat-*.ts`, `src/loom-local-host*.ts`, the local job runner | Replaced by the binary's commands and one protocol ([28](28-harness-runs-and-records.md)) |
 | `console/` | The pages are kept and become a client of that protocol. The server part is removed |
 | `audit/` | Rewritten to read the records of [28](28-harness-runs-and-records.md#records), so it checks any implementation |
 | `test/` | Replaced by the conformance kit and by unit tests of each crate ([29](29-harness-targets-and-conformance.md)) |

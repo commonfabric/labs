@@ -113,7 +113,7 @@ const MEMORY_CFC_SOURCE: readonly RegExp[] = [
  */
 export const GOVERNED_SOURCE: readonly RegExp[] = [
   RUST_HARNESS,
-  /^(?:base\/pattern-compiler|runtime\/row-client)\/src\/.*\.tsx?$/,
+  /^(?:base\/pattern-compiler|runtime\/client)\/src\/.*\.tsx?$/,
   /^runtime\/core\/(?:(?:kernel|server|compiler|verify)\/src|store\/src\/labels)\/.*\.rs$/,
   /^runtime\/core\/(?:reference|exec|abi)\/.*\.rs$/,
   /^runtime\/runner\/src\/cfc\/.*\.tsx?$/,
@@ -121,10 +121,6 @@ export const GOVERNED_SOURCE: readonly RegExp[] = [
   /^runtime\/runner\/test\/cfc[^/]*\.test\.tsx?$/,
   /^runtime\/runner\/test\/cfc\/.*\.tsx?$/,
   /^runtime\/html\/src\/worker\/(?:reconciler|display-fit|display-fit-atoms)\.ts$/,
-  /^runtime\/cf-harness\/src\/cfc-[^/]*\.ts$/,
-  /^runtime\/cf-harness\/src\/contracts\/cfc-[^/]*\.ts$/,
-  /^runtime\/cf-harness\/src\/sandbox\/runsc-cfc-result\.ts$/,
-  /^runtime\/cf-harness\/console\/display-ceiling\.ts$/,
   ...MEMORY_CFC_SOURCE,
   /^runtime\/memory\/test\/v2-(?:cfc-[^/]*|envelope-admission)\.test\.ts$/,
 ];

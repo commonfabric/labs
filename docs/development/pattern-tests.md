@@ -90,7 +90,10 @@ It uses the core's admission, handler, commit, and labeled read paths.
   name in the principal's rendered template. Use `field(name)`,
   `button(name)`, or `control(role, name)`. With several instances, pass
   the instance last, as in `button("Add flavor", poll)`. The runner
-  evaluates bindings. Layout, focus, styles, and host element behavior
+  evaluates bindings. A press on a button bound to a `TrustedActionWrite`
+  handler signs the projected event for its template, action and row. This
+  supports enabled buttons with an empty disclosure set. A direct `sends`
+  supplies no gesture evidence. Layout, focus, styles, and host element behavior
   are outside the test. Controls in nested list projections need separate
   support.
 - `wait(500)` advances the fixed clock by 500 milliseconds. A duration

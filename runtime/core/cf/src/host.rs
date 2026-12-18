@@ -129,7 +129,7 @@ fn stale(root: &Path, assets: &Path) -> Result<bool> {
         }
     }
     for input in [
-        "runtime/row-client/src",
+        "runtime/client/src",
         "runtime/shell/src",
         "runtime/shell/scripts",
         "runtime/ui/src",

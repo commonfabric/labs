@@ -10,10 +10,10 @@ import {
   spaceArguments,
   type SpaceRequest,
   spaceVerbs,
-} from "@commonfabric/row-client/protocol";
+} from "@commonfabric/client/protocol";
 
-import { directorySocket } from "../../../row-client/src/host/transport.ts";
-import type { SigningKey } from "../../../row-client/src/identity/mod.ts";
+import { directorySocket } from "../../../client/src/host/transport.ts";
+import type { SigningKey } from "../../../client/src/identity/mod.ts";
 import {
   type DeviceIdentity,
   RowDriver,
