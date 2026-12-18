@@ -10,6 +10,7 @@ import {
   decodeServerMessage,
 } from "@commonfabric/row-client";
 import {
+  decodeClientMessage,
   readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
@@ -1272,6 +1273,50 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
   ));
 
 describe("row-assets", () => {
+  it("renders and commits a click while Home is still loading", () =>
+    withPatterns(async ({ page, install, writer, open }) => {
+      const room = await install("patterns/examples/counter/main.tsx", "root");
+      await writer(room);
+      const did = room.split("/")[3];
+      const digest = spaceDigest(did);
+      const reading = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      await page.routeWebSocket("**/*", (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage(async (bytes) => {
+          if (typeof bytes !== "string" && bytes[5] === 0) {
+            const request = decodeClientMessage(new Uint8Array(bytes));
+            if (request.kind === "subscribe" && request.space !== digest) {
+              reading.resolve();
+              await resume.promise;
+            }
+          }
+          server.send(bytes);
+        });
+      });
+      const increment = page.getByRole("button", { name: "+ Increment" });
+      await open(room);
+      let top: number;
+      try {
+        await withStuckNet(reading.promise, "Home directory read");
+        await increment.click();
+        await page.getByText("Counter is the 1st number").waitFor();
+        await settled(page);
+        top = await increment.evaluate((button) =>
+          button.getBoundingClientRect().top
+        );
+      } finally {
+        resume.resolve();
+      }
+      await page.locator("aside").getByRole("link", { name: did, exact: true })
+        .waitFor();
+      expect(
+        await increment.evaluate((button) =>
+          button.getBoundingClientRect().top
+        ),
+      ).toBe(top);
+    }, true));
+
   it("lists a direct grant in Home once without sending a room event", () =>
     withPatterns(async ({ page, install, writer, open }) => {
       const room = await install("patterns/examples/counter/main.tsx", "root");
@@ -1295,6 +1340,7 @@ describe("row-assets", () => {
         name: did,
         exact: true,
       });
+      await listing.waitFor();
       expect(await listing.count()).toBe(1);
       expect(await page.locator("aside").innerText()).toContain("· writer");
       expect(events.length).toBeGreaterThan(0);
@@ -1302,6 +1348,7 @@ describe("row-assets", () => {
       events.length = 0;
       await page.reload();
       await counter.waitFor();
+      await listing.waitFor();
       expect(await listing.count()).toBe(1);
       expect(events).toEqual([]);
       await page.getByRole("link", { name: "Personal space" }).click();

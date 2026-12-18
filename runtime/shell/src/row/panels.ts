@@ -155,7 +155,10 @@ export async function displayPanels(
       link(panel[0].toUpperCase() + panel.slice(1), url(root(did), panel)),
     );
   }
-  page.append(nav, sidebar, app);
+  // A late list of spaces must not move a pattern under the pointer.
+  const directoryFirst = did === principal || !!state.panel;
+  if (directoryFirst) page.append(nav, sidebar, app);
+  else page.append(nav, app, sidebar);
   document.body.replaceChildren(page);
   const directory = (owner = principal) =>
     directoryFor(connect, principal, owner);
@@ -197,104 +200,122 @@ export async function displayPanels(
   if (!state.embed && did === principal) {
     await proposalsPanel(sidebar, device, connection);
   }
-  let recordVisit: (() => Promise<void>) | undefined;
-  try {
-    const personal = await directory();
-    if (!state.embed && self === top) {
-      for (const pending of await personal.pendingSpaceActs()) {
-        action(sidebar, "Resume space action", async () => {
-          await resumeSpaceAct(device, connect, personal, pending);
-          location.reload();
-        });
+
+  /** Returns whether recovery could have changed access to this address. */
+  async function populateSidebar(recordVisit: boolean) {
+    let pendingHere = false;
+    try {
+      const personal = await directory();
+      if (!state.embed && self === top) {
+        for (const pending of await personal.pendingSpaceActs()) {
+          action(sidebar, "Resume space action", async () => {
+            await resumeSpaceAct(device, connect, personal, pending);
+            location.reload();
+          });
+        }
       }
-    }
-    const pending = await personal.pending();
-    for (const run of pending) {
-      try {
-        const status = await resumeRun(
-          personal,
-          await target(run.did, run.instance),
-          run.id,
-        );
-        if (status === "needs-secret") {
+      const pending = await personal.pending();
+      pendingHere = pending.some((run) => run.did === did);
+      for (const run of pending) {
+        if (!sidebar.isConnected) return pendingHere;
+        try {
+          const status = await resumeRun(
+            personal,
+            await target(run.did, run.instance),
+            run.id,
+          );
+          if (status === "needs-secret") {
+            sidebar.append(
+              element(
+                "p",
+                "Join pending. Reopen the original invitation link for " +
+                  run.did,
+              ),
+            );
+          }
+        } catch (error) {
           sidebar.append(
-            element(
-              "p",
-              "Join pending. Reopen the original invitation link for " +
-                run.did,
-            ),
+            element("p", run.kind + " pending · " + String(error)),
           );
         }
-      } catch (error) {
-        sidebar.append(element("p", run.kind + " pending · " + String(error)));
       }
-    }
-    const spaces = await personal.spaces();
-    const showSpace = (space: typeof spaces[number]) => {
-      const line = element("p");
-      line.append(
-        link(space.name || space.did, url(root(space.did))),
-        " · " + space.role + " ",
-      );
-      action(line, "Leave", async () => {
-        const instance = await (await connect(space.did)).driver
-          .spaceInstance();
-        await leaveRowSpace(await target(space.did, instance), personal);
-        location.assign(url(root(principal)));
-      });
-      sidebar.append(line);
-    };
-    spaces.forEach(showSpace);
-    if (
-      !state.embed && self === top && !state.panel && did !== principal &&
-      !pending.some((run) => run.did === did) &&
-      !spaces.some((space) => space.did === did)
-    ) {
-      // Wait for the link to resolve. Access through everyone alone has
-      // no membership identifier for Home to record (SHARE-21).
-      recordVisit = async () => {
-        const visited = await target(did, await driver.spaceInstance());
-        const entry = await visited.me();
-        if (!entry || entry.role === "sender") return;
-        await joinRowSpace(visited, personal);
-        const saved = (await personal.spaces()).find((s) => s.did === did);
-        if (saved) showSpace(saved);
-      };
-    }
-    for (const offer of await personal.offers()) {
-      const sender = [offer.fromName.trim(), offer.fromPrincipal]
-        .filter(Boolean).join(" ");
-      const line = element(
-        "p",
-        [offer.title, offer.note, offer.did, "from " + sender]
-          .filter((part) => part !== "").join(" · ") + " ",
-      );
-      action(line, "Accept invitation", async () => {
-        await acceptRowOffer(
-          await target(offer.did, offer.instance),
-          personal,
-          offer.delivery,
+      const spaces = await personal.spaces();
+      const showSpace = (space: typeof spaces[number]) => {
+        const line = element("p");
+        line.append(
+          link(space.name || space.did, url(root(space.did))),
+          " · " + space.role + " ",
         );
-        location.assign(url(root(offer.did)));
-      });
-      action(line, "Dismiss", async () => {
-        await personal.dismiss(offer.delivery);
-        line.remove();
-      });
-      sidebar.append(line);
+        action(line, "Leave", async () => {
+          const instance = await (await connect(space.did)).driver
+            .spaceInstance();
+          await leaveRowSpace(await target(space.did, instance), personal);
+          location.assign(url(root(principal)));
+        });
+        sidebar.append(line);
+      };
+      spaces.forEach(showSpace);
+      if (
+        recordVisit && !state.embed && self === top && sidebar.isConnected &&
+        !pendingHere && !spaces.some((space) => space.did === did)
+      ) {
+        // Access through everyone alone has no membership identifier for
+        // Home to record (SHARE-21).
+        try {
+          const visited = await target(did, await driver.spaceInstance());
+          const entry = await visited.me();
+          if (sidebar.isConnected && entry && entry.role !== "sender") {
+            await joinRowSpace(visited, personal);
+            const saved = (await personal.spaces()).find((s) => s.did === did);
+            if (saved) showSpace(saved);
+          }
+        } catch (error) {
+          sidebar.append(
+            element("p", "Could not list this space · " + String(error)),
+          );
+        }
+      }
+      for (const offer of await personal.offers()) {
+        const sender = [offer.fromName.trim(), offer.fromPrincipal]
+          .filter(Boolean).join(" ");
+        const line = element(
+          "p",
+          [offer.title, offer.note, offer.did, "from " + sender]
+            .filter((part) => part !== "").join(" · ") + " ",
+        );
+        action(line, "Accept invitation", async () => {
+          await acceptRowOffer(
+            await target(offer.did, offer.instance),
+            personal,
+            offer.delivery,
+          );
+          location.assign(url(root(offer.did)));
+        });
+        action(line, "Dismiss", async () => {
+          await personal.dismiss(offer.delivery);
+          line.remove();
+        });
+        sidebar.append(line);
+      }
+    } catch (error) {
+      sidebar.append(element("p", String(error)));
     }
-  } catch (error) {
-    sidebar.append(element("p", String(error)));
+    return pendingHere;
   }
 
+  const address = parseAddressStrict(state.address).entity
+    ? state.address
+    : root(did);
+  // Home recovery can retire its own engine. On other spaces, a pending
+  // join can make an initially missing address accessible.
+  const initial = directoryFirst ? undefined : await driver.resolve(address);
+  const deferSidebar = initial?.kind === "found";
+  const retry = !deferSidebar && await populateSidebar(false);
   if (state.panel === "members") {
     await membersPanel(app, device, connection, did, directory);
     return;
   }
-  const address = parseAddressStrict(state.address).entity
-    ? state.address
-    : root(did);
-  const result = await driver.resolve(address);
+  const result = initial && !retry ? initial : await driver.resolve(address);
   if (result.kind === "unavailable") throw new Error("Server unavailable");
   if (result.kind === "notFound") {
     const reserved = await driver.resolve(
@@ -309,15 +330,6 @@ export async function displayPanels(
   const instance = result.target.kind === "row" && result.target.instance ||
     result.entity;
   const description = await driver.describe(instance);
-  if (recordVisit) {
-    try {
-      await recordVisit();
-    } catch (error) {
-      sidebar.append(
-        element("p", "Could not list this space · " + String(error)),
-      );
-    }
-  }
   if (state.panel === "inspector") {
     inspect(app, driver, description);
     return;
@@ -325,9 +337,15 @@ export async function displayPanels(
   const designation = result.target;
   const ui = interfaceView(result, description);
   if (!state.panel && ui && mount) {
-    await mount(app, ui);
+    try {
+      await mount(app, ui);
+    } finally {
+      // Let the session resume journaled actions without waiting for Home.
+      if (deferSidebar && sidebar.isConnected) void populateSidebar(true);
+    }
     return;
   }
+  if (deferSidebar && sidebar.isConnected) await populateSidebar(true);
   const view = description.exports.find((e) =>
     designation.kind === "export"
       ? e.id === designation.export && e.kind === designation.what
