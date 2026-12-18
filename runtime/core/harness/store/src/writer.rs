@@ -207,26 +207,40 @@ impl Writer {
             std::thread::sleep(std::time::Duration::from_millis(
                 self.faults.commit_delay_ms,
             ));
-            // Include everyone waiting when the transaction opens, then
-            // everyone who queued while those writes were applied. A fixed
-            // second snapshot lets a burst share one sync without allowing
-            // continuous arrivals to postpone that sync indefinitely.
+            // Include the opening backlog and one refill. If different
+            // sessions are already sharing this commit, keep accepting
+            // ready commands while applying that refill. Bound the extra
+            // work so continuous arrivals cannot starve a sync.
             let alone = matches!(first, Command::Remove { .. });
             let mut remaining = if alone { 0 } else { queue.len() };
             let mut drained = alone;
+            let mut session = match &first {
+                Command::Append { no, .. } => Some(*no),
+                _ => None,
+            };
+            let mut shared = false;
+            let mut extra = 512usize;
             let rest = std::iter::from_fn(|| {
                 if remaining == 0 && !drained {
                     remaining = queue.len();
                     drained = true;
                 }
-                remaining = remaining.checked_sub(1)?;
+                if remaining > 0 {
+                    remaining -= 1;
+                } else if shared {
+                    extra = extra.checked_sub(1)?;
+                } else {
+                    return None;
+                }
                 let command = queue.try_recv().ok()?;
                 if matches!(command, Command::Remove { .. }) {
                     pending = Some(command);
-                    None
-                } else {
-                    Some(command)
+                    return None;
                 }
+                if let Command::Append { no, .. } = &command {
+                    shared |= *session.get_or_insert(*no) != *no;
+                }
+                Some(command)
             });
             let mut batch = std::iter::once(first).chain(rest);
             let mut owed = Vec::new();

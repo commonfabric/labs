@@ -137,6 +137,43 @@ async fn agent_46_one_commit_serves_every_session_that_waits() {
 }
 
 #[tokio::test]
+async fn agent_46_arrivals_during_a_burst_share_its_commit() {
+    let root = work_root();
+    let store = Store::open(root.path(), StoreOptions::default()).unwrap();
+    let first = opened(&store, "first").await;
+    let second = opened(&store, "second").await;
+    let third = opened(&store, "third").await;
+    let before = store.commits();
+
+    // Each rendezvous queues the next append while the preceding one
+    // belongs to the open transaction.
+    let mut waits = Vec::new();
+    let mut gate = store.hold();
+    for session in [&first, &second] {
+        store.record(session, vec![message(10)]).unwrap();
+        waits.push(store.sync());
+        let applying = store.hold();
+        drop(gate);
+        applying.send(()).unwrap();
+        gate = applying;
+    }
+    store.record(&third, vec![message(10)]).unwrap();
+    waits.push(store.sync());
+    drop(gate);
+
+    for wait in waits {
+        wait.await.unwrap();
+    }
+    assert_eq!(store.commits() - before, 1);
+    for session in [&first, &second, &third] {
+        assert_eq!(
+            store.events(session, 1, 1).unwrap()[0].body,
+            message(10).body
+        );
+    }
+}
+
+#[tokio::test]
 async fn run_8_a_follower_is_told_of_an_event_only_once_it_is_durable() {
     let root = work_root();
     let store = open(root.path());
