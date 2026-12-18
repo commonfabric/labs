@@ -67,27 +67,8 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               records.push(statement);
             },
           );
-          const firsts: {
-            principal: string;
-            space: string;
-            instance: string;
-            position: bigint;
-          }[] = [];
           page.on("websocket", (socket) => {
             socket.on("socketerror", (e) => errors.push(String(e)));
-            socket.on("framereceived", ({ payload }) => {
-              if (typeof payload === "string") return;
-              const msg = decodeServerMessage(new Uint8Array(payload));
-              if (msg.kind !== "first") return;
-              const ids = new FrameReader(msg.identifiers, "payload");
-              ids.identifier(); // Session ID changes across reload.
-              firsts.push({
-                principal: ids.text(),
-                space: ids.identifier(),
-                instance: ids.identifier(),
-                position: msg.positions.space,
-              });
-            });
           });
           const shell = await page.goto(link.href);
           expect(shell?.status()).toBe(200);
@@ -146,6 +127,27 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
           return {
             space,
             visit: async () => {
+              const firsts: {
+                principal: string;
+                space: string;
+                instance: string;
+                position: bigint;
+              }[] = [];
+              page.on("websocket", (socket) => {
+                socket.on("framereceived", ({ payload }) => {
+                  if (typeof payload === "string") return;
+                  const msg = decodeServerMessage(new Uint8Array(payload));
+                  if (msg.kind !== "first") return;
+                  const ids = new FrameReader(msg.identifiers, "payload");
+                  ids.identifier(); // Session ID changes across reload.
+                  firsts.push({
+                    principal: ids.text(),
+                    space: ids.identifier(),
+                    instance: ids.identifier(),
+                    position: msg.positions.space,
+                  });
+                });
+              });
               const [socket] = await Promise.all([
                 page.waitForEvent("websocket"),
                 page.goto(root.href),
