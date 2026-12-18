@@ -103,6 +103,10 @@ export const identityAccess =
         value: "ada",
         verifiedAt: "2026-12-01T12:00:00Z",
       }),
+      cy.sees(card.profile, undefined),
+      cy.sees(card.verifiedIdentities, []),
+      cy.lacks(control("ul", "")),
+      ada.sends(card.rename, { displayName: "Ada" }),
       ben.sends(card.revokeVerifiedIdentity, { type: "github", value: "ada" })
         .refused("policy"),
       cy.sends(card.revokeVerifiedIdentity, { type: "github", value: "ada" })
@@ -121,12 +125,13 @@ export const identityAccess =
     ];
   });
 
-/** Both operations require canonical keys, and publication requires a time. */
+/** Both operations require canonical keys. */
 export const invalidIdentity =
-  test("rejects malformed identity fields", (t) => {
+  test("rejects malformed identity keys on publish and revoke", (t) => {
     const ada = t.owner("Ada");
     const card = Profile({});
     return [
+      ada.sends(card.rename, { displayName: "Ada" }),
       ada.sends(card.publishVerifiedIdentity, {
         type: "",
         value: "ada",
@@ -152,16 +157,6 @@ export const invalidIdentity =
         value: "ada ",
         verifiedAt: "2026-12-01T12:00:00Z",
       }).refused("handler"),
-      ada.sends(card.publishVerifiedIdentity, {
-        type: "github",
-        value: "ada",
-        verifiedAt: "",
-      }).refused("handler"),
-      ada.sends(card.publishVerifiedIdentity, {
-        type: "github",
-        value: "ada",
-        verifiedAt: " 2026-12-01T12:00:00Z",
-      }).refused("handler"),
       ada.sends(card.revokeVerifiedIdentity, { type: "", value: "ada" })
         .refused("handler"),
       ada.sends(card.revokeVerifiedIdentity, { type: "GitHub", value: "ada" })
@@ -173,6 +168,167 @@ export const invalidIdentity =
       ada.sends(card.revokeVerifiedIdentity, { type: "github", value: " ada" })
         .refused("handler"),
       ada.sees(card.verifiedIdentities, []),
+    ];
+  });
+
+/** A malformed refresh must leave the previous claim intact. */
+export const invalidVerificationTime =
+  test("rejects malformed timestamps and impossible dates", (t) => {
+    const ada = t.owner("Ada");
+    const card = Profile({});
+    return [
+      ada.sends(card.rename, { displayName: "Ada" }),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: " 2026-12-01T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "yesterday",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-02-29T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-02-30T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-13-01T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T24:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:60:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00+25:00",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01t12:00:00z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "1900-02-29T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-04-31T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-01-00T12:00:00Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:60Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00-05:60",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00.Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00.1234567890Z",
+      }).refused("handler"),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z ",
+      }).refused("handler"),
+      ada.sees(card.verifiedIdentities, [{
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }]),
+    ];
+  });
+
+/** Readers receive the supplied offset and fractional precision. */
+export const verificationTime =
+  test("preserves valid verification timestamps", (t) => {
+    const ada = t.owner("Ada");
+    const cy = t.reader("Cy");
+    const card = Profile({});
+    return [
+      ada.sends(card.rename, { displayName: "Ada" }),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }),
+      cy.sees(card.verifiedIdentities, [{
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }]),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2024-02-29T23:59:59.123Z",
+      }),
+      cy.sees(card.verifiedIdentities, [{
+        verifiedAt: "2024-02-29T23:59:59.123Z",
+      }]),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2026-12-01T12:00:00-05:00",
+      }),
+      cy.sees(card.verifiedIdentities, [{
+        verifiedAt: "2026-12-01T12:00:00-05:00",
+      }]),
+      ada.sends(card.publishVerifiedIdentity, {
+        type: "github",
+        value: "ada",
+        verifiedAt: "2000-02-29T00:00:00.123456789+23:59",
+      }),
+      cy.sees(card.verifiedIdentities, [{
+        verifiedAt: "2000-02-29T00:00:00.123456789+23:59",
+      }]),
     ];
   });
 
@@ -224,7 +380,7 @@ export const identityLifecycle =
     ];
   });
 
-/** An owner's publication cannot replace another owner's attested row. */
+/** Each owner can replace or revoke only their own attested row. */
 export const identityPrincipal =
   test("a named profile shows only its principal's identities", (t) => {
     const ada = t.owner("Ada");
@@ -242,15 +398,17 @@ export const identityPrincipal =
         value: "team@example.org",
         verifiedAt: "2026-12-02T12:00:00Z",
       }),
-      cy.sees(
-        card.verifiedIdentities,
-        (rows) => rows.length === 2 && rows[0].principal !== rows[1].principal,
-      ),
+      cy.sees(card.profile, undefined),
+      cy.sees(card.verifiedIdentities, []),
+      cy.lacks(control("ul", "")),
       ada.sends(card.rename, { displayName: "Ada" }),
+      ada.sees(card.mine, true),
+      ben.sees(card.mine, false),
       cy.sees(card.verifiedIdentities, [{
         verifiedAt: "2026-12-01T12:00:00Z",
       }]),
       ben.sends(card.rename, { displayName: "Ben" }),
+      ben.sees(card.mine, true),
       cy.sees(card.verifiedIdentities, [{
         verifiedAt: "2026-12-02T12:00:00Z",
       }]),
@@ -258,9 +416,14 @@ export const identityPrincipal =
         type: "email",
         value: "team@example.org",
       }),
+      ben.sees(card.verifiedIdentities, []),
       cy.sees(card.verifiedIdentities, []),
       ada.sends(card.rename, { displayName: "Ada" }),
-      cy.sees(card.verifiedIdentities, []),
+      cy.sees(card.verifiedIdentities, [{
+        type: "email",
+        value: "team@example.org",
+        verifiedAt: "2026-12-01T12:00:00Z",
+      }]),
     ];
   });
 
@@ -268,16 +431,19 @@ export const identityPrincipal =
 export const unattestedIdentity =
   test("readers never see an identity supplied for another principal", (t) => {
     const ada = t.owner("Ada");
+    const ben = t.owner("Ben");
     const cy = t.reader("Cy");
     const card = Profile({
       verifiedIdentities: [{
-        principal: cy,
+        principal: ben,
         type: "email",
         value: "ada@example.org",
         verifiedAt: "2026-12-01T12:00:00Z",
       }],
     });
     return [
+      ben.sends(card.rename, { displayName: "Ben" }),
+      cy.sees(card.profile, { displayName: "Ben" }),
       ada.sees(card.verifiedIdentities, []),
       cy.sees(card.verifiedIdentities, []),
     ];

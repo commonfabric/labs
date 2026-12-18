@@ -36,7 +36,13 @@ export interface ProfileView {
   profile?: ProfileRecord;
 }
 
-/** The owner attests to the publication. The connector verifies the account. */
+/**
+ * An external account claim published by a space owner. The owner's client
+ * or connector is responsible for verifying the account before calling
+ * `publishVerifiedIdentity`. The server attests to the publisher through
+ * `RepresentsCurrentUser`. The pattern requires no cryptographic proof from
+ * the external service, so an owner can also supply a claim directly.
+ */
 export interface VerifiedIdentityRecord {
   /** The principal that published the identity. */
   principal: Principal;
@@ -47,7 +53,7 @@ export interface VerifiedIdentityRecord {
   /** The address or handle in the connector's canonical form. */
   value: string;
 
-  /** The verification time supplied by the connector. */
+  /** The RFC 3339 verification time reported by the publisher. */
   verifiedAt: string;
 }
 
@@ -139,15 +145,34 @@ function validateIdentity(type: string, value: string): void {
   }
 }
 
-/** Replaces only the publishing owner's attested copy of this identity. */
+/** Requires an explicit offset and at most nine fractional second digits. */
+function validateVerifiedAt(verifiedAt: string): void {
+  const validFormat =
+    /^[0-9]{4}-(0[1-9]|1[0-2])-[0-9]{2}T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$/
+      .test(verifiedAt);
+  if (!validFormat) throw new Error("Enter a valid RFC 3339 timestamp.");
+
+  const year = Number(verifiedAt.slice(0, 4));
+  const month = Number(verifiedAt.slice(5, 7));
+  const day = Number(verifiedAt.slice(8, 10));
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const short = month === 4 || month === 6 || month === 9 || month === 11;
+  const lastDay = month === 2 ? (leap ? 29 : 28) : (short ? 30 : 31);
+  if (day < 1 || day > lastDay) {
+    throw new Error("Enter a valid RFC 3339 timestamp.");
+  }
+}
+
+/**
+ * Checks the canonical key and RFC 3339 time before replacing only the
+ * publishing owner's attested copy of this identity.
+ */
 const publishVerifiedIdentity = handler<
   RequiresOwner<{ type: string; value: string; verifiedAt: string }>,
   Identities
 >(({ type, value, verifiedAt }, state, { issuer }) => {
   validateIdentity(type, value);
-  if (verifiedAt.trim() === "" || verifiedAt !== verifiedAt.trim()) {
-    throw new Error("Enter a verification time without surrounding spaces.");
-  }
+  validateVerifiedAt(verifiedAt);
   for (const r of state.verifiedIdentities) {
     if (
       r.type === type && r.value === value && r.principal === issuer &&
@@ -157,16 +182,17 @@ const publishVerifiedIdentity = handler<
   state.verifiedIdentities.push({ principal: issuer, type, value, verifiedAt });
 });
 
-/** Removes every copy of the identity from this space. */
+/** Revokes only the calling owner's attested rows for this canonical key. */
 const revokeVerifiedIdentity = handler<
   RequiresOwner<{ type: string; value: string }>,
   Identities
->(({ type, value }, state) => {
+>(({ type, value }, state, { issuer }) => {
   validateIdentity(type, value);
   for (const r of state.verifiedIdentities) {
-    if (r.type === type && r.value === value) {
-      state.verifiedIdentities.remove(r);
-    }
+    if (
+      r.type === type && r.value === value && r.principal === issuer &&
+      principalOf(r.principal, "represents-principal") === r.principal
+    ) state.verifiedIdentities.remove(r);
   }
 });
 
@@ -177,7 +203,11 @@ const editDraft = handler<
   state.draft = detail.value;
 });
 
-/** One profile per space. Only a record its own principal wrote is shown. */
+/**
+ * Shows only identities published by the principal the profile names.
+ * An unnamed profile exposes none. The UI lists identities read-only.
+ * Both identity verbs require the owner role through `RequiresOwner`.
+ */
 export const Profile = pattern(
   (state: PatternState<ProfileState>, { viewer }) => {
     const me = viewer;
@@ -185,8 +215,9 @@ export const Profile = pattern(
     const verifiedIdentities = state
       .verifiedIdentities
       .filter((r) =>
+        record !== undefined &&
         principalOf(r.principal, "represents-principal") === r.principal &&
-        (record === undefined || r.principal === record.principal)
+        r.principal === record.principal
       )
       .map((r): VerifiedIdentityRecord => ({
         principal: r.principal,
