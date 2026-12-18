@@ -1053,7 +1053,7 @@ impl ExecSpaceCore {
             resources
                 .worlds
                 .mark_changed(report.changed.iter().copied());
-            resources.worlds.committed(head.generation, head.batch);
+            resources.worlds.committed(report);
         }
         self.bindings.root = Some(image.sequenced().clone());
         self.bindings.release_batch(

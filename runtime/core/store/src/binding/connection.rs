@@ -43,6 +43,8 @@ pub struct Work {
     pub full_syncs: u64,
     /// Relation rows entering the decoder.
     pub rows_decoded: u64,
+    /// The subset decoded while loading a relation into the sequenced image.
+    pub hydration_rows: u64,
     /// SQLite virtual machine instructions executed by read statements.
     pub read_steps: u64,
     /// Sort operations reported by SQLite for read statements.
@@ -62,6 +64,7 @@ impl std::ops::AddAssign for Work {
         self.combined_builds += other.combined_builds;
         self.transactions += other.transactions;
         self.rows_decoded += other.rows_decoded;
+        self.hydration_rows += other.hydration_rows;
         self.rows_written += other.rows_written;
         self.bytes_written += other.bytes_written;
         self.syncs += other.syncs;

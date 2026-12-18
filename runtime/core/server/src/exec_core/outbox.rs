@@ -603,15 +603,13 @@ impl ExecSpaceCore {
             sinks: call.registry.specs(),
             subject: did,
         };
-        let pending = text::Batch::default();
-        let mut prepare = text::Prepare(self.bindings.text_sites(), &pending);
+        let mut prepare = text::root_writes(seq.store(), &self.assets, self.bindings.text_sites())?;
         let mut options = BatchOptions {
             coarse_time_ms: event.admitted_at_ms,
             ..Default::default()
         };
-        if !prepare.0.is_empty() {
+        if prepare.0.iter().any(|sites| !sites.is_empty()) {
             options.derive = Some(&mut prepare);
-            options.write_plane = Some(Box::new(|w, _| pending.write(w)));
         }
         let report = check.submit(seq, vec![event], options, |event, overlay| {
             call.run(&self.bindings, &verified, resources.labels, event, overlay)
@@ -626,9 +624,7 @@ impl ExecSpaceCore {
         resources
             .worlds
             .mark_changed(report.changed.iter().copied());
-        resources
-            .worlds
-            .committed(report.durable.generation, report.durable.batch);
+        resources.worlds.committed(&report);
         let events = match call.input {
             Input::Client(request) => std::slice::from_ref(request),
             _ => &[][..],
@@ -941,6 +937,9 @@ impl SpaceCore for BoundCore {
     }
     fn pattern_image(&mut self) -> Option<&mut MemoryImage> {
         self.core.pattern_image()
+    }
+    fn refresh_indexes(&mut self, store: &mut Store) -> HostResult<()> {
+        self.core.refresh_indexes(store)
     }
     fn pattern_committed(&mut self) {
         self.core.pattern_committed()

@@ -111,6 +111,8 @@ pub(super) fn evaluate(
     counts: &mut EvalCounters,
     #[cfg(not(target_arch = "wasm32"))] grouped_counts: Option<BTreeMap<Id, i64>>,
 ) -> Result<QueryOutput, Refusal> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let original = evaluator.mounted.map(|_| (counts.clone(), branch.clone()));
     counts.query_evaluations += 1;
     counts.unavailable = None;
     let mut read = Read {
@@ -124,10 +126,33 @@ pub(super) fn evaluate(
         #[cfg(not(target_arch = "wasm32"))]
         grouped_counts,
         display,
+        #[cfg(not(target_arch = "wasm32"))]
+        omitted_fuel: 0,
         row_bytes: 0,
         unavailable: Vec::new(),
     };
     let result = read.query(query, arguments);
+    // VIEW-8 includes the first refusal and its observation. Check headroom
+    // after the final projection, whose cost depends on the returned rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    if read.omitted_fuel != 0
+        && (result.is_err() || read.fuel.remaining() < read.omitted_fuel)
+        && let Some((before, branch)) = original
+    {
+        *read.counts = before;
+        return recompute(
+            &Evaluator {
+                mounted: None,
+                ..*evaluator
+            },
+            query,
+            arguments,
+            branch,
+            read.labels,
+            budget,
+            read.counts,
+        );
+    }
     // Comparisons and operation-library calls charge the shared meter directly.
     if matches!(result, Err(Refusal::Limit)) && read.fuel.exhausted() {
         read.out_of_fuel();
@@ -173,6 +198,8 @@ struct Read<'a, 'b> {
     #[cfg(not(target_arch = "wasm32"))]
     grouped_counts: Option<BTreeMap<Id, i64>>,
     display: Option<(ViewId, &'a Clearance)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    omitted_fuel: u64,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
 }
@@ -218,11 +245,15 @@ impl Read<'_, '_> {
     }
 
     fn reserve_rows(&mut self, row: &OutputRow, count: usize) -> Result<(), Refusal> {
+        self.reserve_values(&row.record.value, count)
+    }
+
+    fn reserve_values(&mut self, value: &Value, count: usize) -> Result<(), Refusal> {
         const ROW_BYTES: usize = 256;
         const _: () = assert!(ROW_BYTES >= core::mem::size_of::<OutputRow>());
         self.row_bytes = self.row_bytes.saturating_add(
             ROW_BYTES
-                .saturating_add(row.record.value.allocation_bytes())
+                .saturating_add(value.allocation_bytes())
                 .saturating_mul(count),
         );
         if self.row_bytes > MAX_VALUE_BYTES {
@@ -341,6 +372,183 @@ impl Read<'_, '_> {
         Ok((params, mask))
     }
 
+    /// The complete world bounds every per-space scan. Each merge has
+    /// at most ceil(log2(n)) levels with at most n comparisons per level.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cover_scan(
+        &mut self,
+        relation: RelationId,
+        copies: usize,
+        per_row: u64,
+        per_level: u64,
+    ) -> Result<(), Refusal> {
+        let n = self.evaluator.world.rows.len();
+        let levels = u64::from(n.max(1).next_power_of_two().ilog2());
+        self.omitted_fuel = (n as u64)
+            .saturating_mul(per_row.saturating_add(levels * per_level))
+            .saturating_add(1);
+        self.reserve_values(
+            &Value::Reference(Reference::Row(RowKey::start(relation))),
+            n.saturating_mul(copies),
+        )
+    }
+
+    /// A verified slice with a final item projection can read its prefix
+    /// directly. Keep the authored predicate and projection on those rows.
+    /// Only public key streams can omit the other rows' observations.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn window_prefix(&mut self, id: QueryId, params: &Params<'_>) -> Option<Vec<Id>> {
+        use super::indexed::WindowRead;
+        use commonfabric_core_store::schema::Index;
+
+        let e = self.evaluator;
+        let (query, access) = e.mounted?;
+        let source = access.source;
+        if id != query
+            || self.queries.len() != 1
+            || self.counts.observations.is_some()
+            || e.derivations.is_some()
+            || !self.unavailable.is_empty()
+            || !e.world.positions.is_empty()
+            || !e.world.reasons.is_empty()
+        {
+            return None;
+        }
+        let plan = e.plan();
+        let declared = plan.interface.index_reads.get(&id)?;
+        let read = commonfabric_core_verify::row_lookup(plan, id)?;
+        let relation = read.relation;
+        let def = &plan.relations[&relation];
+        let spec = read.window?;
+        if !matches!(
+            plan.types[plan.queries[&id].nodes[0].row_type.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::RowRef { .. }
+            }
+        ) || !e.world.references.is_empty()
+            || read.grouped.is_some()
+            || def.scope != Scope::PerSpace
+            || plan.queries[&id].row_set_mode != RowSetMode::Strict
+            || plan.interface.listing_reads.contains_key(&id)
+            || source.relation().lineage != plan.header.lineage
+            || source.relation().relation != relation
+        {
+            return None;
+        }
+        let membership = cfc::membership(e.world, relation, self.labels).ok()?;
+        if !self
+            .labels
+            .can_access_id(e.session.clearance(), &membership)
+            .ok()?
+        {
+            return None;
+        }
+        let public = self.labels.public();
+        if access.classes.get(&0) != Some(&public) {
+            return None;
+        }
+        for field in read
+            .sort
+            .as_ref()
+            .map(|s| s.0)
+            .into_iter()
+            .chain(read.equality.as_ref().map(|eq| eq.field))
+        {
+            if def.fields[&field].ty.requires_integrity.is_some()
+                || e.world.field_labels.get(&(relation, field))? != &public
+                || plan
+                    .interface
+                    .field_scopes
+                    .contains_key(&FieldUse { relation, field })
+            {
+                return None;
+            }
+        }
+        let mut argument = |arg: &QueryArgument| {
+            let value = match arg {
+                QueryArgument::Constant { id } => {
+                    e.constant_with_label(*id, &self.observation).ok()?
+                }
+                QueryArgument::Parameter { id } => {
+                    let (parameter, value) = params.get(id)?;
+                    if self.parameter_integrity(parameter).ok()?.is_some() {
+                        return None;
+                    }
+                    value.clone()
+                }
+                _ => return None,
+            };
+            cfc::readable(&value, e.session.clearance(), self.labels)
+                .ok()?
+                .then_some(value)
+        };
+        let count = argument(&spec.count)?;
+        let Value::Number(n) = *count.value else {
+            return None;
+        };
+        let end = f64::from_bits(n.bits());
+        if !(1.0..=MAX_ELEMENTS as f64).contains(&end) || end.fract() != 0.0 {
+            return None;
+        }
+        if let Some(offset) = &spec.offset {
+            let offset = argument(offset)?;
+            if !matches!(*offset.value, Value::Number(n) if f64::from_bits(n.bits()) == 0.0) {
+                return None;
+            }
+        }
+        let mut prefix = Vec::new();
+        if let Some(eq) = read.equality {
+            let value = argument(&eq.argument)?;
+            if eq.member.is_some()
+                || !matches!(*value.value, Value::Number(n) if f64::from_bits(n.bits()).is_finite() && f64::from_bits(n.bits()) != 0.)
+            {
+                return None;
+            }
+            prefix.push(Some(
+                crate::client::encode_field(plan, def.fields[&eq.field].ty.ty, &value).ok()?,
+            ));
+        }
+        let index = Index::Declared(declared.index.0);
+        let now = e.session.event_time();
+        let classes = source.classes(index, now).ok()?;
+        if classes != [0] {
+            return None;
+        }
+        if read.sort.is_some() {
+            // Subtraction ties NaN with every rank. Only the full input
+            // order can reproduce the comparator in that case.
+            let mut unordered = prefix.clone();
+            unordered.push(Some(commonfabric_core_store::schema::Value::number(
+                f64::NAN,
+            )));
+            let mut probe = WindowRead::new(index, 1);
+            probe.now = now;
+            probe.prefix = &unordered;
+            if !probe.public_ids(source)?.is_empty() {
+                return None;
+            }
+        }
+        let mut seek = WindowRead::new(index, end as usize);
+        seek.now = now;
+        seek.prefix = &prefix;
+        let mut rows = seek.public_ids(source)?;
+        if rows.is_empty() && !prefix.is_empty() {
+            // A miss still evaluates the predicate and observes the bound.
+            seek.prefix = &[];
+            seek.count = 1;
+            rows = seek.public_ids(source)?;
+        }
+        rows.iter()
+            .map(|row| {
+                let id = Id::from_bytes(*row);
+                e.world
+                    .rows
+                    .contains_key(&RowKey { relation, id })
+                    .then_some(id)
+            })
+            .collect()
+    }
+
     fn graph(&mut self, id: QueryId, arguments: &[Datum]) -> Result<GraphOutput, Refusal> {
         let query = self
             .evaluator
@@ -422,6 +630,30 @@ impl Read<'_, '_> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         let sliced = results.len() == 2 && postings::slice(query).is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        if results.is_empty()
+            && demand[0].uses == 1
+            && let Operator::Scan { relation } = query.nodes[0].operator
+            && let Some(prefix) = self.window_prefix(id, &params)
+        {
+            // The verified chain can copy references twice (scan and
+            // equality). Allow 32 units per row for scalar equality and
+            // node charges, and 32 per level for scan ordering, the five
+            // instruction numeric comparator and the two-key window.
+            self.cover_scan(relation, 2, 32, 32)?;
+            self.charge(1)?;
+            self.existence(relation)?;
+            let mut rows = Vec::with_capacity(prefix.len());
+            for id in prefix {
+                self.counts.index_rows += 1;
+                self.charge(1)?;
+                let key = RowKey { relation, id };
+                let row = self.scan_row(&key, &self.evaluator.world.rows[&key], true)?;
+                self.push_row(&mut rows, row)?;
+            }
+            self.charge(rows.len())?;
+            results.push(rows);
+        }
         let mut filtered: Option<Rows> = None;
         for (i, node) in query
             .nodes
@@ -2505,6 +2737,8 @@ impl Evaluator<'_> {
             #[cfg(not(target_arch = "wasm32"))]
             grouped_counts: None,
             display: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            omitted_fuel: 0,
             row_bytes: 0,
             unavailable: Vec::new(),
         }

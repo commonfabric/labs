@@ -892,6 +892,7 @@ impl MemoryAccounting {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct SecondaryIndex<K> {
     postings: std::collections::BTreeMap<K, Vec<usize>>,
+    position_capacity: usize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -899,12 +900,19 @@ impl<K: Ord> Default for SecondaryIndex<K> {
     fn default() -> Self {
         Self {
             postings: Default::default(),
+            position_capacity: 0,
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<K: Ord> SecondaryIndex<K> {
+    /// Estimates the live buckets and their allocated position buffers.
+    pub fn estimated_bytes(&self) -> usize {
+        self.postings.len() * size_of::<(K, Vec<usize>)>()
+            + self.position_capacity * size_of::<usize>()
+    }
+
     /// Returns positions in encounter order, including ties on the indexed key.
     pub fn positions(&self, key: &K) -> &[usize] {
         self.postings.get(key).map_or(&[], Vec::as_slice)
@@ -913,11 +921,13 @@ impl<K: Ord> SecondaryIndex<K> {
     /// Adds one source position, coalescing duplicate keys from the same row.
     pub fn insert(&mut self, key: K, position: usize) {
         let bucket = self.postings.entry(key).or_default();
+        let before = bucket.capacity();
         if bucket.last().is_none_or(|last| *last < position) {
             bucket.push(position);
         } else if let Err(at) = bucket.binary_search(&position) {
             bucket.insert(at, position);
         }
+        self.position_capacity += bucket.capacity() - before;
     }
 
     /// Retires a position and releases empty buckets.
@@ -927,6 +937,7 @@ impl<K: Ord> SecondaryIndex<K> {
         {
             bucket.remove(at);
             if bucket.is_empty() {
+                self.position_capacity -= bucket.capacity();
                 self.postings.remove(key);
             }
         }

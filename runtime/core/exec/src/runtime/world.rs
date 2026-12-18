@@ -96,10 +96,17 @@ mod tracked {
         rows: std::collections::BTreeSet<RowKey>,
     }
 
+    struct Usage<V> {
+        bytes: usize,
+        measure: fn(&V) -> usize,
+        dirty: std::collections::BTreeSet<RowKey>,
+    }
+
     /// Keeps derived indexes local to the exact table they describe. A new
     /// snapshot starts cold. Untracked bulk edits discard all derived state.
     pub struct SnapshotTable<V> {
         data: Rc<RowTable<V>>,
+        usage: Option<Usage<V>>,
         pub(crate) keyed: RefCell<crate::runtime::keyed::Indexes>,
         pub(crate) cache: RefCell<LookupCache>,
         positions: RefCell<PlanTable<RelationId, PositionChanges>>,
@@ -110,6 +117,7 @@ mod tracked {
         fn from(data: RowTable<V>) -> Self {
             Self {
                 data: Rc::new(data),
+                usage: None,
                 keyed: Default::default(),
                 cache: Default::default(),
                 positions: Default::default(),
@@ -154,6 +162,7 @@ mod tracked {
 
     impl<V: Clone> DerefMut for SnapshotTable<V> {
         fn deref_mut(&mut self) -> &mut Self::Target {
+            self.usage = None;
             self.cache.take();
             self.positions.take();
             self.orders.take();
@@ -175,6 +184,23 @@ mod tracked {
             for (key, value) in rows {
                 self.insert(key, value);
             }
+        }
+    }
+
+    impl SnapshotTable<super::Row> {
+        /// Measure each row once, then only rows touched since the last read.
+        pub(super) fn decoded_bytes(&mut self) -> usize {
+            let usage = self.usage.get_or_insert_with(|| Usage {
+                bytes: self.data.values().map(super::Row::estimated_bytes).sum(),
+                measure: super::Row::estimated_bytes,
+                dirty: Default::default(),
+            });
+            for key in std::mem::take(&mut usage.dirty) {
+                if let Some(row) = self.data.get(&key) {
+                    usage.bytes += row.estimated_bytes();
+                }
+            }
+            usage.bytes
         }
     }
 
@@ -200,6 +226,12 @@ mod tracked {
         }
 
         fn changed(&mut self, key: &RowKey) {
+            if let Some(usage) = &mut self.usage
+                && usage.dirty.insert(key.clone())
+                && let Some(old) = self.data.get(key)
+            {
+                usage.bytes -= (usage.measure)(old);
+            }
             if let Some(change) = self.positions.get_mut().get_mut(&key.relation) {
                 change.rows.insert(key.clone());
             }
@@ -214,9 +246,11 @@ mod tracked {
         }
 
         pub fn remove(&mut self, key: &RowKey) -> Option<V> {
-            let old = Rc::make_mut(&mut self.data).remove(key)?;
+            if self.usage.is_some() && !self.data.contains_key(key) {
+                return None;
+            }
             self.changed(key);
-            Some(old)
+            Rc::make_mut(&mut self.data).remove(key)
         }
 
         pub fn get_mut(&mut self, key: &RowKey) -> Option<&mut V> {
@@ -231,6 +265,45 @@ mod tracked {
 pub struct Row {
     pub existence: TimedLabel,
     pub fields: PlanTable<FieldId, Datum>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Row {
+    /// Estimates decoded field storage and the identity and order entries
+    /// of a cached row. Shared payloads are charged to each occurrence.
+    fn estimated_bytes(&self) -> usize {
+        fn bytes(value: &Datum) -> usize {
+            let extra = match &*value.value {
+                super::Value::Text(t)
+                | super::Value::Principal(t)
+                | super::Value::Trusted(_, t) => t.index_key().len(),
+                super::Value::Bytes(b) | super::Value::Opaque(b) => b.0.len(),
+                super::Value::Blob(b) => 104 + b.media_type.len(),
+                super::Value::Vector { components, .. } => components.len() * 4,
+                _ => 0,
+            };
+            std::mem::size_of::<Datum>()
+                + std::mem::size_of::<super::Value>()
+                + extra
+                + value.children().map(bytes).sum::<usize>()
+        }
+        256 + self.fields.values().map(bytes).sum::<usize>()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl World {
+    /// Estimated size of the decoded rows, text history and indexes after evaluation.
+    pub fn projection_bytes(&mut self) -> usize {
+        use super::collaborative::{Address, TextState};
+
+        self.rows.decoded_bytes()
+            + self.text.len() * size_of::<(Address, TextState)>()
+            + self.text.values().map(TextState::heap_bytes).sum::<usize>()
+            + self.positions.len() * size_of::<(Address, Address)>()
+            + self.rows.cache.borrow().estimated_bytes()
+            + self.rows.keyed.borrow().estimated_bytes()
+    }
 }
 
 /// Installed repeatable sink and the labels governing each derived request.

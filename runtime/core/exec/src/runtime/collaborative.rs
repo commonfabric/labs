@@ -18,6 +18,13 @@ pub struct TextState {
 }
 
 impl TextState {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.edits.capacity() * size_of::<Edit>()
+            + self.edits.iter().map(Edit::heap_bytes).sum::<usize>()
+            + self.anchors.len() * size_of::<((u32, Address, u32), TimedLabel)>()
+    }
+
     pub fn version(&self) -> u64 {
         self.floor + self.edits.len() as u64
     }

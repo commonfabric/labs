@@ -2,7 +2,7 @@
 
 use super::*;
 use commonfabric_core_store::image::SecondaryIndex;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, btree_map};
 
 mod miss;
 use miss::{Input, Scalar, Trace};
@@ -13,6 +13,25 @@ type Site = (PlanHash, RelationId, FunctionId, bool);
 pub(crate) struct LookupCache(BTreeMap<Site, Index>);
 
 impl LookupCache {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.0
+            .values()
+            .map(|index| {
+                index.ids.capacity() * size_of::<Id>()
+                    + index.positions.capacity() * size_of::<usize>()
+                    + index.entries.capacity() * size_of::<Entry>()
+                    + index.entry_bytes
+                    + index.members.estimated_bytes()
+                    + index.postings.estimated_bytes()
+                    + index.dependents.estimated_bytes()
+                    + index.inputs.len() * size_of::<(Input, usize)>()
+                    + index.groups.capacity() * size_of::<Trace>()
+                    + index.groups.iter().map(Trace::heap_bytes).sum::<usize>()
+                    + 64 * index.dirty.len()
+            })
+            .sum()
+    }
+
     pub(crate) fn changed(&mut self, key: &RowKey) {
         for ((_, relation, _, _), index) in &mut self.0 {
             if *relation == key.relation || !index.dependents.positions(key).is_empty() {
@@ -26,6 +45,27 @@ struct Entry {
     keys: Vec<(Input, Scalar)>,
     targets: Vec<RowKey>,
     group: usize,
+}
+
+impl Entry {
+    fn heap_bytes(&self) -> usize {
+        self.keys.capacity() * size_of::<(Input, Scalar)>()
+            + self.targets.capacity() * size_of::<RowKey>()
+    }
+}
+
+/// Charges each operand pair and its two Rc counters. Shared subtrees
+/// are conservatively charged once per occurrence in the bounded tree.
+fn input_heap_bytes(input: &Input) -> usize {
+    match input {
+        Input::Argument(_) | Input::Literal(_) => 0,
+        Input::Arithmetic(_, operands) => {
+            size_of::<(Input, Input)>()
+                + 2 * size_of::<usize>()
+                + input_heap_bytes(&operands.0)
+                + input_heap_bytes(&operands.1)
+        }
+    }
 }
 
 fn versions(world: &crate::World) -> [Rc<()>; 7] {
@@ -53,10 +93,14 @@ struct Index {
     order: Option<TimedLabel>,
     groups: Vec<Trace>,
     members: SecondaryIndex<usize>,
-    inputs: BTreeSet<Input>,
+    // Each input owns one operand tree shared by all its row keys and
+    // posting buckets. Count row keys, including duplicates within a row.
+    inputs: BTreeMap<Input, usize>,
     postings: SecondaryIndex<(Input, Scalar)>,
     dependents: SecondaryIndex<RowKey>,
     entries: Vec<Entry>,
+    // Maintain the total on refresh so cache admission stays independent of row count.
+    entry_bytes: usize,
     dirty: BTreeSet<RowKey>,
 }
 
@@ -142,6 +186,7 @@ impl Index {
             postings: Default::default(),
             dependents: Default::default(),
             entries: Vec::with_capacity(rows.len()),
+            entry_bytes: 0,
             dirty: Default::default(),
         };
         let mut scratch = miss::Scratch::default();
@@ -181,10 +226,18 @@ impl Index {
             targets: miss.targets,
             group,
         };
+        self.entry_bytes += entry.heap_bytes();
         if i < self.entries.len() {
             let old = std::mem::replace(&mut self.entries[i], entry);
+            self.entry_bytes -= old.heap_bytes();
             for key in old.keys {
                 self.postings.remove(&key, i);
+                let count = self.inputs.get_mut(&key.0).unwrap();
+                *count -= 1;
+                if *count == 0 {
+                    self.inputs.remove(&key.0);
+                    self.entry_bytes -= input_heap_bytes(&key.0);
+                }
             }
             for target in old.targets {
                 self.dependents.remove(&target, i);
@@ -193,8 +246,17 @@ impl Index {
         } else {
             self.entries.push(entry);
         }
-        for key in &self.entries[i].keys {
-            self.inputs.insert(key.0.clone());
+        for key in &mut self.entries[i].keys {
+            match self.inputs.entry(key.0.clone()) {
+                btree_map::Entry::Vacant(bucket) => {
+                    self.entry_bytes += input_heap_bytes(bucket.key());
+                    bucket.insert(1);
+                }
+                btree_map::Entry::Occupied(mut bucket) => {
+                    key.0 = bucket.key().clone();
+                    *bucket.get_mut() += 1;
+                }
+            }
             self.postings.insert(key.clone(), i);
         }
         for target in &self.entries[i].targets {
@@ -256,7 +318,7 @@ impl Index {
             trace.check(e, labels)?;
         }
         let mut hits = Vec::new();
-        for input in &self.inputs {
+        for input in self.inputs.keys() {
             let value = input.value(e, function, args, labels)?;
             hits.extend_from_slice(
                 self.postings
@@ -270,6 +332,75 @@ impl Index {
 }
 
 impl Read<'_, '_> {
+    /// A scalar predicate over captures has the same outcome on every
+    /// reference. A public class stream proves that skipping the rest cannot
+    /// hide a membership or occurrence label.
+    fn rejects_all(
+        &mut self,
+        site: Site,
+        params: &Params<'_>,
+        arguments: &[QueryArgument],
+    ) -> Option<()> {
+        let e = self.evaluator;
+        let (id, access) = e.mounted?;
+        let source = access.source;
+        let (_, relation, function, references) = site;
+        if !references
+            || !e.world.positions.is_empty()
+            || !e.world.references.is_empty()
+            || e.plan.interface.listing_reads.contains_key(&id)
+            || access.classes.get(&0) != Some(&self.labels.public())
+            || self.queries.as_slice() != [id]
+            || source.relation().lineage != e.plan.header.lineage
+            || source.relation().relation != relation
+        {
+            return None;
+        }
+        let body = &e.plan.functions[function.0 as usize].body;
+        let row = ValueId(arguments.len() as u32);
+        if !crate::client::views::unused_outside_copy(body, row, None)
+            || e.plan.functions[function.0 as usize].effects != EffectSummary::default()
+        {
+            return None;
+        }
+        let index = commonfabric_core_store::schema::Index::Owner;
+        let now = e.session.event_time();
+        let classes = source.classes(index, now).ok()?;
+        if classes != [0] {
+            return None;
+        }
+        self.existence(relation).ok()?;
+        self.observe(&self.labels.public()).ok()?;
+        let mut args = Vec::new();
+        let guarded = self.append_arguments(&mut args, arguments, params).ok()?;
+        // The last formal cannot be read, including through a nested arm.
+        let row = OutputRow {
+            id: Id::from_bytes([0; 32]),
+            record: Datum::new(
+                Value::Reference(Reference::Row(RowKey::start(relation))),
+                self.observation.clone(),
+            ),
+            order: ordinal(0),
+        };
+        self.project_row(function, &args, &guarded, true, &row, Default::default())
+            .ok()?
+            .is_none()
+            .then_some(())?;
+        // Repeat under the joined observation to measure the steady cost.
+        let observed = self.observation.clone();
+        let fuel = self.fuel.remaining();
+        if self
+            .project_row(function, &args, &guarded, true, &row, Default::default())
+            .ok()?
+            .is_some()
+            || observed != self.observation
+        {
+            return None;
+        }
+        let cost = fuel - self.fuel.remaining();
+        self.cover_scan(relation, 1, cost + 2, 1).ok()
+    }
+
     /// A failed proof or partial budget replays the ordinary nodes in order,
     /// including the exact first fault, its observation and remaining fuel.
     pub(super) fn indexed_filter(
@@ -336,6 +467,24 @@ impl Read<'_, '_> {
             return None;
         }
         let site = (e.plan.hash(), relation, function, references);
+        if i == 0 && project && e.mounted.is_some() {
+            let before = (
+                self.observation.clone(),
+                self.counts.clone(),
+                self.fuel.remaining(),
+                self.row_bytes,
+            );
+            // A nested collection read shares its caller's scan allowance.
+            let saved_omitted_fuel = self.omitted_fuel;
+            if self.rejects_all(site, params, arguments).is_some() {
+                return Some(vec![]);
+            }
+            self.omitted_fuel = saved_omitted_fuel;
+            self.observation = before.0;
+            *self.counts = before.1;
+            self.fuel = Fuel::new(before.2);
+            self.row_bytes = before.3;
+        }
         let mut cache = e.world.rows.cache.try_borrow_mut().ok()?;
         if cache
             .0
@@ -516,4 +665,129 @@ impl Read<'_, '_> {
             .project_row(function, args, &[], true, row, Default::default())?
             .is_some())
     }
+}
+
+#[cfg(test)]
+fn empty_index(world: &crate::World, relation: RelationId) -> Index {
+    Index {
+        metadata: versions(world),
+        version: world.row_order.order_version(relation),
+        sort_cost: 0,
+        ids: vec![],
+        positions: vec![],
+        existence: LabelDictionary::new().public(),
+        order: None,
+        groups: vec![],
+        members: Default::default(),
+        inputs: Default::default(),
+        postings: Default::default(),
+        dependents: Default::default(),
+        entries: vec![],
+        entry_bytes: 0,
+        dirty: Default::default(),
+    }
+}
+
+#[test]
+fn projection_bytes_charge_arithmetic_operands_until_the_last_posting_is_removed() {
+    let mut world = crate::World::default();
+    let relation = RelationId(0);
+    let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
+    let empty = world.projection_bytes();
+    let index = empty_index(&world, relation);
+    world.rows.cache.borrow_mut().0.insert(site, index);
+    let record = |world: &crate::World, i, input, value| {
+        let miss = miss::Miss {
+            keys: vec![(input, Scalar::Int(value))],
+            targets: vec![],
+        };
+        let mut cache = world.rows.cache.borrow_mut();
+        let index = cache.0.get_mut(&site).unwrap();
+        index.record(i, miss, &mut Trace::default(), true).unwrap();
+    };
+    let record_arithmetic = |world: &crate::World, i, value| {
+        let left = Input::Arithmetic(
+            0,
+            Rc::new((Input::Argument(0), Input::Literal(ConstantId(0)))),
+        );
+        let operands = Rc::new((left, Input::Argument(1)));
+        let tree = Rc::downgrade(&operands);
+        record(world, i, Input::Arithmetic(1, operands), value);
+        tree
+    };
+    for i in 0..3 {
+        record(&world, i, Input::Argument(0), 1);
+    }
+    let baseline = world.projection_bytes();
+    let original = record_arithmetic(&world, 0, 1);
+    let charged = world.projection_bytes();
+
+    // Replace the original owner while another row keeps the posting live.
+    let duplicate = record_arithmetic(&world, 2, 1);
+    assert!(duplicate.upgrade().is_none());
+    assert_eq!(world.projection_bytes(), charged);
+    record(&world, 0, Input::Argument(0), 1);
+    assert!(original.upgrade().is_some());
+    assert_eq!(world.projection_bytes(), charged);
+
+    // A second scalar keeps the input live after the first bucket empties.
+    let duplicate = record_arithmetic(&world, 0, 2);
+    assert!(duplicate.upgrade().is_none());
+    record(&world, 2, Input::Argument(0), 1);
+    assert!(original.upgrade().is_some());
+    assert_eq!(world.projection_bytes(), charged);
+    record(&world, 0, Input::Argument(0), 1);
+    assert!(original.upgrade().is_none());
+    assert_eq!(world.projection_bytes(), baseline);
+
+    // An argument creates the same buckets without an operand tree.
+    record(&world, 0, Input::Argument(1), 1);
+    let node = size_of::<(Input, Input)>() + 2 * size_of::<usize>();
+    assert_eq!(charged, world.projection_bytes() + 2 * node);
+    let retained = record_arithmetic(&world, 0, 1);
+    world.rows.cache.borrow_mut().0.remove(&site);
+    assert!(retained.upgrade().is_none());
+    assert_eq!(world.projection_bytes(), empty);
+}
+
+#[test]
+fn projection_bytes_charge_repeated_link_buffers_and_reverse_postings() {
+    let mut world = crate::World::default();
+    let relation = RelationId(0);
+    let site = (PlanHash([0; 32]), relation, FunctionId(0), true);
+    let mut index = empty_index(&world, relation);
+    let target = RowKey {
+        relation: RelationId(1),
+        id: Id::from_bytes([1; 32]),
+    };
+    let record = |index: &mut Index, i, reads| {
+        let mut targets = vec![target.clone(); reads];
+        targets.dedup();
+        let miss = miss::Miss {
+            keys: vec![(Input::Argument(0), Scalar::Int(1))],
+            targets,
+        };
+        index.record(i, miss, &mut Trace::default(), true).unwrap();
+    };
+    const ROWS: usize = 2048;
+    for i in 0..ROWS {
+        record(&mut index, i, 0);
+    }
+    world.rows.cache.borrow_mut().0.insert(site, index);
+    let baseline = world.projection_bytes();
+    let mut index = world.rows.cache.borrow_mut().0.remove(&site).unwrap();
+    for i in 0..ROWS {
+        record(&mut index, i, 256);
+    }
+    let buffers = ROWS * 256 * size_of::<RowKey>();
+    assert!(buffers > 16 * 1024 * 1024);
+    assert_eq!(index.dependents.positions(&target).len(), ROWS);
+    world.rows.cache.borrow_mut().0.insert(site, index);
+    assert!(world.projection_bytes() >= baseline + buffers + ROWS * size_of::<usize>());
+    let mut index = world.rows.cache.borrow_mut().0.remove(&site).unwrap();
+    for i in 0..ROWS {
+        record(&mut index, i, 0);
+    }
+    world.rows.cache.borrow_mut().0.insert(site, index);
+    assert_eq!(world.projection_bytes(), baseline);
 }

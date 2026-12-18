@@ -407,7 +407,7 @@ impl TextMerges {
             return Ok(merges);
         }
         let indexes = db.query(
-            "SELECT idx, fields FROM search_formats WHERE ready=-1 OR (ready=1 AND format=? AND sqlite=?)",
+            "SELECT idx, fields FROM search_formats WHERE ready IN (-2,-1) OR (ready=1 AND format=? AND sqlite=?)",
             params![crate::search::FORMAT, crate::search::sqlite_version()],
             |r| {
                 Ok(crate::search::Index {
@@ -1120,7 +1120,7 @@ impl Store {
             let (pages, frames) = match step {
                 MergeStep::Retire => {
                     self.text_transaction(pass, WAL_BATCH_FRAMES, |db, _| {
-                        unpublish_text_site(db, index.id)
+                        unpublish_text_site(db, index.id, Unpublish::Retire)
                     })?;
                     step = MergeStep::Cleanup(64);
                     break;
@@ -1551,7 +1551,20 @@ fn has_search_formats(db: &Database) -> Result<bool> {
         .is_empty())
 }
 
-fn unpublish_text_site(db: &Database, id: u32) -> Result<()> {
+pub(crate) fn register_root_text_site(db: &Database, id: u32) -> Result<()> {
+    db.batch("CREATE TABLE IF NOT EXISTS root_text_sites (idx INTEGER PRIMARY KEY)")?;
+    db.execute("INSERT OR IGNORE INTO root_text_sites VALUES (?)", [id])?;
+    Ok(())
+}
+
+// Both states drain postings. Only an explicit reset permits the next
+// installation to reuse the ordinal without a separate retirement reset.
+enum Unpublish {
+    Reset = -2,
+    Retire = -1,
+}
+
+fn unpublish_text_site(db: &Database, id: u32, reason: Unpublish) -> Result<()> {
     if !db
         .query(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
@@ -1563,7 +1576,10 @@ fn unpublish_text_site(db: &Database, id: u32) -> Result<()> {
         db.execute("DELETE FROM text_sites WHERE idx=?", [id])?;
     }
     if has_search_formats(db)? {
-        db.execute("UPDATE search_formats SET ready=-1 WHERE idx=?", [id])?;
+        db.execute(
+            "UPDATE search_formats SET ready=? WHERE idx=?",
+            params![reason as i32, id],
+        )?;
     }
     Ok(())
 }
@@ -2268,10 +2284,18 @@ impl Writer<'_> {
         })
     }
 
-    /// Makes a site unavailable before its bounded teardown starts.
+    /// Retires a site to scan-only service until an explicit reset.
     pub fn unpublish_text_site(&self, index: crate::search::Index) -> Result<()> {
+        self.unpublish(index, Unpublish::Retire)
+    }
+
+    pub(crate) fn start_text_reset(&self, index: crate::search::Index) -> Result<()> {
+        self.unpublish(index, Unpublish::Reset)
+    }
+
+    fn unpublish(&self, index: crate::search::Index, reason: Unpublish) -> Result<()> {
         self.finish_text_appends()?;
-        self.write_op(|db| unpublish_text_site(db, index.id))?;
+        self.write_op(|db| unpublish_text_site(db, index.id, reason))?;
         self.reset_text_merge(index.id, Some(index));
         Ok(())
     }
@@ -2306,6 +2330,9 @@ impl Writer<'_> {
         let ready = self.write_op(|db| {
             db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
                       CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
+            if index.id < 1 << 31 {
+                register_root_text_site(db, index.id)?;
+            }
             let existing = db.query(
                 "SELECT definition FROM text_sites WHERE idx=?",
                 [index.id],
@@ -2360,12 +2387,21 @@ impl Writer<'_> {
 impl Snapshot<'_> {
     /// A retired ordinal stays scan-only until an explicit reset.
     pub fn text_site_retired(&self, id: u32) -> Result<bool> {
+        self.unpublished_for(id, Unpublish::Retire)
+    }
+
+    /// Reports a reset whose last cleanup transaction has yet to commit.
+    pub fn text_site_reset_pending(&self, id: u32) -> Result<bool> {
+        self.unpublished_for(id, Unpublish::Reset)
+    }
+
+    fn unpublished_for(&self, id: u32, reason: Unpublish) -> Result<bool> {
         Ok(has_search_formats(self.db)?
             && !self
                 .db
                 .query(
-                    "SELECT 1 FROM search_formats WHERE idx=? AND ready=-1",
-                    [id],
+                    "SELECT 1 FROM search_formats WHERE idx=? AND ready=?",
+                    params![id, reason as i32],
                     |_| Ok(()),
                 )?
                 .is_empty())
@@ -2408,25 +2444,6 @@ impl Snapshot<'_> {
             [lineage],
             |r| r.get(0),
         )
-    }
-
-    /// Allows bounded teardown for partial builds, incompatible indexes
-    /// and the same plan's pre-lineage publication.
-    pub fn can_reset_text_site(&self, id: u32, definition: &[u8]) -> Result<bool> {
-        Ok(!self
-            .db
-            .query(
-                "SELECT 1 FROM search_formats LEFT JOIN text_sites USING(idx)
-                 WHERE idx=? AND (ready!=1 OR format!=? OR sqlite!=? OR definition=?)",
-                params![
-                    id,
-                    crate::search::FORMAT,
-                    crate::search::sqlite_version(),
-                    definition.get(32..)
-                ],
-                |_| Ok(()),
-            )?
-            .is_empty())
     }
 
     /// Includes installed roots so a directory write retires any root

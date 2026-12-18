@@ -246,8 +246,14 @@ pub trait DeriveHook {
     /// The result is a preview. Implementations must not publish its effects.
     fn flush(&mut self, relation: RelationKey, view: &BatchView<'_>) -> Result<DerivedRows>;
 
-    /// Computes the final derived writes and firings once per batch (STORE-24).
+    /// Computes derived writes and firings for this accepted prefix (STORE-24).
     fn finish(&mut self, view: &BatchView<'_>) -> Result<DerivedBatch>;
+
+    /// Writes derived indexes in the row transaction. After a WAL rollback
+    /// `finish` replaces all pending changes before the next attempt.
+    fn write_indexes(&mut self, _writer: &Writer<'_>) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The plane's transaction hook for dictionary, policy, and authority writes.
@@ -308,6 +314,9 @@ pub struct SpacePositions {
 /// The counts, acknowledgments, and effects released by a durable commit.
 #[derive(Debug, Default)]
 pub struct BatchReport {
+    /// A WAL rollback shortened the accepted prefix after handlers ran.
+    /// Projections built from the original prefix must be discarded.
+    pub wal_retried: bool,
     pub events_processed: usize,
     pub accepted: usize,
     pub refused: usize,
@@ -784,6 +793,7 @@ impl<'a> Sequencer<'a> {
             }
         }
         let has_plane = options.write_plane.is_some();
+        let mut wal_retried = false;
         loop {
             let plane = prepared.plane_application(mode, &mut options.write_plane)?;
             if let Some(image) = image.as_deref_mut() {
@@ -858,10 +868,11 @@ impl<'a> Sequencer<'a> {
                         });
                     }
                 }
-                prepared.commit(writer, self.state.epoch, plane)
+                prepared.commit(writer, self.state.epoch, plane, &mut options.derive)
             });
             match outcome {
                 Ok(mut report) => {
+                    report.wal_retried = wal_retried;
                     report.outcomes = prepared
                         .events
                         .into_iter()
@@ -915,6 +926,7 @@ impl<'a> Sequencer<'a> {
                         options.write_plane = None;
                         options.derive = None;
                     }
+                    wal_retried = true;
                     prepared.events[last]
                         .0
                         .outcome

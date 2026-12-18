@@ -7,7 +7,7 @@ use commonfabric_core_store::{
     search::{Document, RowKey},
     sequencer::{BatchView, DeriveHook, DerivedBatch, DerivedRows},
 };
-use std::{borrow::Cow, cell::RefCell};
+use std::borrow::Cow;
 
 pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
@@ -117,6 +117,15 @@ impl ExecSpaceCore {
             if !relations.contains(&relation) {
                 continue;
             }
+            // An exported verb can write through the directory while an
+            // installed root reads the unpartitioned index. Maintain both
+            // layouts only when their exact executable and format agree.
+            if let Some(ordinal) = published.remove(&definition(lineage, hash, id)) {
+                let mut root = site.clone();
+                root.index.id = ordinal;
+                installed.insert(ordinal);
+                batch.roots.entry(lineage).or_default().insert(id, root);
+            }
             let bytes = directory_definition(lineage, hash, id);
             if let Some(ordinal) = published.remove(&bytes) {
                 site.index.id = ordinal;
@@ -152,8 +161,8 @@ impl ExecSpaceCore {
 
 #[derive(Default)]
 pub(crate) struct DirectoryText {
+    roots: Sites,
     sites: Sites,
-    pending: Batch,
     retire: Vec<u32>,
 }
 
@@ -169,16 +178,13 @@ impl DirectoryText {
         if !plan.is_some_and(|p| self.sites.contains_key(&p.header.lineage)) {
             let setter = ExecSpaceCore::directory_text(store, plan, hash, edit)?;
             self.sites.extend(setter.sites);
+            self.roots.extend(setter.roots);
         }
         Ok(())
     }
 
-    pub(crate) fn prepare(&self) -> impl DeriveHook + '_ {
-        Prepare(self.sites.clone(), &self.pending)
-    }
-
-    pub(crate) fn write(&self, writer: &Writer) -> binding::Result<()> {
-        self.pending.write(writer)
+    pub(crate) fn prepare(&self) -> impl DeriveHook {
+        Prepare([self.sites.clone(), self.roots.clone()], Vec::new())
     }
 }
 
@@ -224,12 +230,7 @@ fn fill(
         let rows = reader.read(|s| s.text_backfill(relation, &cursor))?;
         let Some(last) = rows.last() else { break };
         cursor = last.id.to_vec();
-        for chunk in rows.chunks(8) {
-            bounded_write(store, chunk, &|w, row| change(w, site, None, Some(row)))?;
-        }
-        if rows.len() < 64 {
-            break;
-        }
+        bounded_write(store, &rows, &|w, row| change(w, site, None, Some(row)))?;
     }
     store.write(|w| w.publish_text_site(site.index, definition))
 }
@@ -279,18 +280,13 @@ pub(super) fn install(
                     site.scan_only = true;
                     false
                 }
-                Err(Error::WalBudgetExceeded) => {
-                    // A reset can roll back along with the publication change.
-                    // Retire the old definition before any writes use the new plan.
-                    if demand.is_none() {
-                        store.write(|w| w.retire_text_sites(site.index.id))?;
-                    }
-                    continue;
-                }
+                Err(Error::WalBudgetExceeded) => continue,
                 result => result?,
             };
             if rebuild {
-                if demand.is_none() {
+                // Publish an empty site before the first event so every insert
+                // gets its SEARCH-46 number in the base row transaction.
+                if demand.is_none() && !store.read(|s| s.relation_is_empty(relation))? {
                     continue;
                 }
                 match backfill(store, relation, &site, &definition) {
@@ -306,7 +302,7 @@ pub(super) fn install(
         }
     }
     if demand.is_none() {
-        store.write(|w| w.retire_text_sites(ordinal))?;
+        store.clear_removed_root_sites(ordinal)?;
     }
     Ok(())
 }
@@ -317,11 +313,16 @@ fn prepare(store: &mut Store, site: &Site, definition: &[u8]) -> binding::Result
     if store.read(|s| s.text_site(definition))? == Some(site.index.id) {
         return Ok(false);
     }
+    // Resume even if the remaining postings would now fit a fast reset.
+    // The bounded purge also finishes reconciling orphaned row numbers.
+    if store.read(|s| s.text_site_reset_pending(site.index.id))? {
+        store.clear_text_site(site.index.id)?;
+    }
     let prepare = |w: &Writer| w.prepare_text_site(site.index, definition);
     match store.write(prepare) {
-        Err(Error::WalBudgetExceeded)
-            if store.read(|s| s.can_reset_text_site(site.index.id, definition))? =>
-        {
+        Err(Error::WalBudgetExceeded) => {
+            // The fast reset rolled back. Even a ready index belongs to an
+            // old definition when its ordinal is reused (SEARCH-18).
             store.clear_text_site(site.index.id)?;
             store.write(prepare)
         }
@@ -423,33 +424,59 @@ fn change(
 
 type Change = (Site, Option<Row>, Option<Row>);
 
-#[derive(Default)]
-pub(super) struct Batch(RefCell<Vec<Change>>);
+/// A root handler and an exported directory verb can edit the same
+/// collection. Maintain the matching directory layout in the same commit.
+pub(super) fn root_writes(
+    store: &Store,
+    assets: &PlanAssets,
+    roots: Sites,
+) -> binding::Result<Prepare> {
+    let mut directory = Sites::new();
+    for (hash, asset) in assets.roots() {
+        let plan = asset.installed.verified().executable();
+        let lineage = plan.header.lineage;
+        let mut queries = plan
+            .queries
+            .iter()
+            .filter_map(|(&id, query)| Site::new(plan, query, 0).map(|_| id))
+            .peekable();
+        if queries.peek().is_none() {
+            continue;
+        }
+        store.read(|snapshot| {
+            for id in queries {
+                if let Some(site) = ExecSpaceCore::directory_site(snapshot, plan, *hash, id)? {
+                    directory.entry(lineage).or_default().insert(id, site);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(Prepare([roots, directory], Vec::new()))
+}
 
-pub(super) struct Prepare<'a>(pub Sites, pub &'a Batch);
+pub(super) struct Prepare(pub [Sites; 2], Vec<Change>);
 
-impl DeriveHook for Prepare<'_> {
+impl DeriveHook for Prepare {
     fn flush(&mut self, _: RelationKey, _: &BatchView) -> binding::Result<DerivedRows> {
         Err(Error::Format("A text index is not a derived row relation"))
     }
     fn finish(&mut self, view: &BatchView) -> binding::Result<DerivedBatch> {
-        let mut pending = self.1.0.borrow_mut();
         // A page-budget retry prepares just the accepted prefix again.
-        pending.clear();
+        self.1.clear();
         for ((k, _), row) in view.changes() {
-            if let Some(sites) = self.0.get(&k.lineage) {
+            for sites in self.0.iter().filter_map(|layout| layout.get(&k.lineage)) {
                 for site in sites.values().filter(|site| site.relation == k.relation) {
-                    pending.push((site.clone(), row.before.clone(), row.after.clone()));
+                    self.1
+                        .push((site.clone(), row.before.clone(), row.after.clone()));
                 }
             }
         }
         Ok(DerivedBatch::default())
     }
-}
 
-impl Batch {
-    pub fn write(&self, w: &Writer) -> binding::Result<()> {
-        let mut changes = self.0.take();
+    fn write_indexes(&mut self, w: &Writer) -> binding::Result<()> {
+        let changes = &mut self.1;
         // The sequencer coalesces a batch by identity. Restore append
         // order within that batch before assigning fresh entry numbers.
         changes.sort_by_key(|(_, old, new)| {
@@ -458,7 +485,7 @@ impl Batch {
                 new.as_ref().and_then(|r| r.occurrence.clone()),
             )
         });
-        for (site, old, new) in changes {
+        for (site, old, new) in changes.drain(..) {
             change(w, &site, old.as_ref(), new.as_ref())?
         }
         Ok(())
@@ -606,7 +633,6 @@ pub(crate) mod tests {
             },
             BatchOptions {
                 derive: Some(&mut prepare),
-                write_plane: Some(Box::new(|w, _| text.write(w))),
                 ..Default::default()
             },
         )?;
@@ -785,7 +811,7 @@ pub(crate) mod tests {
         let batch =
             ExecSpaceCore::directory_text(&mut store, Some(&plan), PlanHash([7; 32]), &overlay)
                 .unwrap();
-        store.write(|w| batch.write(w)).unwrap();
+        assert!(batch.sites.is_empty());
         let count: usize = db
             .query_row(
                 "SELECT count(*) FROM search_members WHERE idx=?",
@@ -860,7 +886,6 @@ pub(crate) mod tests {
         };
         store
             .write(|w| {
-                other.write(w)?;
                 change(
                     w,
                     &other.sites[&plan.header.lineage][&QUERY],
@@ -1056,6 +1081,239 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn cold_search_batches_a_populated_relation_and_reuses_the_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        store.install_plan(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let mut row = empty([0; 32], [0; 32], 0, &store.indexes(relation).unwrap());
+        row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
+        for start in (0..4096_u32).step_by(256) {
+            store
+                .write(|w| {
+                    for n in start..start + 256 {
+                        row.id[..4].copy_from_slice(&n.to_be_bytes());
+                        w.upsert(relation, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let mut sites = Sites::new();
+        let queries = [QUERY].into();
+        install(&mut store, &assets, &mut sites, None).unwrap();
+        store.take_work();
+        let start = std::time::Instant::now();
+        install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
+        let work = store.take_work();
+        eprintln!("Cold text build {:?} {work:?}", start.elapsed());
+        assert!(work.transactions < 32 && work.syncs < 32, "{work:?}");
+        assert!(sites[&plan.header.lineage].contains_key(&QUERY));
+        install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
+        assert_eq!(store.take_work().syncs, 0);
+    }
+
+    #[test]
+    fn cold_search_publishes_an_empty_relation_before_the_first_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        store.install_plan(&plan).unwrap();
+        let mut sites = Sites::new();
+        install(&mut store, &assets, &mut sites, None).unwrap();
+        assert!(sites[&plan.header.lineage].contains_key(&QUERY));
+    }
+
+    #[test]
+    fn removed_root_resumes_physical_cleanup_after_unpublication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let mut store = Store::open(&path).unwrap();
+        let site = large_backfill(&mut store, &plan, 1024);
+        store
+            .write(|w| w.publish_text_site(site.index, b"previous"))
+            .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let count = |table: &str| {
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(count("search_members"), 1024);
+        assert!(count("search_term_stats") > 0);
+        // The first retirement commit is durable, with the postings still on disk.
+        store.write(|w| w.unpublish_text_site(site.index)).unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let replacement = fixture();
+        let file = dir.path().join("replacement.plan");
+        std::fs::write(&file, encode_executable(&replacement).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        install(&mut store, &assets, &mut Sites::new(), None).unwrap();
+        for table in [
+            "search_formats",
+            "search_members",
+            "search_parts",
+            "search_presence",
+            "search_stats",
+            "search_term_stats",
+            "text_classes",
+            "text_sites",
+            "root_text_sites",
+        ] {
+            assert_eq!(count(table), 0, "{table}");
+        }
+        assert_eq!(count("sqlite_schema WHERE name LIKE 'search_00000000%'"), 0);
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    }
+
+    #[test]
+    fn unchanged_root_indexes_a_write_after_asset_replacement_before_subscription() {
+        use commonfabric_core_store::sequencer::{BatchLimits, Sequencer};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let mut other = fixture();
+        other.header.lineage = LineageId([77; 32]);
+        let sibling = dir.path().join("other.plan");
+        std::fs::write(&sibling, encode_executable(&other).unwrap()).unwrap();
+        let assets = Arc::new(PlanAssets::load(&[file.clone(), sibling.clone()]).unwrap());
+        let mut store = Store::open(&path).unwrap();
+        store.install_plan(&plan).unwrap();
+        let mut bindings = BrowserBindings::new(assets, vec![], Default::default());
+        bindings.install_indexes(&mut store).unwrap();
+        other.types.push(TypeDef::Bool);
+        std::fs::write(&sibling, encode_executable(&other).unwrap()).unwrap();
+        bindings.replace_assets(Arc::new(PlanAssets::load(&[file, sibling]).unwrap()));
+        let relation = key(&plan, REL);
+        let mut row = empty([3; 32], [0; 32], 0, &store.indexes(relation).unwrap());
+        row.fields
+            .insert(KEY.0, Stored::text(&Text::from("alphabet")));
+        let mut prepare = root_writes(&store, &bindings.assets, bindings.text_sites()).unwrap();
+        let event = QueuedEvent {
+            ingress: 1,
+            principal: [1; 32],
+            target: vec![1],
+            retry_key: None,
+            plan_hash: executable_hash(&plan).unwrap().0,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: 1,
+            random_seed: [1; 32],
+        };
+        Sequencer::open(&mut store, BatchLimits::default())
+            .unwrap()
+            .submit(
+                vec![event],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![1]));
+                    overlay.upserts.push((relation, row.clone()));
+                    Ok(overlay)
+                },
+                BatchOptions {
+                    derive: Some(&mut prepare),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        bindings.install_indexes(&mut store).unwrap();
+        assert_matches_scan(
+            &store,
+            &plan,
+            &bindings.sites[&plan.header.lineage],
+            Some(1),
+        );
+    }
+
+    #[test]
+    fn cold_search_survives_directory_verb_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        store.install_plan(&plan).unwrap();
+        let mut sites = Sites::new();
+        let queries = [QUERY].into();
+        install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
+        let index = sites[&plan.header.lineage][&QUERY].index;
+        let batch = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let lineage = plan.header.lineage;
+        let directory = &batch.sites[&lineage][&QUERY];
+        let root = &batch.roots[&lineage][&QUERY];
+        assert_eq!(root.index, index);
+        let relation = key(&plan, REL);
+        let mut row = empty([6; 32], [3; 32], 0, &store.indexes(relation).unwrap());
+        row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
+        store
+            .write(|w| {
+                w.upsert(relation, &row)?;
+                change(w, directory, None, Some(&row))?;
+                change(w, root, None, Some(&row))
+            })
+            .unwrap();
+        let number = store
+            .read(|s| s.text_number(REL.0, &row.id))
+            .unwrap()
+            .unwrap();
+        let prepare = root_writes(&store, &assets, sites).unwrap();
+        let mut edited = row.clone();
+        edited
+            .fields
+            .insert(KEY.0, Stored::text(&Text::from("beta")));
+        for (before, after) in [(&row, Some(&edited)), (&edited, None)] {
+            store
+                .read(|s| {
+                    assert_eq!(
+                        s.text_numbers(directory.index, &row.owner)?[&row.id],
+                        number
+                    );
+                    assert_eq!(
+                        s.text_site(&definition(lineage, hash, QUERY))?,
+                        Some(index.id)
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            store
+                .write(|w| {
+                    for layout in &prepare.0 {
+                        change(w, &layout[&lineage][&QUERY], Some(before), after)?;
+                    }
+                    if let Some(row) = after {
+                        w.upsert(relation, row)?;
+                    } else {
+                        w.delete(relation, &row.id)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            store
+                .read(|s| s.text_numbers(directory.index, &row.owner))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn interrupted_large_text_backfill_recovers_within_the_wal_bound() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
@@ -1090,7 +1348,56 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn oversized_replaced_site_stays_unpublished_on_demand() {
+    fn interrupted_root_reset_resumes_teardown_and_publishes_the_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = PlanAssets::load(&[file]).unwrap();
+        let mut store = Store::open(&path).unwrap();
+        let site = large_backfill(&mut store, &plan, 1024);
+        store
+            .write(|w| w.publish_text_site(site.index, b"previous"))
+            .unwrap();
+
+        // Abort the first purge transaction after unpublication commits.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER interrupt_reset BEFORE DELETE ON search_00000000_data
+             BEGIN SELECT RAISE(ABORT, 'interrupted reset'); END;",
+        )
+        .unwrap();
+        let error = store.clear_text_site(site.index.id).unwrap_err();
+        assert!(error.to_string().contains("interrupted reset"), "{error}");
+        assert_eq!(store.read(|s| s.text_site(b"previous")).unwrap(), None);
+        drop(store);
+        db.execute_batch("DROP TRIGGER interrupt_reset").unwrap();
+        drop(db);
+
+        let mut store = Store::open(&path).unwrap();
+        let mut sites = Sites::new();
+        install(&mut store, &assets, &mut sites, None).unwrap();
+        install(
+            &mut store,
+            &assets,
+            &mut sites,
+            Some((hash, &[QUERY].into())),
+        )
+        .unwrap();
+        let replacement = definition(plan.header.lineage, hash, QUERY);
+        assert_eq!(
+            store.read(|s| s.text_site(&replacement)).unwrap(),
+            Some(site.index.id)
+        );
+        assert!(!sites[&plan.header.lineage][&QUERY].scan_only);
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+        assert_matches_scan(&store, &plan, &sites[&plan.header.lineage], Some(1000));
+    }
+
+    #[test]
+    fn reused_root_ordinal_erases_oversized_postings_before_rebuilding() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let plan = search_plan();
@@ -1110,20 +1417,29 @@ pub(crate) mod tests {
         ));
         let mut sites = Sites::new();
         let queries = [QUERY].into();
-        for demand in [None, Some((hash, &queries))] {
-            install(&mut store, &assets, &mut sites, demand).unwrap();
-            assert!(sites.is_empty());
-            let db = rusqlite::Connection::open_with_flags(
-                &path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            let published: usize = db
-                .query_row("SELECT count(*) FROM text_sites", [], |r| r.get(0))
+        install(&mut store, &assets, &mut sites, None).unwrap();
+        assert!(sites.is_empty());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        for table in [
+            "text_sites",
+            "search_members",
+            "search_parts",
+            "search_term_stats",
+            "search_00000000_docsize",
+        ] {
+            let remaining: usize = db
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(published, 0);
-            assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+            assert_eq!(remaining, 0, "{table}");
         }
+        assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+        install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
+        let replacement = definition(plan.header.lineage, hash, QUERY);
+        assert_eq!(
+            store.read(|s| s.text_site(&replacement)).unwrap(),
+            Some(site.index.id)
+        );
+        assert_matches_scan(&store, &plan, &sites[&plan.header.lineage], Some(1000));
     }
 
     #[test]

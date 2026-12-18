@@ -690,7 +690,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                     };
                     let policy = host.policy(plan, &labels, actor, 0).unwrap();
                     let before = commonfabric_core_store::binding::thread_io();
-                    let projection = &mut *worlds
+                    let mut guard = worlds
                         .project(
                             &verified,
                             actor.principal,
@@ -704,6 +704,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                         commonfabric_core_store::binding::thread_io().opens,
                         before.opens
                     );
+                    let projection = &mut *guard;
                     let world = &mut projection.world;
                     let address = &world.inputs[&input];
                     target = Some(collaborative::field(plan, address));
@@ -767,6 +768,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                             Ok(event.ingress)
                         );
                     }
+                    drop(guard);
                     worlds.observe(&result);
                     Ok(result)
                 },
@@ -809,7 +811,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
         )
         .unwrap();
         let mut worlds = Worlds::default();
-        let projection = &mut *worlds
+        let mut projection = worlds
             .project(&verified, bob, &policy, &labels, reopened.sequenced(), None)
             .unwrap();
         store
@@ -827,6 +829,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             [4, 5]
         );
 
+        drop(projection);
         let query = projection::Read {
             host,
             roots: &host.roots,

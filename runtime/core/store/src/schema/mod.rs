@@ -104,6 +104,26 @@ pub enum Value {
 }
 
 impl Value {
+    /// Estimates decoded payload including nested slots and external values.
+    pub fn decoded_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Text(v) | Self::Bytes(v) | Self::Opaque(v) => v.len(),
+                Self::Record(fields) => fields.values().map(Self::decoded_bytes).sum(),
+                Self::Array(items) => items
+                    .iter()
+                    .map(|v| {
+                        v.as_ref()
+                            .map_or(std::mem::size_of::<Self>(), Self::decoded_bytes)
+                    })
+                    .sum(),
+                Self::Union(_, Some(v)) => v.decoded_bytes(),
+                Self::Vector(v) => v.len() * std::mem::size_of::<u32>(),
+                Self::Blob(v) => std::mem::size_of::<BlobRef>() + v.media_type.len(),
+                _ => 0,
+            }
+    }
+
     /// Uses the operator library's code-point text representation.
     pub fn text(text: &Text) -> Self {
         Self::Text(text.index_key().to_vec())

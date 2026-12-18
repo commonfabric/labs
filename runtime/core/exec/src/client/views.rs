@@ -1411,7 +1411,7 @@ fn single_record(body: &Block, slot: ValueId) -> Option<ValueId> {
 
 // Arm parameters can forward an input that the selected branch never reads.
 // Only suppress a view refresh if no other operation consumes the draft.
-fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<ValueId>) -> bool {
+pub(crate) fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<ValueId>) -> bool {
     use Operation::*;
     for (i, instruction) in body.instructions.iter().enumerate() {
         let here = ValueId((body.parameters.len() + i) as u32);
@@ -1427,6 +1427,9 @@ fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<ValueId>) -> b
             RecordGet { record, .. } => *record != input,
             NumberArithmetic { left, right, .. }
             | NumberCompare { left, right, .. }
+            | IntCompare { left, right, .. }
+            | BoolEq { left, right }
+            | EnumEq { left, right }
             | RefEq { left, right } => *left != input && *right != input,
             RequireIntegrity { value, meets } => *value != input && *meets != input,
             ArrayLen { array } => *array != input,
@@ -1451,7 +1454,15 @@ fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<ValueId>) -> b
             return false;
         }
     }
-    !matches!(body.exit,Exit::Yield{value:Some(v)}|Exit::Return{value:Some(v)} if v==input)
+    match &body.exit {
+        Exit::Yield { value } | Exit::Return { value } => *value != Some(input),
+        Exit::Branch { target } => !target.arguments.contains(&input),
+        Exit::BranchIf { condition, yes, no } => {
+            *condition != input && !yes.arguments.contains(&input) && !no.arguments.contains(&input)
+        }
+        Exit::Fault { reason } => *reason != input,
+        Exit::InvalidValue => true,
+    }
 }
 
 // An editor whose guarded value is copied from a session column already

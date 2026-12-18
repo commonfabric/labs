@@ -191,15 +191,71 @@ fn t_store_27_commit_pages_rolls_back_only_the_excess_event() {
     check_rollback(true);
 }
 
+#[derive(Default)]
+struct Postings {
+    documents: Vec<(search::RowKey, Text)>,
+    attempts: usize,
+}
+
+impl DeriveHook for Postings {
+    fn flush(&mut self, _: RelationKey, _: &BatchView) -> Result<DerivedRows> {
+        unreachable!()
+    }
+
+    fn finish(&mut self, view: &BatchView) -> Result<DerivedBatch> {
+        self.documents = view
+            .changes()
+            .iter()
+            .map(|((_, id), change)| {
+                let row = change.after.as_ref().unwrap();
+                let Value::Text(text) = &row.fields[&4] else {
+                    unreachable!()
+                };
+                (
+                    search::RowKey {
+                        relation: RELATION.relation.0,
+                        id: id.to_vec(),
+                    },
+                    Text::from_index_key(text).unwrap(),
+                )
+            })
+            .collect();
+        Ok(DerivedBatch::default())
+    }
+
+    fn write_indexes(&mut self, writer: &binding::Writer) -> Result<()> {
+        self.attempts += 1;
+        for (key, text) in &self.documents {
+            writer.change_text_index(
+                TEXT,
+                None,
+                Some(&search::Document {
+                    key,
+                    position: 1,
+                    existence: 2,
+                    contribution: 2,
+                    equality: &[],
+                    fields: std::slice::from_ref(text),
+                }),
+            )?;
+        }
+        Ok(())
+    }
+}
+
 fn check_rollback(with_hook: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("guard");
     {
-        let mut store = installed(&path);
+        let mut store = indexed(&path);
         let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
         let mut calls = 0;
         let mut hook_calls = 0;
-        let mut options = BatchOptions::default();
+        let mut postings = Postings::default();
+        let mut options = BatchOptions {
+            derive: Some(&mut postings),
+            ..Default::default()
+        };
         if with_hook {
             options.write_plane = Some(Box::new(|_, _| {
                 hook_calls += 1;
@@ -212,11 +268,14 @@ fn check_rollback(with_hook: bool) {
                 &mut |e: &QueuedEvent, _: &mut OverlayView<'_>| {
                     calls += 1;
                     if e.ingress == 1 {
-                        return Ok(put(row(1, 0, 7)));
+                        let mut first = row(1, 0, 7);
+                        first.fields.insert(4, Value::text(&Text::from("accepted")));
+                        return Ok(put(first));
                     }
                     let mut overlay = accepted();
                     for n in 1..=binding::COMMIT_PAGES as u64 / 256 + 1 {
                         let mut r = row(n, 0, 20);
+                        r.fields.insert(4, Value::text(&Text::from("refused")));
                         r.fields.insert(2, Value::Bytes(vec![n as u8; 1024 * 1024]));
                         overlay.upserts.push((RELATION, r));
                     }
@@ -227,6 +286,7 @@ fn check_rollback(with_hook: bool) {
             )
             .unwrap();
         assert_eq!(calls, 2);
+        assert_eq!(postings.attempts, if with_hook { 1 } else { 2 });
         assert_eq!(hook_calls, usize::from(with_hook));
         assert_eq!((report.accepted, report.refused), (1, 1));
         assert_eq!(
@@ -253,6 +313,46 @@ fn check_rollback(with_hook: bool) {
     let db = Connection::open(&path).unwrap();
     assert_eq!(count(&db, "blobs"), 0);
     assert_eq!(count(&db, "outbox"), 0);
+    assert_eq!(count(&db, "search_members"), 1);
+    store
+        .read(|s| {
+            let mut dictionary = LabelDictionary::new();
+            let mut access = search::Access {
+                known_existence: &[2].into(),
+                readable: &[(2, dictionary.public())].into(),
+                dictionary: &mut dictionary,
+                mode: search::RowMode::Strict,
+            };
+            for (term, expected) in [("accepted", vec![id(1).to_vec()]), ("refused", vec![])] {
+                let result = s
+                    .search_text(
+                        &[search::Source {
+                            index: TEXT,
+                            equality: &[],
+                        }],
+                        &mut access,
+                        &Text::from(term),
+                        &Default::default(),
+                        search::Window {
+                            offset: 0,
+                            limit: ROWS,
+                            after: None,
+                        },
+                        |_, _, _| Ok(vec![Text::from("accepted")]),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    result
+                        .hits
+                        .into_iter()
+                        .map(|hit| hit.cursor.row.id)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
     let refusal = EventOutcome::Refused(RefusalReason::CommitPages);
     assert_eq!(stored_outcomes(&path)[1].1, refusal);
     assert_eq!(record(&store, 0, 1).events[1].outcome, refusal);

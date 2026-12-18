@@ -81,10 +81,10 @@ fn a_browser_decodes_only_the_sorted_window() {
                 }
             );
         }
-        // The first event pays for loading the shared image on its request
-        // snapshot (TGT-5). Both events decode one shared public window.
-        // The second event also reads the updated row. Checked publications
-        // compare a full load for every tab.
+        // The first append promotes the global occurrence order once.
+        // Account for that load separately from the shared window and
+        // the second event's point read, both billed to the same reader.
+        // Checked publications compare a full load for every tab.
         for (request, writer) in requests[4..].iter().zip([size, size + 2]) {
             assert_eq!(request["request"], "event");
             let decoded = if checked {
@@ -94,7 +94,9 @@ fn a_browser_decodes_only_the_sorted_window() {
             } else {
                 21
             };
-            assert_eq!(request["rows_decoded"], decoded);
+            let hydration = if !checked && writer == size { size } else { 0 };
+            assert_eq!(request["hydration_rows"], hydration);
+            assert_eq!(request["rows_decoded"], hydration + decoded);
         }
     }
 }

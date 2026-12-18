@@ -4054,7 +4054,7 @@ fn commit_batch(
                 if caller.is_some() {
                     effects.commit(writer, ingress, actor, creator_delegate)?;
                 }
-                text.write(writer)
+                Ok(())
             })),
             coarse_time_ms: time,
             ..Default::default()
