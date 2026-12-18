@@ -125,6 +125,10 @@ These documents sit beside the specification:
 - [The implementation plan](../../plans/compiled-row-runtime/README.md) orders
   the work into milestones and work packages that an agent with subagents can
   execute.
+- [Comparison with a backend that reruns queries](comparison-with-a-rerun-backend.md)
+  compares this design with the commits,
+  invalidation, query cache, limits, and storage of one production
+  reactive backend, and says which of its mechanisms to adopt.
 - [Lessons from the compiled relational runtime prototype](../../history/development/2026-12-09-compiled-relational-runtime-prototype/lessons.md)
   records what a first prototype of this design got wrong and what held up.
   Three ledgers beside it hold every finding with its evidence, and each
