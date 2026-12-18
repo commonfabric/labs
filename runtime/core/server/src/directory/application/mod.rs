@@ -59,6 +59,7 @@ pub(crate) use ui::Controls;
 pub(crate) use crate::exec_core::columns::SessionColumns;
 
 pub(super) struct Worker {
+    pub(super) space_id: super::SpaceId,
     // The queue takes ownership of this core when its first session joins.
     pub(super) journal: Option<super::restore::Journal>,
     pub space: RefCell<Option<ExecSpaceCore>>,
@@ -313,6 +314,7 @@ impl Worker {
         reservations(store)?;
         Ok(Self {
             journal: None,
+            space_id: Default::default(),
             space: RefCell::new(Some(core)),
             response_writer: None,
             writer: Default::default(),

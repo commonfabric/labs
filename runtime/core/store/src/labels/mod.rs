@@ -443,12 +443,15 @@ impl LabelStore {
         Ok(id)
     }
 
-    /// Installs the snapshot's provisional classes in the row transaction.
-    /// Reopen the writer dictionary after a successful submission.
-    pub fn commit_classes(&self, writer: &Writer<'_>, staged: &Self) -> Result<()> {
-        let mut tx = self.batch_writer(writer)?;
-        for (id, entry) in staged.classes.iter().enumerate().skip(self.classes.len()) {
-            if tx.intern_class_shape(&entry.class.label)? as usize != id {
+    /// Installs accepted classes after the plane writer has used its snapshot.
+    pub(crate) fn commit_classes(
+        writer: &Writer<'_>,
+        classes: &[(LabelClassId, FactoredLabel)],
+    ) -> Result<()> {
+        let base = Self::load_db(&writer.db().read_only())?;
+        let mut tx = base.batch_writer(writer)?;
+        for (id, shape) in classes {
+            if tx.intern_class_shape(shape)? != *id {
                 return Err(Error::Write("Batch label class changed"));
             }
         }

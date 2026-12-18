@@ -660,6 +660,7 @@ impl Registries {
 }
 
 pub(crate) struct Shared {
+    pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
     weak: std::sync::Weak<Self>,
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
@@ -856,6 +857,7 @@ impl Directory {
             waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
+            columns: Default::default(),
             authority: Default::default(),
             effects,
             stop: Default::default(),
@@ -1294,6 +1296,13 @@ impl Shared {
             .await
     }
 
+    #[cfg(test)]
+    pub(super) fn blocking_turn(&self, id: SpaceId) -> Turn {
+        let lease = self.lease(id);
+        let guard = lease.slot.clone().blocking_lock_owned();
+        lease.turn(guard)
+    }
+
     pub(super) fn available(&self, id: SpaceId) -> Option<Turn> {
         self.lease(id).try_turn()
     }
@@ -1341,6 +1350,7 @@ impl Shared {
                 (r.open && r.callers == 0 && r.activity.elapsed() >= idle).then_some(id)
             })
             .collect();
+        self.columns.sweep();
         let mut parked = 0;
         let mut failure = None;
         for id in ids {
@@ -1407,6 +1417,7 @@ impl Shared {
 
     fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
         live.application.directory = self.weak.clone();
+        live.application.space_id = id;
         live.application.homes = self.homes.clone();
         live.application.home = home;
         live.attach_head(self)?;
@@ -1432,6 +1443,7 @@ impl Shared {
         publish(&self.root, id, &Registration::Deleted)?.sync_all()?;
         slot.record = Registration::Deleted;
         self.following.deleted(id);
+        self.columns.remove_space(id);
         self.file_deadlines.lock().unwrap().remove(&id);
         remove_data(&self.root, id)?;
         self.catalog.release(id)

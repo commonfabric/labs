@@ -419,6 +419,9 @@ impl Live {
 
 /// Resolves a link under the receiving session and the writer's current cut.
 struct Destinations {
+    // The socket can disappear during recovery. Accepted occurrence values
+    // remain available to every retry of the admitted batch.
+    columns: Arc<std::sync::Mutex<super::application::SessionColumns>>,
     reads: Arc<std::sync::Mutex<LinkReads>>,
     space: SpaceId,
     directory: Weak<Shared>,
@@ -427,7 +430,7 @@ struct Destinations {
 
 impl crate::exec_core::DirectoryLinks for Destinations {
     fn columns(&self) -> Option<Arc<std::sync::Mutex<super::application::SessionColumns>>> {
-        Some(self.peer.upgrade()?.columns.clone())
+        Some(self.columns.clone())
     }
     fn busy(&self) -> bool {
         !self.reads.lock().unwrap().busy.is_empty()
@@ -565,7 +568,7 @@ pub(super) fn invocation(
     let handler = HandlerId(event.handler);
     (event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
-        || policy.requires_review(&installed, handler)
+        || policy.requires_review(&installed, handler, None)
         || installed.plan.interface.opened_handlers.contains(&handler))
     .then_some(Invocation::Action)
 }
@@ -857,7 +860,8 @@ impl Live {
                 .insert(session.acting.id, peer.verified.clone());
             engine.core.get_mut().directory_links().insert(
                 session.acting.id,
-                Box::new(Destinations {
+                Arc::new(Destinations {
+                    columns: peer.columns.clone(),
                     reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
                     space: id,
@@ -941,8 +945,15 @@ impl Live {
         policy: &CreationPolicy,
         ended: &mut Vec<(u32, u32)>,
     ) -> HostResult<Self> {
-        if !peer.access(&self).is_some_and(|r| r.can_read())
-            && let Some(engine) = &self.engine
+        if !peer.access(&self).is_some_and(|r| r.can_read()) {
+            self.end_browser_reads(peer, ended);
+            return self.disconnect(peer.id, policy);
+        }
+        Ok(self)
+    }
+
+    fn end_browser_reads(&self, peer: &Peer, ended: &mut Vec<(u32, u32)>) {
+        if let Some(engine) = &self.engine
             && let Some(client) = engine.clients.get(&peer.id)
         {
             *ended = engine
@@ -960,9 +971,16 @@ impl Live {
                     rooms.retain(|e| e.sub_id != sub);
                 }
             }
-            return self.disconnect(peer.id, policy);
         }
-        Ok(self)
+    }
+
+    /// The proposer receives subscription ends with the delete receipt.
+    /// Retiring the other clients must leave its socket available to send it.
+    pub(super) fn detach_proposer(&mut self, peer: &Peer, ended: &mut Vec<(u32, u32)>) {
+        self.end_browser_reads(peer, ended);
+        if let Some(engine) = &mut self.engine {
+            engine.clients.remove(&peer.id);
+        }
     }
 
     pub(super) fn membership_changed(mut self, policy: &CreationPolicy) -> HostResult<Self> {
@@ -1121,6 +1139,7 @@ impl Engine {
                 *ceiling,
             );
         }
+        core.bind_columns(directory.columns.clone());
         core.opening_actor(actor);
         core.bind_directory_instances(&space)?;
         store = space.into_store()?;
@@ -1187,10 +1206,18 @@ impl Engine {
                 .members
                 .as_ref()
                 .map(super::application::Members::source);
-            let mut sequencer = match &mut state {
-                Some(state) if state.holds(&store)? => Sequencer::resume(&mut store, state),
-                _ => Sequencer::open(&mut store, BatchLimits::default())?,
+            // Reads can resume the queue before its next admission. Return
+            // the writer claim with both positions and the coarse clock.
+            let current = match &mut state {
+                Some(state) if state.holds(&store)? => state,
+                _ => state.insert(commonfabric_core_store::sequencer::SequencerState::open(
+                    &mut store,
+                    BatchLimits::default(),
+                )?),
             };
+            let paused = self.paused.as_mut().expect("paused engine");
+            paused.sequencing().take_newer_epoch(current);
+            let mut sequencer = Sequencer::resume(&mut store, paused.sequencing());
             let mut run = || {
                 self.core.get_mut().row_committed(
                     crate::queue::SpaceResources {
@@ -1901,6 +1928,11 @@ mod recovery {
     }
 
     #[test]
+    fn refused_engine_upload_leaves_no_classes() -> HostResult<()> {
+        exercise(Case::RefusedUpload)
+    }
+
+    #[test]
     fn upload_receipts_on_the_engine() -> HostResult<()> {
         exercise(Case::Uploads)
     }
@@ -2037,10 +2069,29 @@ mod recovery {
         Ok(())
     }
 
+    #[test]
+    fn recovery_keeps_session_writes_before_and_during_retry() -> HostResult<()> {
+        exercise(Case::Columns)
+    }
+
+    #[test]
+    fn deleting_rows_releases_session_values_on_other_connections() -> HostResult<()> {
+        exercise(Case::Remove)
+    }
+
+    #[test]
+    fn session_column_budget_refuses_before_committing_rows() -> HostResult<()> {
+        exercise(Case::ColumnBudget)
+    }
+
     enum Case {
+        ColumnBudget,
+        Columns,
+        Remove,
         NoteIo,
         EngineIo,
         Uploads,
+        RefusedUpload,
         LinkList,
         Linked,
         Links,
@@ -2060,7 +2111,26 @@ mod recovery {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        let source = if matches!(case, Case::NoteIo | Case::EngineIo) {
+        let source = if matches!(case, Case::Columns | Case::Remove | Case::ColumnBudget) {
+            r#"
+            import {pattern,handler,type PatternState,type Default,type PerSession,UI} from "@commonfabric/pattern-language";
+            type State = {items:Default<{value:number; count:PerSession<Default<number,0>>}[],[]>};
+            const bump = handler<void,State>((_,s)=>{
+                if (s.items.length === 0) s.items.push({value:0});
+                for (const item of s.items) {
+                    item.count = item.count + 1;
+                    item.value = item.count;
+                }
+            });
+            const clear = handler<void,State>((_,s)=>{
+                for (const item of s.items.slice()) s.items.remove(item);
+            });
+            export const Page = pattern((s:PatternState<State>)=>({
+                bump:bump(s), clear:clear(s),
+                [UI]: <div>{s.items.map(item=><p>{item.value}</p>)}</div>
+            }));
+            "#
+        } else if matches!(case, Case::NoteIo | Case::EngineIo) {
             r#"
             import {type Default, type PatternState, handler, pattern, UI} from "@commonfabric/pattern-language";
             interface Note { entries: Default<{body:string}[],[]> }
@@ -2069,7 +2139,7 @@ mod recovery {
                 entries:s.entries.map(e=>e.body), stamp:stamp(s), [UI]:<div>{s.entries.map(e=><p>{e.body}</p>)}</div>
             }));
             "#
-        } else if matches!(case, Case::Uploads) {
+        } else if matches!(case, Case::Uploads | Case::RefusedUpload) {
             r#"
             import {pattern, handler, UI, type BlobRef, type Default, type PatternState} from "@commonfabric/pattern-language";
             type State = { files: Default<{file:BlobRef}[],[]> };
@@ -2242,7 +2312,7 @@ mod recovery {
     }
 
     fn exercise(case: Case) -> HostResult<()> {
-        let batch = matches!(case, Case::Batch | Case::Edits);
+        let batch = matches!(case, Case::Batch | Case::Edits | Case::Columns);
         let dir = tempfile::tempdir()?;
         let key = SigningKey::from_seed(&[1; 32]);
         let id = key.did().digest();
@@ -2251,7 +2321,14 @@ mod recovery {
         let mut imports = Vec::new();
         let links = matches!(
             case,
-            Case::Uploads | Case::Links | Case::LinkList | Case::Linked
+            Case::Uploads
+                | Case::RefusedUpload
+                | Case::Links
+                | Case::LinkList
+                | Case::Linked
+                | Case::Columns
+                | Case::Remove
+                | Case::ColumnBudget
         );
         let plan = if budget || links || matches!(case, Case::Edits) {
             note(&case, &mut imports)
@@ -2288,7 +2365,8 @@ mod recovery {
                 max_file_bytes: 1024,
                 max_pending_file_bytes: 1024,
                 upload_lifetime_ms: 60_000,
-                before_invoke: (batch || matches!(case, Case::Uploads)).then_some(hook),
+                before_invoke: (batch || matches!(case, Case::Uploads | Case::RefusedUpload))
+                    .then_some(hook),
                 ..Default::default()
             },
         )?;
@@ -2356,9 +2434,19 @@ mod recovery {
             drop(pinned);
             assert!(old.upgrade().is_none());
         }
+        // File collection can hold the writer after an upload. Queue behind
+        // that turn as a socket does so the test exercises receipt validation.
+        let uploads = matches!(case, Case::Uploads | Case::RefusedUpload);
+        let reserve = || {
+            if uploads {
+                Some(shared.blocking_turn(id))
+            } else {
+                shared.available(id)
+            }
+        };
         let dispatch = |peer: &Arc<Peer>, message| {
             shared.dispatch(
-                shared.available(id),
+                reserve(),
                 Default::default(),
                 peer,
                 crate::http::socket::Request::View(message, Default::default()),
@@ -2447,7 +2535,19 @@ mod recovery {
                     space: id.to_vec(),
                     instance: root.id.as_bytes().to_vec(),
                     plan: hash,
-                    handler: if budget || links || editor.is_some() {
+                    handler: if matches!(case, Case::Columns | Case::Remove | Case::ColumnBudget) {
+                        let name: &[u8] = if matches!(case, Case::Remove) && n.is_multiple_of(2) {
+                            b"clear"
+                        } else {
+                            b"bump"
+                        };
+                        plan.interface
+                            .verbs
+                            .values()
+                            .find(|v| v.name.current.index_key() == name)
+                            .unwrap()
+                            .handler
+                    } else if budget || links || editor.is_some() {
                         *plan.handlers.keys().next().unwrap()
                     } else {
                         HANDLER
@@ -2526,38 +2626,95 @@ mod recovery {
                 ServerMessage::First(_)
             ));
         }
-        if matches!(case, Case::Uploads) {
-            use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
-            let data = b"picture";
-            let reply = shared
-                .upload(
-                    shared.available(id).unwrap(),
-                    &writer,
-                    "image/png".into(),
-                    data,
-                )
-                .unwrap()
-                .unwrap();
-            let code = hex::decode(reply["receipt"].as_str().unwrap())?;
-            let file = BlobRef {
-                space: id,
-                hash: commonfabric_core_ir::bundle::content_hash(data),
-                size: data.len() as u64,
-                media_type: "image/png".into(),
-                upload: None,
+        if matches!(case, Case::ColumnBudget) {
+            let field = plan.interface.field_scopes.keys().next().unwrap().clone();
+            writer.columns.lock().unwrap().insert(
+                (id, [7; 32], hash, [8; 32], field),
+                commonfabric_core_store::instances::Labeled {
+                    value: commonfabric_core_store::schema::Value::Bytes(vec![
+                        0;
+                        1024 * 1024 - 256
+                    ]),
+                    label: 0,
+                },
+            );
+            dispatch(&writer, event(1))?;
+            let (frame, _) = crate::protocol::FrameMessage::decode_batch(&first.try_recv()?.0)?;
+            assert!(
+                matches!(&frame.outcomes[0].kind, crate::protocol::Outcome::Refused{reason} if reason.class() == crate::protocol::ReasonClass::Budget),
+                "{frame:?}"
+            );
+            assert_eq!(writer.columns.lock().unwrap().len(), 1);
+            assert!(second.try_recv().is_err());
+            return Ok(());
+        }
+        if matches!(case, Case::Columns | Case::Remove) {
+            let bump = |n, output: &mut super::super::routing::DeliveryQueue| -> HostResult<()> {
+                dispatch(&writer, event(n))?;
+                let (frame, _) =
+                    crate::protocol::FrameMessage::decode_batch(&output.try_recv()?.0)?;
+                assert!(
+                    matches!(
+                        frame.outcomes[0].kind,
+                        crate::protocol::Outcome::Committed { .. }
+                    ),
+                    "{frame:?}"
+                );
+                assert_eq!(writer.columns.lock().unwrap().len(), 1);
+                Ok(())
             };
-            let send = |n, code| {
+            if matches!(case, Case::Remove) {
+                for n in (1..=15).step_by(2) {
+                    bump(n, &mut first)?;
+                    drop(second.try_recv()?);
+                    dispatch(&reader, event(n + 1))?;
+                    let (frame, _) =
+                        crate::protocol::FrameMessage::decode_batch(&second.try_recv()?.0)?;
+                    assert!(
+                        matches!(
+                            frame.outcomes[0].kind,
+                            crate::protocol::Outcome::Committed { .. }
+                        ),
+                        "{frame:?}"
+                    );
+                    drop(first.try_recv()?);
+                    assert!(writer.columns.lock().unwrap().is_empty());
+                }
+                return Ok(());
+            }
+            bump(5, &mut first)?;
+            attempts.lock().unwrap().clear();
+        }
+        if uploads {
+            use commonfabric_core_protocol::argument::{Argument, BlobRef, encode_arguments};
+            let upload = |data: &[u8]| -> HostResult<_> {
+                let reply = shared
+                    .upload(shared.blocking_turn(id), &writer, "image/png".into(), data)
+                    .unwrap()
+                    .unwrap();
+                let code = hex::decode(reply["receipt"].as_str().unwrap())?;
+                let file = BlobRef {
+                    space: id,
+                    hash: commonfabric_core_ir::bundle::content_hash(data),
+                    size: data.len() as u64,
+                    media_type: "image/png".into(),
+                    upload: None,
+                };
+                Ok((file, code))
+            };
+            let (file, code) = upload(b"picture")?;
+            let message = |n, file: &BlobRef, code| {
                 let ClientMessage::Event(mut message) = event(n) else {
                     unreachable!()
                 };
                 message.arguments =
                     encode_arguments(&[(0, Argument::Blob(Box::new(file.clone()), code))].into())
                         .unwrap();
-                dispatch(&writer, ClientMessage::Event(message))
+                ClientMessage::Event(message)
             };
             let mut forged = code.clone();
             forged[0] ^= 1;
-            send(3, forged)?;
+            dispatch(&writer, message(3, &file, forged))?;
             let ServerMessage::Frame(refusal) = ServerMessage::decode(&first.try_recv()?.0)? else {
                 panic!()
             };
@@ -2566,13 +2723,66 @@ mod recovery {
                 matches!(&refusal.replies[0].kind, crate::protocol::Outcome::Rejected { reason } if reason.class() == crate::protocol::ReasonClass::Invalid),
                 "{refusal:?}"
             );
-            send(4, code)?;
+            if matches!(case, Case::RefusedUpload) {
+                let before = {
+                    let mut turn = shared.blocking_turn(id);
+                    let live = turn.slot.live.as_mut().unwrap();
+                    live.engine.as_mut().unwrap().writer().guard_for_test = Some(|overlay| {
+                        let (key, row) = &overlay.upserts[0];
+                        if row.fields.values().any(|v| matches!(v,
+                            commonfabric_core_store::schema::Value::Blob(b) if b.hash == commonfabric_core_ir::bundle::content_hash(b"picture")
+                        )) {
+                            overlay.version_guards.push((*key, row.id, Some(1)));
+                        }
+                    });
+                    commonfabric_core_store::labels::LabelStore::open(live.core.store())?
+                        .next_class(0)?
+                };
+                dispatch(&writer, message(4, &file, code.clone()))?;
+                let (frame, _) = crate::protocol::FrameMessage::decode_batch(&first.try_recv()?.0)?;
+                assert!(
+                    matches!(&frame.outcomes[0].kind, crate::protocol::Outcome::Refused {reason} if reason.class()==crate::protocol::ReasonClass::Guard),
+                    "{frame:?}"
+                );
+                let turn = shared.blocking_turn(id);
+                let store = turn.slot.live.as_ref().unwrap().core.store();
+                assert_eq!(
+                    commonfabric_core_store::labels::LabelStore::open(store)?.next_class(0)?,
+                    before
+                );
+                assert!(!store.file_claimed(&commonfabric_core_ir::bundle::content_hash(&code))?);
+                drop(turn);
+
+                // The next accepted upload in a mixed batch must be able to
+                // use the class ID vacated by the refused predecessor.
+                let (other, receipt) = upload(b"other")?;
+                {
+                    let turn = shared.blocking_turn(id);
+                    let engine = turn.slot.live.as_ref().unwrap().engine.as_ref().unwrap();
+                    let session = &engine.clients[&writer.id].session;
+                    session.expect_reply();
+                    engine
+                        .queue
+                        .request(session.clone(), message(5, &file, code), 1)?;
+                }
+                dispatch(&writer, message(6, &other, receipt.clone()))?;
+                assert_eq!(*attempts.lock().unwrap(), [(1, 4), (2, 5), (2, 6)]);
+                let turn = shared.blocking_turn(id);
+                let store = turn.slot.live.as_ref().unwrap().core.store();
+                assert!(store.file_claimed(&commonfabric_core_ir::bundle::content_hash(&receipt))?);
+                assert_eq!(
+                    commonfabric_core_store::labels::LabelStore::open(store)?.next_class(0)?,
+                    before + 1
+                );
+                return Ok(());
+            }
+            dispatch(&writer, message(4, &file, code))?;
             let ServerMessage::Frame(frame) = ServerMessage::decode(&second.try_recv()?.0)? else {
                 panic!()
             };
             assert_eq!(frame.deltas.len(), 1);
             assert_eq!(*attempts.lock().unwrap(), [(1, 4)]);
-            let turn = shared.available(id).unwrap();
+            let turn = shared.blocking_turn(id);
             let live = turn.slot.live.as_ref().unwrap();
             assert!(live.subscribers.is_empty());
             let store = live.core.store();
@@ -2666,7 +2876,7 @@ mod recovery {
             }
             return Ok(());
         }
-        if links {
+        if links && !matches!(case, Case::Columns) {
             use commonfabric_core_ir::plan::{SinkClass, TypeDef};
             let mut sinks = vec![SinkClass::OutsideLink, SinkClass::Title];
             if !matches!(case, Case::Linked) {
@@ -2947,6 +3157,19 @@ mod recovery {
                 } else {
                     assert!(matches!(receipt.disposition, Disposition::Committed { .. }));
                 }
+            }
+            if matches!(case, Case::Columns) {
+                let rows = db.read(|s| {
+                    s.scan_relation(commonfabric_core_store::schema::RelationKey {
+                        lineage,
+                        relation: *plan.relations.keys().next().unwrap(),
+                    })
+                })?;
+                assert!(
+                    rows[0].fields.values().any(|value| *value
+                        == commonfabric_core_store::schema::Value::Number(3f64.to_bits())),
+                    "{rows:?}"
+                );
             }
             drop(db);
             drop(turn);

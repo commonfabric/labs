@@ -2611,9 +2611,11 @@ impl Shared {
                         .get(&commonfabric_core_ir::plan::HandlerId(event.handler))
                         .and_then(|h| h.exported_verb)
                     && crate::describe::same_call(&old, &current.plan, verb)
-                    && !self
-                        .policy
-                        .requires_review(&current, current.plan.interface.verbs[&verb].handler)
+                    && !self.policy.requires_review(
+                        &current,
+                        current.plan.interface.verbs[&verb].handler,
+                        None,
+                    )
                     && !current
                         .plan
                         .interface
@@ -3213,6 +3215,8 @@ impl Shared {
                     && matches!(verb, SpaceVerbId::Bind | SpaceVerbId::Remove)
                 {
                     slot.update(|live| live.bindings_changed(&self.policy))?;
+                } else if committed && live.core.deleted() {
+                    live.detach_proposer(peer, &mut ended);
                 } else if changed && branch.is_none() {
                     live.retire_engine()?;
                 }
@@ -3246,6 +3250,9 @@ impl Shared {
                         };
                         let instance = id.as_slice().try_into()?;
                         if verb == SpaceVerbId::Remove {
+                            if branch.is_none() {
+                                self.columns.remove_instance(live.core.space_id(), instance);
+                            }
                             Publication::Removed(instance)
                         } else {
                             Publication::Rebind(instance)
@@ -3590,6 +3597,10 @@ impl Live {
                     (outcome.is_none() && delivery.is_none() && subscriber.demands.len() == 1)
                         .then_some(&peer);
                 subscriber.demands.retain(|&sub, demand| {
+                    if self.core.deleted() {
+                        ended.push((sub, demand.request));
+                        return false;
+                    }
                     if branch.is_some() && branch != demand.branch {
                         return true;
                     }
@@ -4796,6 +4807,62 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             ServerMessage::First(_)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn removing_an_instance_releases_its_session_columns() -> HostResult<()> {
+        let source = r#"
+import {pattern, handler, type PatternState, type Default, type PerSession} from "@commonfabric/pattern-language";
+type State = {items:Default<{name:string;open:PerSession<Default<boolean,false>>}[],[]>};
+const add = handler<{value:string},State>(({value},s)=>{
+    s.items.push({name:value});
+    for (const item of s.items) item.open=true;
+});
+export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map(item=>item.name)}));
+"#;
+        with_preview_source(0, source, |shared, id, peer, output, opening| {
+            let mut turn = shared.available(id).unwrap();
+            let space = turn.slot.live.as_ref().unwrap().instance;
+            let instance = opening.target.instance;
+            peer.ids.lock().unwrap().sent(id, instance);
+            let mut invoke = |message| -> HostResult<()> {
+                shared.serve(
+                    &mut turn.slot,
+                    peer,
+                    Request::View(ClientMessage::Event(message), Default::default()),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    &mut false,
+                )?;
+                let (frame, _) = FrameMessage::decode_batch(&output.try_recv()?.0)?;
+                assert!(
+                    matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+                    "{frame:?}"
+                );
+                Ok(())
+            };
+            invoke(crate::protocol::EventMessage {
+                space: id.to_vec(),
+                instance: instance.to_vec(),
+                handler: opening.target.handler,
+                plan: Some(opening.plan_hash),
+                ..setter_message(1, "item")
+            })?;
+            assert_eq!(peer.columns.lock().unwrap().len(), 1);
+            invoke(crate::protocol::EventMessage {
+                space: id.to_vec(),
+                instance: space.to_vec(),
+                handler: SpaceVerbId::Remove as u32,
+                arguments: commonfabric_core_abi::space::arguments(
+                    &[(1, call::Value::Bytes(instance.to_vec()))].into(),
+                )
+                .unwrap(),
+                ..setter_message(2, "")
+            })?;
+            assert!(peer.columns.lock().unwrap().is_empty());
+            Ok(())
+        })
     }
 
     fn preview_arguments(value: &str) -> Vec<u8> {

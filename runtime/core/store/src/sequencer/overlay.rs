@@ -63,6 +63,7 @@ impl BatchView<'_> {
 
 /// The handler's view of preceding accepted writes and on-demand derivation.
 pub struct OverlayView<'a> {
+    pub(super) classes: &'a [(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)],
     pub(super) owned: &'a [([u8; 32], super::OwnedWrite)],
     pub(super) current: &'a super::QueuedEvent,
     pub(super) replay_text: Option<&'a [super::PlaneRecord]>,
@@ -76,6 +77,13 @@ pub struct OverlayView<'a> {
 }
 
 impl OverlayView<'_> {
+    /// Restores provisional IDs from the accepted prefix after a refusal.
+    pub fn staged_classes(
+        &self,
+    ) -> &[(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)] {
+        self.classes
+    }
+
     /// Returns only accepted writes from the current principal's partition.
     pub fn owned_writes(&self) -> impl Iterator<Item = &super::OwnedWrite> {
         self.owned.iter().filter_map(|(principal, write)| {

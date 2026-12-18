@@ -245,7 +245,7 @@ impl Live {
             || plan.policies.values().any(|p| p.condition(atom_kind::REVIEWED_HANDLER).is_none())
             || !configured && (!plan.interface.requires.is_empty()
                 || plan.inputs.values().any(|i| i.wish.is_some()))
-            || settings.requires_review(&installed, handler)
+            || settings.requires_review(&installed, handler, Some(VerbId(m.handler)))
             || plan.interface.opened_handlers.contains(&handler)
             || plan
                 .relations
@@ -344,6 +344,11 @@ impl Live {
             application
                 .asset_position
                 .set(Some((generation, report.durable.batch, version)));
+        }
+        if !report.removed.is_empty()
+            && let Some(directory) = application.directory.upgrade()
+        {
+            directory.columns.removed(application.space_id, report);
         }
         super::reads::SharedPage::advance(application.page.get_mut(), report);
         application.changed = Some((
@@ -461,7 +466,7 @@ impl Live {
                 .access(&self)
                 .is_none_or(|r| !r.can_write() || r < role)
                 || !self.core.admits_verb(actor, Some(role))
-                || settings.requires_review(&installed, handler)
+                || settings.requires_review(&installed, handler, Some(VerbId(m.handler)))
             {
                 break;
             }
@@ -1097,8 +1102,12 @@ impl Live {
                     time,
                     seed,
                 );
-                let missing_evidence =
-                    message.evidence.is_none() && settings.requires_review(&installed, handler);
+                let missing_evidence = message.evidence.is_none()
+                    && settings.requires_review(
+                        &installed,
+                        handler,
+                        installed.ui.is_none().then_some(VerbId(message.handler)),
+                    );
                 let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
                 {
                     Err(ReasonClass::Evidence)
@@ -1125,6 +1134,11 @@ impl Live {
                         registry,
                     )
                 };
+                let prepared = prepared.and_then(|writes| {
+                    crate::exec_core::columns::fits(&peer.columns, [&writes.2.session_columns])
+                        .then_some(writes)
+                        .ok_or(ReasonClass::Budget)
+                });
                 // A busy source or conflicting source cuts require a fresh
                 // evaluation. Leave the event ID available for retry.
                 let mut prepared = match prepared {
@@ -1392,7 +1406,12 @@ impl Live {
                             if let Some(flags) = session_columns
                                 && !flags.is_empty()
                             {
-                                peer.columns.lock().expect("session flags").extend(flags);
+                                self.application
+                                    .directory
+                                    .upgrade()
+                                    .ok_or("Directory stopped")?
+                                    .columns
+                                    .install(&peer.columns, flags);
                                 session_changed = true;
                             }
                             if let Some(engine) = &mut self.engine
@@ -2187,13 +2206,15 @@ impl Execution<'_> {
             } else {
                 None
             };
-            let surface = settings.and_then(|settings| {
-                settings.surface(
-                    installed.hash,
-                    message.handler,
-                    template.as_ref().map(|(action, state)| (action, state)),
-                )
-            });
+            let surface = settings
+                .filter(|_| installed.ui.is_none() || template.is_some())
+                .and_then(|settings| {
+                    settings.surface(
+                        installed.hash,
+                        message.handler,
+                        template.as_ref().map(|(action, state)| (action, state)),
+                    )
+                });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
                 let approval = crate::directory::gesture::verify_gesture(
                     &mut self.reader.borrow_mut(),
@@ -3755,9 +3776,24 @@ impl Live {
         mut self,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        if let Some(report) =
+        if let Some(mut report) =
             self.with_space_engine(|engine| engine.external_report(self.core.store()))?
         {
+            // External log records contain prior images. Resolve the lifetime
+            // of changed owners only when a connection retains session fields.
+            if !report.changed.is_empty()
+                && let Some(directory) = self.application.directory.upgrade()
+                && directory.columns.tracks(self.core.space_id())
+            {
+                self.core.store().read(|snapshot| {
+                    for &(relation, id) in &report.changed {
+                        if snapshot.get(relation, &id)?.is_none() {
+                            report.removed.insert(id);
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
             let store = Self::install_batch(
                 &mut self.engine,
                 &mut self.application,
@@ -3988,6 +4024,69 @@ struct Caller<'a> {
     replay: Option<&'a BranchEvent>,
 }
 
+#[test]
+fn refused_export_upload_leaves_no_classes() -> HostResult<()> {
+    use crate::exec_core::fixture::{REL, fixture};
+    use commonfabric_core_store::schema::{BlobRef, Upload};
+    let mut store = Store::open_in_memory()?;
+    let plan = fixture();
+    store.install_plan(&plan)?;
+    let mut classes = LabelStore::open(&store)?;
+    classes.write(&mut store, |_| Ok(()))?;
+    let before = classes.next_class(0)?;
+    let blob = BlobRef {
+        space: [1; 32],
+        hash: [2; 32],
+        size: 5,
+        media_type: "image/png".into(),
+        upload: Some(Box::new(Upload {
+            id: [3; 32],
+            received_at: 7,
+        })),
+    };
+    let shape =
+        commonfabric_core_kernel::FactoredLabel::try_from(commonfabric_core_kernel::Label {
+            integrity: vec![commonfabric_core_exec::runtime::file_evidence(&blob).unwrap()],
+            ..Default::default()
+        })?;
+    let queued = QueuedEvent {
+        ingress: 1,
+        principal: [1; 32],
+        target: vec![1],
+        retry_key: None,
+        plan_hash: [4; 32],
+        arguments: vec![],
+        evidence: None,
+        admitted_at_ms: 7,
+        random_seed: [0; 32],
+    };
+    let mut effects = Effects::default();
+    effects.staged_labels.push(shape);
+    // The prepared upload passes execution but its row observation is
+    // stale when the sequencer evaluates the guard.
+    let mut upload = EventOverlay::new(EventOutcome::Accepted(vec![]));
+    upload.version_guards.push((
+        RelationKey {
+            lineage: plan.header.lineage,
+            relation: REL,
+        },
+        [8; 32],
+        Some(1),
+    ));
+    let report = commit(
+        &mut store,
+        &mut Default::default(),
+        &Registry::default(),
+        None,
+        queued,
+        (upload, vec![], effects),
+        None,
+    )?;
+    assert_eq!(report.refused, 1);
+    assert_eq!(LabelStore::open(&store)?.next_class(0)?, before);
+    Ok(())
+}
+
 pub(super) fn record_classes(
     store: &mut Store,
     shapes: &[commonfabric_core_kernel::FactoredLabel],
@@ -4050,7 +4149,16 @@ fn commit_batch(
 ) -> binding::Result<BatchReport> {
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
-    record_classes(store, &effects.staged_labels)?;
+    let mut overlay = overlay;
+    if !effects.staged_labels.is_empty() {
+        let invalid = |_| binding::Error::Format("Cannot stage event labels");
+        let classes = LabelStore::open(store).map_err(invalid)?;
+        for (index, shape) in effects.staged_labels.iter().enumerate() {
+            overlay
+                .classes
+                .push((classes.next_class(index).map_err(invalid)?, shape.clone()));
+        }
+    }
     let claims = match overlay.plane_records.as_slice() {
         [] => None,
         [PlaneRecord::ConsumedClaim { claim }] => Some((
@@ -4094,7 +4202,6 @@ fn commit_batch(
     }
     // Progress updates only the reserved issue record, outside the queue's
     // application lineage. It has no searchable fields.
-    let mut overlay = overlay;
     if let Some(progress) = effects.progress.clone() {
         overlay.upserts.push(progress);
     }

@@ -1951,6 +1951,42 @@ export const Page = pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
+async fn attached_browser_receives_its_committed_space_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, UI, type PatternState, type Default} from '@commonfabric/pattern-language';
+export const Page = pattern((s: PatternState<{title:Default<string,"Page">}>) => ({ [UI]: <div>{s.title}</div> }));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+    let (mut browser, _) = socket::subscription(
+        browser,
+        target.0.to_vec(),
+        instance.clone(),
+        false,
+        lock.views.active["entry#Page.[UI]"],
+    )
+    .await;
+    let reply = commit(&mut browser, target, 9, SpaceVerb::Delete(target.0)).await;
+    assert!(
+        matches!(&reply.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition, Disposition::Committed { .. }))
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn rootless_browser_event_updates_the_addressed_instance() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;

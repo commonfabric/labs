@@ -180,7 +180,11 @@ fn board_export(source: &str, collide: bool) -> Box<commonfabric_core_compiler::
 }
 
 fn seed_export(collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
-    let compiled = board_export(BOARD, collide);
+    seed_source(BOARD, collide)
+}
+
+fn seed_source(source: &str, collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
+    let compiled = board_export(source, collide);
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
     let verb = if collide {
@@ -205,6 +209,51 @@ fn seed_export(collide: bool) -> (tempfile::TempDir, PlanHash, PlanLock, Handler
         },
     );
     (dir, hash, lock, file_handler)
+}
+
+#[tokio::test]
+async fn review_of_file_does_not_block_the_close_export_with_a_colliding_handler() {
+    let source = BOARD.replace("file: file(s),", "file: file(s), close: close(s),");
+    let (dir, hash, lock, _) = seed_source(&source, true);
+    let file = lock.handlers.active["entry#close"];
+    let close = lock.exports.active["verb:entry#Topics.close"];
+    let policy = serde_json::from_value(serde_json::json!({"reviewed_actions":[{
+        "plan": socket::hex(&hash.0), "verb": file, "template": socket::hex(&[1;32]),
+        "action":"confirm", "purpose":"file", "inputs":{}
+    }]}))
+    .unwrap();
+    let (addr, stop, task) = installed::serve_with_policy(dir.path(), policy).await;
+    let (mut caller, token) = socket::open_engine(format!("ws://{addr}/ws"), 2).await;
+    let (status, body) = socket::get_with_bearer(
+        addr,
+        &format!("{}/api/bootstrap", installed::prefix(7)),
+        Some(&socket::hex(&token)),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    caller.instance = hex::decode(metadata["instances"][0]["instanceId"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    for (id, verb) in [(1, file), (2, close)] {
+        let mut event = socket::browser_event(&caller, 7, hash, &[id; 32]);
+        event.handler = HandlerId(verb);
+        event.arguments.clear();
+        send(&mut caller, &event).await;
+        let outcome = receipt(&mut caller, &event).await;
+        if verb == file {
+            assert!(
+                matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+        }
+    }
+    drop(caller);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

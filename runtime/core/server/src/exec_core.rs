@@ -146,7 +146,10 @@ where
 
 // Recovery reads the interrupted subscriptions without publishing to their recipients.
 #[derive(Default)]
-pub(crate) struct RetrySubscriptions(BTreeMap<SessionId, (ActingSession, BTreeMap<u32, Demand>)>);
+pub(crate) struct RetrySubscriptions {
+    demands: BTreeMap<SessionId, (ActingSession, BTreeMap<u32, Demand>)>,
+    links: BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
+}
 
 struct Peer {
     session: BrowserSession,
@@ -164,7 +167,7 @@ pub struct BrowserBindings {
     programs: BTreeMap<PlanHash, crate::directory::application::Program>,
     reference_consumers: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>>,
     links: Option<Arc<dyn LinkResolver>>,
-    directory_links: BTreeMap<SessionId, Box<dyn DirectoryLinks>>,
+    directory_links: BTreeMap<SessionId, Arc<dyn DirectoryLinks>>,
     publication: engine::Publication,
     roots: roots::Roots,
     admission: Arc<std::sync::RwLock<Arc<PlanAssets>>>,
@@ -178,6 +181,7 @@ pub struct BrowserBindings {
     revisions: BTreeMap<RelationKey, u64>,
     sites: text::Sites,
     columns: columns::Pending,
+    sessions: Arc<columns::Sessions>,
     // Authenticated verb batches supply their own receipts. A session
     // field can change even when the report has no durable row edits.
     session_change: Option<(SessionId, [u8; 32])>,
@@ -422,6 +426,7 @@ impl BrowserBindings {
             revisions: BTreeMap::new(),
             sites: Default::default(),
             columns: Default::default(),
+            sessions: Default::default(),
             session_change: None,
             session_edits: Default::default(),
             identity: None,
@@ -915,7 +920,7 @@ pub(crate) fn is_refresh(message: &EventMessage) -> bool {
 impl BrowserBindings {
     fn event_demands(&self, actor: ActingSession) -> Option<&BTreeMap<u32, Demand>> {
         if let Some(retry) = &self.retry {
-            let (owner, demands) = retry.0.get(&actor.id)?;
+            let (owner, demands) = retry.demands.get(&actor.id)?;
             return (*owner == actor).then_some(demands);
         }
         let peer = self.peers.get(&actor.id)?;
@@ -1441,6 +1446,9 @@ impl BrowserBindings {
             }
         } else {
             edits.persist(&tx, plan, projection, &mut result)?;
+        }
+        if !self.columns.fits(actor.id, overlay, &self.directory_links) {
+            return decline(ReasonClass::Budget);
         }
         if let Disposition::Committed { positions, .. } = &mut disposition {
             let mut touched = result
@@ -2514,6 +2522,12 @@ impl Bindings for BrowserBindings {
         )
     }
 
+    fn commit_columns(&mut self, report: &BatchReport) {
+        self.columns
+            .release(&self.sessions, &self.directory_links, report);
+        self.sessions.removed(self.roots.space, report);
+    }
+
     fn prepare_events(
         &mut self,
         image: &mut MemoryImage,
@@ -2997,7 +3011,6 @@ impl BrowserBindings {
         }
         self.publication
             .publish(&self.roots, self.root.as_ref().ok_or("Missing image")?);
-        self.columns.release(&self.directory_links, &report);
         let changed_session = self.session_change.take().map(|(id, instance)| {
             resources.worlds.invalidate_instance(instance);
             id
@@ -3161,6 +3174,7 @@ pub trait Bindings {
     ) -> HostResult<()> {
         Ok(())
     }
+    fn commit_columns(&mut self, _report: &BatchReport) {}
     fn prepare_events(
         &mut self,
         _image: &mut MemoryImage,
@@ -3255,6 +3269,8 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
     observer: Option<Box<dyn Fn(usize, binding::Work) + Send>>,
     #[cfg(test)]
     pub(crate) before_invoke: Option<BeforeInvoke>,
+    #[cfg(test)]
+    pub(crate) guard_for_test: Option<fn(&mut EventOverlay)>,
 }
 
 impl ExecSpaceCore {
@@ -3496,18 +3512,30 @@ impl ExecSpaceCore {
     ) -> Arc<RetrySubscriptions> {
         let mut retry = RetrySubscriptions::default();
         for event in events {
+            if let Some(links) = self.bindings.directory_links.remove(&event.session.id) {
+                retry.links.insert(event.session.id, links);
+            }
             if let Some(peer) = self.bindings.peers.remove(&event.session.id) {
-                retry.0.insert(peer.actor.id, (peer.actor, peer.demand));
+                retry
+                    .demands
+                    .insert(peer.actor.id, (peer.actor, peer.demand));
             }
         }
         Arc::new(retry)
     }
 
     pub(crate) fn retry_subscriptions(&mut self, subscriptions: Arc<RetrySubscriptions>) {
+        self.bindings
+            .directory_links
+            .clone_from(&subscriptions.links);
         self.bindings.retry = Some(subscriptions);
     }
 
-    pub(crate) fn directory_links(&mut self) -> &mut BTreeMap<SessionId, Box<dyn DirectoryLinks>> {
+    pub(crate) fn bind_columns(&mut self, sessions: Arc<columns::Sessions>) {
+        self.bindings.sessions = sessions;
+    }
+
+    pub(crate) fn directory_links(&mut self) -> &mut BTreeMap<SessionId, Arc<dyn DirectoryLinks>> {
         &mut self.bindings.directory_links
     }
 
@@ -3627,6 +3655,8 @@ impl<B: Bindings> ExecSpaceCore<B> {
             observer: None,
             #[cfg(test)]
             before_invoke: None,
+            #[cfg(test)]
+            guard_for_test: None,
         }
     }
 }
@@ -3832,17 +3862,17 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         )?;
         let indexed = prepare.0.iter().any(|sites| !sites.is_empty());
         let generation = resources.sequencer.durable().generation;
-        let staged = if resources.worlds.uploads.is_empty() {
+        let mut staged = if resources.worlds.uploads.is_empty() {
             None
         } else {
-            Some(std::cell::RefCell::new(
+            Some(
                 resources
                     .sequencer
                     .store()
                     .read(|s| Ok(LabelStore::load(s)))??,
-            ))
+            )
         };
-        let labels = std::cell::RefCell::new(&mut *resources.labels);
+        let mut provisional = None;
         let mut run = |queued: &QueuedEvent, overlay: &mut OverlayView<'_>| {
             let request = requests[&queued.ingress];
             #[cfg(test)]
@@ -3870,17 +3900,48 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 }
                 _ => &asset.installed,
             };
-            let mut classes = match &staged {
-                Some(snapshot) => snapshot.borrow_mut(),
-                None => std::cell::RefMut::map(labels.borrow_mut(), |l| *l),
+            let invalid = |_| binding::Error::Format("Cannot stage upload labels");
+            let Some(classes) = &mut staged else {
+                return self.bindings.invoke(
+                    installed.verified(),
+                    request,
+                    overlay,
+                    resources.labels,
+                    resources.worlds,
+                );
             };
-            self.bindings.invoke(
+            // A late refusal frees its provisional IDs for the next event.
+            if provisional
+                .take()
+                .is_some_and(|ingress| !overlay.applied(ingress))
+            {
+                *classes = LabelStore::load(overlay.durable_snapshot()).map_err(invalid)?;
+                for (id, shape) in overlay.staged_classes() {
+                    if classes.stage_class(shape).map_err(invalid)? != *id {
+                        return Err(binding::Error::Format("Upload class changed"));
+                    }
+                }
+            }
+            let first = classes.next_class(0).map_err(invalid)?;
+            let mut result = self.bindings.invoke(
                 installed.verified(),
                 request,
                 overlay,
-                &mut classes,
+                classes,
                 resources.worlds,
-            )
+            )?;
+            let end = classes.next_class(0).map_err(invalid)?;
+            if first < end {
+                result.classes = (first..end)
+                    .map(|id| (id, classes.class_shape(id).unwrap().clone()))
+                    .collect();
+                provisional = Some(queued.ingress);
+            }
+            #[cfg(test)]
+            if let Some(guard) = self.guard_for_test {
+                guard(&mut result);
+            }
+            Ok(result)
         };
         let queued = events
             .iter()
@@ -3904,17 +3965,6 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         if indexed {
             options.derive = Some(&mut prepare);
         }
-        if let Some(snapshot) = &staged {
-            options.write_plane = Some(Box::new(|writer, records| {
-                if !records.is_empty() {
-                    return Err(binding::Error::Format("Unexpected upload plane record"));
-                }
-                labels
-                    .borrow()
-                    .commit_classes(writer, &snapshot.borrow())
-                    .map_err(|_| binding::Error::Format("Cannot commit upload labels"))
-            }));
-        }
         let report = match &mut self.image {
             Some(image) => resources
                 .sequencer
@@ -3928,9 +3978,10 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 return Err(error.into());
             }
         };
+        self.bindings.commit_columns(&report);
         resources.worlds.uploads.clear();
         if staged.is_some() {
-            **labels.borrow_mut() = LabelStore::open(resources.sequencer.store())?;
+            *resources.labels = LabelStore::open(resources.sequencer.store())?;
         }
         complete();
         if let Some(observer) = &self.observer {

@@ -24,6 +24,7 @@ use super::{
 pub(super) struct PreparedBatch {
     pub(super) text: Vec<super::text::Operation>,
     pub(super) rows: BatchRows,
+    pub(super) classes: Vec<(crate::LabelClassId, commonfabric_core_kernel::FactoredLabel)>,
     pub(super) owned: Vec<([u8; 32], super::OwnedWrite)>,
     pub(super) remove_owned: Vec<commonfabric_core_ir::identity::Id>,
     pub(super) handler_row_writes: usize,
@@ -117,6 +118,19 @@ impl PreparedBatch {
         let mut report = BatchReport {
             events_processed: self.events.len(),
             changed: self.rows.changes.keys().copied().collect(),
+            removed: self
+                .rows
+                .changes
+                .iter()
+                .filter_map(|((_, id), change)| change.after.is_none().then_some(*id))
+                .chain(
+                    self.rows
+                        .transient_deletes
+                        .iter()
+                        .filter(|key| !self.rows.changes.contains_key(key))
+                        .map(|(_, id)| *id),
+                )
+                .collect(),
             handler_row_writes: self.handler_row_writes,
             physical_row_writes: self.rows.changes.len() - self.derived_row_writes,
             derived_row_writes: self.derived_row_writes,
@@ -208,6 +222,10 @@ impl PreparedBatch {
             PlaneApplication::Replay(write, records) => write(writer, &records)?,
         }
 
+        if !self.classes.is_empty() {
+            crate::labels::LabelStore::commit_classes(writer, &self.classes)
+                .map_err(|_| Error::Format("Cannot commit event label classes"))?;
+        }
         self.plane_records.extend(text_records);
         let (events, retry_keys): (Vec<_>, Vec<_>) = self.events.drain(..).unzip();
         let mut record = BatchRecord {

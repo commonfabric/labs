@@ -145,6 +145,7 @@ fn sign(payload: &serde_json::Value, signer: u8) -> Vec<u8> {
 }
 
 struct MountedAction {
+    view: u32,
     review: Review,
     binding: TemplateReview,
     hash: [u8; 32],
@@ -245,6 +246,7 @@ async fn mount(
         owner,
         browser,
         MountedAction {
+            view: template.view.0,
             review,
             binding,
             hash,
@@ -374,6 +376,48 @@ async fn explicit_binding_endorses_only_its_configured_inputs_even_on_an_endorse
     })
     .await;
     action.assert_refused(&mut browser).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reconnect_after_review_receives_the_committed_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, mut browser, action) = mount(dir.path(), false, endorse_plan).await;
+    let proof = sign(&action.payload(&mut browser).await, 1);
+    let frame = invoke(&mut browser, action.message(10, Some(proof))).await;
+    assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+    let mut reconnect = socket::authenticate(server.addr, 10, 1).await;
+    let prior = action.binding.positions;
+    let request = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 42,
+        space: action.review.space_id.to_vec(),
+        instance: action.binding.owning_row.to_vec(),
+        view: action.view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: Some(prior),
+        include_changes: true,
+    });
+    let bytes = exchange(&mut reconnect, request.encode().unwrap()).await;
+    let (positions, rows) = match ServerMessage::decode(&bytes).unwrap() {
+        ServerMessage::First(first) => (first.positions, first.rows),
+        ServerMessage::Frame(mut frame) => {
+            let change = frame.deltas.remove(0);
+            (change.positions, change.delta)
+        }
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        positions.space > prior.space,
+        "{positions:?} after {prior:?}"
+    );
+    let encoded = arguments(&[(1, Value::text(&"committed".into()))].into()).unwrap();
+    assert!(rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..]));
     server.stop().await;
 }
 

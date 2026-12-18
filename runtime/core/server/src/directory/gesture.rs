@@ -35,23 +35,50 @@ pub(super) struct EndorsedSurface<'a> {
     endorsement: &'a str,
 }
 
+#[test]
+fn exported_review_ignores_a_colliding_handler_number() {
+    let mut plan = crate::exec_core::fixture::fixture();
+    let mut handler = plan.handlers.values().next().unwrap().clone();
+    handler.exported_verb = Some(VerbId(9));
+    plan.handlers.insert(HandlerId(7), handler);
+    let installed = super::views::InstancePlan {
+        plan: plan.into(),
+        hash: PlanHash([1; 32]),
+        existence: Default::default(),
+        ui: None,
+        branch: None,
+        lock: None,
+    };
+    let policy = super::CreationPolicy {
+        reviewed_actions: vec![Surface {
+            plan: hex(&installed.hash.0),
+            verb: 7,
+            template: hex(&[2; 32]),
+            action: "confirm".into(),
+            purpose: "save".into(),
+            inputs: Default::default(),
+        }],
+        ..Default::default()
+    };
+    assert!(!policy.requires_review(&installed, HandlerId(7), Some(VerbId(9))));
+    assert!(policy.requires_review(&installed, HandlerId(8), Some(VerbId(7))));
+    assert!(!policy.requires_review(&installed, HandlerId(7), None));
+}
+
 impl super::CreationPolicy {
-    /// Resolves the review requirement in both the template's handler
-    /// namespace and the row client's exported verb namespace.
+    /// A template binds a reviewed writer. Deployment verbs are matched
+    /// only against an exported invocation's wire ID.
     pub(super) fn requires_review(
         &self,
         installed: &super::views::InstancePlan,
         handler: HandlerId,
+        export: Option<VerbId>,
     ) -> bool {
-        let export = installed
-            .plan
-            .handlers
-            .get(&handler)
-            .and_then(|h| h.exported_verb);
         installed.plan.interface.reviewed_writers.contains(&handler)
-            || self.reviewed_actions.iter().any(|surface| {
-                surface.matches(installed.hash, handler.0)
-                    || export.is_some_and(|verb| surface.matches(installed.hash, verb.0))
+            || export.is_some_and(|verb| {
+                self.reviewed_actions
+                    .iter()
+                    .any(|surface| surface.matches(installed.hash, verb.0))
             })
     }
 

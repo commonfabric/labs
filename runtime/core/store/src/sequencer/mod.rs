@@ -164,6 +164,8 @@ pub struct EventOverlay {
     pub outbox: Vec<OutboxEntry>,
     pub rule_firings: Vec<RuleFiring>,
     pub plane_records: Vec<PlaneRecord>,
+    /// Provisional class IDs referenced by this event's writes.
+    pub classes: Vec<(LabelClassId, commonfabric_core_kernel::FactoredLabel)>,
     pub commit_decision: EventOutcome,
 }
 
@@ -182,6 +184,7 @@ impl EventOverlay {
             outbox: Vec::new(),
             rule_firings: Vec::new(),
             plane_records: Vec::new(),
+            classes: Vec::new(),
             commit_decision,
         }
     }
@@ -337,6 +340,8 @@ pub struct BatchReport {
     pub handler_row_writes: usize,
     /// Net row keys published by this turn.
     pub changed: Vec<RowKey>,
+    /// Owners removed at this cut, including creations deleted in the batch.
+    pub removed: BTreeSet<RowId>,
     /// Durable relation writes attributable to accepted handlers.
     pub physical_row_writes: usize,
     /// Additional durable relation writes attributable only to derivation.
@@ -1049,6 +1054,7 @@ impl<'a> Sequencer<'a> {
         let count = events.len();
         for mut event in events {
             let mut view = OverlayView {
+                classes: &pending.classes,
                 current: &event,
                 replay_text: match mode {
                     BatchMode::Live => None,
@@ -1098,6 +1104,7 @@ impl<'a> Sequencer<'a> {
                 });
             }
             if overlay.commit_decision.applied() {
+                pending.classes.extend(overlay.classes);
                 pending.remove_owned.extend(overlay.remove_owned);
                 pending.owned.extend(
                     overlay
