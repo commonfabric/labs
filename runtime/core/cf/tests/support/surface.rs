@@ -86,7 +86,8 @@ fn completion_slots() {
                 | "after"
                 | "secret"
                 | "reference"
-                | "parent" => {}
+                | "parent"
+                | "brand" => {}
                 // Counts, positions, timestamps and other open numeric ranges.
                 "branch" | "revision" | "seed" | "count" | "creator_limit"
                 | "any_creator_limit" | "port" | "number" | "base" | "hold_ms" | "position"
