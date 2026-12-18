@@ -311,7 +311,7 @@ export class RunnersView {
       const planned = heapDiameter(area.jobs.length, area.rect.width, area.rect.height, layout.size);
       let heap = this.#heaps.get(area.pool);
       if (heap === undefined) {
-        heap = { rect: area.rect, world: new HeapWorld(area.rect.width, area.rect.height, planned) };
+        heap = { rect: area.rect, world: new HeapWorld(area.rect.width, area.rect.height, planned, now) };
         this.#heaps.set(area.pool, heap);
       }
       heap.rect = area.rect;
