@@ -1,4 +1,4 @@
-# Lunch Poll fidelity on the compiled row runtime
+# Lunch Poll fidelity on the runtime
 
 [Desktop](desktop.png) and [mobile](mobile.png) show the same host watching two
 people split their votes on Noodles. Chrome captured the poll section at 850 px

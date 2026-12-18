@@ -1,6 +1,6 @@
 ---
 name: pattern-rewrite
-description: Rewrite one owner-selected Common Fabric pattern for the compiled-row runtime. Use for M11 migrations, checking authoring types and native plans, or proving parity with the original's tests and delivered gestures.
+description: Rewrite one owner-selected Common Fabric pattern for the runtime. Use for M11 migrations, checking authoring types and native plans, or proving parity with the original's tests and delivered gestures.
 ---
 
 # Rewriting one pattern

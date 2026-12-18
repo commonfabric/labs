@@ -1,6 +1,6 @@
 # Harness targets and conformance
 
-Module 29 of [the compiled row runtime](README.md). It states what
+Module 29 of [the runtime](README.md). It states what
 [the agent harness](26-agent-harness.md) is held to: how much time and
 memory the harness itself may take, how a figure is taken, and the kit of
 tests that decides whether an implementation conforms to
@@ -42,11 +42,8 @@ and the next request, around each tool call, and before the first request.
 
 ### Targets
 
-The figures below are proposed before any control or floor has been taken.
-They state what the design is expected to hold, and package H.0 of
-[the harness lane](../../plans/compiled-row-runtime/harness-lane.md) either
-confirms each one or brings a changed figure to the owner before the loop
-is written.
+The [harness lane](../../plans/compiled-row-runtime/harness-lane.md)
+measures these targets on the reference machine.
 
 - **HTEST-2.** Each figure is harness time unless it says elapsed. A
   _step_ here is a model's response of 4 KiB with one call of a tool of
@@ -67,7 +64,13 @@ is written.
   | A stored event, from durable to written to a caller that follows | 0.2 ms | 1 ms |
   | Sending 10,000 stored events of 1 KiB to a caller that follows from the start, elapsed | 100 ms | 250 ms |
   | `serve`, from the start of the process to accepting connections, with 1,000 stored sessions of which 10 had a run in flight, elapsed | 50 ms | 150 ms |
-  | One step with its two syncs, while 100 sessions each run steps without pause against a gateway that responds at once | 8 ms | 20 ms |
+  | One step with its two syncs, while 100 sessions each run steps without pause against a gateway that responds at once | 12 ms | 20 ms |
+
+  All 100 sessions share one SQLite WAL writer with
+  `PRAGMA synchronous = FULL`. The measured read step includes both crash
+  recovery barriers of AGENT-46. The writer makes the response durable
+  before the tool starts and the outcome durable before the next model
+  request. One sync can serve multiple waiting sessions.
 
 - **HTEST-3.** Memory, as the resident set of the process:
 

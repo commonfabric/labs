@@ -1,6 +1,6 @@
 # Harness runs and records
 
-Module 28 of [the compiled row runtime](README.md). It specifies what
+Module 28 of [the runtime](README.md). It specifies what
 surrounds [the agent harness](26-agent-harness.md)'s loop: the commands of
 its binary, sessions, the one protocol by which another program opens a
 session and follows its work, profiles, the worker that serves requests

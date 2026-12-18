@@ -1,6 +1,6 @@
 # Pattern language
 
-Module 02 of [the compiled row runtime](README.md). It says what an author
+Module 02 of [the runtime](README.md). It says what an author
 writes: how state, references, scope, and policy are declared, what a
 handler, a derived value, and a view may contain, how one pattern uses
 another, and which parts of JavaScript and TypeScript are in the language.

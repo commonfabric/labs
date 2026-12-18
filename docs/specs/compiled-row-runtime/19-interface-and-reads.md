@@ -1,6 +1,6 @@
 # Interface and reads
 
-Module 19 of [the compiled row runtime](README.md). It specifies how a
+Module 19 of [the runtime](README.md). It specifies how a
 client that was not built for a pattern finds out what an instance offers,
 reads it once or follows it, and what each of those reveals. Review it
 with knowledge of the command line, the file-system mount, the agent

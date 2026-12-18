@@ -1,4 +1,4 @@
-# Compiled row runtime reference machine
+# Runtime reference machine
 
 The owner selected this Apple M5 Max MacBook Pro as the reference machine for
 the [server targets](../specs/compiled-row-runtime/01-targets-and-measurement.md#server-targets).

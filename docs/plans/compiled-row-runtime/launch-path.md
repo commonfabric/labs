@@ -1,11 +1,11 @@
-# Proposal: how an instance of the compiled row runtime is launched
+# Proposal: how an instance of the runtime is launched
 
 Status: accepted by the owner on 2026-12-13, to be built before the cutover
 decision. The [specification and plan changes](#changes-this-asks-of-the-specification-and-the-plan)
 below identify the governing decisions, requirements and work packages.
 
 This proposal says in what form a person starts an instance of
-[the compiled row runtime](../../specs/compiled-row-runtime/README.md) from
+[the runtime](../../specs/compiled-row-runtime/README.md) from
 this repository: which programs exist, how the browser's files are built and
 served, what one command a developer types, what a deployment installs, what a
 first run sets up, how the agent harness is pointed at a server, and which

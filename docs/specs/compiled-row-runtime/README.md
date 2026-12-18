@@ -1,4 +1,4 @@
-# Compiled row runtime
+# Runtime
 
 The runtime is partially implemented. The
 [CFC conformance statement](conformance-statement.md) describes the implemented

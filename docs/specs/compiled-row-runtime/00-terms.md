@@ -1,6 +1,6 @@
 # Terms
 
-The vocabulary of [the compiled row runtime](README.md). Every module uses
+The vocabulary of [the runtime](README.md). Every module uses
 these words with these meanings and adds only terms of its own. A term is
 defined once, here or in the module that owns it, and the module is named.
 

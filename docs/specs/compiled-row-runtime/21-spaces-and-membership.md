@@ -1,6 +1,6 @@
 # Spaces and membership
 
-Module 21 of [the compiled row runtime](README.md). It specifies how a space
+Module 21 of [the runtime](README.md). It specifies how a space
 comes to exist, who its members are, what each role admits, what "the owner"
 means in every other module, how membership changes, and how a space ends.
 Review it with knowledge of access control, of the products that create

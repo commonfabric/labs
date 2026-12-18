@@ -1,6 +1,6 @@
 # Data model
 
-Module 05 of [the compiled row runtime](README.md). It defines what state is:
+Module 05 of [the runtime](README.md). It defines what state is:
 entities, rows, references, identity, scopes, collections, instances, the
 state a row owns, and how the engine knows where each field a reader asks for
 comes from. Review it with knowledge of today's data model and of how

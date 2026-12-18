@@ -1,6 +1,6 @@
 # Surfaces
 
-Module 24 of [the compiled row runtime](README.md). It is a coverage
+Module 24 of [the runtime](README.md). It is a coverage
 matrix: for each surface that has to work when this engine replaces the
 existing runtime, it lists what the surface needs and which requirement of
 this specification serves the need. Review it with knowledge of the surface

@@ -133,17 +133,38 @@ describe("first screen", () => {
   it("enforces both JS budgets and the strict WASM limit at the next byte", () => {
     const sample = {
       ...ceilings,
-      decodedWasm: 1000000,
+      decodedWasm: 1_000_000,
+      decodedTotal: ceilings.decodedJs + 1_000_000,
     };
     checkBudget(sample, true);
-    for (const limit of ["js", "decodedJs", "wasm"] as const) {
-      expect(() =>
-        checkBudget({ ...sample, [limit]: sample[limit] + 1 }, limit === "wasm")
-      ).toThrow();
-    }
+    expect(() =>
+      checkBudget({
+        ...sample,
+        js: sample.js + 1,
+        wasm: sample.wasm - 1,
+      }, false)
+    ).toThrow("client script");
+    expect(() =>
+      checkBudget({
+        ...sample,
+        decodedJs: sample.decodedJs + 1,
+        decodedTotal: sample.decodedTotal + 1,
+      }, false)
+    ).toThrow("client script");
+    expect(() =>
+      checkBudget({
+        ...sample,
+        js: sample.js - 1,
+        wasm: sample.wasm + 1,
+      }, true)
+    ).toThrow("CORE-17");
   });
   it("enforces the startup limit independently of strict WASM size", () => {
-    const sample = { ...ceilings, decodedWasm: 1000000 };
+    const sample = {
+      ...ceilings,
+      decodedWasm: 1_000_000,
+      decodedTotal: ceilings.decodedJs + 1_000_000,
+    };
     checkBudget(sample, false);
     for (const startMs of [0, NaN, Infinity, ceilings.startMs + 1]) {
       expect(() => checkBudget({ ...sample, startMs }, false)).toThrow(

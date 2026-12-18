@@ -298,7 +298,7 @@ def details(pairs, groups):
     return results.table(headers, rows)
 
 
-def render(data, floor_records):
+def render(data, floor_records, *, title="Runtime, Gate A"):
     pairs = validate(data)
     meta = data["home"][0]
     floors = results.index(floor_records, "floor")
@@ -342,7 +342,7 @@ archived: {meta["date"]}
 reason: "Local release measurements of hand-written plans and their document controls at Gate A."
 ---
 
-# Compiled row runtime, Gate A
+# {title}
 
 **Gate A remains open.** This run covers {len(pairs)} pairs of native operations.
 The table compares {len(PROBES)} server probes to the corresponding budgets.
@@ -571,7 +571,9 @@ def main():
         print(collect(args.collect, revision, HERE.parent), end="")
         return
     data = {g: lines(HERE.parent / g / "figures.release.jsonl") for g in GROUPS}
-    text = render(data, lines(HERE / "floors.release.jsonl"))
+    # Reproduce the archived heading for the byte-for-byte comparison.
+    text = render(data, lines(HERE / "floors.release.jsonl"),
+                  title="Compiled row runtime, Gate A")
     check(text == RECORD.read_text(), "Archived record differs from the generated table")
     print(f"Verified {len(expected())} pairs and 33 target rows")
 

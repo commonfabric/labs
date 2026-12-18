@@ -64,17 +64,17 @@ cargo test --locked --release -p commonfabric-core-store --test sequencer bulk::
 
 ## CORE-17 browser startup budget
 
-The CI ceiling is 250,000 bytes of deterministic gzip for the startup Wasm
-artifact. The median cold-open target reserves 50 ms of its 250 ms for one round
-trip. At an assumed 20 Mbit/s of payload throughput, a 250,000-byte artifact
-takes 100 ms to transfer. That leaves 100 ms for all other first-screen bytes
-and for wake, evaluation, compilation, and render on a cache miss. The assumed
-throughput and the rest of the response budget need verification with the full
-client.
+The [first-screen budget](../row-client/src/boot/budget.ts) targets 470,000 gzip
+bytes for Wasm and client JavaScript together. Wasm has a 250,000-byte target
+and JavaScript, including the worker, has a 220,000-byte target. At 20 Mbit/s,
+470,000 bytes take 188 ms to transfer. With one 50 ms round trip, that leaves 12
+ms of the 250 ms median cold-open target for other bytes and work that cannot
+overlap the transfer.
 
 CI checks the production browser module's ABI and reports raw and compressed
-sizes for both Cargo's output and the final build. It enforces the ceiling on
-the final build. Use Binaryen 132 on `PATH` to reproduce the optimization step.
+sizes for both Cargo's output and the final build. This standalone check
+enforces [a separate Wasm build ceiling](wasm-size-ceiling.txt) on the final
+build. Use Binaryen 132 on `PATH` to reproduce the optimization step.
 
 ```sh
 bash wasm/build-browser.sh target/row-browser.wasm

@@ -1,7 +1,7 @@
 // @jsxImportSource @commonfabric/pattern-language
 // @jsxImportSourceTypes @commonfabric/pattern-language
 
-/** Hosts a shared daily ballot and meal history on the compiled row runtime. */
+/** Hosts a shared daily ballot and meal history on the runtime. */
 
 // deno-lint-ignore cf-package/no-self-import -- Exercise the public authoring entry point.
 import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";

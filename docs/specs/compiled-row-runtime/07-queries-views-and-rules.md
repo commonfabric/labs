@@ -1,6 +1,6 @@
 # Queries, views, and rules
 
-Module 07 of [the compiled row runtime](README.md). It says what each query
+Module 07 of [the runtime](README.md). It says what each query
 operator means, how a query is answered at size, when work is kept between
 reads and when it is dropped, how a subscriber is told of a change, how
 viewers share work, and how a rule fires. Review it with knowledge of query

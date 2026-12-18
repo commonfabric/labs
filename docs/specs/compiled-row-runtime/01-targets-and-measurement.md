@@ -1,6 +1,6 @@
 # Targets and measurement
 
-Module 01 of [the compiled row runtime](README.md). It states what the design
+Module 01 of [the runtime](README.md). It states what the design
 is held to: latency targets end to end and on the server, the counts of work
 behind them, how a figure is taken, and the gate that decides whether work
 continues. Review it with knowledge of performance work and of the benchmark

@@ -1,6 +1,6 @@
 # Addresses
 
-Module 18 of [the compiled row runtime](README.md). It specifies the one
+Module 18 of [the runtime](README.md). It specifies the one
 written form by which a person, a tool, a link, or a message names a
 deployment, a space, an instance, an export, a row, or a field, how that
 form is parsed and written, and how the server turns it into an identifier

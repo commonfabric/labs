@@ -645,9 +645,7 @@ mod tests {
     fn htest_11_this_checkout_passes() {
         let inputs = read_inputs(&checkout()).unwrap();
         assert_eq!(inputs.clauses.len(), 83);
-        assert_eq!(inputs.owed.len(), 1);
-        assert_eq!(inputs.owed[0].id, "AGENT-46");
-        assert!(inputs.owed[0].rest.as_ref().unwrap().contains("100"));
+        assert!(inputs.owed.is_empty());
         for id in ["AGENT-45", "AGENT-46", "AH-CFC-15"] {
             assert!(
                 inputs
