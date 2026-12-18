@@ -42,7 +42,7 @@ const slot = (
     place?: boolean;
     occupant?: Slot["occupant"];
   } = {},
-): Slot => ({ id, name: id, label: id, online, outOfService, job, place, occupant });
+): Slot => ({ id, name: id, machine: id, label: id, online, outOfService, job, place, occupant });
 
 const box = (fields: Partial<Box> & { id: string }): Box => ({
   title: "",

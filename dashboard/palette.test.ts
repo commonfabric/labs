@@ -10,6 +10,7 @@ import { expect } from "@std/expect";
 import type { Status } from "./types.ts";
 import {
   LIGHT_STATUS_TEXT,
+  rgb,
   rgba,
   STATUS_COLOR,
   STATUS_EDGE,
@@ -234,6 +235,20 @@ describe("palette", () => {
     it("leaves an unknown tile with no color of its own", () => {
       expect(STATUS_WASH.unknown).toBe(0);
       expect(STATUS_EDGE.unknown).toBe(0);
+    });
+  });
+
+  describe("rgb()", () => {
+    it("reads a hex color's red, green and blue, in either case", () => {
+      expect(rgb("#2fc79e")).toEqual([47, 199, 158]);
+      expect(rgb("#2FC79E")).toEqual([47, 199, 158]);
+      expect(rgb("#000000")).toEqual([0, 0, 0]);
+    });
+
+    it("refuses any other kind of color", () => {
+      for (const color of ["#fff", "2fc79e", "#2fc79e80", "rgb(47, 199, 158)", "oklch(0.7 0.1 170)", ""]) {
+        expect(() => rgb(color)).toThrow("is not a #rrggbb color");
+      }
     });
   });
 

@@ -11,6 +11,7 @@ import * as runnerPhysics from "./runner-physics.ts";
 import type { Motion } from "./runner-physics.ts";
 import * as runnerView from "./runner-view.ts";
 import * as runColors from "./run-colors.ts";
+import * as palette from "./palette.ts";
 import { LIVE_PAGE_BADGE, LIVE_PAGE_STYLES } from "./live-page.ts";
 import { runnersPage, runnersScript } from "./runners-page.ts";
 import { RUNNERS_KEY_PATH, RUNNERS_SOCKET_PATH } from "./runners-paths.ts";
@@ -106,7 +107,7 @@ return {
   return evaluated({ protocol: "https:", host: "dashboard.test" }, fetch, WebSocket);
 }
 
-/** The names of every value the runner modules export. */
+/** The names of every value the runner modules and palette.ts export. */
 const EXPORTED = Object.keys({
   ...runnerBoard,
   ...runnerGl,
@@ -115,13 +116,14 @@ const EXPORTED = Object.keys({
   ...runnerPhysics,
   ...runnerView,
   ...runColors,
+  ...palette,
 });
 
 /**
- * Returns the names the runner modules export that `script`'s declarations,
- * everything before the call that starts the page, use as a whole word but do
- * not declare at their top level, where each declaration starts a line, as a
- * constant, a function, or a class.
+ * Returns the names the runner modules and palette.ts export that `script`'s
+ * declarations, everything before the call that starts the page, use as a
+ * whole word but do not declare at their top level, where each declaration
+ * starts a line, as a constant, a function, or a class.
  */
 function undeclared(script: string): string[] {
   const declarations = script.slice(0, script.lastIndexOf("followRunners("));

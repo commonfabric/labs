@@ -47,20 +47,25 @@ import {
   steerStep,
 } from "./runner-physics.ts";
 import {
+  BLANK,
   BOARD_WIDTH,
   CONTROLLER_REQUESTS_LOW,
+  FREE,
   followRunners,
   LATENCY_LATE_MS,
   LATENCY_SHOWN_MS,
   LATENCY_TOP_MS,
+  LOOK_PARTS,
   openedSocket,
   OUTCOME_COLORS,
   RunnersView,
   showController,
   showLatency,
   showTrouble,
+  SLOT_CHANGE_S,
   SOCKET_CHECK_MS,
 } from "./runner-view.ts";
+import { rgb } from "./palette.ts";
 import { DETAIL_PAGE_STYLES } from "./detail-page.ts";
 import { LIVE_PAGE_BADGE, LIVE_PAGE_STYLES } from "./live-page.ts";
 import { RUNNERS_KEY_PATH, RUNNERS_SOCKET_PATH } from "./runners-paths.ts";
@@ -71,6 +76,7 @@ const LATENCY_ON_TIME_MS = 2_000;
 
 /** The constants the page's script reads, by name. */
 const CONSTANTS: Readonly<Record<string, unknown>> = {
+  BLANK,
   BOARD_INSET,
   BOARD_WIDTH,
   CIRCLE_SIZES,
@@ -78,18 +84,21 @@ const CONSTANTS: Readonly<Record<string, unknown>> = {
   CONTROLLER_REQUESTS_LOW,
   FAILURE_WINDOW_MS,
   FLIGHT_STEP,
+  FREE,
   GRAVITY,
   GROWING,
   LATENCY_LATE_MS,
   LATENCY_SHOWN_MS,
   LATENCY_TOP_MS,
   LEAVE,
+  LOOK_PARTS,
   MISSING_PLACE_MS,
   MOST_PLACES,
   OUTCOME_COLORS,
   REGROWING,
   RUN_PALETTES,
   RUNNER_MAXIMUMS,
+  SLOT_CHANGE_S,
   SOCKET_CHECK_MS,
 };
 
@@ -118,6 +127,7 @@ const DECLARATIONS: readonly { toString(): string }[] = [
   openedSocket,
   outcomeOf,
   poolTitle,
+  rgb,
   RunColors,
   RunnersView,
   runTitle,
