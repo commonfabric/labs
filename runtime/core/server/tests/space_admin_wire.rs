@@ -1054,10 +1054,49 @@ export const List = pattern((s:PatternState<State>)=>({
         .find(|(name, _)| name.ends_with(".[UI]"))
         .unwrap()
         .1;
+    let mut browsers = Vec::new();
     for app in &apps {
         let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
-        socket::subscription(browser, app.0.to_vec(), app.1.to_vec(), false, ui).await;
+        let (browser, _) =
+            socket::subscription(browser, app.0.to_vec(), app.1.to_vec(), false, ui).await;
+        browsers.push(browser);
     }
+
+    // A write to one instance sends nothing to a held view of the other.
+    let add_to = |app: Space, n: u8| {
+        let mut m = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        m.plan = Some(plan_hash);
+        m.handler = add;
+        m
+    };
+    invoke(&mut owner, add_to(apps[0], 21)).await;
+    let delivered = timeout(
+        std::time::Duration::from_millis(300),
+        socket::receive(&mut browsers[0]),
+    )
+    .await;
+    assert!(
+        matches!(delivered, Ok(ServerMessage::Delta(_))),
+        "{delivered:?}"
+    );
+    let quiet = timeout(
+        std::time::Duration::from_millis(300),
+        socket::receive(&mut browsers[1]),
+    )
+    .await;
+    assert!(quiet.is_err(), "the other instance's view woke: {quiet:?}");
+
+    // The same view does hear a write to its own instance.
+    invoke(&mut owner, add_to(apps[1], 22)).await;
+    let delivered = timeout(
+        std::time::Duration::from_secs(5),
+        socket::receive(&mut browsers[1]),
+    )
+    .await;
+    assert!(
+        matches!(delivered, Ok(ServerMessage::Delta(_))),
+        "{delivered:?}"
+    );
     server.stop().await;
 }
 
