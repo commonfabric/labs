@@ -635,6 +635,16 @@ impl Snapshot<'_> {
             .pop())
     }
 
+    /// Returns the physical owners sharing a schema, including retained rows
+    /// of instances that no longer participate in the live directory.
+    pub fn instance_owners(&self, lineage: LineageId) -> Result<Vec<[u8; 32]>> {
+        self.db().query(
+            "SELECT id FROM instances WHERE lineage=? AND owner IS NULL",
+            [lineage.0],
+            |row| row.get(0),
+        )
+    }
+
     /// Loads the input map once when planning this instance.
     pub fn bindings(&self, id: Id) -> Result<BTreeMap<InputId, Binding>> {
         let mut bindings = BTreeMap::new();

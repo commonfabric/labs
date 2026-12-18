@@ -5,7 +5,7 @@ mod compose;
 pub use compose::Child;
 mod context;
 mod demand;
-pub(super) mod inputs;
+pub(crate) mod inputs;
 mod pattern;
 pub(super) use context::Edit;
 mod event;
@@ -654,13 +654,23 @@ impl Execution<'_> {
         };
         let ui = installed.ui.as_ref().or(root.as_ref());
         let configured = ui.is_some_and(Ui::configured);
+        let other_owners = if configured {
+            reader
+                .read(|s| s.instance_owners(plan.header.lineage))
+                .ok()?
+                .into_iter()
+                .filter(|&id| id != instance)
+                .collect::<std::collections::BTreeSet<_>>()
+        } else {
+            Default::default()
+        };
         let owns = |relation: RelationId, id| {
             let scope = plan.relations[&relation].scope;
             if configured {
-                // A configured root owns its lineage. Its shared collection
-                // rows carry their authors and user rows carry the full DID.
+                // Configured collections can carry author IDs. A sibling
+                // directory instance owns its own rows in the same schema.
                 match scope {
-                    Scope::PerSpace => true,
+                    Scope::PerSpace => !other_owners.contains(&id),
                     Scope::PerUser => id == principal,
                     Scope::PerSession => false,
                 }
@@ -880,6 +890,10 @@ impl Execution<'_> {
         } else {
             loaded = named.and_then(|named| {
                 let peer = peer?;
+                // A lineage-wide index cannot page past a sibling's rows.
+                if !other_owners.is_empty() {
+                    return None;
+                }
                 let mut load = reads::loaded(
                     plan,
                     installed.lock.as_deref(),
@@ -954,50 +968,16 @@ impl Execution<'_> {
                         {
                             continue;
                         }
-                        let mut collection = None;
-                        for (&input, slot) in &plan.inputs {
-                            if let TypeDef::Reference {
-                                kind: RefKind::Collection { row_type },
-                            } = plan.types[slot.ty.0 as usize]
-                                && row_type == def.row_type
-                                && let Some(binding) = bindings.remove(&input)
-                            {
-                                let Source::Instance(edge) = binding.source else {
-                                    return Err(commonfabric_core_store::binding::Error::Format(
-                                        "Invalid collection",
-                                    ));
-                                };
-                                let source = Id::from_bytes(edge.instance);
-                                if edge.consumer == edge.provider {
-                                    let owner = snapshot.bindings(source)?;
-                                    if snapshot.instance_label(source)?.unwrap_or(0) != 0
-                                        || owner.contains_key(&input)
-                                        || inputs::roles(plan, &owner).is_none_or(|roles| {
-                                            Some(roles) != inputs::roles(plan, &bindings)
-                                        })
-                                    {
-                                        return Err(
-                                            commonfabric_core_store::binding::Error::Format(
-                                                "Changed collection authority",
-                                            ),
-                                        );
-                                    }
-                                }
-                                if edge.interface != row_type.0
-                                    || edge.label != 0
-                                    || def.scope != Scope::PerSpace
-                                    || !self.core.is_some_and(|c| {
-                                        c.live_instance(Id::from_bytes(edge.instance))
-                                    })
-                                {
-                                    return Err(commonfabric_core_store::binding::Error::Format(
-                                        "Unavailable collection",
-                                    ));
-                                }
-                                dependencies.insert(edge.instance);
-                                borrowed.insert(relation);
-                                collection = Some(edge.instance);
-                            }
+                        let collection = inputs::collection_owner(
+                            snapshot,
+                            plan,
+                            relation,
+                            &mut bindings,
+                            |source| self.core.is_some_and(|c| c.live_instance(source)),
+                        )?;
+                        if let Some(id) = collection {
+                            dependencies.insert(id);
+                            borrowed.insert(relation);
                         }
                         // The bundled queue verbs select exactly one request by ID.
                         if let Some(request) = &self.request {
@@ -1236,15 +1216,7 @@ impl Execution<'_> {
                     label: class,
                 });
             }
-            let class = match &binding.source {
-                Source::Value(value) => value.label,
-                Source::Instance(edge) => edge.label,
-                Source::Verb(edge) => edge.target.label,
-                _ => return None,
-            };
-            if !clearance.allows(store.dictionary().resolve(store.label(class)?).ok()?) {
-                return None;
-            }
+            inputs::readable(binding, &store, &clearance)?;
         }
         if !configured && inputs::uses_roles(plan) {
             inputs::bind_roles(plan, &bindings, &mut policy, &store, actor)?;
@@ -1411,7 +1383,7 @@ impl Execution<'_> {
             rows.extend(
                 selected
                     .into_iter()
-                    .filter(|row| (configured || row.owner == instance) && row.partition == 0)
+                    .filter(|row| owns(relation, row.owner) && row.partition == 0)
                     .map(|row| ConfirmedRow { relation, row }),
             );
         }

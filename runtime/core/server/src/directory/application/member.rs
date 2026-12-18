@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    exec_core::{Bootstrap, MemberInput, install},
+    exec_core::{MemberInput, install},
     http::PlanAssets,
 };
 use commonfabric_core_exec::{
@@ -19,9 +19,8 @@ use std::{collections::BTreeSet, sync::Arc};
 pub(in crate::directory) struct Members(Arc<Catalog>);
 struct Catalog {
     assets: Arc<PlanAssets>,
-    collections: BTreeMap<u32, MemberInput>,
-    inputs: Vec<[u32; 3]>,
-    owners: BTreeMap<PlanHash, Id>,
+    collections: BTreeMap<(PlanHash, InputId), MemberInput>,
+    providers: BTreeMap<Id, (PlanHash, Vec<[u32; 3]>)>,
 }
 struct Providers {
     catalog: Arc<Catalog>,
@@ -32,26 +31,32 @@ impl Members {
     pub(in crate::directory) fn new(
         store: &Store,
         assets: &Arc<PlanAssets>,
-        seed: &Bootstrap,
     ) -> HostResult<Option<Self>> {
-        if seed.members.is_empty() {
-            return Ok(None);
-        }
-        let mut owners = BTreeMap::new();
+        let mut providers = BTreeMap::new();
+        let mut collections = BTreeMap::new();
         for (&hash, asset) in assets.installed_plans() {
             let plan = asset.installed.verified();
-            if !plan.interface.provides.is_empty()
-                && let Some(instance) = install::configured(store, plan.header.lineage)?
-                && instance.plan == hash
-            {
-                owners.insert(hash, instance.id);
+            let Some(instance) = install::configured(store, plan.header.lineage)? else {
+                continue;
+            };
+            if instance.plan != hash {
+                continue;
             }
+            let seed = install::local_bindings(store, &plan)?;
+            for (input, binding) in seed.members {
+                collections.insert((hash, InputId(input)), binding);
+            }
+            if !plan.interface.provides.is_empty() {
+                providers.insert(instance.id, (hash, seed.inputs));
+            }
+        }
+        if collections.is_empty() {
+            return Ok(None);
         }
         Ok(Some(Self(Arc::new(Catalog {
             assets: assets.clone(),
-            collections: seed.members.clone(),
-            inputs: seed.inputs.clone(),
-            owners,
+            collections,
+            providers,
         }))))
     }
     pub(in crate::directory) fn source(
@@ -79,7 +84,7 @@ impl member::Source for Providers {
         );
         let binding = catalog
             .collections
-            .get(&request.input.0)
+            .get(&(request.reader.hash(), request.input))
             .ok_or(Refusal::Missing)?;
         let collection = Id::from_bytes(binding.collection);
         self.reader
@@ -94,16 +99,11 @@ impl member::Source for Providers {
                         .and_then(|l| store.dictionary().resolve(l).ok())
                         .is_some_and(|l| clearance.allows(l))
                 };
-                let ui = Ui {
-                    inputs: Some(catalog.inputs.clone()),
-                    edits: Default::default(),
-                };
                 let context = ProviderRead {
                     catalog,
                     snapshot,
                     store: &store,
                     request: &request,
-                    ui: &ui,
                     actor,
                 };
                 let mut seen = BTreeSet::new();
@@ -115,22 +115,16 @@ impl member::Source for Providers {
                         continue;
                     }
                     let hash = PlanHash(entry.plan);
-                    let Some(&owner) = catalog.owners.get(&hash) else {
-                        continue;
-                    };
                     if !visible(entry.existence)
-                        || snapshot
-                            .instance_label(owner)?
-                            .is_some_and(|class| !visible(class))
                         || snapshot
                             .instance_label(handle)?
                             .is_some_and(|class| !visible(class))
-                        || snapshot.instance(owner)?.is_none_or(|p| p.plan != hash)
+                        || snapshot.instance(handle)?.is_none_or(|p| p.plan != hash)
                         || !seen.insert((handle, hash, view))
                     {
                         continue;
                     }
-                    if let Some(selected) = context.inputs(hash, owner, view, handle) {
+                    if let Some(selected) = context.inputs(hash, view, handle) {
                         rows.extend(selected);
                     }
                 }
@@ -145,7 +139,6 @@ struct ProviderRead<'a> {
     snapshot: &'a Snapshot<'a>,
     store: &'a LabelStore,
     request: &'a member::Request<'a>,
-    ui: &'a Ui,
     actor: PrincipalId,
 }
 
@@ -154,7 +147,6 @@ impl ProviderRead<'_> {
     fn inputs(
         &self,
         hash: PlanHash,
-        owner: Id,
         view: ViewId,
         handle: Id,
     ) -> Option<BTreeMap<RowKey, views::Row>> {
@@ -163,16 +155,23 @@ impl ProviderRead<'_> {
             snapshot,
             store,
             request,
-            ui,
             actor,
         } = *self;
+        let (installed, inputs) = catalog.providers.get(&handle)?;
+        if *installed != hash {
+            return None;
+        }
+        let ui = Ui {
+            inputs: Some(inputs.clone()),
+            edits: Default::default(),
+        };
         let provider = catalog.assets.entries[&hash].installed.verified();
         let view = request
             .reader
             .member_view(request.interface, view, &provider)
             .ok()??;
         let mut policy = BrowserPolicy {
-            instance: *owner.as_bytes(),
+            instance: *handle.as_bytes(),
             partition: u32::from_le_bytes(actor.0[..4].try_into().unwrap()).max(1),
             position: store.position(),
             time: request.time,

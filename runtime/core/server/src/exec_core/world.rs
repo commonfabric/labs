@@ -47,6 +47,7 @@ pub struct Worlds {
 
 #[derive(Default)]
 pub(super) struct Projection {
+    pub instance: [u8; 32],
     last_use: u64,
     retained_bytes: usize,
     pub history: collaborative::History,
@@ -362,7 +363,7 @@ impl<'a> Hydration<'a, '_> {
             self.query.policy,
             self.query.labels,
             root,
-            self.query.actor.principal,
+            self.query.actor.principal.into(),
             vec![],
         )?;
         projection.mark_current(self.verified.hash(), self.query.policy);
@@ -452,9 +453,10 @@ fn loaded_relations(plan: &ExecutablePlan, root: &image::Root) -> BTreeSet<Relat
 pub(super) fn rows(
     root: &image::Root,
     plan: &ExecutablePlan,
-    p: PrincipalId,
+    reader: impl Into<Reader>,
     relations: impl IntoIterator<Item = RelationId>,
 ) -> HostResult<Vec<ConfirmedRow>> {
+    let reader = reader.into();
     let mut rows = Vec::new();
     for relation in relations {
         let source = root
@@ -462,7 +464,7 @@ pub(super) fn rows(
             .ok_or("Unloaded relation")?;
         for slot in source.slots() {
             if let Some(row) = source.unindexed_row(slot)
-                && visible(plan, relation, &row, p)
+                && reader.visible(plan, relation, &row)
             {
                 rows.push(ConfirmedRow { relation, row });
             }
@@ -600,7 +602,7 @@ impl Worlds {
     pub(super) fn project<'a>(
         &'a mut self,
         verified: &commonfabric_core_exec::VerifiedPlan<'a>,
-        p: PrincipalId,
+        reader: impl Into<Reader>,
         policy: &BrowserPolicy,
         labels: &LabelStore,
         root: &image::Root,
@@ -608,13 +610,21 @@ impl Worlds {
     ) -> HostResult<Projected<'a>> {
         let plan = verified.executable();
         let loaded = loaded_relations(plan, root);
-        let viewer = (plan.header.lineage, policy.instance, p.0);
+        let reader = reader.into();
+        let viewer = (plan.header.lineage, policy.instance, reader.principal.0);
         // A failed update drops the incomplete projection.
         let mut projection = self.entries.remove(&viewer).unwrap_or_default();
         let entry = &mut *projection;
         let head = (root.positions().generation, root.positions().batch);
         let position = entry.position;
-        let mut rebuild = entry.head != head
+        // Reapply defaults only to missing fields after a singleton changes.
+        let changed_input = reader.selection.directory.is_some()
+            && entry
+                .dirty
+                .iter()
+                .any(|(key, _)| policy.inputs.values().any(|f| f.relation == key.relation));
+        let mut rebuild = changed_input
+            || entry.head != head
             || entry.loaded != loaded
             || entry.plan != Some(verified.hash())
             || entry.time > policy.time
@@ -658,7 +668,7 @@ impl Worlds {
                 let source = root.relation(k).ok_or("Missing loaded relation")?;
                 source.slot(&id).and_then(|slot| source.row(slot))
             };
-            let current = current.filter(|row| visible(plan, k.relation, row, p));
+            let current = current.filter(|row| reader.visible(plan, k.relation, row));
             // Other rows can still refer to a disappearing target. A replaced
             // row can also be the last user of a class checked by check_local.
             // Rehydrate when a row-level update cannot retire that state.
@@ -686,7 +696,7 @@ impl Worlds {
                 ..Default::default()
             };
             entry.dictionary.advance_positions(policy.position)?;
-            entry.load(plan, policy, labels, root, p, changed)?;
+            entry.load(plan, policy, labels, root, reader, changed)?;
         } else {
             entry.register(&changed)?;
             entry.update(plan, policy, labels, changed, true)?;
@@ -709,6 +719,7 @@ impl Worlds {
 
 impl Projection {
     fn mark_current(&mut self, hash: PlanHash, policy: &BrowserPolicy) {
+        self.instance = policy.instance;
         self.dirty.clear();
         self.position = Some(policy.position);
         self.plan = Some(hash);
@@ -736,7 +747,7 @@ impl Projection {
         policy: &BrowserPolicy,
         labels: &LabelStore,
         root: &image::Root,
-        principal: PrincipalId,
+        reader: Reader,
         changed: Vec<ConfirmedRow>,
     ) -> HostResult<()> {
         const BATCH: usize = 256;
@@ -754,14 +765,20 @@ impl Projection {
             let input = inputs.contains(&relation);
             for slot in source.slots() {
                 let row = source.row_header(slot).ok_or("Missing live row")?;
-                if !visible(plan, relation, &row, principal) || self.dirty.contains(&(key, row.id))
-                {
+                if !reader.visible(plan, relation, &row) || self.dirty.contains(&(key, row.id)) {
                     continue;
                 }
                 if self.references.insert(row.id, relation).is_some() {
                     return Err("Duplicate row identity".into());
                 }
                 if input {
+                    if reader.selection.directory.is_some() {
+                        headers.push(ConfirmedRow {
+                            relation,
+                            row: source.unindexed_row(slot).ok_or("Missing input")?,
+                        });
+                        continue;
+                    }
                     headers.push(ConfirmedRow { relation, row });
                 }
                 slots.push(slot);
@@ -771,6 +788,10 @@ impl Projection {
         self.register(&changed)?;
         for r in &changed {
             if inputs.contains(&r.relation) {
+                if reader.selection.directory.is_some() {
+                    headers.push(r.clone());
+                    continue;
+                }
                 headers.push(ConfirmedRow {
                     relation: r.relation,
                     row: image::Row {
@@ -782,7 +803,15 @@ impl Projection {
                 });
             }
         }
+        if let Some(directory) = &reader.selection.directory {
+            directory.bind(plan, policy, &mut headers)?;
+            headers.retain(|r| plan.relations[&r.relation].scope != Scope::PerSession);
+        }
         self.update(plan, policy, labels, headers, false)?;
+        if reader.selection.directory.is_some() {
+            crate::directory::application::inputs::attach(plan, policy, &mut self.world)
+                .ok_or("Invalid collection binding")?;
+        }
         for (relation, source, slots) in ranges {
             for chunk in slots.chunks(BATCH) {
                 let mut rows = Vec::with_capacity(chunk.len());
@@ -792,6 +821,10 @@ impl Projection {
                 }
                 self.update(plan, policy, labels, rows, true)?;
             }
+        }
+        let mut changed = changed;
+        if reader.selection.directory.is_some() {
+            changed.retain(|r| !inputs.contains(&r.relation));
         }
         if !changed.is_empty() {
             self.update(plan, policy, labels, changed, true)?;
@@ -1323,7 +1356,7 @@ mod tests {
                 &policy,
                 &labels,
                 image.sequenced(),
-                principal,
+                principal.into(),
                 vec![],
             );
             if partition != 0 {

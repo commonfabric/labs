@@ -562,12 +562,12 @@ impl ExecSpaceCore {
                         && self
                             .bindings
                             .installations
-                            .get(&root.lineage)
+                            .get(root.id.as_bytes())
                             .is_some_and(|state| {
                                 &state.descriptor == current && state.owner == *root.id.as_bytes()
                             })
                 }
-                None => !self.bindings.installations.contains_key(&root.lineage),
+                None => !self.bindings.installations.contains_key(root.id.as_bytes()),
             }
         {
             return Ok(());

@@ -451,11 +451,11 @@ pub(super) fn uses_principal(plan: &ExecutablePlan) -> bool {
     })
 }
 
-pub(in crate::directory) fn uses_roles(plan: &ExecutablePlan) -> bool {
+pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
-pub(super) fn roles(
+pub(crate) fn roles(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
@@ -485,6 +485,22 @@ pub(super) fn roles(
     Some(roles)
 }
 
+pub(crate) fn readable(
+    binding: &Binding,
+    labels: &LabelStore,
+    clearance: &commonfabric_core_kernel::Clearance,
+) -> Option<()> {
+    let class = match &binding.source {
+        Source::Value(value) => value.label,
+        Source::Instance(edge) => edge.label,
+        Source::Verb(edge) => edge.target.label,
+        _ => return None,
+    };
+    clearance
+        .allows(labels.dictionary().resolve(labels.label(class)?).ok()?)
+        .then_some(())
+}
+
 pub(super) fn bind_roles(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
@@ -492,10 +508,19 @@ pub(super) fn bind_roles(
     store: &LabelStore,
     actor: PrincipalId,
 ) -> Option<()> {
-    let roles = roles(plan, bindings)?;
+    bind_roster(plan, &roles(plan, bindings)?, policy, store, actor)
+}
+
+pub(crate) fn bind_roster(
+    plan: &ExecutablePlan,
+    roles: &BTreeMap<InputId, Vec<String>>,
+    policy: &mut BrowserPolicy,
+    store: &LabelStore,
+    actor: PrincipalId,
+) -> Option<()> {
     let name = did(&actor.0);
     for (&id, def) in &plan.policies {
-        let shape = exec_core::audience(def, &name, &roles).ok()?;
+        let shape = exec_core::audience(def, &name, roles).ok()?;
         let class = store.find_class(&shape.try_into().ok()?)?;
         policy.bindings.insert(id, class);
         let floor = exec_core::integrity_floor(&def.integrity, &name).ok()?;
@@ -506,7 +531,58 @@ pub(super) fn bind_roles(
     Some(())
 }
 
-pub(super) fn attach(
+/// Checks the source and role assignments before lending a collection.
+pub(crate) fn collection_owner(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    bindings: &mut BTreeMap<InputId, Binding>,
+    live: impl Fn(Id) -> bool,
+) -> commonfabric_core_store::binding::Result<Option<[u8; 32]>> {
+    let def = &plan.relations[&relation];
+    let mut collection = None;
+    for (&input, slot) in &plan.inputs {
+        if let TypeDef::Reference {
+            kind: RefKind::Collection { row_type },
+        } = plan.types[slot.ty.0 as usize]
+            && row_type == def.row_type
+            && let Some(binding) = bindings.remove(&input)
+        {
+            let Source::Instance(edge) = binding.source else {
+                return Err(commonfabric_core_store::binding::Error::Format(
+                    "Invalid collection",
+                ));
+            };
+            let source = Id::from_bytes(edge.instance);
+            if edge.consumer == edge.provider {
+                let owner = snapshot.bindings(source)?;
+                if snapshot.instance_label(source)?.unwrap_or(0) != 0
+                    || owner.contains_key(&input)
+                    || inputs::roles(plan, &owner)
+                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings))
+                {
+                    return Err(commonfabric_core_store::binding::Error::Format(
+                        "Changed collection authority",
+                    ));
+                }
+            }
+            if edge.interface != row_type.0
+                || edge.label != 0
+                || def.scope != Scope::PerSpace
+                || !live(source)
+            {
+                return Err(commonfabric_core_store::binding::Error::Format(
+                    "Unavailable collection",
+                ));
+            }
+
+            collection = Some(edge.instance);
+        }
+    }
+    Ok(collection)
+}
+
+pub(crate) fn attach(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     world: &mut World,

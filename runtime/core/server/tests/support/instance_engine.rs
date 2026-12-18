@@ -1,0 +1,343 @@
+//! Opens real browser sessions and checks which directory owns each demand.
+
+use super::*;
+use crate::{
+    auth::Auth,
+    compile::{CompileConfig, CompileMode},
+    directory::Directory,
+    exec_core::fixture,
+    protocol::{EventMessage, SubscribeMessage, ViewWindow},
+};
+use commonfabric_core_client::{
+    Address, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle, at,
+    parse_lenient,
+    releases::{Apply, Audience, Mode, Publish, Settings, Source},
+    space,
+};
+use commonfabric_core_compiler::PlanLock;
+use futures_util::SinkExt;
+use serde_json::json;
+use socket::key;
+use tokio_tungstenite::tungstenite::Message;
+
+#[allow(dead_code)]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "Shares the loopback browser protocol with the directory tests"
+)]
+#[path = "socket.rs"]
+mod socket;
+
+const PAGE: &str = r#"
+import {pattern,handler,type PatternState,UI} from "@commonfabric/pattern-language";
+type State = { title:string };
+const change = handler<{},State>((_,s)=>{s.title="changed";});
+export const Page = pattern((s:PatternState<State>)=>({
+  [UI]: <button onClick={change(s)}>{s.title}</button>
+}));
+"#;
+const PRIVATE: &str = r#"
+import {pattern,type PatternState,type UserRole,type Confidential,type Principal,UI} from "@commonfabric/pattern-language";
+type State = {team:Principal[]; title:Confidential<string,readonly [UserRole<"team">]>};
+export const Page = pattern((s:PatternState<State>)=>({[UI]: <p>{s.title}</p>}));
+"#;
+const LIST: &str = r#"
+import {pattern,handler,type PatternState,type Members,UI} from "@commonfabric/pattern-language";
+interface Card { title:string }
+type State = {title:string; items:{title:string}[]; cards:Members<Card>};
+const change = handler<{},State>((_,s)=>{s.items.push({title:"changed"});});
+export const Page = pattern((s:PatternState<State>)=>({
+ [UI]: <section><button onClick={change(s)}>{s.title}</button>{s.items.map(item=><p>{item.title}</p>)}{s.cards.map(card=><p>{card.title}</p>)}</section>
+}));
+"#;
+
+#[tokio::test]
+async fn same_lineage_keeps_inputs_and_writes_separate() -> HostResult<()> {
+    exercise(PAGE, false).await
+}
+
+#[tokio::test]
+async fn role_rosters_limit_the_same_view_independently() -> HostResult<()> {
+    exercise(PRIVATE, false).await
+}
+
+#[tokio::test]
+async fn collection_and_member_contracts_use_the_engine() -> HostResult<()> {
+    exercise(LIST, false).await
+}
+
+#[tokio::test]
+async fn followed_root_resolves_inputs_without_source() -> HostResult<()> {
+    exercise(PAGE, true).await
+}
+
+fn contains(bytes: &[u8], text: &str) -> bool {
+    let encoded = commonfabric_core_abi::space::arguments(
+        &[(1, crate::protocol::call::Value::text(&text.into()))].into(),
+    )
+    .unwrap();
+    bytes.windows(encoded.len() - 8).any(|v| v == &encoded[8..])
+}
+
+async fn exercise(source: &str, follow: bool) -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let directory = Directory::open(
+        dir.path(),
+        CreationPolicy {
+            default: Some(5),
+            ..Default::default()
+        },
+    )?;
+    let shared = directory.shared.clone();
+    let public = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let server = tokio::spawn(crate::http::serve(
+        listener,
+        public.path().into(),
+        Auth::new(key(99), Default::default())?,
+        directory,
+        CompileConfig {
+            mode: CompileMode::InProcess,
+            ..Default::default()
+        },
+        stop.clone().cancelled_owned(),
+    ));
+    let mut client = Client::connect(
+        &endpoint,
+        Arc::new(Credentials {
+            signer: key(1),
+            chain: vec![],
+            scope: None,
+            deployment: Some(key(99).did().clone()),
+        }),
+        Journal(dir.path().join("journal")),
+        None,
+    )
+    .await?;
+    let base = |created: serde_json::Value| -> HostResult<Address> {
+        let a = parse_lenient(created["space_instance"].as_str().unwrap(), None)?;
+        Ok(Address::new(
+            a.authority().clone(),
+            a.space().map(str::to_owned),
+            None,
+            vec![],
+        )?)
+    };
+    let mut address = base(client.create(false, None, [10; 32]).await?)?;
+    let saved = client
+        .send_save(
+            &address,
+            Save {
+                bundle: SourceBundle {
+                    entry: "main.tsx".into(),
+                    modules: [("main.tsx".into(), source.into())].into(),
+                    lock: None,
+                },
+                condition: Condition::First,
+                check: false,
+                update_lock: false,
+                edits: vec![],
+                event_id: [11; 32],
+            },
+        )
+        .await?;
+    assert_eq!(saved["status"], "committed", "{saved}");
+    let lock = PlanLock::parse(saved["lock"].as_str().unwrap()).unwrap();
+    let lineage = crate::auth::decode_hex(saved["lineage"].as_str().unwrap()).unwrap();
+    if follow {
+        client
+            .publish(
+                &address,
+                lineage,
+                Publish {
+                    audience: Some(Audience::Everyone),
+                    base: 0,
+                    offer_source: false,
+                },
+                [12; 32],
+                |_| {},
+            )
+            .await?;
+        let publisher = Source {
+            address,
+            lineage,
+            publisher: key(1).did().clone(),
+        };
+        address = base(client.create(false, Some(lineage), [13; 32]).await?)?;
+        client
+            .follow_releases(
+                &address,
+                Some(&publisher),
+                Settings {
+                    mode: Mode::Review,
+                    hold_ms: 0,
+                    keeps_source: false,
+                },
+                [14; 32],
+            )
+            .await?;
+        let applied = client
+            .apply(&address, lineage, Apply::Release(1), [15; 32])
+            .await?;
+        assert_eq!(applied["status"], "committed", "{applied}");
+    }
+    let space = space(&address)?;
+    let verb = at(&address, Entity::SpaceInstance, vec!["instantiate".into()])?;
+    let input = |name: &str| lock.exports.active[&format!("input:entry#Page.{name}")].to_string();
+    let mut instances = vec![];
+    for (i, text) in ["first-title", "second-title"].into_iter().enumerate() {
+        let bindings = match source {
+            PRIVATE => {
+                json!({(input("team")):[key(i as u8+1).did().to_string()],(input("title")):text})
+            }
+            LIST => json!({(input("cards")):[],(input("items")):[],(input("title")):text}),
+            _ => json!({(input("title")):text}),
+        };
+        let app = client
+            .call(
+                &verb,
+                json!({"lineage":saved["lineage"],"bindings":bindings,"root":false}),
+                [20 + i as u8; 32],
+                &mut |_| Ok(false),
+            )
+            .await?;
+        assert_eq!(app["status"], "committed", "{app}");
+        let target = parse_lenient(app["instance"].as_str().unwrap(), None)?;
+        let Some(Entity::Row(instance)) = target.entity() else {
+            panic!()
+        };
+        instances.push(*instance);
+    }
+    if follow {
+        let result = client.set_root(&address, instances[0], [31; 32]).await?;
+        assert_eq!(result["status"], "committed", "{result}");
+    }
+    let view = lock.views.active["entry#Page.[UI]"];
+    let subscribe = async |instance: [u8; 32]| -> HostResult<_> {
+        let mut tab = socket::authenticate_url(format!("{endpoint}/ws"), 1).await;
+        tab.send(Message::Binary(
+            ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 42,
+                space: space.to_vec(),
+                instance: instance.to_vec(),
+                view,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+            })
+            .encode()?
+            .into(),
+        ))
+        .await?;
+        let reply = socket::receive(&mut tab).await;
+        Ok((tab, reply))
+    };
+    let mut sockets = vec![];
+    for (i, &instance) in instances.iter().enumerate() {
+        let (tab, reply) = subscribe(instance).await?;
+        if source == PRIVATE && i == 1 {
+            assert!(matches!(reply, ServerMessage::Refusal(_)), "{reply:?}");
+        } else {
+            let ServerMessage::First(first) = reply else {
+                panic!("{reply:?}")
+            };
+            assert!(contains(&first.rows, ["first-title", "second-title"][i]));
+            assert!(!contains(&first.rows, ["second-title", "first-title"][i]));
+        }
+        sockets.push(tab);
+    }
+    let plan = {
+        let turn = shared.turn(space).await;
+        let live = turn.slot.live.as_ref().unwrap();
+        assert!(live.subscribers.is_empty());
+        assert_eq!(live.engine.as_ref().unwrap().active(), 2);
+        let store = live.core.store();
+        let row = store
+            .read(|s| s.instance(commonfabric_core_ir::identity::Id::from_bytes(instances[0])))?
+            .unwrap();
+        if source == LIST {
+            use commonfabric_core_ir::plan::{RefKind, TypeDef, decode_executable};
+            let plan = decode_executable(&live.core.executable_bytes(row.plan)?.unwrap()).unwrap();
+            assert!(!plan.interface.requires.is_empty());
+            assert!(plan.inputs.values().any(|i| matches!(
+                plan.types[i.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Collection { .. }
+                }
+            )));
+            assert!(plan.inputs.values().any(|i| matches!(
+                plan.types[i.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Members { .. }
+                }
+            )));
+        }
+        if follow {
+            assert!(store.read(|s| s.has_root_event())?);
+            assert_eq!(store.read(|s| s.root_instance())?, Some(row));
+            assert!(store.source_bundle(row.plan)?.is_none());
+            assert!(store.installation(row.lineage)?.is_none());
+            assert!(
+                commonfabric_core_exec::space_instance::following::release_lock(store, row.plan)?
+                    .is_some()
+            );
+        }
+        row.plan
+    };
+    if source != PRIVATE {
+        let event = ClientMessage::Event(EventMessage {
+            space: space.to_vec(),
+            instance: instances[1].to_vec(),
+            handler: lock.handlers.active["entry#change"],
+            client_event_id: vec![77; 32],
+            plan: Some(plan.0),
+            created_at_ms: crate::lifecycle::now() as f64,
+            arguments: vec![0; 4],
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        });
+        sockets[1]
+            .send(Message::Binary(event.encode()?.into()))
+            .await?;
+        let reply = socket::receive(&mut sockets[1]).await;
+        let ServerMessage::Frame(frame) = reply else {
+            panic!("{reply:?}")
+        };
+        assert!(
+            frame.deltas.iter().any(|d| contains(&d.delta, "changed")),
+            "{frame:?}"
+        );
+        let (_tab, reply) = subscribe(instances[0]).await?;
+        let ServerMessage::First(first) = reply else {
+            panic!("{reply:?}")
+        };
+        assert!(contains(&first.rows, "first-title"));
+        assert!(!contains(&first.rows, "changed"));
+        let turn = shared.turn(space).await;
+        let live = turn.slot.live.as_ref().unwrap();
+        let rows = live.core.store().read(|s| {
+            let mut rows = vec![];
+            for k in s.relations().into_iter().filter(|k| k.lineage.0 == lineage) {
+                rows.extend(s.scan_relation(k)?);
+            }
+            Ok(rows)
+        })?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].owner, instances[1]);
+    }
+    drop(sockets);
+    drop(client);
+    stop.cancel();
+    server.await??;
+    Ok(())
+}

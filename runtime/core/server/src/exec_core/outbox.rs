@@ -113,7 +113,7 @@ impl Edits {
                     .binding(verified.hash(), id, &effect.sink)
                     .ok_or("Unbound effect")?;
                 let ordinal = ordinals.entry(id).or_default();
-                let instance = context.host.installations[&plan.header.lineage].owner;
+                let instance = context.instance;
                 let (bytes, derived) = if let Value::Record(fields) = &*payload.value {
                     let site = Site::from_plan(verified, instance, RuleId(id.0), &binding.name)?;
                     let field = |n| fields.get(&n).ok_or("Missing derived request field");
@@ -238,11 +238,11 @@ impl Activation {
         let rule = &plan.rules[&self.id];
         let peer = host.peers.get(&self.actor.id).ok_or("Missing viewer")?;
         let demand = peer.demand.get(&self.sub).ok_or("Missing demand")?;
-        let policy = host.policy(plan, context.labels, self.actor, time)?;
+        let policy = host.policy(context.instance, plan, context.labels, self.actor, time)?;
         let mut worlds = Worlds::default();
         let source = &mut *worlds.project(
             verified,
-            self.actor.principal,
+            host.reader(self.actor.principal, policy.instance),
             &policy,
             context.labels,
             host.root.as_ref().ok_or("Missing image")?,
@@ -371,17 +371,24 @@ impl Invocation<'_> {
             result.upserts.push((relation, row));
             return Ok((result, vec![]));
         }
-        let policy = host.policy(plan, labels, self.actor, event.admitted_at_ms)?;
+        let policy = host.policy(
+            self.target.instance,
+            plan,
+            labels,
+            self.actor,
+            event.admitted_at_ms,
+        )?;
         let mut worlds = Worlds::default();
         let projection = &mut *worlds.project(
             verified,
-            self.actor.principal,
+            host.reader(self.actor.principal, policy.instance),
             &policy,
             labels,
             root,
             Some(overlay),
         )?;
         let context = RowContext {
+            instance: self.target.instance,
             host,
             actor: self.actor,
             labels,
@@ -551,7 +558,11 @@ impl ExecSpaceCore {
             .installed
             .verified();
         let plan = verified.executable();
-        if self.bindings.installations[&plan.header.lineage].owner != call.target.instance
+        if self
+            .bindings
+            .installations
+            .get(&call.target.instance)
+            .is_none_or(|s| s.lineage != plan.header.lineage)
             || event.target != call.target.encode()
             || event.principal != call.actor.principal.0
         {
@@ -576,7 +587,7 @@ impl ExecSpaceCore {
                 .map(|field| field.relation),
         );
         required.extend(
-            self.bindings.installations[&plan.header.lineage]
+            self.bindings.installations[&call.target.instance]
                 .inputs
                 .values()
                 .map(|v| v.relation),
@@ -729,9 +740,20 @@ impl ExecSpaceCore {
                     let Some(installer) = sponsor(&verified, rule, registry) else {
                         continue;
                     };
-                    let instance = self.bindings.installations[&plan.header.lineage].owner;
+                    let Ok(instance) =
+                        <[u8; 32]>::try_from(demand.subscription.instance.as_slice())
+                    else {
+                        continue;
+                    };
                     let mut key = b"rule\0demand".to_vec();
                     key.extend(hash.0);
+                    if self.bindings.installations[&instance]
+                        .selection
+                        .directory
+                        .is_some()
+                    {
+                        key.extend(instance);
+                    }
                     key.extend(id.0.to_be_bytes());
                     if callers > 0 {
                         let Some(digest) = demand.caller_digest else {

@@ -46,6 +46,7 @@ impl projection::Read<'_> {
             .ok_or("Unknown text provider")?;
         let provider = asset.installed.verified();
         let policy = self.host.policy(
+            *member.instance.as_bytes(),
             provider.executable(),
             self.labels,
             self.actor,
@@ -63,7 +64,7 @@ impl projection::Read<'_> {
         }
         let projection = &mut *worlds.project(
             &provider,
-            self.actor.principal,
+            self.host.reader(self.actor.principal, policy.instance),
             &policy,
             self.labels,
             self.root,
@@ -452,7 +453,10 @@ impl<'a> Provider<'a> {
             })
             .collect::<BTreeSet<_>>();
         for input in inputs {
-            if let Some(binding) = read.host.seed.members.get(&input.0) {
+            if let Some(binding) = read.host.installations[&read.policy.instance]
+                .members
+                .get(&input.0)
+            {
                 provider.load_members(
                     evaluator,
                     labels,
@@ -500,6 +504,24 @@ impl<'a> Provider<'a> {
                     },
                     Some(&demand.member_interfaces),
                 )?;
+            } else if matches!(
+                plan.types[plan.inputs[&input].ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Members { .. }
+                }
+            ) && read.host.installations[&read.policy.instance]
+                .selection
+                .directory
+                .is_some()
+            {
+                provider.inputs.insert(
+                    input,
+                    QueryOutput {
+                        rows: vec![],
+                        existence: labels.public(),
+                        cursors: Default::default(),
+                    },
+                );
             } else if matches!(
                 plan.types[plan.inputs[&input].ty.0 as usize],
                 TypeDef::Array { .. }

@@ -144,7 +144,7 @@ impl Read<'_> {
         }
         let projection = &mut *worlds.project(
             verified,
-            self.actor.principal,
+            self.host.reader(self.actor.principal, self.policy.instance),
             self.policy,
             self.labels,
             self.root,
@@ -238,6 +238,9 @@ impl Read<'_> {
             let mut applied = BTreeMap::new();
             let mut view_id = request.view;
             let mut step = "provider";
+            let restrict_index = self.host.installations[&self.policy.instance]
+                .selection
+                .scoped();
             let walk = self.store.read_accounted(|snapshot| {
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
@@ -245,7 +248,7 @@ impl Read<'_> {
                 let ready = self
                     .sites
                     .get(&lineage)
-                    .filter(|_| !historical)
+                    .filter(|_| !historical && !restrict_index)
                     .map(|sites| text::ready_sites(snapshot, lineage, request.plan, sites))
                     .transpose()?;
                 let postings = ready.as_deref().map(|sites| {
@@ -307,7 +310,9 @@ impl Read<'_> {
                     };
                     let mut evaluate = || {
                         let source = q.nodes.first().and_then(|n| match n.operator {
-                            Operator::Scan { relation } if !historical && !has_text => {
+                            Operator::Scan { relation }
+                                if !historical && !has_text && !restrict_index =>
+                            {
                                 Some(indexed::Source::Sqlite(snapshot, key(plan, relation)))
                             }
                             _ => None,
@@ -667,11 +672,26 @@ impl ExecSpaceCore {
         let subscription = current.subscription.clone();
         let verified = host.assets.entries[&subscription.plan].installed.verified();
         let plan = verified.executable();
-        let mut policy = host.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
-        let mut demand = Demand::new(&host.assets, plan, subscription.clone(), &policy)?;
+        let mut policy = host.policy(
+            subscription.instance.as_slice().try_into()?,
+            plan,
+            read.labels,
+            actor,
+            policy_time(read.sequencer)?,
+        )?;
+        let mut demand = Demand::new(
+            &host.assets,
+            plan,
+            subscription.clone(),
+            &policy,
+            host.installations[&policy.instance]
+                .selection
+                .directory
+                .is_some(),
+        )?;
         // These inputs have no historical representation in the row log.
         if collaborative::enabled(plan)
-            || !host.seed.members.is_empty()
+            || !host.installations[&policy.instance].members.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())
             || !current.controls.is_empty()
         {
@@ -697,10 +717,15 @@ impl ExecSpaceCore {
         let rows = world::rows(
             old.sequenced(),
             plan,
-            actor.principal,
+            host.reader(actor.principal, policy.instance),
             demand.relations.iter().copied(),
         )?;
-        let support = demand.support(old.sequenced(), plan, actor.principal, &rows)?;
+        let support = demand.support(
+            old.sequenced(),
+            plan,
+            host.reader(actor.principal, policy.instance),
+            &rows,
+        )?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         let classes = classes.into_iter().collect::<Vec<_>>();
@@ -736,7 +761,7 @@ impl ExecSpaceCore {
         let rows = world::rows(
             root,
             plan,
-            actor.principal,
+            host.reader(actor.principal, policy.instance),
             current.relations.iter().copied(),
         )?;
         let mut remaining = baseline

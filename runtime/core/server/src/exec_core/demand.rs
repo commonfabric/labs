@@ -38,6 +38,7 @@ impl Demand {
         plan: &ExecutablePlan,
         subscription: BrowserSubscription,
         policy: &BrowserPolicy,
+        directory: bool,
     ) -> HostResult<Self> {
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
@@ -202,19 +203,20 @@ impl Demand {
             })
             .collect();
         remote.extend(text_properties.keys());
-        let projected_only = plan
-            .templates
-            .values()
-            .flat_map(|t| t.holes.values())
-            .any(|h| {
-                matches!(
-                    h.sink,
-                    SinkClass::InsideLink
-                        | SinkClass::OutsideLink
-                        | SinkClass::Title
-                        | SinkClass::BlobSource
-                )
-            });
+        let projected_only = directory
+            || plan
+                .templates
+                .values()
+                .flat_map(|t| t.holes.values())
+                .any(|h| {
+                    matches!(
+                        h.sink,
+                        SinkClass::InsideLink
+                            | SinkClass::OutsideLink
+                            | SinkClass::Title
+                            | SinkClass::BlobSource
+                    )
+                });
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.
@@ -371,7 +373,7 @@ impl Demand {
         &self,
         root: &image::Root,
         plan: &ExecutablePlan,
-        actor: PrincipalId,
+        reader: Reader,
         rows: &[ConfirmedRow],
     ) -> HostResult<Vec<ConfirmedRow>> {
         if self.targets.is_empty() {
@@ -398,7 +400,7 @@ impl Demand {
                     .relation(key(plan, relation))
                     .ok_or("Missing support relation")?;
                 if let Some(row) = source.slot(&id).and_then(|slot| source.row(slot))
-                    && visible(plan, relation, &row, actor)
+                    && reader.visible(plan, relation, &row)
                 {
                     for value in row.fields.values() {
                         collect(value, &mut pending)

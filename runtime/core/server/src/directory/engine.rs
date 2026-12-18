@@ -210,7 +210,7 @@ impl Drop for EngineWorlds {
 pub(super) struct Engine {
     id: SpaceId,
     journal_gap_gen: u64,
-    root: commonfabric_core_store::instances::Instance,
+    landing: Option<Instance>,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
     link_reads: Arc<std::sync::Mutex<LinkReads>>,
@@ -569,9 +569,6 @@ pub(super) fn handles(
         ClientMessage::Unsubscribe(m) if directory(m.sub_id) => return false,
         _ => {}
     }
-    // The engine owns one configured installation per lineage. Directory
-    // instances keep their own bindings and row ownership, even when the
-    // owner designates one as the space's landing page.
     if let Some(id) = match message {
         ClientMessage::Subscribe(m) => Some(&m.instance),
         ClientMessage::Event(m) => Some(&m.instance),
@@ -608,36 +605,7 @@ pub(super) fn handles(
             && !(plan.plan.reads_space_members()
                 && plan.plan.queries.values().any(|q| q.reads_presence())))
         || needs_user_projection(&plan.plan, peer)
-        || plan.plan.templates.values().any(|t| proposes_space_act(&t.root))
-        || install::configured(live.core.store(), plan.plan.header.lineage)
-            .is_ok_and(|configured| configured.is_none_or(|c| c.id.as_bytes() != &instance))
-        // A followed root may have a release lock without source or a
-        // configured installation. The directory owns those input bindings.
-        && (commonfabric_core_exec::space_instance::following::release_bytes(
-                live.core.store(), plan.hash).is_ok_and(|bytes| bytes.is_some())
-            || live
-            .reader
-            .borrow_mut()
-            .read(|s| {
-                let Some(root) = s.root_instance()? else {
-                    return Ok(true);
-                };
-                // A scalar-bound root can lazily acquire its installation on first open.
-                Ok(root.id.as_bytes() != &instance
-                    || s.has_root_event()?
-                    || super::application::inputs::uses_roles(&plan.plan)
-                    || !plan.plan.interface.requires.is_empty()
-                    || plan.plan.inputs.values().any(|i| {
-                        matches!(
-                            plan.plan.types[i.ty.0 as usize],
-                            commonfabric_core_ir::plan::TypeDef::Reference {
-                                kind: commonfabric_core_ir::plan::RefKind::Collection { .. }
-                                    | commonfabric_core_ir::plan::RefKind::Members { .. }
-                            }
-                        )
-                    }))
-            })
-            .unwrap_or(false)))
+        || plan.plan.templates.values().any(|t| proposes_space_act(&t.root)))
     {
         return false;
     }
@@ -718,7 +686,7 @@ impl Live {
         if self
             .engine
             .as_ref()
-            .is_some_and(|engine| Some(engine.root) != root)
+            .is_some_and(|engine| engine.landing != root)
         {
             self.retire_engine()?;
         }
@@ -733,23 +701,12 @@ impl Live {
     ) -> HostResult<Self> {
         let id = self.core.space_id();
         let root = self.reader.borrow_mut().read(|s| s.root_instance())?;
-        let Some(root) = root.filter(|row| {
-            self.inspect_plan(peer, *row.id.as_bytes(), |_, _| ())
-                .is_some()
-        }) else {
-            peer.refuse(&crate::http::socket::Request::View(
-                message,
-                Default::default(),
-            ));
-            return Ok(self);
-        };
         let target = match &message {
             ClientMessage::Subscribe(m) => Some(m.instance.as_slice()),
             ClientMessage::Event(m) => Some(m.instance.as_slice()),
             _ => None,
         };
         if let Some(bytes) = target
-            && bytes != root.id.as_bytes()
             && bytes
                 .try_into()
                 .ok()
@@ -761,10 +718,11 @@ impl Live {
             ));
             return Ok(self);
         }
+        let target = target.map(<[u8; 32]>::try_from).transpose()?;
         let actor = peer.session.principal;
         let writing =
             matches!(&message, ClientMessage::Event(m) if !crate::exec_core::is_refresh(m));
-        self.retire_replaced_root(Some(root))?;
+        self.retire_replaced_root(root)?;
         let (mut store, resume) = self.core.pause_rows()?;
         let opening = self.engine.is_none();
         if opening {
@@ -888,7 +846,7 @@ impl Live {
             self.core = resume(store)?;
         }
         if writing {
-            self.publish_response(*root.id.as_bytes())?;
+            self.publish_response(target.ok_or("Missing event instance")?)?;
         }
         Ok(self)
     }
@@ -952,20 +910,22 @@ impl Engine {
     fn open(
         mut store: Store,
         directory: &Shared,
-        root: Instance,
+        root: Option<Instance>,
         actor: PrincipalId,
         limits: Limits,
         generation: u64,
         existing: Option<ExecSpaceCore>,
     ) -> HostResult<(Self, Store)> {
         let policy = &directory.policy;
-        let assets = PlanAssets::from_store(&store, root.plan)?;
-        let seed = install::bindings(
-            &store,
-            assets.entries[&root.plan].installed.verified().executable(),
-        )?;
         let founder = store.root_founder()?.unwrap_or(actor);
         let space = SpaceInstance::open(store, policy.sender_role)?;
+        let assets = PlanAssets::directory(&space, root)?;
+        let seed = match root.and_then(|r| assets.root(r.plan)) {
+            Some(asset) => {
+                install::bindings(space.store(), asset.installed.verified().executable())?
+            }
+            None => Default::default(),
+        };
         let id = space.space_id();
         let mut principals: Vec<_> = space
             .members(founder)
@@ -985,7 +945,7 @@ impl Engine {
             limits,
         };
         let queue = config.queue(true)?;
-        let members = super::application::Members::new(space.store(), &assets, &seed)?;
+        let members = super::application::Members::new(space.store(), &assets)?;
         let mut core = if let Some(mut core) = existing {
             core.configure_directory(assets, principals, seed);
             core
@@ -1002,7 +962,7 @@ impl Engine {
                 *ceiling,
             );
         }
-        core.bind_directory_instances(&space);
+        core.bind_directory_instances(&space)?;
         store = space.into_store()?;
         core.route_roots(
             id,
@@ -1023,7 +983,7 @@ impl Engine {
             Engine {
                 journal_gap_gen: 0,
                 id,
-                root,
+                landing: root,
                 queue,
                 core: core.into(),
                 worlds: directory.worlds.attach(id)?,
@@ -1344,7 +1304,7 @@ impl Interrupted {
         generation: u64,
         start: usize,
     ) -> HostResult<()> {
-        let root = store.read(|s| s.root_instance())?.ok_or("Missing root")?;
+        let root = store.read(|s| s.root_instance())?;
         let (mut engine, store) = Engine::open(
             store,
             directory,
@@ -1682,12 +1642,12 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let mut engine = Engine {
         journal_gap_gen: 0,
         id: [1; 32],
-        root: Instance {
+        landing: Some(Instance {
             id,
             plan: hash,
             owner: None,
             lineage,
-        },
+        }),
         queue: queue.clone(),
         clients: Default::default(),
         link_reads: Default::default(),
@@ -2707,3 +2667,7 @@ mod recovery {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/support/instance_engine.rs"]
+mod instance_engine;

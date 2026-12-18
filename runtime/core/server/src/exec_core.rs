@@ -153,7 +153,7 @@ struct Peer {
     demand: BTreeMap<u32, Demand>,
 }
 
-/// One installed instance per lineage, with independent session release history.
+/// Installed instances share verified plans and retain independent input bindings.
 pub struct BrowserBindings {
     directory_image: Option<MemoryImage>,
     directory_instances: Option<BTreeSet<Id>>,
@@ -175,7 +175,7 @@ pub struct BrowserBindings {
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
-    installations: BTreeMap<LineageId, install::State>,
+    installations: BTreeMap<[u8; 32], install::State>,
     root: Option<image::Root>,
     supplied: Arc<std::sync::RwLock<BTreeMap<PrincipalId, u32>>>,
 }
@@ -426,11 +426,14 @@ impl BrowserBindings {
         for (_, asset) in self.assets.installed_plans() {
             let verified = asset.installed.verified();
             let plan = verified.executable();
-            let state = &self.installations[&plan.header.lineage];
+
             for &relation in plan.relations.keys() {
                 let k = key(plan, relation);
                 self.indexes.insert(k, store.indexes(k)?);
             }
+            let Some(state) = self.configured_state(plan.header.lineage) else {
+                continue;
+            };
             let mut seeds = self.initial_rows(plan, state, &labels)?;
             store.record_installation(plan.header.lineage, &state.descriptor)?;
             store.read(|s| {
@@ -452,6 +455,12 @@ impl BrowserBindings {
             }
         }
         Ok(())
+    }
+
+    fn configured_state(&self, lineage: LineageId) -> Option<&install::State> {
+        self.installations
+            .values()
+            .find(|s| s.lineage == lineage && s.selection.directory.is_none())
     }
 
     fn prepare_labels(&self, store: &mut Store) -> HostResult<LabelStore> {
@@ -485,10 +494,29 @@ impl BrowserBindings {
     ) -> HostResult<()> {
         let mut initial = Vec::new();
         for (_, asset) in self.assets.installed_plans() {
+            let plan = asset.installed.verified().executable();
+            let rosters: BTreeSet<_> = self
+                .installations
+                .values()
+                .filter(|s| s.lineage == plan.header.lineage)
+                .map(|state| {
+                    state
+                        .selection
+                        .directory
+                        .as_ref()
+                        .map(|d| &d.roles)
+                        .filter(|r| !r.is_empty())
+                })
+                .collect();
             for &principal in principals {
-                let plan = asset.installed.verified().executable();
+                let name = subject(principal);
                 for def in plan.policies.values() {
-                    initial.push(self.policy_label(plan, def, &subject(principal))?);
+                    for roster in &rosters {
+                        initial.push(match roster {
+                            Some(roles) => audience(def, &name, roles)?,
+                            None => self.policy_label(plan, def, &name)?,
+                        });
+                    }
                 }
             }
         }
@@ -532,27 +560,53 @@ impl BrowserBindings {
 
     fn policy(
         &self,
+        instance: [u8; 32],
         plan: &ExecutablePlan,
         labels: &LabelStore,
         actor: ActingSession,
         time: i64,
     ) -> HostResult<BrowserPolicy> {
+        let state = self
+            .installations
+            .get(&instance)
+            .filter(|s| s.lineage == plan.header.lineage)
+            .ok_or("Unknown instance")?;
         let name = subject(actor.principal);
         let mut policy = BrowserPolicy {
             viewer_role: role(actor.principal, &self.roots.roles),
             time: time.max(0) as u64 / 1000,
             position: labels.position(),
-            inputs: self.installations[&plan.header.lineage].inputs.clone(),
-            instance: self.installations[&plan.header.lineage].owner,
+            inputs: state.inputs.clone(),
+            instance,
             partition: partition(actor.principal),
             ..Default::default()
         };
-        for (&id, def) in &plan.policies {
-            let binding = class(labels, self.policy_label(plan, def, &name)?)?;
-            policy.bindings.insert(id, binding);
-            let floors = integrity_floor(&def.integrity, &name)?;
-            if !floors.is_empty() {
-                policy.floors.insert(id, floors);
+        if let Some(directory) = &state.selection.directory {
+            let clearance = crate::describe::clearance_at(actor.principal, labels, policy.time);
+            for binding in directory.bindings.values() {
+                crate::directory::application::inputs::readable(binding, labels, &clearance)
+                    .ok_or("Instance input unavailable")?;
+            }
+        }
+        if let Some(directory) = &state.selection.directory
+            && !directory.roles.is_empty()
+        {
+            crate::directory::application::inputs::bind_roster(
+                plan,
+                &directory.roles,
+                &mut policy,
+                labels,
+                actor.principal,
+            )
+            .ok_or("Invalid role bindings")?;
+        } else {
+            for (&id, def) in &plan.policies {
+                let binding = class(labels, self.policy_label(plan, def, &name)?)?;
+                policy.bindings.insert(id, binding);
+                let floors = integrity_floor(&def.integrity, &name)?;
+                if !floors.is_empty() {
+                    policy.floors.insert(id, floors);
+                }
             }
         }
         policy.policy_space =
@@ -601,8 +655,40 @@ fn encode_first(
     Ok(reply)
 }
 
-fn visible(plan: &ExecutablePlan, r: RelationId, row: &image::Row, p: PrincipalId) -> bool {
-    visible_to(plan.relations[&r].scope, row.partition, row.owner, p)
+#[derive(Clone)]
+struct Reader {
+    principal: PrincipalId,
+    selection: Arc<install::Selection>,
+}
+
+impl From<PrincipalId> for Reader {
+    fn from(principal: PrincipalId) -> Self {
+        Self {
+            principal,
+            selection: Default::default(),
+        }
+    }
+}
+
+impl Reader {
+    fn visible(&self, plan: &ExecutablePlan, r: RelationId, row: &image::Row) -> bool {
+        self.selection.visible(
+            r,
+            plan.relations[&r].scope,
+            row.partition,
+            row.owner,
+            self.principal,
+        )
+    }
+}
+
+impl BrowserBindings {
+    fn reader(&self, principal: PrincipalId, instance: [u8; 32]) -> Reader {
+        Reader {
+            principal,
+            selection: self.installations[&instance].selection.clone(),
+        }
+    }
 }
 
 fn visible_to(scope: Scope, part: u32, owner: [u8; 32], p: PrincipalId) -> bool {
@@ -840,7 +926,13 @@ impl BrowserBindings {
             return decline(ReasonClass::NotFound);
         }
         if refresh {
-            let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
+            let policy = self.policy(
+                request.target.instance,
+                plan,
+                labels,
+                actor,
+                request.admitted_at_ms(),
+            )?;
             let Some(demands) = self.event_demands(actor) else {
                 return decline(ReasonClass::NotFound);
             };
@@ -931,10 +1023,16 @@ impl BrowserBindings {
                 );
             }
         }
-        let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
+        let policy = self.policy(
+            request.target.instance,
+            plan,
+            labels,
+            actor,
+            request.admitted_at_ms(),
+        )?;
         let mut guard = worlds.project(
             &verified,
-            actor.principal,
+            self.reader(actor.principal, policy.instance),
             &policy,
             labels,
             self.root.as_ref().ok_or("Missing image")?,
@@ -948,6 +1046,9 @@ impl BrowserBindings {
         let homes = self.roots.attach(actor, plan, world);
         let (mut session, viewer) =
             checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        if let Some(directory) = &self.installations[&policy.instance].selection.directory {
+            session.bind_owner(subject(directory.creator).as_str().into());
+        }
         if let Some(auth) = self.roots.sessions.get(&actor.id) {
             session.bind_session_key(auth.signer().as_str().into());
         }
@@ -955,7 +1056,12 @@ impl BrowserBindings {
             let Some(submission) = Submission::decode(&message.arguments) else {
                 return decline(ReasonClass::Invalid);
             };
-            let Some(input) = self.editor_input(actor, submission.editor, verified.hash()) else {
+            let Some(input) = self.editor_input(
+                actor,
+                submission.editor,
+                verified.hash(),
+                &request.target.instance,
+            ) else {
                 return decline(ReasonClass::NotFound);
             };
             if !self.roots.can_read(actor)
@@ -1280,7 +1386,11 @@ impl BrowserBindings {
             if demand.children.contains(&hash) && self.assets.installed_plan(hash).is_some() {
                 policy.targets.insert(
                     hash,
-                    Id::from_bytes(self.installations[&child.header.lineage].owner),
+                    Id::from_bytes(
+                        self.configured_state(child.header.lineage)
+                            .ok_or("Missing child target")?
+                            .owner,
+                    ),
                 );
             }
             policy.children.insert(hash, inputs);
@@ -1307,9 +1417,24 @@ impl BrowserBindings {
             .installed
             .verified();
         let plan = verified.executable();
-        let mut policy = self.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
+        let mut policy = self.policy(
+            *row.id.as_bytes(),
+            plan,
+            read.labels,
+            actor,
+            policy_time(read.sequencer)?,
+        )?;
         let subscription = subscription(request, row)?;
-        let mut demand = Demand::new(&self.assets, plan, subscription.clone(), &policy)?;
+        let mut demand = Demand::new(
+            &self.assets,
+            plan,
+            subscription.clone(),
+            &policy,
+            self.installations[&policy.instance]
+                .selection
+                .directory
+                .is_some(),
+        )?;
         demand.request_id = request.request_id;
         demand.parameters.clone_from(&request.parameters);
         demand.role_revision = self.publication.role_revision;
@@ -1335,6 +1460,7 @@ impl BrowserBindings {
             }) = plan.queries[&def.query].nodes.first()
                 && !plan.relations[relation].indexes.is_empty()
                 && image.sequenced().relation(key(plan, *relation)).is_none()
+                && !self.installations[&policy.instance].selection.scoped()
                 && projection::indexed(
                     &verified,
                     def.query,
@@ -1372,12 +1498,13 @@ impl BrowserBindings {
             store,
             plan,
             required,
-            (!demand.remote.is_empty()).then_some(world::Hydration {
-                worlds: read.worlds,
-                query: &query,
-                verified: &verified,
-                demand: &mut demand,
-            }),
+            (!demand.remote.is_empty() && !self.installations[&policy.instance].selection.scoped())
+                .then_some(world::Hydration {
+                    worlds: read.worlds,
+                    query: &query,
+                    verified: &verified,
+                    demand: &mut demand,
+                }),
             None,
         )?;
         query.root = image.sequenced();
@@ -1388,14 +1515,19 @@ impl BrowserBindings {
         let mut rows = world::rows(
             image.sequenced(),
             plan,
-            actor.principal,
+            self.reader(actor.principal, policy.instance),
             demand.relations.iter().copied(),
         )?;
         for row in &mut rows {
             demand.mask_editor(plan, &policy.inputs, row);
         }
         self.bind_slots(&mut policy, &demand, &applied)?;
-        let support = demand.support(image.sequenced(), plan, actor.principal, &rows)?;
+        let support = demand.support(
+            image.sequenced(),
+            plan,
+            self.reader(actor.principal, policy.instance),
+            &rows,
+        )?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         self.roots
@@ -1561,6 +1693,10 @@ impl BrowserBindings {
                     .verified();
                 let plan = verified.executable();
                 let root = self.root.as_ref().ok_or("Missing image")?;
+                let viewer = self.reader(
+                    peer.actor.principal,
+                    demand.subscription.instance.as_slice().try_into()?,
+                );
                 let mut edits = Vec::new();
                 for &(k, id) in changed {
                     if k.lineage != plan.header.lineage || !demand.relations.contains(&k.relation) {
@@ -1570,12 +1706,12 @@ impl BrowserBindings {
                     let current = source
                         .slot(&id)
                         .and_then(|slot| source.row(slot))
-                        .filter(|row| visible(plan, k.relation, row, peer.actor.principal))
+                        .filter(|row| viewer.visible(plan, k.relation, row))
                         .map(|row| {
                             let mut row = confirmed_row(k.relation, row);
                             demand.mask_editor(
                                 plan,
-                                &self.installations[&k.lineage].inputs,
+                                &self.installations[demand.subscription.instance.as_slice()].inputs,
                                 &mut row,
                             );
                             row
@@ -1598,13 +1734,9 @@ impl BrowserBindings {
                                 || demand.targets.contains(&k.relation))
                     })
                 {
-                    let rows = world::rows(
-                        root,
-                        plan,
-                        peer.actor.principal,
-                        demand.relations.iter().copied(),
-                    )?;
-                    let support = demand.support(root, plan, peer.actor.principal, &rows)?;
+                    let rows =
+                        world::rows(root, plan, viewer.clone(), demand.relations.iter().copied())?;
+                    let support = demand.support(root, plan, viewer, &rows)?;
                     let ids = support.iter().map(|r| r.row.id).collect::<BTreeSet<_>>();
                     for old in peer
                         .recipient
@@ -1626,7 +1758,13 @@ impl BrowserBindings {
                         }
                     }
                 }
-                let mut policy = self.policy(plan, labels, peer.actor, delivery_time)?;
+                let mut policy = self.policy(
+                    demand.subscription.instance.as_slice().try_into()?,
+                    plan,
+                    labels,
+                    peer.actor,
+                    delivery_time,
+                )?;
                 let role_changed = demand.viewer_role != policy.viewer_role
                     || (plan.reads_space_members()
                         && demand.role_revision != self.publication.role_revision);
@@ -1899,7 +2037,9 @@ impl Bindings for BrowserBindings {
     fn current_event(&self, event: &AdmittedRequest, hash: PlanHash) -> bool {
         self.assets.installed_plan(hash).is_some_and(|asset| {
             let lineage = asset.installed.verified().header.lineage;
-            self.installations[&lineage].owner == event.target.instance
+            self.installations
+                .get(&event.target.instance)
+                .is_some_and(|s| s.lineage == lineage)
         })
     }
 
@@ -2040,6 +2180,7 @@ impl Bindings for BrowserBindings {
             .verified();
         let plan = verified.executable();
         let policy = self.policy(
+            *row.id.as_bytes(),
             plan,
             labels,
             actor,
@@ -2048,7 +2189,16 @@ impl Bindings for BrowserBindings {
                 .as_millis()
                 .try_into()?,
         )?;
-        let demand = Demand::new(&self.assets, plan, subscription(request, row)?, &policy)?;
+        let demand = Demand::new(
+            &self.assets,
+            plan,
+            subscription(request, row)?,
+            &policy,
+            self.installations[&policy.instance]
+                .selection
+                .directory
+                .is_some(),
+        )?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
         if !plan.interface.text_contracts.is_empty() {
@@ -2061,13 +2211,17 @@ impl Bindings for BrowserBindings {
                         .keys()
                         .any(|id| plan.interface.text_contracts.contains_key(id))
                 {
-                    let inputs = &self.installations[&provider.header.lineage].inputs;
+                    let inputs = self
+                        .installations
+                        .values()
+                        .filter(|s| s.lineage == provider.header.lineage)
+                        .flat_map(|s| s.inputs.values());
                     world::promote(
                         &self.publication.dependencies,
                         image,
                         store,
                         &provider,
-                        inputs.values().map(|f| f.relation).collect(),
+                        inputs.map(|f| f.relation).collect(),
                     )?;
                 }
             }
@@ -2121,15 +2275,22 @@ impl Bindings for BrowserBindings {
                 }
                 handler
             };
-            pending.push((hash, handler));
+            pending.push((event.target.instance, hash, handler));
         }
-        while let Some((hash, handler)) = pending.pop() {
-            if !visited.insert((hash, handler)) {
-                continue;
-            }
+        while let Some((instance, hash, handler)) = pending.pop() {
             let verified = self.assets.entries[&hash].installed.verified();
             let plan = verified.executable();
-            let mut required = self.installations[&plan.header.lineage]
+            if !visited.insert((instance, hash, handler)) {
+                continue;
+            }
+            let Some(state) = self
+                .installations
+                .get(&instance)
+                .filter(|s| s.lineage == plan.header.lineage)
+            else {
+                continue;
+            };
+            let mut required = state
                 .inputs
                 .values()
                 .map(|binding| binding.relation)
@@ -2155,7 +2316,7 @@ impl Bindings for BrowserBindings {
             for target in &effects.sends {
                 dispatch::prepare(
                     store,
-                    &self.seed,
+                    state,
                     &self.assets,
                     &verified,
                     target,
@@ -2215,10 +2376,16 @@ impl Bindings for BrowserBindings {
             relations.into_iter().collect(),
         )?;
         let actor = request.session;
-        let policy = self.policy(plan, read.labels, actor, request.admitted_at_ms())?;
+        let policy = self.policy(
+            request.target.instance,
+            plan,
+            read.labels,
+            actor,
+            request.admitted_at_ms(),
+        )?;
         let projection = &mut *read.worlds.project(
             &verified,
-            actor.principal,
+            self.reader(actor.principal, policy.instance),
             &policy,
             read.labels,
             image.sequenced(),
@@ -2271,7 +2438,7 @@ impl Bindings for BrowserBindings {
         let targets = self
             .installations
             .iter()
-            .map(|(&lineage, state)| (state.owner, lineage))
+            .map(|(&instance, state)| (instance, state.lineage))
             .collect::<BTreeMap<_, _>>();
         let supplied = self.supplied.clone();
         let roles = self.roots.roles.clone();
@@ -2940,7 +3107,7 @@ impl ExecSpaceCore {
             .read()
             .map_err(|_| "Supplier lock poisoned")?
             .contains_key(&actor);
-        if !known && role(actor, &self.bindings.roots.roles) >= Some(Role::Writer) {
+        if !known && role(actor, &self.bindings.roots.roles).is_some_and(Role::can_read) {
             self.bindings.register_principals(store, labels, &[actor])?;
         }
         Ok(())
@@ -2951,9 +3118,10 @@ impl ExecSpaceCore {
     pub(crate) fn bind_directory_instances(
         &mut self,
         space: &commonfabric_core_exec::space_instance::SpaceInstance,
-    ) {
-        self.bindings.directory_instances = (!self.bindings.seed.members.is_empty())
-            .then(|| space.rule_instances().map(|i| i.instance_id).collect());
+    ) -> HostResult<()> {
+        self.bindings.directory_instances =
+            Some(space.rule_instances().map(|i| i.instance_id).collect());
+        self.bindings.directory_states(space)
     }
 
     pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {

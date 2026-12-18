@@ -368,7 +368,7 @@ enum SnapshotRows {
     },
     Resident {
         root: Arc<image::Root>,
-        principal: PrincipalId,
+        reader: Reader,
         relations: BTreeSet<RelationId>,
         classes: BTreeMap<u32, usize>,
     },
@@ -380,7 +380,7 @@ fn class_counts(
     prior: Option<&Snapshot>,
     changed: Option<&[commonfabric_core_store::sequencer::RowKey]>,
     image: &image::Root,
-    principal: PrincipalId,
+    reader: &Reader,
     plan: &ExecutablePlan,
     relations: &BTreeSet<RelationId>,
 ) -> HostResult<BTreeMap<u32, usize>> {
@@ -396,7 +396,7 @@ fn class_counts(
                 let source = root.relation(k)?;
                 source
                     .unindexed_row(source.slot(&id)?)
-                    .filter(|r| visible(plan, k.relation, r, principal))
+                    .filter(|r| reader.visible(plan, k.relation, r))
             };
             if let Some(old) = row(root) {
                 for id in row_classes(&old) {
@@ -416,7 +416,7 @@ fn class_counts(
         return Ok(counts);
     }
     let mut counts = BTreeMap::new();
-    for row in world::rows(image, plan, principal, relations.iter().copied())? {
+    for row in world::rows(image, plan, reader.clone(), relations.iter().copied())? {
         for id in row_classes(&row.row) {
             *counts.entry(id).or_default() += 1;
         }
@@ -679,11 +679,24 @@ impl wish::Root for Snapshot {
             SnapshotRows::Dynamic { rows, .. } => rows.clone(),
             SnapshotRows::Resident {
                 root,
-                principal,
+                reader,
                 relations,
                 ..
-            } => world::rows(root, &self.plan(), *principal, relations.iter().copied())
-                .map_err(|_| Refusal::Refused)?,
+            } => {
+                let mut rows = world::rows(
+                    root,
+                    &self.plan(),
+                    reader.clone(),
+                    relations.iter().copied(),
+                )
+                .map_err(|_| Refusal::Refused)?;
+                if let Some(directory) = &reader.selection.directory {
+                    directory
+                        .bind(&self.plan(), &policy, &mut rows)
+                        .map_err(|_| Refusal::Refused)?;
+                }
+                rows
+            }
         };
         client::materialize(&policy, &self.plan(), rows, labels, &classes)
     }
@@ -823,7 +836,9 @@ impl BrowserBindings {
         let mut instances = Vec::new();
         for (&hash, asset) in self.assets.installed_plans() {
             let lineage = asset.installed.verified().header.lineage;
-            let state = &self.installations[&lineage];
+            let Some(state) = self.configured_state(lineage) else {
+                continue;
+            };
             state.apply_bindings(
                 store,
                 lineage,
@@ -848,6 +863,7 @@ impl BrowserBindings {
                 w.install_root_candidate(*instance)?;
             }
             if new
+                && self.directory_instances.is_none()
                 && owner.is_some()
                 && let [root] = roots.as_slice()
             {
@@ -870,8 +886,8 @@ impl BrowserBindings {
                 && self.assets.root(row.plan).is_some()
                 && self
                     .installations
-                    .get(&row.lineage)
-                    .is_some_and(|state| &state.owner == row.id.as_bytes())
+                    .get(row.id.as_bytes())
+                    .is_some_and(|state| state.lineage == row.lineage)
         })
         .ok_or_else(|| "Unknown instance".into())
     }
@@ -892,10 +908,13 @@ impl BrowserBindings {
         let inputs = &plan.views[&id].inputs;
         let mut reads = demand::collections(plan, inputs.iter().cloned());
         for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
-            if let ViewInput::Binding { input } = dependency
-                && let Some(field) = self.installations[&plan.header.lineage].inputs.get(&input)
-            {
-                reads.insert(field.relation);
+            if let ViewInput::Binding { input } = dependency {
+                reads.extend(
+                    self.installations
+                        .values()
+                        .filter(|s| s.lineage == plan.header.lineage)
+                        .filter_map(|s| s.inputs.get(&input).map(|f| f.relation)),
+                );
             }
         }
         demand::include_targets(plan, &mut reads);
@@ -929,7 +948,7 @@ impl BrowserBindings {
             .flat_map(|&id| self.export_reads(&plan, id))
             .collect::<BTreeSet<_>>();
         relations.extend(
-            self.installations[&plan.header.lineage]
+            self.installations[root.id.as_bytes()]
                 .inputs
                 .values()
                 .map(|f| f.relation),
@@ -1005,7 +1024,7 @@ impl BrowserBindings {
             relations.extend(reads);
         }
         relations.extend(
-            self.installations[&plan.header.lineage]
+            self.installations[instance.id.as_bytes()]
                 .inputs
                 .values()
                 .map(|f| f.relation),
@@ -1017,6 +1036,7 @@ impl BrowserBindings {
                 continue;
             }
             let policy = self.policy(
+                *instance.id.as_bytes(),
                 plan,
                 labels,
                 ActingSession {
@@ -1032,17 +1052,21 @@ impl BrowserBindings {
                 prior.map(Arc::as_ref),
                 changed,
                 image,
-                principal,
+                &self.reader(principal, policy.instance),
                 plan,
                 &relations,
             )?;
-            let mut classes = table(labels, &policy, &[])?;
+            let mut seeds = vec![];
+            if let Some(directory) = &self.installations[&policy.instance].selection.directory {
+                directory.bind(plan, &policy, &mut seeds)?;
+            }
+            let mut classes = table(labels, &policy, &seeds)?;
             for &id in counts.keys() {
                 classes.insert(id, portable_class(labels, id)?);
             }
             let rows = SnapshotRows::Resident {
                 root: root.clone(),
-                principal,
+                reader: self.reader(principal, policy.instance),
                 relations: relations.clone(),
                 classes: counts,
             };

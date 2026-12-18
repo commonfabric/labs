@@ -2716,8 +2716,7 @@ impl Shared {
             Request::Source(m) if access.is_owner() => {
                 let (reply, changed) = live.source_request(peer, m, &extensions, compiled.save)?;
                 if changed && branch.is_none() && live.engine.is_some() {
-                    let root = live.reader.get_mut().read(|s| s.root_instance())?;
-                    live.retire_replaced_root(root)?;
+                    live.retire_engine()?;
                 }
                 if let Some(bytes) = reply {
                     peer.send(bytes);
