@@ -892,8 +892,9 @@ describe("runner-view", () => {
             const [first, second] = outlines(elements.chrome);
             browser.frame();
             expect(shown(elements)).toEqual([
-              { x: first.x, y: first.y, r: 8, color: runColor(board, "7"), generation: 0, clip: null },
-              { x: second.x, y: second.y, r: 8, color: runColor(board, "8"), generation: 0, clip: null },
+              // Each ball covers its slot's ring, a pixel wide, whole.
+              { x: first.x, y: first.y, r: first.r + 0.5, color: runColor(board, "7"), generation: 0, clip: null },
+              { x: second.x, y: second.y, r: second.r + 0.5, color: runColor(board, "8"), generation: 0, clip: null },
             ]);
             expect(browser.framesAsked).toBe(0);
           });
@@ -918,7 +919,7 @@ describe("runner-view", () => {
             browser.frameUntil(() => browser.framesAsked === 0);
             const after = onlyBall(elements);
             expect(after.x).toBeGreaterThan(moving.x);
-            expect([after.x - before.x, after.y - before.y, after.r]).toEqual([24, 0, 8]);
+            expect([after.x - before.x, after.y - before.y, after.r]).toEqual([24, 0, 10]);
           });
 
           it("puts a running job in its new slot at once while the view is to stay still", () => {
@@ -942,7 +943,7 @@ describe("runner-view", () => {
               browser.frame();
               const first = onlyBall(elements).r;
               browser.frameUntil(() => browser.framesAsked === 0);
-              expect([first < 8, onlyBall(elements).r]).toEqual([!still, 8]);
+              expect([first < 10, onlyBall(elements).r]).toEqual([!still, 10]);
             }
           });
 
@@ -958,8 +959,8 @@ describe("runner-view", () => {
             const growing = onlyBall(elements).r;
             browser.frameUntil(() => browser.framesAsked === 0);
             expect(crowded).toBeLessThan(growing);
-            expect(growing).toBeLessThan(8);
-            expect(onlyBall(elements).r).toBe(8);
+            expect(growing).toBeLessThan(10);
+            expect(onlyBall(elements).r).toBe(10);
           });
 
           it("draws its balls again once the browser restores a WebGL context it lost, and not before", () => {
@@ -1257,7 +1258,7 @@ describe("runner-view", () => {
         });
 
         describe("pointing", () => {
-          it("names a running job's ball pointed at, with the pointer cursor, and its slot's runner around it", () => {
+          it("names a running job's ball pointed at, with the pointer cursor, over all of its slot's ring, and its slot's runner only in the slot's corners", () => {
             const elements = mount();
             const { view } = viewOf(elements);
             view.show(boardOf([job(1, 7, { name: "build", runner: "ci-mac-01-1" })]), noOutcome, true);
@@ -1265,8 +1266,12 @@ describe("runner-view", () => {
             const ball = onlyBall(elements);
             pointAt(elements.board, ball.x, ball.y);
             expect([named(elements), elements.board.style.cursor]).toEqual([DESCRIPTION, "pointer"]);
+            // The slot's ring, which the ball covers.
+            const [ring] = outlines(elements.chrome);
+            pointAt(elements.board, ring.x - ring.r, ring.y);
+            expect([named(elements), elements.board.style.cursor]).toEqual([DESCRIPTION, "pointer"]);
             // The corner of the slot, outside the ball.
-            pointAt(elements.board, ball.x - 7.5, ball.y - 7.5);
+            pointAt(elements.board, ball.x - ball.r + 1, ball.y - ball.r + 1);
             expect([named(elements), elements.board.style.cursor]).toEqual(["ci-mac-01-1: running a job", ""]);
           });
 
@@ -1314,18 +1319,28 @@ describe("runner-view", () => {
             ]);
           });
 
-          it("names the slot of a runner out of service, idle, offline, or finishing a job", () => {
+          it("names the slot of a runner out of service or offline, and adds it to what the ball of a job such a runner runs says", () => {
             const elements = mount();
             const { view } = viewOf(elements);
-            const runners = [runner("ci-mac-01-1"), runner("ci-mac-01-2", false)].map((one) => ({ ...one, outOfService: true }));
-            view.show(boardOf([job(1, 7, { runner: "ci-mac-01-1" })], { runners }), noOutcome, true);
+            const runners = [
+              ...[runner("ci-mac-01-1"), runner("ci-mac-01-2", false)].map((one) => ({ ...one, outOfService: true })),
+              runner("ci-mac-01-3", false),
+            ];
+            view.show(
+              boardOf([job(1, 7, { runner: "ci-mac-01-1" }), job(2, 7, { runner: "ci-mac-01-3" })], { runners }),
+              noOutcome,
+              true,
+            );
             browser.frame();
-            const names = outlines(elements.chrome).map(({ x, y, r }) => {
-              // The slot's edge, outside the ball it may hold.
-              pointAt(elements.board, x - r * 0.8, y - r * 0.8);
+            const names = outlines(elements.chrome).map(({ x, y }) => {
+              pointAt(elements.board, x, y);
               return named(elements);
             });
-            expect(names).toEqual(["ci-mac-01-1: out of service, finishing a job", "ci-mac-01-2: out of service, offline"]);
+            expect(names).toEqual([
+              "labs · CI on main @ aaaaaaa\njob 1\nRunning on ci-mac-01-1\nci-mac-01-1: out of service, finishing a job",
+              "ci-mac-01-2: out of service, offline",
+              "labs · CI on main @ aaaaaaa\njob 2\nRunning on ci-mac-01-3\nci-mac-01-3: offline",
+            ]);
           });
 
           it("hides the tooltip, and clears the cursor, once the pointer moves off a ball to empty board, or off the board", () => {
@@ -1376,7 +1391,8 @@ describe("runner-view", () => {
               expect(named(elements)).toBe(DESCRIPTION);
               expect(elements.tooltip.style.left).toBe(`${ball.x * scale + 12}px`);
               clickAt(elements.board, x, y);
-              clickAt(elements.board, x - 10 * scale, y);
+              // Just outside the ball, which opens nothing.
+              clickAt(elements.board, x - (ball.r + 2) * scale, y);
               expect(opened).toEqual(["https://github.com/acme/labs/actions/runs/7/job/1"]);
             }
           });

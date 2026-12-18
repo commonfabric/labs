@@ -356,11 +356,11 @@ export function layoutBoard(
           box.slots.forEach((slot, i) => {
             const at = origin(i);
             layout.slots.push({ slot, rect: rect(at.x, at.y, slotSize, slotSize) });
-            if (slot.job) layout.tokens.set(slot.job.id, rect(at.x + rim, at.y + rim, size, size));
+            if (slot.job) layout.tokens.set(slot.job.id, rect(at.x, at.y, slotSize, slotSize));
           });
           box.jobs.forEach((job, i) => {
             const at = origin(box.slots!.length + i);
-            layout.tokens.set(job.id, rect(at.x + rim, at.y + rim, size, size));
+            layout.tokens.set(job.id, rect(at.x, at.y, slotSize, slotSize));
           });
         } else {
           box.jobs.forEach((job, i) => {
