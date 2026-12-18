@@ -33,6 +33,12 @@ pub(super) enum Projection {
     Element,
 }
 
+#[derive(Clone, Default)]
+struct Allocation {
+    contents: Map<Projection, Allocations>,
+    writes: Trace,
+}
+
 #[derive(Clone)]
 pub(super) struct Value {
     pub id: ValueId,
@@ -42,6 +48,12 @@ pub(super) struct Value {
 }
 
 impl Value {
+    pub(super) fn merge(&mut self, other: &Self) -> bool {
+        let before = self.trace.len();
+        self.trace.extend(other.trace.iter().cloned());
+        self.allocations.merge(&other.allocations) || before != self.trace.len()
+    }
+
     pub(super) fn with_allocations(mut self, allocations: Allocations) -> Self {
         self.allocations = allocations;
         self
@@ -88,7 +100,7 @@ pub(super) struct Frame {
     pub(super) next_allocation: Rc<Cell<usize>>,
     // A field has its own identity. An array index or map key can select
     // any of the values stored in the collection.
-    contents: Map<usize, Map<Projection, Allocations>>,
+    heap: Map<usize, Allocation>,
     pub ready: Set<InputId>,
 }
 
@@ -110,7 +122,7 @@ impl Frame {
             in_loop: false,
             ready: Set::new(),
             next_allocation: Rc::default(),
-            contents: Map::new(),
+            heap: Map::new(),
             env: Map::new(),
             slots: Map::new(),
             snapshots: Map::new(),
@@ -174,9 +186,10 @@ impl Frame {
 
     pub(super) fn store(&mut self, container: &Allocations, at: Projection, value: &Allocations) {
         for &id in &container.ids {
-            self.contents
+            self.heap
                 .entry(id)
                 .or_default()
+                .contents
                 .entry(at)
                 .or_insert_with(Allocations::empty)
                 .merge(value);
@@ -189,11 +202,20 @@ impl Frame {
             all_local: container.all_local,
         };
         for id in &container.ids {
-            if let Some(value) = self.contents.get(id).and_then(|fields| fields.get(&at)) {
+            if let Some(value) = self.heap.get(id).and_then(|site| site.contents.get(&at)) {
                 result.merge(value);
             }
         }
         result
+    }
+
+    /// Includes writes made through aliases since the value was captured.
+    pub(super) fn refresh(&self, value: &mut Value) {
+        for id in &value.allocations.ids {
+            if let Some(site) = self.heap.get(id) {
+                value.trace.extend(site.writes.iter().cloned());
+            }
+        }
     }
 
     // Only the receiver and its transitive containers observe the write.
@@ -205,8 +227,8 @@ impl Frame {
             _ => None,
         };
         let mut parents = Map::<usize, Vec<usize>>::new();
-        for (&id, fields) in &self.contents {
-            for &child in fields.values().flat_map(|v| &v.ids) {
+        for (&id, site) in &self.heap {
+            for &child in site.contents.values().flat_map(|v| &v.ids) {
                 parents.entry(child).or_default().push(id);
             }
         }
@@ -216,6 +238,13 @@ impl Frame {
             if let Some(containers) = parents.get(&id) {
                 pending.extend(containers.iter().copied().filter(|&id| affected.insert(id)));
             }
+        }
+        for &id in &affected {
+            self.heap
+                .entry(id)
+                .or_default()
+                .writes
+                .extend(collection.trace.iter().cloned());
         }
         for binding in self.env.values_mut() {
             // Parameters can have a local slot without a known allocation.
@@ -237,10 +266,14 @@ impl Frame {
     // Loops repeat the transfer while the entry facts grow.
     pub(super) fn merge_bindings(&mut self, inner: &Frame) -> bool {
         let mut changed = false;
-        for (&id, fields) in &inner.contents {
-            let target = self.contents.entry(id).or_default();
-            for (&at, value) in fields {
+        for (&id, site) in &inner.heap {
+            let target = self.heap.entry(id).or_default();
+            let before = target.writes.len();
+            target.writes.extend(site.writes.iter().cloned());
+            changed |= before != target.writes.len();
+            for (&at, value) in &site.contents {
                 changed |= target
+                    .contents
                     .entry(at)
                     .or_insert_with(Allocations::empty)
                     .merge(value);
@@ -258,10 +291,7 @@ impl Frame {
                 }
                 _ => continue,
             };
-            changed |= target.allocations.merge(&value.allocations);
-            let before = target.trace.len();
-            target.trace.extend(value.trace.iter().cloned());
-            changed |= before != target.trace.len();
+            changed |= target.merge(value);
         }
         changed
     }
@@ -1612,7 +1642,7 @@ impl<'a> Lower<'a, '_> {
             in_loop: f.in_loop,
             ready: f.ready.clone(),
             next_allocation: f.next_allocation.clone(),
-            contents: f.contents.clone(),
+            heap: f.heap.clone(),
         };
         inner
             .path
@@ -2172,12 +2202,17 @@ impl<'a> Lower<'a, '_> {
         values: Vec<Binding>,
         signature: &Ty,
     ) -> Result<Option<Value>> {
+        // Calls have separate value slots but share the caller's allocations.
+        inner.next_allocation = f.next_allocation.clone();
+        inner.heap = std::mem::take(&mut f.heap);
         let mut arguments = vec![];
         let captures = self.graph.captures(&key, body)?;
         let mut capture = |inner: &mut Frame, v: &Value| {
             let mut param = inner.param(v.ty);
             arguments.push(v.id);
             param.trace = v.trace.clone();
+            param.allocations = v.allocations.clone();
+            inner.refresh(&mut param);
             param
         };
         for k in captures {
@@ -2186,7 +2221,9 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("pass the projected field as a scalar helper argument"));
                 }
                 let b = if let Binding::Mutable(local, v) = b.clone() {
-                    let value = f.push(v.ty, Operation::LocalGet { local }, v.trace);
+                    let value = f
+                        .push(v.ty, Operation::LocalGet { local }, v.trace)
+                        .with_allocations(v.allocations);
                     Binding::Local(capture(&mut inner, &value))
                 } else if let Binding::Local(v) = b {
                     Binding::Local(capture(&mut inner, v))
@@ -2250,6 +2287,12 @@ impl<'a> Lower<'a, '_> {
             inner.returns = Some(self.scalar(ret)?);
         }
         let result = self.body(&mut inner, body)?;
+        for binding in f.env.values_mut() {
+            if let Binding::Local(value) | Binding::Mutable(_, value) = binding {
+                inner.refresh(value);
+            }
+        }
+        f.heap = std::mem::take(&mut inner.heap);
         f.branch.extend(inner.branch.clone());
         let ty = result
             .as_ref()
@@ -2270,7 +2313,9 @@ impl<'a> Lower<'a, '_> {
             arguments,
         };
         if let Some(v) = result {
-            Ok(Some(f.push(ty, op, v.trace)))
+            Ok(Some(
+                f.push(ty, op, v.trace).with_allocations(v.allocations),
+            ))
         } else {
             f.effect(op);
             Ok(None)

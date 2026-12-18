@@ -1714,6 +1714,49 @@ fn compile_scenario(pattern: &str, test: &str) -> TestPlan {
     .unwrap()
 }
 
+#[cfg(test)]
+fn check_optional_array_push(selection: &str) {
+    let plan = compile_scenario(
+        &r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { title: string }[] };
+const add = handler<{ mode: string }, State>(({ mode }, s) => {
+  let titles: string[] = [];
+  const lookup = new Map<string, string[]>();
+  lookup.set("key", titles);
+  const selected = SELECTION ?? ["fallback"];
+  selected.push(mode);
+  s.items.push({ title: titles.join(",") });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#
+            .replace("SELECTION", selection),
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("push through an optional array", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, { mode: "open" }),
+    ada.sees(app.items, [{ title: "open" }]),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+}
+
+#[test]
+fn map_get_preserves_the_selected_array_for_push() {
+    check_optional_array_push(r#"lookup.get("key")"#);
+}
+
+#[test]
+fn array_at_preserves_the_selected_array_for_push() {
+    check_optional_array_push("[titles].at(0)");
+}
+
 #[test]
 fn local_and_inline_rows_commit_the_same_values_and_field_labels() {
     let pattern = r#"import {Confidential, Default, handler, MaxConfidentiality, pattern, PatternState, Principal, UserRole} from "@commonfabric/pattern-language";

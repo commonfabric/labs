@@ -47,7 +47,7 @@ impl<'a> Lower<'a, '_> {
             Value,
             ValueId,
             Option<&Value>,
-        ) -> Result<(Trace, Option<ValueId>)>,
+        ) -> Result<(Trace, Option<Value>)>,
     ) -> Result<Option<Value>> {
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(f.fail("expected an array"));
@@ -73,14 +73,12 @@ impl<'a> Lower<'a, '_> {
         inner.block.result = initial.as_ref().map(|v| v.ty);
         // A reducer may capture its seed as well as use it as the first
         // accumulator. Give the accumulator its own loop parameter.
-        let carried = initial.as_ref().map(|v| {
-            if fold_start.is_none() {
-                return v.clone();
+        let mut carried = initial.map(|mut v| {
+            if fold_start.is_some() {
+                args.push(v.id);
+                v.id = inner.param(v.ty).id;
             }
-            args.push(v.id);
-            let mut param = inner.param(v.ty);
-            param.trace = v.trace.clone();
-            param
+            v
         });
         let done = inner.push(
             bool_ty,
@@ -148,13 +146,20 @@ impl<'a> Lower<'a, '_> {
             Binding::Local(value) => !value.allocations.ids.is_empty(),
             _ => false,
         });
-        let plan = captures.then(|| self.plan.clone());
+        let replay = captures
+            || fold_start.is_some()
+            || !inner.project(&array.allocations, Element).ids.is_empty();
+        let plan = replay.then(|| self.plan.clone());
         let sinks = self.sinks.len();
         let notices = self.notices.len();
         let (mut inner, reads, update) = loop {
             let mut body = inner.clone();
             let mut item = item.clone();
             item.allocations = body.project(&array.allocations, Element);
+            body.refresh(&mut item);
+            if let Some(acc) = &mut carried {
+                body.refresh(acc);
+            }
             let (reads, update) = step(self, &mut body, item, index, carried.as_ref())?;
             if body.inline_callback && !matches!(body.block.exit, Exit::Yield { .. }) {
                 return Err(body.fail("use a conditional expression inside the loop"));
@@ -162,7 +167,11 @@ impl<'a> Lower<'a, '_> {
             let Some(entry) = &plan else {
                 break (body, reads, update);
             };
-            if !inner.merge_bindings(&body) {
+            let mut changed = inner.merge_bindings(&body);
+            if let (Some(acc), Some(next)) = (&mut carried, &update) {
+                changed |= acc.merge(next);
+            }
+            if !changed {
                 break (body, reads, update);
             }
             self.graph
@@ -182,7 +191,7 @@ impl<'a> Lower<'a, '_> {
         };
         let mut trace = array.trace;
         trace.extend(reads);
-        if let Some(v) = &initial {
+        if let Some(v) = &carried {
             trace.extend(v.trace.iter().cloned());
         }
         f.merge_bindings(&inner);
@@ -201,8 +210,8 @@ impl<'a> Lower<'a, '_> {
             Trace::new(),
         );
         let mut back = (0..args.len() as u32).map(ValueId).collect::<Vec<_>>();
-        if let (Some(param), Some(value)) = (carried, update) {
-            back[param.id.0 as usize] = value;
+        if let (Some(param), Some(value)) = (&carried, update) {
+            back[param.id.0 as usize] = value.id;
         }
         back[cursor.id.0 as usize] = next.id;
         inner.block.exit = Exit::Branch {
@@ -216,12 +225,10 @@ impl<'a> Lower<'a, '_> {
             initial: args,
             body: Box::new(inner.block),
         };
-        if let Some(v) = initial {
-            let mut result = f.push(v.ty, op, trace);
-            if fold_start.is_none() {
-                result.allocations = v.allocations;
-            }
-            Ok(Some(result))
+        if let Some(v) = carried {
+            Ok(Some(
+                f.push(v.ty, op, trace).with_allocations(v.allocations),
+            ))
         } else {
             f.effect(op);
             Ok(None)
@@ -1493,6 +1500,7 @@ impl<'a> Lower<'a, '_> {
                         },
                         array.trace.clone(),
                     )
+                    .with_allocations(f.project(&array.allocations, Element))
                 }
             }
             "findIndex" | "findLastIndex" => self.literal(
@@ -1608,7 +1616,7 @@ impl<'a> Lower<'a, '_> {
                 };
                 if reduce {
                     let value = this.cast_value(inner, test, init.ty, args[0].span())?;
-                    return Ok((value.trace, Some(value.id)));
+                    return Ok((Trace::new(), Some(value)));
                 }
                 if name == "flatMap"
                     && matches!(this.plan.types[test.ty.0 as usize], TypeDef::Array { .. })

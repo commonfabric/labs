@@ -6460,6 +6460,90 @@ fn collection_flow_loop_sink_reads_previous_write() {
 }
 
 #[test]
+fn collection_flow_loop_element_reads_previous_set_write() {
+    check_collection_write(
+        &["mode"],
+        r#"const xs = new Set<string>();
+  for (const x of [xs, xs]) {
+    s.found.push({ active: x.has("open") });
+    x.add(draft.mode);
+  }"#,
+    );
+}
+
+#[test]
+fn collection_flow_loop_element_reads_previous_map_write() {
+    check_collection_write(
+        &["mode"],
+        r#"const xs = new Map<string, string>();
+  for (const x of [xs, xs]) {
+    s.found.push({ active: x.get("key") === "open" });
+    x.set("key", draft.mode);
+  }"#,
+    );
+}
+
+#[test]
+fn collection_flow_reducers_keep_seed_and_callback_arrays() {
+    for method in ["reduce", "reduceRight"] {
+        for (result, mutated) in [("acc", "titles"), ("other", "other")] {
+            check_found_write(
+                &["mode"],
+                "{ titles: string[] }",
+                &r#"let titles: string[] = [];
+  let other: string[] = [];
+  const row = { titles: [1, 2].METHOD((acc, n) => RESULT, titles) };
+  MUTATED.push(draft.mode);
+  s.found.push(row);"#
+                    .replace("METHOD", method)
+                    .replace("MUTATED", mutated)
+                    .replace("RESULT", result),
+            );
+        }
+        check_found_write(
+            &["mode"],
+            "{ titles: string[] }",
+            &r#"let titles: string[] = [];
+  const row = { titles: [titles].METHOD((acc, item) => acc) };
+  titles.push(draft.mode);
+  s.found.push(row);"#
+                .replace("METHOD", method),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_helper_writes_reach_caller_aliases() {
+    check_collection_write(
+        &["mode"],
+        r#"const insert = (xs: Set<string>, key: string) => { xs.add(key); };
+  const modes = new Set<string>();
+  insert(modes, draft.mode);
+  s.found.push({ active: modes.has("open") });"#,
+    );
+    check_collection_write(
+        &["mode"],
+        r#"const insert = (xs: Map<string, string>, key: string) => { xs.set(key, "yes"); };
+  const modes = new Map<string, string>();
+  insert(modes, draft.mode);
+  s.found.push({ active: modes.get("open") === "yes" });"#,
+    );
+    for (name, inputs) in [("titles", &["mode"][..]), ("other", &[][..])] {
+        check_found_write(
+            inputs,
+            "{ titles: string[] }",
+            &r#"const append = (xs: string[], key: string) => { xs.push(key); };
+  let titles: string[] = [];
+  let other: string[] = [];
+  const row = { titles: ARRAY };
+  append(titles, draft.mode);
+  s.found.push(row);"#
+                .replace("ARRAY", name),
+        );
+    }
+}
+
+#[test]
 fn collection_flow_projected_field_retains_its_own_array() {
     for (name, inputs) in [("titles", &["mode"][..]), ("other", &[][..])] {
         check_found_write(
@@ -6654,6 +6738,10 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         r#"const lookup = new Map<string, string[]>();
   lookup.set("key", s.titles);
   const a = lookup.get("key") ?? ["local"]; a.push("x");"#,
+        r#"const append = (xs: string[]) => { xs.push("x"); }; append(s.titles);"#,
+        r#"let local: string[] = [];
+  const selected = [1, 2].reduce((acc, n) => s.titles, local);
+  selected.push("x");"#,
         r#"s.titles.push("x");"#,
         r#"const titles = s.titles; titles.push("x");"#,
         r#"const length = s.titles.push("x");"#,
