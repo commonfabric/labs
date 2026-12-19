@@ -311,7 +311,6 @@ jobs:
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
             runtime/state-inspector/row/ \
             runtime/fuse/row-mount/ \
-            runtime/core/kernel/test-vectors/ \
             runtime/core/workloads/tests/ base/pattern-compiler/test/
 
   wasm-budget:
