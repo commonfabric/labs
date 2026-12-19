@@ -75,7 +75,7 @@ impl Actor {
         let bytes = space::space_review_signing_bytes(&review);
         let signature = self
             .key
-            .try_sign_bare_deterministic(&bytes)
+            .try_sign_deterministic(&bytes)
             .map_err(debug)?
             .to_vec();
         let key = self.key.public_key().to_vec();

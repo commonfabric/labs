@@ -470,7 +470,7 @@ async fn t_space_10_only_the_requested_space_is_disclosed() {
             .try_sign(&commonfabric_core_server::lifecycle::renew_bytes(
                 &renewal_nonce,
             ))
-            .unwrap()[1952..]
+            .unwrap()
             .to_vec(),
     };
     let renewed = exchange(&mut session, renewal.encode().unwrap()).await;

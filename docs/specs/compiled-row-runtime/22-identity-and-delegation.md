@@ -41,13 +41,17 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   ([CLIENT-112](09-client-and-rendering.md), D52). Every signature is made
   under the empty ML-DSA context, where that specification signs in the
   context of the signer's identifier, and a signature made in that context
-  is refused. Where the engine reads a stored release statement, upgrade
-  record, succession statement, endorsement or forwarded revocation and
-  refuses it for that reason, it logs a warning that says so. The signed
+  is refused. The one statement signed in that context, with the key ahead
+  of the signature, is a request to the pattern index
+  ([TOOL-34](27-tool-providers.md)), which this engine makes and never
+  verifies. Where the engine reads a stored release statement, upgrade
+  record, succession statement, endorsement or forwarded revocation in an
+  earlier version of its format, which was signed that way, it refuses the
+  record and logs a warning that says so. The signed
   bytes do not name the signer for the signature's
   sake: the signer is the key the signature verifies with, and its
   identifier is derived from that key. One identity library
-  implements both representations, in TypeScript and in Rust, and each
+  signs and verifies, in TypeScript and in Rust, and each
   implementation reads that specification's vectors. The server, the core's
   hosts, and every client this repository ships verify signatures and
   statements with that library and with no other code. A space's identifier

@@ -52,7 +52,7 @@ impl Genesis {
         &mut self,
         key: &commonfabric_core_identity::SigningKey,
     ) -> Result<(), commonfabric_core_identity::IdentityError> {
-        self.signature = key.try_sign_bare(&self.signing_bytes())?.to_vec();
+        self.signature = key.try_sign(&self.signing_bytes())?.to_vec();
         self.space_key = key.public_key().to_vec();
         Ok(())
     }

@@ -93,7 +93,7 @@ macro_rules! fence_mldsa65 {
             }
 
             fn sign(key: &Self::Key, payload: &[u8]) -> Option<Vec<u8>> {
-                key.try_sign_bare_deterministic(payload)
+                key.try_sign_deterministic(payload)
                     .ok()
                     .map(|signature| signature.to_vec())
             }

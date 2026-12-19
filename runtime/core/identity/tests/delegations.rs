@@ -177,7 +177,7 @@ fn shared_vectors() {
         let key = SigningKey::from_seed(&[index as u8 + 1; 32]);
         assert_eq!(key.public_key(), &*link.issuer_key);
         assert_eq!(
-            key.try_sign_bare_deterministic(&link.signing_bytes().unwrap())
+            key.try_sign_deterministic(&link.signing_bytes().unwrap())
                 .unwrap()
                 .as_slice(),
             link.signature
@@ -275,7 +275,7 @@ fn a_delegation_names_the_issuer_whose_key_signs_it() {
     let mut substituted = link.clone();
     *substituted.issuer_key = *device.public_key();
     substituted.signature = device
-        .try_sign_bare(&substituted.signing_bytes().unwrap())
+        .try_sign(&substituted.signing_bytes().unwrap())
         .unwrap()
         .to_vec();
     assert_eq!(substituted.verify(200), Err(IdentityError::KeyMismatch));
@@ -341,7 +341,7 @@ fn shared_read_and_chain_vectors() {
         assert_eq!(proof[SIGNATURE_LEN..], key.public_key()[..]);
         assert_eq!(
             proof[..SIGNATURE_LEN],
-            key.try_sign_bare_deterministic(payload).unwrap()[..]
+            key.try_sign_deterministic(payload).unwrap()[..]
         );
         if let Ok(grant) = ReadDelegation::decode(&bytes) {
             assert!(Delegation::decode(&bytes).is_err());

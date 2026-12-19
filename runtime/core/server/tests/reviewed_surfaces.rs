@@ -134,7 +134,7 @@ async fn install(
 fn signed_gesture(payload: &serde_json::Value, signer: u8) -> SignedGesture {
     let payload = payload.to_string();
     let signature = key(signer)
-        .try_sign_bare(format!("cf-gesture\n{payload}").as_bytes())
+        .try_sign(format!("cf-gesture\n{payload}").as_bytes())
         .unwrap()
         .to_vec();
     SignedGesture {

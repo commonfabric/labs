@@ -16,7 +16,6 @@ import {
 } from "./delegation.ts";
 import {
   parseDid,
-  PRINCIPAL_SIGNATURE_LENGTH,
   PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
   type SigningKey,
@@ -345,7 +344,7 @@ export function statementBytes(s: Statement) {
     w.u64(s.position);
   }
   const bytes = w.finish();
-  check(bytes.length + PRINCIPAL_SIGNATURE_LENGTH <= MAX_FRAME_BYTES);
+  check(bytes.length + SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH <= MAX_FRAME_BYTES);
   return bytes;
 }
 
@@ -357,7 +356,7 @@ export function signStatement(
   return {
     statement,
     key: key.publicKey,
-    signature: key.signBare(statementBytes(statement)),
+    signature: key.sign(statementBytes(statement)),
   };
 }
 

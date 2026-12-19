@@ -11,9 +11,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use commonfabric_core_abi::space::{CreateResult, Genesis, PROOF_BYTES};
+use commonfabric_core_abi::space::{CreateResult, Genesis};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
-use commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN;
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store};
 use serde::{Deserialize, Serialize};
@@ -29,8 +28,6 @@ use crate::{
 };
 use commonfabric_core_ir::plan::LineageId;
 use std::time::SystemTime;
-
-const _: () = assert!(PROOF_BYTES == PRINCIPAL_SIGNATURE_LEN);
 
 /// Deployment choices for reviewed transfers and integrity-sensitive listings.
 #[derive(Clone, Copy, Default, Serialize)]

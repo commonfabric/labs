@@ -108,7 +108,7 @@ describe("manifest", () => {
       builds: [{ manifest: path }, { manifest: "/missing" }],
       identity: key.did,
     };
-    const signature = key.signBare(encoder.encode(
+    const signature = key.sign(encoder.encode(
       "cf-row/description-v2\0" + origin.host + "\0" +
         JSON.stringify(description),
     )).toHex();

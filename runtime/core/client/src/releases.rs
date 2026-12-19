@@ -194,7 +194,7 @@ impl Client {
             ]
             .concat();
             // The signature follows the claim, and the issuer's key follows it.
-            proof.extend(self.credentials.signer.try_sign_bare(&claim)?);
+            proof.extend(self.credentials.signer.try_sign(&claim)?);
             proof.extend(self.credentials.signer.public_key());
             args["viewerProof"] = json!(hex::encode(proof));
         }

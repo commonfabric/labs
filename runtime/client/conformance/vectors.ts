@@ -32,14 +32,14 @@ import {
   encodeDelegation,
   encodeRevocation,
   parseDid,
-  PRINCIPAL_SIGNATURE_LENGTH,
   PUBLIC_KEY_LENGTH,
   revokes,
+  SIGNATURE_LENGTH,
   SigningKey,
   verifyChain,
   verifyControl,
-  verifyPrincipalSignature,
   verifyRevocation,
+  verifySignature,
 } from "../src/identity/mod.ts";
 import {
   type Bytes,
@@ -220,7 +220,8 @@ function statement(
       return Uint8Array.fromHex(
         legacy
           ? proof
-          : original.slice(0, -2 * PRINCIPAL_SIGNATURE_LENGTH) + proof,
+          : original.slice(0, -2 * (SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH)) +
+            proof,
       );
     }
   }
@@ -288,7 +289,7 @@ function checkDelegations() {
       new Uint8Array(32).fill(delegations.keys.indexOf(link.issuer) + 1),
     );
     assertEquals(link.issuerKey, key.publicKey);
-    assertEquals(key.signBare(delegationBytes(link), true), link.signature);
+    assertEquals(key.sign(delegationBytes(link), true), link.signature);
   }
   for (const hex of Object.values(delegations.records)) {
     assertEquals(
@@ -308,7 +309,7 @@ function checkIdentity() {
     assertEquals(deriveChildSeed(seed, v.child.name).toHex(), v.child.seed);
     assertEquals(deriveSecret(seed, v.secret.label).toHex(), v.secret.value);
     assertEquals(key.did, v.mldsa65Did);
-    const pub = key.sign(new Uint8Array(), true).subarray(0, 1952);
+    const pub = key.publicKey;
     assertEquals(pub.toHex(), v.publicKey);
     assertEquals(didPeer2(pub), v.didPeer2);
     assertEquals(parseDid(v.ed25519Did), undefined);
@@ -327,8 +328,8 @@ function checkIdentity() {
       "Unsupported identity statement",
     );
     assertEquals(
-      verifyPrincipalSignature(key.did, bytes, Uint8Array.fromHex(v.signature)),
-      false,
+      verifySignature(key.publicKey, bytes, Uint8Array.fromHex(v.signature)),
+      undefined,
     );
   }
   for (const v of identity.signatures) {
@@ -337,15 +338,20 @@ function checkIdentity() {
     // The specification signs in the context of the signer's identifier. The
     // row protocol signs under the empty context, so of the specification's
     // proofs it accepts the one made that way and no other.
-    const valid = key.sign(bytes, true).toHex() === v.signature;
+    // A vector's proof is a key and then a signature.
+    const valid =
+      key.publicKey.toHex() + key.sign(bytes, true).toHex() === v.signature;
+    const signer = verifySignature(
+      proof.subarray(0, PUBLIC_KEY_LENGTH),
+      bytes,
+      proof.subarray(PUBLIC_KEY_LENGTH),
+    );
     assertEquals(
-      verifyPrincipalSignature(v.principal, bytes, proof),
+      signer !== undefined && signer === v.principal,
       valid,
       v.comment,
     );
-    if (!valid && !parseDid(v.principal)) {
-      assertEquals(verifyPrincipalSignature(key.did, bytes, proof), false);
-    }
+    if (!valid && !parseDid(v.principal)) assertEquals(signer, undefined);
   }
   return identity.seeds.length + reserved.length + identity.signatures.length;
 }

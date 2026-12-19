@@ -558,7 +558,7 @@ mod native {
 
     /// Returns the signature alone and the key that made it.
     fn signed(key: &SigningKey, bytes: &[u8]) -> (SuccessionSignature, PublicKey) {
-        (key.try_sign_bare(bytes).unwrap(), *key.public_key())
+        (key.try_sign(bytes).unwrap(), *key.public_key())
     }
 
     fn sign(root: &PlanEndorsement, key: &SigningKey) -> (SuccessionSignature, PublicKey) {

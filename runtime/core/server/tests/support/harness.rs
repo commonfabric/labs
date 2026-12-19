@@ -121,7 +121,7 @@ async fn t_read_9_and_t_effect_18() {
         })
         .to_string();
         let signature = key(1)
-            .try_sign_bare(format!("cf-gesture\n{payload}").as_bytes())
+            .try_sign(format!("cf-gesture\n{payload}").as_bytes())
             .unwrap()
             .to_vec();
         m.evidence = Some(

@@ -8,8 +8,8 @@ use std::{
 
 use commonfabric_core_address::Authority;
 use commonfabric_core_identity::{
-    Delegation, MlDsa65Did, PUBLIC_KEY_LEN, PublicKey, ReadDelegation, Scope, SigningKey,
-    verify_chain, verify_signature,
+    Delegation, MlDsa65Did, PublicKey, ReadDelegation, Scope, SigningKey, verify_chain,
+    verify_signature,
 };
 use commonfabric_core_protocol::session::{
     self, ClientKind, Control, Further, Limits, Open, Routing,
@@ -241,7 +241,7 @@ fn wake_body(
     body.extend(lineage);
     body.extend(source.to_string().as_bytes());
     // The signature follows the command, and the operator's key follows it.
-    body.extend(key.try_sign_bare(&body)?);
+    body.extend(key.try_sign(&body)?);
     body.extend(key.public_key());
     Ok(body)
 }
@@ -969,7 +969,7 @@ impl Connection {
         let signature = lease
             .credentials
             .signer
-            .try_sign(&renew_bytes(&lease.nonce))?[PUBLIC_KEY_LEN..]
+            .try_sign(&renew_bytes(&lease.nonce))?
             .to_vec();
         let bytes = Control::Renew { signature }
             .encode()
@@ -1151,7 +1151,7 @@ impl Connection {
 #[cfg(test)]
 mod wake_tests {
     use super::*;
-    use commonfabric_core_identity::SIGNATURE_LEN;
+    use commonfabric_core_identity::{PUBLIC_KEY_LEN, SIGNATURE_LEN};
 
     #[tokio::test]
     async fn wake_uses_discovery_and_operator_post_without_opening_a_socket_session() {

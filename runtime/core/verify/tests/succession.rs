@@ -25,7 +25,7 @@ fn public(seed: u8) -> Key {
 /// Returns the signature alone and the key that made it.
 fn sign(seed: u8, bytes: &[u8]) -> (Signature, PublicKey) {
     let key = SigningKey::from_seed(&[seed; 32]);
-    (key.try_sign_bare(bytes).unwrap(), *key.public_key())
+    (key.try_sign(bytes).unwrap(), *key.public_key())
 }
 
 struct Host;

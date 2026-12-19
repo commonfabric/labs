@@ -91,7 +91,7 @@ function deployment(tamper = false) {
     builds: [{ manifest: path }, { manifest: "old" }],
     identity: key.did,
   };
-  const signature = key.signBare(
+  const signature = key.sign(
     encoder.encode(
       "cf-row/description-v2\0" + origin.host + "\0" + JSON.stringify(body),
     ),
@@ -494,7 +494,7 @@ describe("Compiled-row shell", () => {
       limits: { message: 1, window: 1, eventsPerSecond: 1 },
       token: new Uint8Array(32),
       serverKey: server.publicKey,
-      serverSignature: server.signBare(
+      serverSignature: server.sign(
         welcomeStatement(open.clientNonce, root.did),
       ),
     };

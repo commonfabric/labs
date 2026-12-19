@@ -11,13 +11,17 @@ import vectors from "../../../core/identity/tests/vectors/releases.json" with {
 import {
   decodeStatement,
   encodeStatement,
-  PRINCIPAL_SIGNATURE_LENGTH,
+  PUBLIC_KEY_LENGTH,
+  SIGNATURE_LENGTH,
   SigningKey,
   signStatement,
   statementBytes,
   statementDigest,
   verifyStatement,
 } from "./mod.ts";
+
+// A stored statement ends with its signature and then the signer's key.
+const SIGNED_LENGTH = SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH;
 
 const records = new Map(Object.entries(vectors.records));
 const domainLength = "cf-row/follow-v2\0".length;
@@ -35,9 +39,9 @@ describe("releases", () => {
     expect(vectors.cases.length).toBe(52);
     for (const [id, record] of records) {
       const bytes = fixture(id);
-      const payload = bytes.subarray(0, -PRINCIPAL_SIGNATURE_LENGTH);
+      const payload = bytes.subarray(0, -SIGNED_LENGTH);
       const signer = new SigningKey(new Uint8Array(32).fill(record.seed));
-      expect(signer.signBare(payload, true).toHex() + signer.publicKey.toHex())
+      expect(signer.sign(payload, true).toHex() + signer.publicKey.toHex())
         .toBe(bytes.subarray(payload.length).toHex());
       expect(sha256(bytes).toHex()).toBe(record.digest);
       if (id === "duplicate pair" || id === "unordered") {
@@ -104,10 +108,10 @@ describe("releases", () => {
         case "":
           break;
         case "signature":
-          bytes[bytes.length - PRINCIPAL_SIGNATURE_LENGTH] ^= 1;
+          bytes[bytes.length - SIGNED_LENGTH] ^= 1;
           break;
         case "payload":
-          bytes[bytes.length - PRINCIPAL_SIGNATURE_LENGTH - 1] ^= 1;
+          bytes[bytes.length - SIGNED_LENGTH - 1] ^= 1;
           break;
         case "truncated":
           bytes = bytes.slice(0, -1);

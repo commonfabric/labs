@@ -46,7 +46,7 @@ impl RoleCheck {
             nonce: crate::auth::random_key().map_err(invalid)?.to_bytes(),
         };
         let signature = viewer
-            .try_sign_bare(&encode(&("cf-row-peer/RoleCheck/v2", proof))?)
+            .try_sign(&encode(&("cf-row-peer/RoleCheck/v2", proof))?)
             .map_err(invalid)?
             .to_vec();
         Ok(Self {
@@ -107,7 +107,7 @@ impl RoleCheck {
             .map_err(invalid)?;
         let signature = peer
             .key()
-            .try_sign_bare(&encode(&("cf-row-peer/RoleLease/v2", fact))?)
+            .try_sign(&encode(&("cf-row-peer/RoleLease/v2", fact))?)
             .map_err(invalid)?
             .to_vec();
         Ok(RoleLease { fact, signature })

@@ -172,7 +172,7 @@ impl<K: wire::WireKind> SignedDelegation<K> {
             issuer_key: Box::new(*key.public_key()),
             signature: vec![],
         };
-        link.signature = key.try_sign_bare(&link.signing_bytes()?)?.to_vec();
+        link.signature = key.try_sign(&link.signing_bytes()?)?.to_vec();
         Ok(link)
     }
 
@@ -232,7 +232,7 @@ impl Revocation {
             key: Box::new(*key.public_key()),
             signature: vec![],
         };
-        statement.signature = key.try_sign_bare(&statement.signing_bytes())?.to_vec();
+        statement.signature = key.try_sign(&statement.signing_bytes())?.to_vec();
         Ok(statement)
     }
 

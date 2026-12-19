@@ -74,7 +74,7 @@ pub fn sign_description(
     authority: &str,
     body: &mut Value,
 ) -> Result<(), commonfabric_core_identity::IdentityError> {
-    let signature = key.try_sign_bare(&description_bytes(authority, body))?;
+    let signature = key.try_sign(&description_bytes(authority, body))?;
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     body["key"] = hex(key.public_key()).into();
     body["signature"] = hex(&signature).into();
@@ -131,7 +131,7 @@ pub fn sign_open(
     key: &commonfabric_core_identity::SigningKey,
     statement: &[u8],
 ) -> Result<Vec<u8>, commonfabric_core_identity::IdentityError> {
-    let signature = key.try_sign_bare(&crate::cose::to_be_signed(statement))?;
+    let signature = key.try_sign(&crate::cose::to_be_signed(statement))?;
     Ok(crate::cose::sign1(&signature))
 }
 

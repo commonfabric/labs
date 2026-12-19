@@ -21,11 +21,11 @@ import {
   encodeScope,
   fullScope,
   issueDelegation,
-  PRINCIPAL_SIGNATURE_LENGTH,
   PUBLIC_KEY_LENGTH,
   revokes,
   type Role,
   scopeWithin,
+  SIGNATURE_LENGTH,
   SigningKey,
   signRevocation,
   verifyChain,
@@ -34,6 +34,9 @@ import {
   verifyReadsFor,
   verifyRevocation,
 } from "./mod.ts";
+
+// A stored record ends with its signature and then the signer's key.
+const SIGNED_LENGTH = SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH;
 
 const links = {
   ...vectors.links,
@@ -66,7 +69,7 @@ function bytes(table: Record<string, string>, name: string, change?: string) {
         return Uint8Array.fromHex(proof[change.slice(6)]);
       }
       return Uint8Array.fromHex(
-        original.slice(0, -2 * PRINCIPAL_SIGNATURE_LENGTH) + proof[change],
+        original.slice(0, -2 * SIGNED_LENGTH) + proof[change],
       );
     }
   }
@@ -157,7 +160,7 @@ describe("delegation", () => {
       );
       expect(encodeDelegation(link).toHex()).toBe(hex);
       expect(link.issuerKey).toEqual(key.publicKey);
-      expect(key.signBare(delegationBytes(link), true)).toEqual(link.signature);
+      expect(key.sign(delegationBytes(link), true)).toEqual(link.signature);
     }
     for (const hex of Object.values(records)) {
       expect(
@@ -176,10 +179,10 @@ describe("delegation", () => {
       const key = new SigningKey(new Uint8Array(32).fill(signedBy + 1));
       expect(encodeDelegation(link)).toEqual(wire);
       expect(delegationBytes(link)).toEqual(
-        wire.slice(0, -PRINCIPAL_SIGNATURE_LENGTH),
+        wire.slice(0, -SIGNED_LENGTH),
       );
       expect(link.issuerKey).toEqual(key.publicKey);
-      expect(key.signBare(delegationBytes(link), true)).toEqual(link.signature);
+      expect(key.sign(delegationBytes(link), true)).toEqual(link.signature);
     }
   });
 
