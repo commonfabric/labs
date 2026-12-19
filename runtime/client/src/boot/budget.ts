@@ -118,13 +118,16 @@ export function checkBudget(
     keyof typeof ceilings | "decodedWasm" | "decodedTotal"
   >,
   strictWasm: boolean,
+  environment: "local" | "ci" = "local",
 ) {
+  // Shared runners catch large regressions. Measure the target locally.
+  const limit = environment === "ci" ? 5 * ceilings.startMs : ceilings.startMs;
   if (
     !Number.isFinite(sample.startMs) || sample.startMs <= 0 ||
-    sample.startMs > ceilings.startMs
+    sample.startMs > limit
   ) {
     throw new Error(
-      `WASM startup ${sample.startMs} ms exceeds or misses the ${ceilings.startMs} ms budget`,
+      `WASM startup ${sample.startMs} ms exceeds or misses the ${limit} ms budget`,
     );
   }
   if (

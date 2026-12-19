@@ -7,8 +7,12 @@ script, worker and WebAssembly module. Their combined target is 470,000 gzip
 bytes (250,000 for WebAssembly and 220,000 for JavaScript). The two scripts
 together must fit in 220,000 gzip bytes and 750,000 decoded bytes. Passing
 `--strict-wasm` to `integration/screen.ts` makes a miss on the WebAssembly
-target or the combined total fatal; without it, both warn while the JavaScript
-limits and the 150 ms WASM startup limit remain fatal.
+target or the combined total fatal. Otherwise both warn. The JavaScript limits
+apply to every run.
+
+The WASM startup check fails above 150 ms locally. On shared GitHub Actions
+runners (`GITHUB_ACTIONS=true`) it allows five times that limit, 750 ms, to
+catch large regressions under load. Use local runs for performance measurements.
 
 The cold profile measures three intervals from the first response byte.
 `startMs` ends when the dedicated worker first calls the WASM bridge

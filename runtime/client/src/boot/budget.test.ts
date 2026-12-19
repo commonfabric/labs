@@ -32,6 +32,16 @@ describe("budget", () => {
       .toThrow("WASM startup");
   });
 
+  it("allows five times the local startup budget on shared CI runners", () => {
+    checkBudget({ ...sample, startMs: 750 }, false, "ci");
+    for (const startMs of [0, NaN, Infinity, 750.1]) {
+      expect(() => checkBudget({ ...sample, startMs }, false, "ci"))
+        .toThrow("750 ms budget");
+    }
+    expect(() => checkBudget({ ...sample, js: sample.js + 1 }, false, "ci"))
+      .toThrow("client script");
+  });
+
   it("rejects inconsistent compressed and decoded totals", () => {
     for (const field of ["total", "decodedTotal"] as const) {
       expect(() => checkBudget({ ...sample, [field]: sample[field] - 1 }, true))

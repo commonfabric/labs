@@ -287,7 +287,10 @@ export async function measure(
         `CLIENT-61: ${workload} took ${sample.fromFirstByteMs} ms to become interactive (proposed p95 150 ms)`,
       );
     }
-    checkBudget(sample, strictWasm);
+    const environment = Deno.env.get("GITHUB_ACTIONS") === "true"
+      ? "ci"
+      : "local";
+    checkBudget(sample, strictWasm, environment);
   });
 }
 
