@@ -297,7 +297,7 @@ pub fn pack(
     output: &QueryOutput,
     labels: &mut LabelDictionary,
 ) -> Result<Output, Refusal> {
-    let mut packed = pack_output(evaluator, display, id, output, labels, false)?;
+    let mut packed = pack_output(evaluator, display, id, output, labels)?;
     packed.support = application_support(evaluator, display, id, &packed.rows, labels)?;
     Ok(packed)
 }
@@ -311,7 +311,7 @@ pub fn pack_window(
     output: &QueryOutput,
     labels: &mut LabelDictionary,
 ) -> Result<Output, Refusal> {
-    pack_output(evaluator, display, id, output, labels, true)
+    pack_output(evaluator, display, id, output, labels)
 }
 
 fn withheld() -> Field {
@@ -506,7 +506,6 @@ fn pack_output(
     id: ViewId,
     output: &QueryOutput,
     labels: &mut LabelDictionary,
-    directory: bool,
 ) -> Result<Output, Refusal> {
     let plan = evaluator.plan();
     let types = columns(plan, id)?;
@@ -544,8 +543,7 @@ fn pack_output(
             }
             // An untrusted component cannot receive protected annotation
             // ranges. Use an empty decoration list as the component default.
-            if directory
-                && matches!(&hole.sink,SinkClass::ComponentProperty{property} if matches!(property.index_key(), b"highlights" | b"profiles"))
+            if matches!(&hole.sink,SinkClass::ComponentProperty{property} if matches!(property.index_key(), b"highlights" | b"profiles"))
                 && matches!(plan.types[hole.ty.0 as usize], TypeDef::Array { .. })
             {
                 restricted.insert(hole.field, (template_id, *key));

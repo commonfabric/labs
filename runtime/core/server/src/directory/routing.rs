@@ -5119,12 +5119,18 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
     }
 
     const CONFIDENTIAL_EDITOR: &str = r#"
-import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Text} from "@commonfabric/pattern-language";
-type SecretText = Confidential<Default<Text,"">,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
-interface NoteState { body: SecretText; title: Default<string,""> }
+import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Text,type TextRange} from "@commonfabric/pattern-language";
+type Readers = readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}];
+interface NoteState {
+    body: Confidential<Default<Text,"">,Readers>;
+    comments: Confidential<Default<{range: TextRange}[],[]>,Readers>;
+    title: Default<string,"">;
+}
 const rename = handler<void,NoteState>((_,s)=>{s.title="Named";});
 export const ConfidentialNote = pattern((s: PatternState<NoteState>) => ({
-    title: s.title, rename: rename(s), [UI]: <div><cf-code-editor $value={s.body} /></div>
+    title: s.title, rename: rename(s),
+    [UI]: <div><cf-code-editor $value={s.body}
+        highlights={s.comments.map(row => ({range: row.range, active: true}))} /></div>
 }));
 "#;
 
