@@ -2151,7 +2151,7 @@ impl Shared {
             let p = head.root.positions();
             return Ok((p.generation, p.space_position) == (cut.generation, cut.position));
         }
-        let path = super::layout::locate(&self.root.join("data"), cut.source)?;
+        let path = super::layout::locate(&self.space_root(cut.source).join("data"), cut.source)?;
         let read = commonfabric_core_store::binding::ParkedRead::open(path.join("space.sqlite"))?;
         let p = read.head();
         Ok((p.generation, p.space_position) == (cut.generation, cut.position))
@@ -3293,7 +3293,8 @@ impl Shared {
                     && live.position > previous
                     && verb != SpaceVerbId::Leave
                     && matches!(m.handler, 1..=3 | 5 | 7 | 8 | 20)
-                    && let Err(error) = super::create::checkpoint(&self.root, id, live.core.store())
+                    && let Err(error) =
+                        super::create::checkpoint(&self.space_root(id), id, live.core.store())
                 {
                     slot.fence();
                     return Err(error);

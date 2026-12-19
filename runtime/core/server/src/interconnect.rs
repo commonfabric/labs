@@ -23,7 +23,8 @@ use std::{
     collections::BTreeMap,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
 use commonfabric_core_identity::MlDsa65Did;
@@ -707,14 +708,37 @@ impl Interconnect {
 }
 
 /// Acts on the spaces of the server that accepts an [`Interconnect`], from
-/// when it starts serving them until it stops. Every clone acts on the same
-/// server.
-#[derive(Clone, Default)]
-pub struct SpaceControl(Arc<OnceLock<Weak<crate::directory::Shared>>>);
+/// when it starts serving them ([`attached`](Self::attached)) until it
+/// stops. Every clone acts on the same server.
+#[derive(Clone)]
+pub struct SpaceControl(Arc<watch::Sender<Option<Weak<crate::directory::Shared>>>>);
+
+impl Default for SpaceControl {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(None)))
+    }
+}
 
 impl SpaceControl {
+    /// The server serves its spaces: the first directory to attach is the
+    /// one this acts on.
     pub(crate) fn attach(&self, directory: &Arc<crate::directory::Shared>) {
-        let _ = self.0.set(Arc::downgrade(directory));
+        self.0.send_if_modified(|attached| {
+            let first = attached.is_none();
+            if first {
+                *attached = Some(Arc::downgrade(directory));
+            }
+            first
+        });
+    }
+
+    /// Resolves once the server has started serving its spaces (at once if
+    /// it has), so that the other methods can act on them; never if it
+    /// fails to start.
+    pub async fn attached(&self) {
+        let mut attached = self.0.subscribe();
+        // The sender lives as long as `self`.
+        let _ = attached.wait_for(Option::is_some).await;
     }
 
     /// Closes every file the server holds open for `space`, a canonical
@@ -729,6 +753,40 @@ impl SpaceControl {
     /// recovering it first if it had effects still to deliver, and any
     /// session subscribed to it must subscribe again.
     pub async fn evict_space(&self, space: &str) -> crate::HostResult<()> {
+        let (directory, id) = self.resolve(space)?;
+        directory.evict(id).await
+    }
+
+    /// Keeps the files of `space`, a canonical space DID, under `root`
+    /// instead of the server's own root: the space's record, data
+    /// directory and restore journal, in `root`'s own `records`, `data` and
+    /// `restore` trees (created if missing), laid out as under the server's
+    /// root. `root` must be an existing directory, not a symlink, such as
+    /// the mountpoint of the space's own dataset; the server's own files
+    /// (its catalog among them) stay under its root.
+    ///
+    /// Only for a space that is not open: one never opened, or
+    /// [evicted](Self::evict_space). The next request the gate admits
+    /// opens it from `root`, recovering it first if it had effects still to
+    /// deliver. Mounting a space at the root it has already is a no-op.
+    pub async fn mount_space(&self, space: &str, root: PathBuf) -> crate::HostResult<()> {
+        let (directory, id) = self.resolve(space)?;
+        directory.mount(id, &root).await
+    }
+
+    /// Undoes [`mount_space`](Self::mount_space): the server holds no file
+    /// of `space`, and keeps none under the root it was mounted at. Only
+    /// for a space the gate refuses and that is not open (evict it first).
+    /// Unmounting a space that has no root of its own is a no-op.
+    pub async fn unmount_space(&self, space: &str) -> crate::HostResult<()> {
+        let (directory, id) = self.resolve(space)?;
+        directory.unmount(id).await
+    }
+
+    fn resolve(
+        &self,
+        space: &str,
+    ) -> crate::HostResult<(Arc<crate::directory::Shared>, crate::directory::SpaceId)> {
         let id = space
             .parse::<MlDsa65Did>()
             .ok()
@@ -737,10 +795,11 @@ impl SpaceControl {
             .digest();
         let directory = self
             .0
-            .get()
+            .borrow()
+            .as_ref()
             .ok_or("The interconnect's server has not started")?
             .upgrade()
             .ok_or("The interconnect's server has stopped")?;
-        directory.evict(id).await
+        Ok((directory, id))
     }
 }

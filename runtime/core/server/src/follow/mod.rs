@@ -368,7 +368,7 @@ pub(super) fn prefix(a: &FollowHistory, b: &FollowHistory) -> HostResult<bool> {
 impl Shared {
     pub(super) fn refresh_following(&self, live: &mut Live) -> HostResult<()> {
         let id = live.core.space_id();
-        checkpoint(&self.root, id, live.core.store())?;
+        checkpoint(&self.space_root(id), id, live.core.store())?;
         self.catalog.replace_follows(id, &index(live)?)?;
         self.following.watch(live)
     }
