@@ -467,7 +467,7 @@ impl Read<'_> {
                             session: self.actor.id.0,
                             id: u64::from(request.id),
                         };
-                        let value = demand
+                        demand
                             .cache
                             .acquire(key, consumer, self.policy.time, 0, &current, |_| Cached {
                                 value: evaluate(),
@@ -481,15 +481,16 @@ impl Read<'_> {
                                 ranges: vec![],
                                 bytes: 0,
                             })
-                            .clone()?;
-                        result.insert((id, slot), value.clone());
-                        value
+                            .clone()?
                     } else {
                         evaluate()?
                     };
                     step = "restore";
-                    let mut restored =
-                        views::restore(plan, &BTreeMap::from([((id, slot), rows)]), dictionary)?;
+                    let mut window = BTreeMap::from([((id, slot), rows)]);
+                    let mut restored = views::restore(plan, &window, dictionary)?;
+                    if demand.remote.contains(&id) {
+                        result.insert((id, slot), window.pop_first().expect("single window").1);
+                    }
                     Ok(restored
                         .remove(&(view.query, slot))
                         .ok_or(Refusal::Missing)?

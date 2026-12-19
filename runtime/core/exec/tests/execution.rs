@@ -1146,6 +1146,88 @@ fn click(instance: u32) -> Gesture {
 }
 
 #[test]
+fn preview_refuses_an_unreviewed_click_without_consuming_an_ordinal() {
+    let mut core = BrowserCore::default();
+    core.first(baseline(&fixture())).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 1);
+    assert!(matches!(
+        core.gesture_with(click(instance), 0., true, Ok),
+        Err(Refusal::Refused)
+    ));
+    let event = core.submit(click(instance), 0.).unwrap().event.unwrap();
+    assert!(event.id.ends_with(&1u64.to_le_bytes()));
+    assert!(event.dependencies.is_empty());
+}
+
+#[test]
+fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
+    let mut plan = fixture();
+    plan.interface.reviewed_writers.insert(HANDLER);
+    plan.policies.insert(
+        PolicyId(0),
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: Some(Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [PolicyAtom {
+                        kind: atom_kind::REVIEWED_HANDLER,
+                        parameters: vec![AtomParameter::Int {
+                            value: HANDLER.0.into(),
+                        }],
+                        guards: Default::default(),
+                        evidence: Default::default(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            }),
+        },
+    );
+    let TemplateNode::Element { events, .. } =
+        &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    let binding = events.get_mut(&"click".into()).unwrap();
+    binding.target = EventBindingTarget::Reviewed {
+        handler: HANDLER,
+        node: 0,
+        discloses: [HoleId(0)].into(),
+    };
+    binding.prediction = Prediction::ConfirmedOnly;
+    let mut core = BrowserCore::default();
+    let mut first = baseline(&plan);
+    first.policy.bindings.insert(PolicyId(0), 0);
+    core.first(first).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 1);
+    for _ in 0..2 {
+        let preview = core.gesture_with(click(instance), 1., true, Ok).unwrap();
+        assert!(preview.render.changes.is_empty() && preview.children.is_empty());
+        assert!(preview.event.unwrap().id.ends_with(&1u64.to_le_bytes()));
+    }
+    assert!(matches!(
+        core.gesture_with(click(instance), 1000., true, Ok),
+        Err(Refusal::Refused)
+    ));
+    let committed = core.submit(click(instance), 2.).unwrap().event.unwrap();
+    assert!(committed.id.ends_with(&1u64.to_le_bytes()));
+    assert!(committed.dependencies.is_empty());
+    assert!(
+        core.submit(click(instance), 3.)
+            .unwrap()
+            .event
+            .unwrap()
+            .id
+            .ends_with(&2u64.to_le_bytes())
+    );
+}
+
+#[test]
 fn independent_creates_and_empty_prediction_masks() {
     for masked in [false, true] {
         let mut plan = fixture();
@@ -3037,6 +3119,37 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
     })
     .unwrap();
     assert_eq!(core.next_deadline(1000.), None);
+}
+
+#[test]
+fn reconnect_without_reads_for_installs_the_redacted_class_atomically() {
+    let mut first = baseline(&fixture());
+    first.rows[0].row.labels.existence = 1;
+    let class = |atom| Label {
+        confidentiality: vec![vec![Atom::User("reader".into()), atom]],
+        ..Label::default()
+    };
+    let delegated = class(Atom::User("issuer".into()));
+    let redacted = class(Atom::Redacted { digest: [7; 32] });
+    let mut core = BrowserCore::default();
+    core.first_with_labels(first.clone(), vec![(1, delegated.clone())])
+        .unwrap();
+    first.sequence += 1;
+    first.request_id += 1;
+    assert!(
+        core.first_with_labels(first.clone(), vec![(1, redacted.clone())])
+            .is_err()
+    );
+    first.session.id = vec![2];
+    first.space_position = 0;
+    assert!(
+        core.first_with_labels(first.clone(), vec![(1, redacted.clone())])
+            .is_err()
+    );
+    core.install_label(1, delegated.clone()).unwrap();
+    first.space_position = 1;
+    core.first_with_labels(first, vec![(1, redacted)]).unwrap();
+    assert!(core.install_label(1, delegated).is_err());
 }
 
 #[test]

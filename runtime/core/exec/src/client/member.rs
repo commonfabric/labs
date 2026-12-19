@@ -8,6 +8,10 @@ use std::cell::RefCell;
 /// The directory supplies a reader for the duration of one synchronous writer
 /// turn. A projection can include several sessions, each with its own clearance.
 pub trait Source {
+    /// Shares the same committed provider catalog with a projection worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn for_worker(&self) -> Box<dyn Source + Send>;
+
     fn project(
         &mut self,
         request: Request<'_>,
@@ -29,7 +33,13 @@ thread_local! {
     static SOURCE: RefCell<Option<Box<dyn Source>>> = const { RefCell::new(None) };
 }
 
-/// Keep the reader on the writer thread and restore the enclosing scope on unwind.
+/// Captures the current turn's member source before dispatching a projection.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn worker_source() -> Option<Box<dyn Source + Send>> {
+    SOURCE.with_borrow(|source| source.as_ref().map(|s| s.for_worker()))
+}
+
+/// Installs the reader on this thread and restores the enclosing scope on unwind.
 pub fn with_source<T>(source: Box<dyn Source>, run: impl FnOnce() -> T) -> T {
     struct Restore(Option<Box<dyn Source>>);
     impl Drop for Restore {

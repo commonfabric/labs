@@ -49,6 +49,12 @@ impl Core {
                 read.u64()?;
                 return collaborative::map(read);
             }
+            // A reserved non-finite prefix distinguishes a reviewed preview
+            // from a committing gesture, even for a zero host clock.
+            let preview = bytes[wire::HEADER.len()..].starts_with(&(u64::MAX - 1).to_le_bytes());
+            if preview {
+                read.u64()?;
+            }
             let now_ms = time(&mut read)?;
             let gesture = Gesture {
                 instance: render::read_instance(&mut read, 0)?,
@@ -60,7 +66,7 @@ impl Core {
             read.finish()?;
             let mut output = self
                 .browser
-                .submit_with(gesture, now_ms, |result| {
+                .gesture_with(gesture, now_ms, preview, |result| {
                     encode_reply(|| {
                         let mut output = Writer::success();
                         render::commands(&mut output, &result.render, &result.children)?;
@@ -85,7 +91,9 @@ impl Core {
                     }
                     other => Err(refusal(other)),
                 })?;
-            presence::append(self, &mut output, None);
+            if !preview {
+                presence::append(self, &mut output, None);
+            }
             Ok(output)
         })())
     }

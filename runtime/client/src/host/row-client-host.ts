@@ -199,6 +199,22 @@ interface Subscription {
   includeChanges: boolean;
 }
 
+function compareBytes(a: object, b: object) {
+  if (!(a instanceof Uint8Array && b instanceof Uint8Array)) return undefined;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+interface PreparedReview {
+  readonly sub: Subscription;
+  readonly positions: Positions;
+  readonly turn: number;
+  readonly time: number;
+  readonly bytes: Bytes;
+  readonly event: EventMessage;
+}
+
 interface Job {
   readonly run: () => void | Promise<void>;
   readonly connectionScoped: boolean;
@@ -260,6 +276,8 @@ export class RowClientHost {
   readonly #shutdownTimeoutMs: number;
   #removeTransportListener = () => {};
   #queue: Job[] = [];
+  #turn = 0;
+  #prepareWhenIdle?: () => void;
   #applied = 0n;
   #queuedDeliveryBytes = 0;
   #deferredDeliveryBytes = 0;
@@ -571,7 +589,7 @@ export class RowClientHost {
         const values = Object.fromEntries(
           Object.entries(event.payload ?? {}).map(([k, v]) => [k, String(v)]),
         );
-        const proof = await confirm({
+        const confirmation = confirm({
           plan_hash: target.planHash,
           template_hash: target.templateHash,
           action_node: String(target.node),
@@ -588,21 +606,42 @@ export class RowClientHost {
           decision: { values, proposal: { instance, row: owningRow } },
           nonce: challenge,
         });
+        // A draft refresh can still be delivering when the review opens.
+        // Resolve against its published cut while keeping the original
+        // challenge, disclosed bindings and positions in the proof.
+        let prepared: PreparedReview | undefined;
+        const prepare = () => {
+          if (
+            sub.positions && this.#subscriptions.get(sub.view.subId) === sub
+          ) {
+            this.#prepareReview(
+              event,
+              sub,
+              sub.positions,
+              (preview) => prepared = preview,
+            );
+          }
+        };
+        if (this.#options.core.canPrepare?.()) {
+          this.#prepareWhenIdle = prepare;
+          this.#prepareIfIdle();
+        }
+        let proof: SignedGesture;
+        try {
+          proof = await confirmation;
+        } finally {
+          if (this.#prepareWhenIdle === prepare) {
+            this.#prepareWhenIdle = undefined;
+          }
+        }
         if (
           epoch === this.#recoveryEpoch &&
           this.#subscriptions.get(sub.view.subId) === sub
         ) {
-          this.submit(
-            event,
-            render
-              ? templateEvidence(
-                render,
-                sub.view,
-                positions,
-                proof.payload,
-              )
-              : encodeSignedGestureEvidence(proof),
-          );
+          const evidence = render
+            ? templateEvidence(render, sub.view, positions, proof.payload)
+            : encodeSignedGestureEvidence(proof);
+          this.#submit(event, evidence, undefined, undefined, prepared);
         }
       }).catch(() =>
         this.#options.renderer?.onRefused?.({
@@ -612,6 +651,52 @@ export class RowClientHost {
         })
       );
     };
+  }
+
+  /** Only start a preview when all earlier gestures and paints have settled. */
+  #prepareIfIdle() {
+    if (
+      !this.#prepareWhenIdle || this.#running || this.#queue.length ||
+      this.#pending.pending || this.#dirty || this.#tickQueued
+    ) return;
+    const prepare = this.#prepareWhenIdle;
+    this.#prepareWhenIdle = undefined;
+    prepare();
+  }
+
+  /**
+   * Resolve the invocation while the trusted dialog is open. A later core
+   * turn can consume its ordinal even without advancing server positions.
+   */
+  #prepareReview(
+    event: RenderEvent,
+    sub: Subscription,
+    positions: Positions,
+    ready: (preview: PreparedReview) => void,
+  ) {
+    const { core, codec } = this.#options;
+    this.#enqueue(() => {
+      const turn = this.#turn;
+      const time = this.#clock.now();
+      let bytes: Bytes;
+      try {
+        bytes = codec.encodeGesture(event);
+      } catch (error) {
+        if (error instanceof RangeError) return;
+        throw error;
+      }
+      return this.#enter(
+        "submit",
+        () => core.submit(bytes, time, "prepare"),
+        (payload) => {
+          const result = codec.decodeSubmit(payload);
+          if (result.event && result.subId === sub.view.subId) {
+            ready({ sub, positions, turn, time, bytes, event: result.event });
+          }
+        },
+        "preview",
+      );
+    });
   }
 
   /** Enters the core once for a gesture and applies its result on return. */
@@ -624,6 +709,7 @@ export class RowClientHost {
     evidence?: Bytes,
     submitted?: (result?: ReturnType<HostCoreCodec["decodeSubmit"]>) => void,
     signal?: AbortSignal,
+    prepared?: PreparedReview,
   ): void {
     if (this.#closing) return;
     const mounted = activation(event);
@@ -647,28 +733,61 @@ export class RowClientHost {
         return;
       }
       const now = this.#clock.now();
-      return this.#enter("submit", () => core.submit(bytes, now), (payload) => {
-        const result = codec.decodeSubmit(payload);
-        if (result.event) {
-          if (!this.#subscriptions.has(result.subId)) return submitted?.();
-          if (mounted && epoch === this.#recoveryEpoch && mounted()) {
-            this.#activations.set(result.event.clientEventId, {
-              subId: result.subId,
-              mounted,
-            });
-          }
-          this.#pending.add(
-            result.subId,
-            evidence ? { ...result.event, evidence } : result.event,
-            undefined,
-            this.#subscriptions.get(result.subId)?.positions?.generation ?? 0n,
-          );
+      const register = (subId: number, invocation: EventMessage) => {
+        const sub = this.#subscriptions.get(subId);
+        if (!sub) return;
+        if (mounted && epoch === this.#recoveryEpoch && mounted()) {
+          this.#activations.set(invocation.clientEventId, { subId, mounted });
         }
-        submitted?.(result);
-        trackEditReply(event, result.changes);
-        this.#apply(result);
+        this.#pending.add(
+          subId,
+          evidence ? { ...invocation, evidence } : invocation,
+          undefined,
+          sub.positions?.generation ?? 0n,
+        );
+      };
+      // The same published cut, clock second and gesture yield the same
+      // invocation. The host supplies the exact creation time on commit.
+      const preview = prepared && evidence && this.#connected &&
+          this.#turn === prepared.turn + 1 && epoch === this.#recoveryEpoch &&
+          this.#subscriptions.get(prepared.sub.view.subId) === prepared.sub &&
+          prepared.sub.positions === prepared.positions &&
+          Math.floor(now / 1000) === Math.floor(prepared.time / 1000) &&
+          compareBytes(bytes, prepared.bytes)
+        ? {
+          subId: prepared.sub.view.subId,
+          event: { ...prepared.event, createdAtMs: now },
+        }
+        : undefined;
+      const reply = this.#enter(
+        "submit",
+        () => core.submit(bytes, now),
+        (payload) => {
+          const result = codec.decodeSubmit(payload);
+          if (preview) {
+            if (
+              !result.event || result.subId !== preview.subId ||
+              !deepEqual(result.event, preview.event, compareBytes)
+            ) {
+              throw new Error("Reviewed invocation changed during commit");
+            }
+          } else if (result.event) {
+            if (!this.#subscriptions.has(result.subId)) return submitted?.();
+            register(result.subId, result.event);
+          }
+          submitted?.(result);
+          trackEditReply(event, result.changes);
+          this.#apply(result);
+          if (!preview) this.#flushEvents();
+        },
+      );
+      // Only a confirmed review reaches this point. The commit is already
+      // queued in the worker, ahead of any receipt for this invocation.
+      if (preview) {
+        register(preview.subId, preview.event);
         this.#flushEvents();
-      });
+      }
+      return reply;
     });
   }
 
@@ -1193,7 +1312,7 @@ export class RowClientHost {
     const epoch = this.#recoveryEpoch;
     // Partitioning can make a multi-subscription frame look eligible.
     // Only the complete frame on the negotiated connection can opt in.
-    const mountReuse = message.kind === "frame" &&
+    const mountReuse = message.kind === "frame" && bytes[5] === 5 &&
       message.deltas.length === 1 &&
       this.#options.transport.welcome?.offers?.includes("mount-reuse") === true;
     const isolated = message.kind === "frame" &&
@@ -1991,11 +2110,22 @@ export class RowClientHost {
     entry: CoreEntry,
     call: () => CoreReply,
     accept: (payload: Bytes) => void | Promise<void>,
+    mode?: "preview",
   ): void | Promise<void> {
     this.#options.entryCounter.count(entry);
     const result = call();
     const receive = (bytes: Bytes) => {
-      if (!this.#closing) return accept(readCoreReply(bytes));
+      if (this.#closing) return;
+      let payload: Bytes;
+      try {
+        payload = readCoreReply(bytes);
+      } catch (error) {
+        // A preview is optional. Only the confirmed submission can fail
+        // the session when the core cannot encode the invocation.
+        if (mode === "preview") return;
+        throw error;
+      }
+      return accept(payload);
     };
     if (result instanceof Promise) return result.then(receive);
     return receive(result);
@@ -2034,6 +2164,7 @@ export class RowClientHost {
     while ((job = this.#queue.shift()) !== undefined) {
       this.#queuedDeliveryBytes -= job.deliveryBytes;
       try {
+        this.#turn++;
         const result = job.run();
         if (result instanceof Promise) {
           this.#inFlight = result;
@@ -2048,6 +2179,7 @@ export class RowClientHost {
       }
     }
     this.#running = false;
+    this.#prepareIfIdle();
     this.#checkSettlement();
   }
 

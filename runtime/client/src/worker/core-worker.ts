@@ -20,7 +20,8 @@ scope.onmessage = ({ data }) => {
       return;
     }
     loading = load(data.source);
-    loading.then(() => scope.postMessage({ ready: true })).catch(fail);
+    loading.then(() => scope.postMessage({ ready: true, canPrepare: true }))
+      .catch(fail);
     return;
   }
   if (!loading) {

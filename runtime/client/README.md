@@ -238,6 +238,19 @@ host applies the changes immediately. The entry counter still records one
 arriving after a tick has started collect for the next frame. Initial views,
 subscription replies, and recovery use the animation frame scheduler.
 
+While the trusted confirmation dialog is open, an idle worker can preview a
+reviewed gesture. A preview consumes no event number and creates no pending
+edit. Only confirmation permits the host to attach evidence and send the event.
+If the subscription, positions, gesture, clock second and core state still
+match, the host queues the commit ahead of incoming deliveries and can send
+without waiting for the worker reply. Otherwise it waits for a fresh submission.
+Disconnecting invalidates the review.
+
+Each authenticated session has its own mapping from class numbers to exposed
+labels. A fresh baseline can therefore redact a principal whose delegation
+expired. A replacement baseline within the session keeps the mapping and always
+enters the core as a baseline, even when the host routes it as a delta.
+
 After a sequence gap, the host delivers a space's frame deltas and outcomes
 together once all its recovering subscriptions install replacement baselines.
 Each baseline covers earlier deltas for its view. Frames for spaces with

@@ -46,11 +46,12 @@ function checkExports(
   }
 }
 
-function timedFrame(nowMs: number, buffer?: Bytes): Bytes {
+function timedFrame(nowMs: number, buffer?: Bytes, prepare = false): Bytes {
   if (!Number.isFinite(nowMs) || nowMs < 0) {
     throw new RangeError("Invalid host clock");
   }
   const writer = new FrameWriter();
+  if (prepare) writer.u64(0xffff_ffff_ffff_fffen);
   writer.f64(nowMs);
   if (buffer !== undefined) writer.bytes(new FrameReader(buffer).rest());
   return writer.finish();
@@ -99,7 +100,9 @@ export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge & {
     submit: (buffer, nowMs, mode) =>
       exchange(
         wasm.submit,
-        mode === "mapping" ? buffer : timedFrame(nowMs, buffer),
+        mode === "mapping"
+          ? buffer
+          : timedFrame(nowMs, buffer, mode === "prepare"),
       ),
     tick: (nowMs) => exchange(wasm.tick, timedFrame(nowMs)),
     unsubscribe(target: UnsubscribeTarget) {

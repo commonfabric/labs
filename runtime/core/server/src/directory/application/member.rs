@@ -66,6 +66,10 @@ impl Members {
 }
 
 impl member::Source for Members {
+    fn for_worker(&self) -> Box<dyn member::Source + Send> {
+        Box::new(self.clone())
+    }
+
     fn project(
         &mut self,
         request: member::Request<'_>,

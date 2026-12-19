@@ -1834,6 +1834,39 @@ impl BrowserBindings {
         worlds: &mut Worlds,
         refusals: &mut Vec<(SessionId, FirstMessage)>,
     ) -> HostResult<FrameDelivery> {
+        let mut peer = self.peers.remove(&id).ok_or("Missing session")?;
+        let mut replacements = Vec::new();
+        let result = self.project_peer(
+            &mut peer,
+            seq.store(),
+            seq.durable(),
+            labels,
+            delivery_time,
+            request,
+            settlements,
+            changed,
+            worlds,
+            &mut replacements,
+        );
+        self.finish_peer(peer, seq, labels, worlds, refusals, replacements, result)
+    }
+
+    /// Work on a detached recipient. The sequencer cannot advance while a
+    /// worker borrows the committed head and its clearance inputs.
+    #[allow(clippy::too_many_arguments)]
+    fn project_peer(
+        &self,
+        peer: &mut Peer,
+        store: &Store,
+        head: &commonfabric_core_store::sequencer::SpacePositions,
+        labels: &LabelStore,
+        delivery_time: i64,
+        request: Option<&WindowMessage>,
+        settlements: Vec<client::Settlement>,
+        changed: &[commonfabric_core_store::sequencer::RowKey],
+        worlds: &mut Worlds,
+        replacements: &mut Vec<FirstMessage>,
+    ) -> HostResult<FrameDelivery> {
         enum Reset {
             Withdraw,
             Retire,
@@ -1841,10 +1874,8 @@ impl BrowserBindings {
 
         let mut resets = Vec::new();
         let mut withdrawn = BTreeMap::new();
-        let mut replacements = Vec::new();
         let mut projections = views::Frames::new();
         let mut presence_dirty = request.is_some();
-        let mut peer = self.peers.remove(&id).ok_or("Missing session")?;
         let previous = request.and_then(|w| {
             peer.demand
                 .get(&w.sub_id)
@@ -2006,7 +2037,7 @@ impl BrowserBindings {
                             policy: &policy,
                             identity: self.identity.as_ref().ok_or("Missing identity")?,
                             revisions: &self.revisions,
-                            store: seq.store(),
+                            store,
                         }
                         .project(&verified, demand, worlds)
                     };
@@ -2148,7 +2179,7 @@ impl BrowserBindings {
                 classes.extend(table(labels, &policy, &updates)?);
                 self.roots
                     .check_local(peer.actor, labels, classes.keys().copied())?;
-                let pos = seq.durable();
+                let pos = head;
                 reader = take_reader(&mut policy).or(reader);
                 if let Some(reset) = reset {
                     resets.push((frame.deltas.len(), reset));
@@ -2191,7 +2222,7 @@ impl BrowserBindings {
             .map_err(|error| Failure::new("check_views", error))?;
             let bytes = {
                 let expose =
-                    Self::delivery_labels(&self.roots, &self.assets, &peer, reader.clone())?;
+                    Self::delivery_labels(&self.roots, &self.assets, peer, reader.clone())?;
                 // A slow browser can still hold rows absent from the last checked
                 // image. Prepare its empty windows while the release is available.
                 for (index, action) in resets {
@@ -2269,16 +2300,31 @@ impl BrowserBindings {
             demand.subscription.window = window;
             demand.cache.park();
         }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_peer(
+        &mut self,
+        peer: Peer,
+        seq: &Sequencer,
+        labels: &mut LabelStore,
+        worlds: &mut Worlds,
+        refusals: &mut Vec<(SessionId, FirstMessage)>,
+        replacements: Vec<FirstMessage>,
+        result: HostResult<FrameDelivery>,
+    ) -> HostResult<FrameDelivery> {
         if result.is_ok() {
             let mut handles = self.publication.dependencies.lock().expect("handle table");
             for (&sub, demand) in &peer.demand {
                 handles.replace(
-                    engine::Owner::Subscription(id, sub),
+                    engine::Owner::Subscription(peer.actor.id, sub),
                     demand.targets_read.clone(),
                 );
             }
         }
         let actor = peer.actor;
+        let id = actor.id;
         self.peers.insert(id, peer);
         if result.is_ok() {
             for replacement in replacements {
@@ -3007,6 +3053,27 @@ impl Bindings for BrowserBindings {
     }
 }
 
+struct PeerProjection {
+    peer: Peer,
+    settlements: Vec<client::Settlement>,
+    replacements: Vec<FirstMessage>,
+    result: Option<HostResult<FrameDelivery>>,
+}
+
+/// All active spaces share the same bounded set of auxiliary workers.
+fn projection_pool() -> Option<&'static rayon_core::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon_core::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let count = std::thread::available_parallelism().ok()?.get().min(8);
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .thread_name(|_| "row-projection".into())
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 impl BrowserBindings {
     fn release_batch(
         &mut self,
@@ -3117,7 +3184,8 @@ impl BrowserBindings {
             delivery.outcomes.push(outcome);
         }
         let delivery_time = policy_time(resources.sequencer)?;
-        for id in self.peers.keys().copied().collect::<Vec<_>>() {
+        let mut jobs = Vec::new();
+        for id in self.peers.keys().copied() {
             // A local wish can lose its supplier without a row write.
             if !exports_changed
                 && report.changed.is_empty()
@@ -3127,23 +3195,97 @@ impl BrowserBindings {
             {
                 continue;
             }
-            match self.refresh(
-                id,
-                resources.sequencer,
-                resources.labels,
-                delivery_time,
-                None,
-                replies.remove(&id).unwrap_or_default(),
-                &report.changed,
-                resources.worlds,
-                &mut delivery.refusals,
-            ) {
-                Ok(frame) => {
-                    if !frame.deltas.is_empty() {
-                        delivery.frames.insert(id, frame);
-                    }
+            jobs.push((id, replies.remove(&id).unwrap_or_default()));
+        }
+        // Local views need no server projection. Keep the first projection
+        // on the space thread to reuse the engine's thread-local worlds.
+        let parallel = jobs.len() > 1
+            && jobs
+                .iter()
+                .any(|(id, _)| self.peers[id].demand.values().any(|d| !d.remote.is_empty()));
+        let pool = parallel.then(projection_pool).flatten();
+        let width = pool.map_or(1, |p| p.current_num_threads() + 1);
+        for group in jobs.chunks_mut(width) {
+            let store = resources.sequencer.store();
+            let mut readers = (1..group.len())
+                .map_while(|_| store.projection_reader().ok())
+                .collect::<Vec<_>>();
+            let mut work = group
+                .iter_mut()
+                .map(|(id, settlements)| PeerProjection {
+                    peer: self.peers.remove(id).expect("subscribed peer"),
+                    settlements: std::mem::take(settlements),
+                    replacements: Vec::new(),
+                    result: None,
+                })
+                .collect::<Vec<_>>();
+            let head = resources.sequencer.durable();
+            let labels = &*resources.labels;
+            let project = |job: &mut PeerProjection, store: &Store, worlds: &mut Worlds| {
+                job.result = Some(self.project_peer(
+                    &mut job.peer,
+                    store,
+                    head,
+                    labels,
+                    delivery_time,
+                    None,
+                    std::mem::take(&mut job.settlements),
+                    &report.changed,
+                    worlds,
+                    &mut job.replacements,
+                ));
+            };
+            // A space without separate readers stays on the owner thread.
+            let (local, remote) = work.split_at_mut(group.len() - readers.len());
+            let mut here = || {
+                for job in local.iter_mut() {
+                    project(job, store, resources.worlds);
                 }
-                Err(_) => delivery.disconnect.push(id),
+            };
+            if let Some(pool) = pool
+                && !remote.is_empty()
+            {
+                pool.in_place_scope(|scope| {
+                    for (job, reader) in remote.iter_mut().zip(&mut readers) {
+                        let project = &project;
+                        let source = client::member::worker_source();
+                        scope.spawn(move |_| {
+                            let mut run = || project(job, reader.store(), &mut Worlds::default());
+                            if let Some(source) = source {
+                                client::member::with_source(source, run);
+                            } else {
+                                run();
+                            }
+                        });
+                    }
+                    here();
+                });
+            } else {
+                here();
+            }
+            for reader in readers {
+                store.finish_projection(reader);
+            }
+            // Only the sequencer publishes dependency changes and withdrawals,
+            // in subscription order regardless of which worker finished first.
+            for job in work {
+                let id = job.peer.actor.id;
+                match self.finish_peer(
+                    job.peer,
+                    resources.sequencer,
+                    resources.labels,
+                    resources.worlds,
+                    &mut delivery.refusals,
+                    job.replacements,
+                    job.result.expect("joined projection"),
+                ) {
+                    Ok(frame) => {
+                        if !frame.deltas.is_empty() {
+                            delivery.frames.insert(id, frame);
+                        }
+                    }
+                    Err(_) => delivery.disconnect.push(id),
+                }
             }
         }
         Ok(delivery)

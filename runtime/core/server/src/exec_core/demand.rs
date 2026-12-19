@@ -539,10 +539,29 @@ pub(crate) fn include_targets(plan: &ExecutablePlan, relations: &mut BTreeSet<Re
 /// reference, and the relations those rows can reference in turn.
 pub(crate) fn include_type_targets(
     plan: &ExecutablePlan,
-    mut work: Vec<TypeId>,
+    work: Vec<TypeId>,
     relations: &mut BTreeSet<RelationId>,
 ) -> Option<()> {
+    type_targets(plan, work, Some(relations)).map(|_| ())
+}
+
+/// Whether a stored field can supply a provider handle, including a handle
+/// nested inside a compound value. Row references name separate relations.
+pub(super) fn carries_instances(plan: &ExecutablePlan, relation: &RelationDef) -> Option<bool> {
+    type_targets(
+        plan,
+        relation.fields.values().map(|f| f.ty.ty).collect(),
+        None,
+    )
+}
+
+fn type_targets(
+    plan: &ExecutablePlan,
+    mut work: Vec<TypeId>,
+    mut relations: Option<&mut BTreeSet<RelationId>>,
+) -> Option<bool> {
     let fields = |id: &RelationId| plan.relations[id].fields.values().map(|f| f.ty.ty);
+    let mut instances = false;
     let mut seen = BTreeSet::new();
     while let Some(ty) = work.pop() {
         if !seen.insert(ty) {
@@ -563,6 +582,9 @@ pub(crate) fn include_type_targets(
                     | RefKind::Writable { row_type, .. }
                     | RefKind::FieldRef { row_type, .. },
             } => {
+                let Some(relations) = relations.as_deref_mut() else {
+                    continue;
+                };
                 let mut found = false;
                 for (&id, relation) in &plan.relations {
                     if relation.row_type == *row_type {
@@ -584,9 +606,11 @@ pub(crate) fn include_type_targets(
                     | RefKind::Members { .. }
                     | RefKind::PerRowRef { .. }
                     | RefKind::PatternRef { .. }
-                    | RefKind::Verb { .. }
-                    | RefKind::Instance { .. },
+                    | RefKind::Verb { .. },
             } => {}
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. },
+            } => instances = true,
             TypeDef::FunctionLocal { .. } | TypeDef::Signature { .. } => return None,
             TypeDef::Unit
             | TypeDef::Bool
@@ -605,7 +629,7 @@ pub(crate) fn include_type_targets(
             | TypeDef::Blob => {}
         }
     }
-    Some(())
+    Some(instances)
 }
 
 impl Demand {

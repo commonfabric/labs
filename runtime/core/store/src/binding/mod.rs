@@ -493,6 +493,7 @@ pub struct Store {
     page_size: u64,
     readers: Arc<ReadGate>,
     idle_reader: RefCell<Option<Reader>>,
+    idle_projections: RefCell<Vec<Store>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
     text_merges: TextMerges,
     wal_budget_rollbacks: u64,
@@ -500,6 +501,7 @@ pub struct Store {
     release_jobs: BTreeMap<LineageId, Vec<std::sync::Weak<()>>>,
     pub(crate) retry_limits: crate::events::RetryLimits,
     lock: Option<lock::SpaceLock>,
+    projection: bool,
 }
 
 fn installation_key(lineage: LineageId) -> String {
@@ -586,12 +588,14 @@ impl Store {
             checkpointer: None,
             readers: Arc::default(),
             idle_reader: RefCell::default(),
+            idle_projections: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges: TextMerges::default(),
             wal_budget_rollbacks: 0,
             reference_publisher: None,
             lock: None,
+            projection: false,
         };
         store.take_work();
         Ok(store)
@@ -697,12 +701,14 @@ impl Store {
             page_size,
             readers: Arc::default(),
             idle_reader: RefCell::default(),
+            idle_projections: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
             text_merges,
             wal_budget_rollbacks: 0,
             reference_publisher: None,
             lock: Some(lock),
+            projection: false,
         };
         if store.checkpointer.is_some() {
             store.ensure_projection_indexes()?;
@@ -1423,7 +1429,11 @@ impl Store {
 
     /// Opens a separate read-only connection to the same space.
     pub fn reader(&self) -> Result<Reader> {
-        let mut reader = Reader::open(&self.path, self.readers.clone(), self.lock.is_none())?;
+        let mut reader = Reader::open(
+            &self.path,
+            self.readers.clone(),
+            self.lock.is_none() && !self.projection,
+        )?;
         reader.db.blob_work = self.db.blob_work.clone();
         Ok(reader)
     }
@@ -1583,6 +1593,7 @@ impl Store {
 
     fn require_closed_readers(&self) -> Result<()> {
         self.idle_reader.take();
+        self.idle_projections.take();
         // Only the store and each live reader own references. A reader drops
         // its connection before releasing its reference.
         if Arc::strong_count(&self.readers) != 1 {
@@ -1641,10 +1652,82 @@ impl Store {
     }
 }
 
+/// A query-only connection for a parallel projection. The borrow keeps the
+/// writer and its space lock alive until every recipient has finished.
+pub struct ProjectionReader<'a> {
+    store: Store,
+    owner: std::marker::PhantomData<&'a ()>,
+}
+
+impl ProjectionReader<'_> {
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl Store {
+    /// Shares the live membership relation and maintenance gate. Private
+    /// in-memory spaces use the writer's existing reader.
+    pub fn projection_reader(&self) -> Result<ProjectionReader<'_>> {
+        if self.lock.is_none() {
+            return Err(Error::Format("Projection requires a file-backed space"));
+        }
+        if let Some(mut store) = self.idle_projections.borrow_mut().pop() {
+            store.catalog.clone_from(&self.catalog);
+            store.retry_limits.clone_from(&self.retry_limits);
+            return Ok(ProjectionReader {
+                owner: std::marker::PhantomData,
+                store,
+            });
+        }
+        let mut db = Database::open(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.blob_work = self.db.blob_work.clone();
+        Ok(ProjectionReader {
+            owner: std::marker::PhantomData,
+            store: Self {
+                members: self.members.clone(),
+                db,
+                checkpointer: None,
+                catalog: self.catalog.clone(),
+                path: self.path.clone(),
+                page_size: self.page_size,
+                readers: self.readers.clone(),
+                // Open both connections before dispatch so reader exhaustion
+                // can fall back to the space thread.
+                idle_reader: RefCell::new(Some(self.reader()?)),
+                idle_projections: RefCell::default(),
+                retry_limits: self.retry_limits.clone(),
+                release_jobs: Default::default(),
+                text_merges: TextMerges::default(),
+                wal_budget_rollbacks: 0,
+                reference_publisher: None,
+                lock: None,
+                projection: true,
+            },
+        })
+    }
+
+    /// Accounts for the completed projection and parks its connections.
+    /// Each read opens a new snapshot, even on a reused connection.
+    pub fn finish_projection(&self, reader: ProjectionReader<'_>) {
+        let store = reader.store;
+        assert!(Arc::ptr_eq(&self.readers, &store.readers));
+        self.add_work(store.take_work());
+        if store.idle_reader.borrow().is_some() {
+            self.idle_projections.borrow_mut().push(store);
+        }
+    }
+}
+
 impl Drop for Store {
     fn drop(&mut self) {
+        // The writer owns the membership fence and read gate.
+        if self.projection {
+            return;
+        }
         self.members.close();
         self.idle_reader.take();
+        self.idle_projections.take();
         self.readers.close();
         #[cfg(feature = "test-support")]
         TEST_GATES.lock().unwrap().remove(&self.path);
@@ -2955,6 +3038,39 @@ mod tests {
             .query("SELECT v FROM meta WHERE k = 'position'", [], |row| {
                 row.get(0)
             })
+    }
+
+    #[test]
+    fn projection_reader_borrows_the_writer_membership_and_read_gate() -> Result<()> {
+        use crate::{
+            events::PrincipalId,
+            members::{Role, Subject},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space"))?;
+        let owner = PrincipalId([1; 32]);
+        store.set_member(Subject::Principal(owner), Some(Role::Owner))?;
+        write_position(&mut store, 1)?;
+        {
+            let reader = store.projection_reader()?;
+            assert_eq!(
+                reader.store().members().me(owner),
+                store.members().me(owner)
+            );
+            assert_eq!(reader.store().read(read_position)?, [1_u64.to_le_bytes()]);
+            store.finish_projection(reader);
+        }
+        write_position(&mut store, 2)?;
+        let reused = store.projection_reader()?;
+        assert_eq!(reused.store().read(read_position)?, [2_u64.to_le_bytes()]);
+        store.finish_projection(reused);
+        store.require_closed_readers()?;
+        assert_eq!(store.read(read_position)?, [2_u64.to_le_bytes()]);
+        assert_eq!(
+            store.read(|snapshot| snapshot.me(owner))?,
+            store.members().me(owner)
+        );
+        Ok(())
     }
 
     #[test]

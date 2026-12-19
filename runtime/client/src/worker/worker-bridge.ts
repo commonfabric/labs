@@ -38,6 +38,8 @@ export function openWorkerCore(
       type: "module",
     });
   const calls = new Map<number, PendingCall>();
+  // A worker that ignores an unfamiliar submit mode would commit a preview.
+  let canPrepare = false;
   let nextId = 0;
   let transferred = 0;
   let failure: Error | undefined;
@@ -59,6 +61,7 @@ export function openWorkerCore(
       return;
     }
     if ("ready" in data) {
+      canPrepare = data.canPrepare === true;
       onReady?.();
       return;
     }
@@ -119,6 +122,9 @@ export function openWorkerCore(
       return transferred;
     },
     core: {
+      canPrepare() {
+        return canPrepare;
+      },
       deliver: (bytes) =>
         call({ id: ++nextId, entry: "deliver", bytes: bytes.slice() }),
       async deliverAndTick(bytes, nowMs) {

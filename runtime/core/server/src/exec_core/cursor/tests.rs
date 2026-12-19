@@ -53,10 +53,8 @@ fn a_session_field_needs_a_join_before_windowing() {
     assert!(!session_independent(&plan));
 }
 
-#[test]
-fn an_import_preserves_the_consumers_declared_read_set() {
+fn importing_plan() -> ExecutablePlan {
     let mut plan = fixture();
-    let before = verb(&plan).unwrap();
     plan.interface.requires.insert(
         InterfaceId(0),
         MinimumInterface {
@@ -67,7 +65,48 @@ fn an_import_preserves_the_consumers_declared_read_set() {
             allow_skip: false,
         },
     );
-    assert_eq!(verb(&plan).unwrap().relations, before.relations);
+    plan
+}
+
+#[test]
+fn an_import_preserves_the_consumers_declared_read_set() {
+    assert_eq!(
+        verb(&importing_plan()).unwrap().relations,
+        verb(&fixture()).unwrap().relations
+    );
+}
+
+#[test]
+fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+    let mut plan = importing_plan();
+    let read = |plan: &ExecutablePlan, configured| {
+        scanned(
+            plan,
+            Some(lock().as_bytes()),
+            Default::default(),
+            configured,
+        )
+        .unwrap()
+    };
+    assert!(!read(&plan, false).contains(&REL));
+    let value = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Instance {
+            interface: InterfaceId(0),
+        },
+    });
+    let optional = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value });
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .ty
+        .ty = optional;
+    assert!(read(&plan, false).contains(&REL));
+    assert!(!read(&plan, true).contains(&REL));
 }
 
 #[test]

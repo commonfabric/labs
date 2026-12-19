@@ -35,6 +35,7 @@ import {
   type UnsubscribeTarget,
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
+import { baselineMode } from "../src/protocol/binary.ts";
 import { editorCodec } from "../src/boot/editors.ts";
 import {
   decodeSpaceMessage,
@@ -252,10 +253,20 @@ function fixture(
       | "onTick"
       | "confirmReview"
     >
-    & { callerOwnedCore?: boolean; paired?: boolean },
+    & {
+      callerOwnedCore?: boolean;
+      paired?: boolean;
+      prepare?: boolean | "error";
+    },
 ) {
-  const { callerOwnedCore, releaseCore, onLoadingChange, paired, ...limits } =
-    options ?? {};
+  const {
+    callerOwnedCore,
+    releaseCore,
+    onLoadingChange,
+    paired,
+    prepare,
+    ...limits
+  } = options ?? {};
   const { document, root } = testDom();
   const transport = new MemoryTransport();
   const scheduler = new TestScheduler();
@@ -270,6 +281,8 @@ function fixture(
   const errors: unknown[] = [];
   const batches = new Map<number, RenderBatch>();
   const gestures: SubmitResult[] = [];
+  const submissions: string[] = [];
+  const committedReply = Promise.withResolvers<void>();
   let nextBatch = 0;
   let changes: Change[] = [];
   let templates = [...initialTemplates];
@@ -295,7 +308,7 @@ function fixture(
   let onSessionUnsubscribe = (): CoreReply => success();
   let onTick = (): void => {};
 
-  function reply(batch: RenderBatch): Bytes {
+  function reply(batch: RenderBatch | SubmitResult): Bytes {
     batches.set(++nextBatch, batch);
     return success(nextBatch);
   }
@@ -332,13 +345,33 @@ function fixture(
       deliveries.push(message);
       return onDeliver(message);
     },
-    submit(bytes, now) {
+    canPrepare: () => Boolean(prepare),
+    submit(bytes, now, mode) {
+      submissions.push(mode ?? "commit");
       times.push({ entry: "submit", now });
       const reader = new FrameReader(bytes);
       const eventType = reader.text();
       if (eventType !== "click") throw new Error("Unexpected gesture");
       reader.end();
-      return reply(gestures.shift()!);
+      if (mode === "prepare") {
+        if (prepare === "error") {
+          const writer = new FrameWriter();
+          writer.u8(1);
+          writer.blob(empty);
+          writer.blob(empty);
+          return writer.finish();
+        }
+        return reply(gestures[0]!);
+      }
+      const result = gestures.shift()!;
+      if (!prepare) return reply(result);
+      return committedReply.promise.then(() =>
+        reply(
+          result.event
+            ? { ...result, event: { ...result.event, createdAtMs: now } }
+            : result,
+        )
+      );
     },
     tick(now) {
       times.push({ entry: "tick", now });
@@ -431,6 +464,8 @@ function fixture(
     scheduler,
     host,
     entries,
+    submissions,
+    committedReply,
     deliveries,
     modes,
     targets,
@@ -1163,6 +1198,31 @@ describe("host", () => {
       expect(f.modes.at(-1)).toBe("live");
       f.transport.receive({ ...frame(4n, [], [delta]), identifiers });
       expect(f.modes.at(-1)).toBe("mountReuse");
+    });
+
+    it("delivers an unsolicited First without a mount reuse tag", () => {
+      const f = fixture();
+      f.transport.welcome = {
+        kind: "welcome",
+        offers: ["mount-reuse"],
+        principal: "viewer",
+        expires: 1000n,
+        renewalNonce: empty,
+        retryWindowMs: 100n,
+        limits: { message: 100000, window: 100, eventsPerSecond: 10 },
+        token: empty,
+        serverSignature: empty,
+      };
+
+      f.show();
+      const replacement = encodeMessage(
+        first(f.transport.subscriptions()[0]!, 2n),
+      );
+      baselineMode.set(replacement, "live");
+      f.transport.listener!.receive(replacement);
+      expect(f.deliveries.at(-1)?.kind).toBe("frame");
+      expect(f.modes.at(-1)).toBe("live");
+      expect(f.errors).toEqual([]);
     });
 
     it("preserves the original negotiation and delta count through recovery", () => {
@@ -2104,6 +2164,23 @@ describe("host", () => {
       ]);
     });
 
+    it("previews only when the worker advertises support", async () => {
+      for (const capability of ["", ",canPrepare:true"]) {
+        const workerUrl = new URL(
+          `data:text/javascript,self.onmessage=()=>self.postMessage({ready:true${capability}})`,
+        );
+        const ready = Promise.withResolvers<void>();
+        const worker = openWorkerCore(workerUrl, workerUrl, ready.resolve);
+        try {
+          expect(worker.core.canPrepare?.()).toBe(false);
+          await ready.promise;
+          expect(worker.core.canPrepare?.()).toBe(Boolean(capability));
+        } finally {
+          worker.close();
+        }
+      }
+    });
+
     it("terminates the worker and aborts a stalled delivery on close", async () => {
       using terminate = spy(Worker.prototype, "terminate");
       const workerUrl = new URL("data:text/javascript,self.onmessage=()=>{}");
@@ -2838,6 +2915,89 @@ describe("host", () => {
     });
   });
 });
+
+for (
+  const action of [
+    "confirm",
+    "cancel",
+    "advance",
+    "reconnect",
+    "expire",
+    "preview error",
+    "refuse",
+  ] as const
+) {
+  it("handles a prepared review on " + action, async () => {
+    const signed = {
+      payload: "approval",
+      signature: new Uint8Array(5261).fill(42),
+    };
+    const confirmation = Promise.withResolvers<typeof signed>();
+    const opened = Promise.withResolvers<void>();
+    const f = fixture(undefined, {
+      prepare: action === "preview error" ? "error" : true,
+      confirmReview: () => {
+        opened.resolve();
+        return confirmation.promise;
+      },
+    });
+    f.show();
+    f.root.elements("button")[0]!.dispatch(new Event("focusin"));
+    f.transport.listener!.receive(encodeSpaceMessage({
+      kind: "nonce",
+      requestId: 2,
+      seq: 2n,
+      nonce: oldHash,
+      expiresAtMs: 60000n,
+    }));
+    f.submit(
+      action === "refuse"
+        ? { changes: [refused("approved", { class: "evidence" })] }
+        : { event: event("approved"), changes: [] },
+    );
+    await opened.promise;
+    const pending = () =>
+      f.host.accessForTestingOnly.pendingEventSpace(id("approved"));
+    expect(f.submissions).toEqual(["prepare"]);
+    expect(pending()).toBeUndefined();
+    expect(f.transport.events()).toEqual([]);
+    if (action === "advance") {
+      f.transport.receive(
+        frame(3n, [], [{
+          subId: 1,
+          positions: { space: 11n, user: 1n },
+          delta: empty,
+        }]),
+      );
+    }
+    if (action === "reconnect") {
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+    }
+    if (action === "expire") f.scheduler.time += 1000;
+    if (action === "cancel") confirmation.reject(new Error("Canceled"));
+    else confirmation.resolve(signed);
+    await Promise.resolve();
+    const fast = action === "confirm";
+    const canceled = action === "cancel" || action === "reconnect";
+    expect(f.submissions).toEqual(
+      canceled ? ["prepare"] : ["prepare", "commit"],
+    );
+    expect(f.transport.events()).toHaveLength(fast ? 1 : 0);
+    expect(pending()).toBe(fast ? id("space") : undefined);
+    f.committedReply.resolve();
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    const sent = !canceled && action !== "refuse";
+    expect(f.transport.events()).toHaveLength(sent ? 1 : 0);
+    if (sent) {
+      expect(f.transport.events()[0]?.evidence).toEqual(
+        encodeSignedGestureEvidence(signed),
+      );
+    }
+    expect(f.errors).toEqual([]);
+    await f.host.close();
+  });
+}
 
 it("T-CLIENT-24 asks on focus and sends one confirmed event with the displayed title", async () => {
   const signed = {
