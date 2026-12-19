@@ -23,7 +23,7 @@ use std::{
     collections::BTreeMap,
     io,
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
@@ -36,6 +36,7 @@ use tokio::{
 };
 
 pub use crate::protocol::MAX_FRAME_BYTES;
+pub use commonfabric_core_store::history::RewindReport;
 
 /// The ALPN protocol of the interconnect.
 pub const ALPN: &[u8] = b"cf-crrt/1";
@@ -787,12 +788,7 @@ impl SpaceControl {
         &self,
         space: &str,
     ) -> crate::HostResult<(Arc<crate::directory::Shared>, crate::directory::SpaceId)> {
-        let id = space
-            .parse::<MlDsa65Did>()
-            .ok()
-            .filter(|did| did.as_str() == space)
-            .ok_or("Not a canonical space DID")?
-            .digest();
+        let id = space_id(space)?;
         let directory = self
             .0
             .borrow()
@@ -802,4 +798,39 @@ impl SpaceControl {
             .ok_or("The interconnect's server has stopped")?;
         Ok((directory, id))
     }
+}
+
+/// Rewinds the rows of `space`, a canonical space DID, to their state as
+/// of `target_ms` (milliseconds since the Unix epoch), in its files under
+/// `root`: a root of its own, as [`SpaceControl::mount_space`] takes, or a
+/// server's root, which holds many spaces' files in the same trees. The
+/// rewind is one forward batch, stamped now, that writes every relation
+/// back to the latest batch no later than `target_ms`, or to the oldest
+/// retained one ([`RewindReport::floor_hit`]); grants, policies, plans and
+/// pending effects stay as they are
+/// ([`rewind_to_timestamp_ms`](commonfabric_core_store::history::rewind_to_timestamp_ms)).
+/// A server stamps each batch with its wall clock to the second, so batches
+/// within one second fall on the same side of any `target_ms`.
+///
+/// Offline: only for files no server holds, such as a copy restored from a
+/// snapshot, before a server serves them. A space a server has open is
+/// refused by its store's lock. The files are left closed and checkpointed,
+/// with the restore journal in step, ready to serve.
+pub fn rewind_space_root(
+    root: &Path,
+    space: &str,
+    target_ms: i64,
+) -> crate::HostResult<RewindReport> {
+    let now = i64::try_from(crate::lifecycle::now())?;
+    crate::directory::rewind_files(root, space_id(space)?, target_ms, now)
+}
+
+/// The identifier of `space`, a canonical space DID.
+fn space_id(space: &str) -> crate::HostResult<crate::directory::SpaceId> {
+    Ok(space
+        .parse::<MlDsa65Did>()
+        .ok()
+        .filter(|did| did.as_str() == space)
+        .ok_or("Not a canonical space DID")?
+        .digest())
 }

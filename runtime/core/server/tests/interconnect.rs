@@ -14,7 +14,7 @@ mod fixture;
 mod socket;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -25,16 +25,29 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use commonfabric_core_abi::session::{ClientKind, Open, Refused};
-use commonfabric_core_exec::space_instance::{
-    self as core, PrincipalId, ReviewSurface, Role, SpaceVerb, Subject, space_review_signing_bytes,
+use commonfabric_core_abi::{
+    Core,
+    describe::{Describe, Described},
+    session::{ClientKind, Open, Refused},
+};
+use commonfabric_core_exec::{
+    Datum, Value as ExecValue,
+    client::Event as RowEvent,
+    space_instance::{
+        self as core, PrincipalId, ReviewSurface, Role, SpaceVerb, Subject,
+        space_review_signing_bytes,
+    },
 };
 use commonfabric_core_identity::{Delegation, Kind, MlDsa65Did, Scope, SigningKey};
-use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_ir::{
+    bundle::content_hash,
+    plan::{ExecutablePlan, executable_hash},
+};
+use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, did},
-    directory::{CreationPolicy, sharded_path},
+    directory::{CreationPolicy, Directory, sharded_path},
     http::serve_directory,
     interconnect::{
         self, GateRefusal, GateTable, HostMsg, Interconnect, InterconnectGate, MAX_FRAME_BYTES,
@@ -42,6 +55,13 @@ use commonfabric_core_server::{
     },
     lifecycle::{SessionConfig, Sessions, chain::verify_routed_open, open_bytes},
     protocol::*,
+};
+use commonfabric_core_store::{
+    binding::{self, Store},
+    events::{Admission, EventAdmission, EventTarget, reserved_bound},
+    log::EventOutcome,
+    schema::{RelationKey, Value as StoreValue},
+    sequencer::{BatchOptions, EventOverlay, OverlayView, Sequencer},
 };
 use futures_util::{SinkExt, StreamExt, future::BoxFuture, poll};
 use rustls::crypto::aws_lc_rs::{cipher_suite, kx_group};
@@ -1574,6 +1594,282 @@ fn read_only(dir: &Path, on: bool) {
         fs::Permissions::from_mode(if on { 0o555 } else { 0o755 }),
     )
     .unwrap();
+}
+
+/// Makes space `n` under `root`, a server's root that no server serves yet,
+/// owned by principal 1 and running `plan` as its root, whose instance it
+/// returns.
+fn rooted(root: &Path, n: u8, plan: &ExecutablePlan) -> [u8; 32] {
+    let principal = PrincipalId(id(1));
+    let mut genesis = Genesis {
+        space_id: id(n),
+        first_owner: principal.0,
+        created_at_ms: 7,
+        root: Some(plan.header.lineage),
+        signature: vec![],
+    };
+    genesis.signature = key(n).try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+    let policy = CreationPolicy {
+        creators: [(did(&id(1)), 4)].into(),
+        ..Default::default()
+    };
+    let created = Directory::open(root, policy)
+        .unwrap()
+        .create(principal, &genesis)
+        .unwrap();
+    assert!(matches!(created, CreateResult::Created { .. }));
+    let mut store =
+        Store::open(sharded_path(&root.join("data"), id(n)).join("space.sqlite")).unwrap();
+    store.install_plan(plan).unwrap();
+    let session = core::Session {
+        principal,
+        session_signing_key: principal.0,
+        acts_for: false,
+    };
+    let root = core::SpaceInstance::open(store, false)
+        .unwrap()
+        .instantiate(session, plan.header.lineage, &Default::default(), true, 8)
+        .unwrap();
+    *root.instance_id.as_bytes()
+}
+
+/// Space `n`'s rows of the fixture's relation, by identifier, read from
+/// `root`, where no server holds its files.
+fn rows_under(root: &Path, n: u8) -> BTreeSet<[u8; 32]> {
+    let file = sharded_path(&root.join("data"), id(n)).join("space.sqlite");
+    let store = Store::open(file).unwrap();
+    let relation = RelationKey {
+        lineage: fixture::fixture().header.lineage,
+        relation: fixture::REL,
+    };
+    let rows = store.reader().unwrap().read(|s| s.scan_relation(relation));
+    store.park().unwrap();
+    rows.unwrap().into_iter().map(|row| row.id).collect()
+}
+
+/// Commits one row of the fixture's relation at each of `times`, each an
+/// event of principal 1 in a batch of its own stamped with that time, and
+/// returns each row and batch. Written offline, as a directory stamps each
+/// batch with its wall clock, to the second, and has no clock to set.
+fn add_rows_at(root: &Path, n: u8, instance: [u8; 32], times: &[i64]) -> Vec<([u8; 32], u64)> {
+    let file = sharded_path(&root.join("data"), id(n)).join("space.sqlite");
+    let plan = fixture::fixture();
+    let relation = RelationKey {
+        lineage: plan.header.lineage,
+        relation: fixture::REL,
+    };
+    let hash = executable_hash(&plan).unwrap().0;
+    let target = EventTarget {
+        instance,
+        handler: fixture::HANDLER.0,
+        owning_row: None,
+    };
+    // The server's restore journal learns the bound when it opens the space.
+    let mut admission = EventAdmission::open(
+        Store::open(file).unwrap(),
+        Default::default(),
+        0,
+        |_| Ok(()),
+    )
+    .unwrap();
+    let events: Vec<_> = times
+        .iter()
+        .map(|&time| {
+            let Admission::New(event) = admission
+                .admit(PrincipalId(id(1)), target, None, time, time)
+                .unwrap()
+            else {
+                panic!("Expected a new event")
+            };
+            event.queue(hash, vec![], None, time, [0; 32])
+        })
+        .collect();
+    let mut store = admission.into_store();
+    let indexes = store.indexes(relation).unwrap();
+    let mut sequencer = Sequencer::open(&mut store, Default::default()).unwrap();
+    let mut written = vec![];
+    for (event, &time) in events.into_iter().zip(times) {
+        let row = binding::Row {
+            id: content_hash(&time.to_le_bytes()),
+            partition: 0,
+            owner: instance,
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 1,
+            occurrence: None,
+            fields: [(fixture::KEY.0, StoreValue::Int(7))].into(),
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: indexes.iter().map(|&index| (index, 0)).collect(),
+        };
+        let id = row.id;
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        overlay.upserts.push((relation, row));
+        let mut overlay = Some(overlay);
+        let report = sequencer
+            .submit(
+                vec![event],
+                &mut |_: &_, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+                BatchOptions {
+                    coarse_time_ms: time,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        written.push((id, report.durable.batch));
+    }
+    drop(sequencer);
+    store.park().unwrap();
+    written
+}
+
+/// The ingress bound in space `n`'s restore journal under `root`: its
+/// checkpoint's, or a later one its log of entries has recorded since.
+fn journal_bound(root: &Path, n: u8) -> u64 {
+    let path = &mounted_files(root, n)[2];
+    let checkpoint: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let entries = rusqlite::Connection::open_with_flags(path.with_extension("entries"), flags);
+    let logged: u64 = entries
+        .unwrap()
+        .query_row("SELECT coalesce(max(bound), 0) FROM bounds", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    checkpoint["ingress"].as_u64().unwrap().max(logged)
+}
+
+/// Lets `route`'s session name `instance`, as a session does once the host
+/// has described it.
+async fn introduce(route: &mut impl Session, (space, instance): Target) {
+    let describe = Describe {
+        request_id: 3,
+        space,
+        instance,
+    };
+    let reply = route.exchange(describe.encode().unwrap()).await;
+    assert!(Described::decode(&reply).is_some());
+}
+
+/// Adds a row with the fixture's handler, as client event `n`.
+async fn add_row(route: &mut impl Session, (space, instance): Target, n: u8) {
+    let plan = fixture::fixture();
+    let bytes = Core::encode_event(&RowEvent {
+        subscription: 0,
+        id: vec![n; 16],
+        space: space.to_vec(),
+        instance: instance.to_vec(),
+        plan: executable_hash(&plan).unwrap(),
+        handler: fixture::HANDLER,
+        target: None,
+        causes: Default::default(),
+        session_values: Default::default(),
+        created_at: now() as f64,
+        owning_row: None,
+        arguments: [(
+            0,
+            Datum::new(ExecValue::Int(7), LabelDictionary::new().public()),
+        )]
+        .into(),
+        dependencies: vec![],
+    })
+    .unwrap();
+    let Ok(ClientMessage::Event(event)) = ClientMessage::decode(&bytes) else {
+        panic!("Not an event")
+    };
+    let frame = invoke(route, &event).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewound_copy_of_a_space_serves_its_rows_as_of_the_target_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("directory");
+    let instance = rooted(&root, 10, &fixture::fixture());
+    let target = (id(10), instance);
+    // Five rows, each a second apart in the last minute, then one the
+    // server adds at its own time.
+    let second = i64::try_from(now()).unwrap() / 1000 * 1000 - 60_000;
+    let times: Vec<_> = (1..=5).map(|i| second + i * 1000).collect();
+    let written = add_rows_at(&root, 10, instance, &times);
+    let host = Host::serve(dir).await;
+    let space = space(10);
+    host.gate.open(space.as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    introduce(&mut route, target).await;
+    add_row(&mut route, target, 6).await;
+
+    // A copy of the live space's own files, its rows still in the WAL, as a
+    // snapshot of its dataset has them.
+    let own = host.own_files(10);
+    let repro = tempfile::tempdir().unwrap();
+    copy_into(&root, repro.path(), &own);
+    host.gate.seal(space.as_str());
+    host.spaces.evict_space(space.as_str()).await.unwrap();
+    let original = snapshot(&own);
+
+    let report = interconnect::rewind_space_root(repro.path(), space.as_str(), times[2]).unwrap();
+    assert_eq!(report.target_ms, times[2]);
+    // The batch at exactly the target time is kept.
+    assert_eq!(report.target_batch, written[2].1);
+    assert!(report.head_batch_before > written[4].1);
+    assert_eq!(
+        report.rewound_batches,
+        report.head_batch_before - report.target_batch
+    );
+    assert!(!report.floor_hit);
+    assert_eq!(report.batch, Some(report.head_batch_before + 1));
+    assert!(report.removed >= 3, "{report:?}");
+    // Nothing else of the space was touched, and the copy is closed and
+    // checkpointed, ready to serve.
+    assert_eq!(snapshot(&own), original);
+    let data = &mounted_files(repro.path(), 10)[1];
+    let wal = data.join("space.sqlite-wal");
+    assert!(fs::metadata(&wal).map_or(true, |wal| wal.len() == 0));
+    #[cfg(target_os = "linux")]
+    assert_eq!(open_files(repro.path()), Vec::<PathBuf>::new());
+    // The restore journal holds the ingress bound the rewind reserved up to.
+    let store = Store::open(data.join("space.sqlite")).unwrap();
+    assert_eq!(
+        journal_bound(repro.path(), 10),
+        reserved_bound(&store).unwrap()
+    );
+    store.park().unwrap();
+    // Naming a space that is not there changes nothing.
+    assert!(interconnect::rewind_space_root(repro.path(), self::space(11).as_str(), 0).is_err());
+    assert!(interconnect::rewind_space_root(repro.path(), "did:example:10", 0).is_err());
+
+    // Another server serves the rewound copy and adds to it.
+    let next = Host::start().await;
+    next.spaces.attached().await;
+    next.spaces
+        .mount_space(space.as_str(), repro.path().to_owned())
+        .await
+        .unwrap();
+    next.gate.open(space.as_str(), 2);
+    let (_next_endpoint, next_connection) = next.router().await;
+    let mut moved = Route::open(&next_connection, 1, 10, 2).await;
+    introduce(&mut moved, target).await;
+    add_row(&mut moved, target, 7).await;
+    next.gate.seal(space.as_str());
+    next.spaces.evict_space(space.as_str()).await.unwrap();
+    next.stop().await;
+    // The original still holds all six rows, the server's own among them.
+    let all = rows_under(&root, 10);
+    let kept: BTreeSet<_> = written[..3].iter().map(|(id, _)| *id).collect();
+    assert_eq!(all.len(), 6);
+    assert!(all.is_superset(&written.iter().map(|(id, _)| *id).collect()));
+    // The copy holds the first three and the row added since, and no other.
+    let rows = rows_under(repro.path(), 10);
+    assert!(rows.is_superset(&kept), "{rows:?}");
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(rows.is_disjoint(&all.difference(&kept).copied().collect()));
+    host.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

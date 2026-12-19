@@ -1302,6 +1302,47 @@ pub(super) fn remove_data(root: &Path, id: SpaceId) -> HostResult<()> {
     Ok(())
 }
 
+/// Rewinds the rows in `id`'s files under `root`, the server's root or one
+/// of the space's own, to their state as of `target_ms`
+/// ([`rewind_to_timestamp_ms`](commonfabric_core_store::history::rewind_to_timestamp_ms)).
+/// Only for files no server holds: the store's lock refuses a space that is
+/// open. As opening the space does, it brings the database's ingress bound
+/// and the restore journal's into step, before the rewind reserves above
+/// both and again after, which records the new bound (SERVER-48). Parking
+/// the store then checkpoints its WAL and closes every handle.
+pub(crate) fn rewind_files(
+    root: &Path,
+    id: SpaceId,
+    target_ms: i64,
+    now_ms: i64,
+) -> HostResult<commonfabric_core_store::history::RewindReport> {
+    if !matches!(read_registration(root, id)?, Registration::Active { .. }) {
+        return Err("No active space under this root".into());
+    }
+    let path = layout::locate(&root.join("data"), id)?;
+    let file = path.join("space.sqlite");
+    if !path.symlink_metadata()?.is_dir() || !file.symlink_metadata()?.is_file() {
+        return Err("Missing published space".into());
+    }
+    let mut store = Store::open(&file)?;
+    let journal = layout::locate(&root.join("restore"), id)?;
+    let reconcile = |store: &mut Store| -> HostResult<()> {
+        commonfabric_core_store::events::IngressReservations::open(
+            store,
+            std::num::NonZeroU64::MIN,
+            read_restore(&journal)?.ingress,
+            |bound| record_bound(&file, bound),
+        )?;
+        Ok(())
+    };
+    reconcile(&mut store)?;
+    let report =
+        commonfabric_core_store::history::rewind_to_timestamp_ms(&mut store, target_ms, now_ms)?;
+    reconcile(&mut store)?;
+    store.park()?;
+    Ok(report)
+}
+
 impl SpaceSlot {
     fn open(
         &self,
