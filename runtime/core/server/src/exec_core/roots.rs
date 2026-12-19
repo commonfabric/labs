@@ -451,6 +451,117 @@ fn class_counts(
     Ok(counts)
 }
 
+fn plan_exports_instance_handles(plan: &ExecutablePlan) -> bool {
+    plan.interface.outputs.values().any(|output| {
+        output
+            .fields
+            .values()
+            .any(|f| commonfabric_core_exec::instances::contains_instance_handle(plan, f.ty.ty))
+    })
+}
+
+fn collect_stored_refs(value: &commonfabric_core_store::schema::Value, out: &mut BTreeSet<Id>) {
+    use commonfabric_core_store::schema::Value as Stored;
+    match value {
+        Stored::Ref(bytes) => {
+            out.insert(Id::from_bytes(*bytes));
+        }
+        Stored::Record(fields) => {
+            for field in fields.values() {
+                collect_stored_refs(field, out);
+            }
+        }
+        Stored::Union(_, Some(inner)) => collect_stored_refs(inner, out),
+        Stored::Array(items) => {
+            for item in items.iter().flatten() {
+                collect_stored_refs(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_external_map(
+    store: &Store,
+    handles: BTreeSet<Id>,
+) -> HostResult<Arc<BTreeMap<Id, ExternalInstance>>> {
+    if handles.is_empty() {
+        return Ok(Arc::new(BTreeMap::new()));
+    }
+    let resolved = store.read(|s| {
+        let mut out = BTreeMap::new();
+        for id in handles {
+            if let Some(target) = s.external_instance(id)? {
+                out.insert(id, target);
+            }
+        }
+        Ok(out)
+    })?;
+    Ok(Arc::new(resolved))
+}
+
+fn snapshot_externals_from_rows(
+    store: &Store,
+    plan: &ExecutablePlan,
+    rows: &[client::ConfirmedRow],
+) -> HostResult<Arc<BTreeMap<Id, ExternalInstance>>> {
+    if !plan_exports_instance_handles(plan) {
+        return Ok(Arc::new(BTreeMap::new()));
+    }
+    let mut handles = BTreeSet::new();
+    for entry in rows {
+        let Some(def) = plan.relations.get(&entry.relation) else {
+            continue;
+        };
+        for (&field, value) in &entry.row.fields {
+            if def.fields.get(&FieldId(field)).is_some_and(|f| {
+                commonfabric_core_exec::instances::contains_instance_handle(plan, f.ty.ty)
+            }) {
+                collect_stored_refs(value, &mut handles);
+            }
+        }
+    }
+    resolve_external_map(store, handles)
+}
+
+fn snapshot_externals_from_image(
+    store: &Store,
+    plan: &ExecutablePlan,
+    image: &image::Root,
+) -> HostResult<Arc<BTreeMap<Id, ExternalInstance>>> {
+    if !plan_exports_instance_handles(plan) {
+        return Ok(Arc::new(BTreeMap::new()));
+    }
+    let mut handles = BTreeSet::new();
+    for (&relation, def) in &plan.relations {
+        let handle_fields: Vec<u32> = def
+            .fields
+            .iter()
+            .filter_map(|(&id, f)| {
+                commonfabric_core_exec::instances::contains_instance_handle(plan, f.ty.ty)
+                    .then_some(id.0)
+            })
+            .collect();
+        if handle_fields.is_empty() {
+            continue;
+        }
+        let Some(source) = image.relation(key(plan, relation)) else {
+            continue;
+        };
+        for slot in source.slots() {
+            let Some(row) = source.unindexed_row(slot) else {
+                continue;
+            };
+            for &field in &handle_fields {
+                if let Some(value) = row.fields.get(&field) {
+                    collect_stored_refs(value, &mut handles);
+                }
+            }
+        }
+    }
+    resolve_external_map(store, handles)
+}
+
 pub(crate) struct Snapshot {
     generation: u64,
     role_revision: u64,
@@ -461,7 +572,7 @@ pub(crate) struct Snapshot {
     identity: SpaceIdentity,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
-    externals: BTreeMap<Id, ExternalInstance>,
+    externals: Arc<BTreeMap<Id, ExternalInstance>>,
     rows: SnapshotRows,
 }
 
@@ -546,6 +657,8 @@ impl Snapshot {
             return Ok(None);
         }
         let pos = image.sequenced().positions();
+        let classes = table(&labels, &policy, &rows)?;
+        let externals = snapshot_externals_from_rows(store, plan, &rows)?;
         let snapshot = Snapshot {
             generation: pos.generation,
             role_revision: 0,
@@ -559,8 +672,8 @@ impl Snapshot {
             assets,
             hash: root.plan,
             identity: store.space_identity()?,
-            classes: table(&labels, &policy, &rows)?,
-            externals: store.read(|s| s.external_instances())?,
+            classes,
+            externals,
             policy,
             rows: SnapshotRows::Dynamic { rows, lock },
         };
@@ -661,7 +774,7 @@ impl Snapshot {
             hash: self.hash,
             identity: store.space_identity()?,
             classes: table(labels, &policy, &rows)?,
-            externals: store.read(|s| s.external_instances())?,
+            externals: snapshot_externals_from_rows(store, plan, &rows)?,
             policy,
             rows: SnapshotRows::Dynamic {
                 rows,
@@ -1116,6 +1229,7 @@ impl BrowserBindings {
         );
         demand::include_targets(plan, &mut relations);
         let root = Arc::new(image.clone());
+        let externals = snapshot_externals_from_image(store, plan, image)?;
         for &principal in &self.principals {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
@@ -1158,7 +1272,6 @@ impl BrowserBindings {
                 relations: relations.clone(),
                 classes: counts,
             };
-            let externals = store.read(|s| s.external_instances())?;
             let snapshot = Arc::new(Snapshot {
                 generation: image.positions().generation,
                 role_revision: self.publication.role_revision,
@@ -1168,7 +1281,7 @@ impl BrowserBindings {
                 hash,
                 identity: store.space_identity()?,
                 classes,
-                externals,
+                externals: externals.clone(),
                 policy,
                 rows,
             });

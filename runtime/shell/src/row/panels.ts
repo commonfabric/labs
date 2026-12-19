@@ -1,6 +1,7 @@
 /** Routes canonical locations to the authenticated directory and space views. */
 
 import {
+  type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
   interfaceView,
@@ -150,6 +151,7 @@ export type MountInline = (
 function watchInlineSpaces(
   app: HTMLElement,
   hostSpace: string,
+  personalSpace: string,
   connect: Connect,
   mountInline: MountInline,
 ): () => Promise<void> {
@@ -157,21 +159,60 @@ function watchInlineSpaces(
     Element,
     {
       address: string;
+      targetSpace: string;
       container: HTMLElement;
       close?: () => Promise<void>;
+      acquired?: boolean;
       token: number;
     }
+  >();
+  const spaceConnections = new Map<
+    string,
+    { connection: DeviceConnection; refs: number }
   >();
   let seq = 0;
   let disposed = false;
 
-  const teardown = (element: Element): Promise<void> => {
-    const state = active.get(element);
-    if (!state) return Promise.resolve();
-    active.delete(element);
+  const releaseConnection = (space: string) => {
+    const held = spaceConnections.get(space);
+    if (!held) return;
+    held.refs -= 1;
+    if (held.refs <= 0) {
+      spaceConnections.delete(space);
+      if (space !== hostSpace && space !== personalSpace) {
+        held.connection.socket.close();
+      }
+    }
+  };
+
+  const teardown = async (host: Element): Promise<void> => {
+    const state = active.get(host);
+    if (!state) return;
+    active.delete(host);
     state.token = -1;
     state.container.remove();
-    return state.close ? state.close() : Promise.resolve();
+    try {
+      await state.close?.();
+    } finally {
+      if (state.acquired) releaseConnection(state.targetSpace);
+    }
+  };
+
+  const showFailure = (
+    host: Element,
+    entry: { container: HTMLElement; token: number },
+    token: number,
+    message: string,
+  ) => {
+    if (disposed || active.get(host)?.token !== token) return;
+    const retry = element("button", "Retry");
+    retry.type = "button";
+    retry.addEventListener("click", () => {
+      if (active.get(host) === entry) {
+        void teardown(host).then(() => sync());
+      }
+    });
+    entry.container.replaceChildren(element("p", message), retry);
   };
 
   const sync = () => {
@@ -201,36 +242,61 @@ function watchInlineSpaces(
       container.className = "row-inline-space";
       host.append(container);
       const token = ++seq;
-      const entry = { address, container, token } as {
+      const entry = { address, targetSpace, container, token } as {
         address: string;
+        targetSpace: string;
         container: HTMLElement;
         close?: () => Promise<void>;
+        acquired?: boolean;
         token: number;
       };
       active.set(host, entry);
       void (async () => {
         try {
           const connection = await connect(targetSpace);
-          if (disposed || active.get(host)?.token !== token) return;
+          if (disposed || active.get(host)?.token !== token) {
+            if (
+              !spaceConnections.has(targetSpace) &&
+              targetSpace !== hostSpace && targetSpace !== personalSpace
+            ) {
+              connection.socket.close();
+            }
+            return;
+          }
+          const held = spaceConnections.get(targetSpace);
+          if (held) held.refs += 1;
+          else spaceConnections.set(targetSpace, { connection, refs: 1 });
+          entry.acquired = true;
           const resolved = await connection.driver.resolve(address);
-          if (
-            disposed || active.get(host)?.token !== token ||
-            resolved.kind !== "found"
-          ) return;
+          if (disposed || active.get(host)?.token !== token) return;
+          if (resolved.kind !== "found") {
+            showFailure(host, entry, token, "Inline space unavailable.");
+            return;
+          }
           const instance = resolved.target.kind === "row" &&
               resolved.target.instance || resolved.entity;
           const description = await connection.driver.describe(instance);
           if (disposed || active.get(host)?.token !== token) return;
           const ui = interfaceView(resolved, description);
-          if (!ui) return;
+          if (!ui) {
+            showFailure(host, entry, token, "Inline space view unavailable.");
+            return;
+          }
           const close = await mountInline(container, ui, address);
           if (disposed || active.get(host)?.token !== token) {
             await close?.();
             return;
           }
           entry.close = close;
-        } catch {
-          // Leave the inline slot empty when the target space is unavailable.
+        } catch (error) {
+          showFailure(
+            host,
+            entry,
+            token,
+            error instanceof Error
+              ? error.message
+              : "Inline space unavailable.",
+          );
         }
       })();
     }
@@ -306,23 +372,33 @@ export async function displayPanels(
       ? "Primary identity (active)"
       : "Primary identity";
     action(identities, primaryLabel, () => identitiesControl.switchIdentity());
+    const personaList = element("div");
+    identities.append(personaList);
+    action(
+      identities,
+      "New persona profile",
+      () => identitiesControl.createPersona(),
+    );
     identitiesControl.listPersonas().then((personas) => {
-      if (!identities.isConnected) return;
+      if (!personaList.isConnected) return;
       for (const persona of personas) {
         const tag = (persona.label || "Persona") +
           (persona.principal === principal ? " (active)" : "");
         action(
-          identities,
+          personaList,
           tag,
           () => identitiesControl.switchIdentity(persona.principal),
         );
       }
-      action(
-        identities,
-        "New persona profile",
-        () => identitiesControl.createPersona(),
+    }).catch((error) => {
+      if (!notices.isConnected) return;
+      notices.append(
+        element(
+          "p",
+          error instanceof Error ? error.message : "Could not load personas.",
+        ),
       );
-    }).catch(() => {});
+    });
   }
   page.append(element("style", shellStyles), nav, menu);
   // Late invitations and pending actions must leave the pattern in place.
@@ -501,7 +577,7 @@ export async function displayPanels(
     if (!state.panel && ui && mount) {
       await mount(app, ui, title);
       if (mountInline) {
-        return watchInlineSpaces(app, did, connect, mountInline);
+        return watchInlineSpaces(app, did, principal, connect, mountInline);
       }
       return;
     }

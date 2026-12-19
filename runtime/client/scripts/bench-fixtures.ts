@@ -250,23 +250,27 @@ export async function prepare(
       : name === "poll"
       ? poll
       : [];
-    if ((name === "chat" || name === "poll") && !compiled.has("home")) {
-      compiled.set(
-        "home",
-        await compile(
-          join(temp, "build-home"),
-          release,
-          resolve(core, "../../patterns", entries.home),
-        ),
-      );
-      compiled.set(
-        "profile",
-        await compile(
-          join(temp, "build-profile"),
-          release,
-          resolve(core, "../../patterns/system/profile/main.tsx"),
-        ),
-      );
+    if (name === "chat" || name === "poll") {
+      if (!compiled.has("home")) {
+        compiled.set(
+          "home",
+          await compile(
+            join(temp, "build-home"),
+            release,
+            resolve(core, "../../patterns", entries.home),
+          ),
+        );
+      }
+      if (!compiled.has("profile")) {
+        compiled.set(
+          "profile",
+          await compile(
+            join(temp, "build-profile"),
+            release,
+            resolve(core, "../../patterns/system/profile/main.tsx"),
+          ),
+        );
+      }
     }
     const installed = await install(
       join(temp, key),

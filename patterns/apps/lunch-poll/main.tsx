@@ -91,7 +91,7 @@ function selectedProfileName(
 ): string {
   if (profile === undefined || isUnavailable(profile.profile)) return "";
   const record = profile.profile;
-  return record !== undefined && record.principal === principal &&
+  return record !== undefined &&
       principalOf(record.principal, "represents-principal") === principal
     ? record.displayName
     : "";

@@ -41,7 +41,11 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn project_external(
         &self,
-        _external: &dyn Fn(Id) -> Option<commonfabric_core_store::instances::ExternalInstance>,
+        _external: &dyn Fn(
+            Id,
+        ) -> HostResult<
+            Option<commonfabric_core_store::instances::ExternalInstance>,
+        >,
         _homes: &roots::Homes,
         _reader: &commonfabric_core_exec::VerifiedPlan,
         _world: &mut commonfabric_core_exec::World,
@@ -50,8 +54,8 @@ pub(crate) trait DirectoryLinks: Send + Sync {
         _handle: Id,
         _interface: InterfaceId,
         _mark: &mut commonfabric_core_kernel::TimedLabel,
-    ) -> Option<commonfabric_core_store::instances::ExternalInstance> {
-        None
+    ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
+        Ok(None)
     }
 }
 pub use links::{LinkResolver, LinkWindow};
@@ -1267,13 +1271,7 @@ impl BrowserBindings {
             dictionary,
             &self.roots.homes,
             self.directory_links.get(&actor.id).map(Arc::as_ref),
-            &|id| {
-                overlay
-                    .durable_snapshot()
-                    .external_instance(id)
-                    .ok()
-                    .flatten()
-            },
+            &|id| Ok(overlay.durable_snapshot().external_instance(id)?),
             None,
         )?;
         let owner = if let Some(bytes) = &message.owning_row {

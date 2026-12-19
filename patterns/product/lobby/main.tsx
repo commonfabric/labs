@@ -171,7 +171,7 @@ export default pattern((s: PatternState<State>, { viewer }) => {
   const record = s.profile !== undefined && !isUnavailable(s.profile.profile)
     ? s.profile.profile
     : undefined;
-  const ownProfile = record !== undefined && record.principal === viewer &&
+  const ownProfile = record !== undefined &&
       principalOf(record.principal, "represents-principal") === viewer
     ? record
     : undefined;

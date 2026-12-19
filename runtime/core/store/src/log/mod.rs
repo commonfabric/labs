@@ -301,6 +301,12 @@ pub enum PlaneRecord {
         record: Vec<u8>,
         digest: [u8; 32],
     },
+    ExternalInstance {
+        #[serde(with = "serde_bytes")]
+        space: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        instance: [u8; 32],
+    },
 }
 
 /// The sole history record for a commit (STORE-31).

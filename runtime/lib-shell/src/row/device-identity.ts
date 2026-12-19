@@ -217,6 +217,7 @@ export class DeviceIdentity {
   #statement: Bytes;
   #scope: Scope;
   #expires: bigint;
+  #readsForExpires?: bigint;
   #now: () => bigint;
 
   private constructor(
@@ -232,6 +233,8 @@ export class DeviceIdentity {
       link.kind !== "represents" || link.expires === undefined ||
       link.issuer !== principal || principal === key.did
     ) throw new Error("Invalid device identity");
+    let expires = link.expires;
+    let readsForExpires: bigint | undefined;
     if (persona) {
       const control = decodeDelegation(persona.control);
       if (
@@ -248,18 +251,24 @@ export class DeviceIdentity {
         () => false,
       );
       if (persona.readsFor) {
+        const grant = decodeDelegation(persona.readsFor);
         verifyReadsFor(
           authority,
-          decodeDelegation(persona.readsFor),
+          grant,
           now(),
           () => false,
         );
+        readsForExpires = grant.expires;
+        if (readsForExpires !== undefined && readsForExpires < expires) {
+          expires = readsForExpires;
+        }
       }
     } else {
       verifyChain([link], key.did, undefined, now(), () => false);
     }
     this.#scope = link.scope;
-    this.#expires = link.expires;
+    this.#expires = expires;
+    this.#readsForExpires = readsForExpires;
     this.#now = now;
     this.#key = key;
     this.#statement = statement;
@@ -355,9 +364,19 @@ export class DeviceIdentity {
     };
   }
 
+  /** Applies a renewed device link received by the source root identity. */
+  #applySourceRenewal(statement: Bytes, sourceExpires: bigint) {
+    this.#statement = statement.slice();
+    this.#expires = this.#readsForExpires !== undefined &&
+        this.#readsForExpires < sourceExpires
+      ? this.#readsForExpires
+      : sourceExpires;
+    for (const listener of [...this.#renewed]) listener();
+  }
+
   /** Returns a session identity acting as an `IDENT-11` persona controlled by this person. */
   asPersona(persona: PersonaSession) {
-    return new DeviceIdentity(
+    const derived = new DeviceIdentity(
       this.#key,
       this.#statement,
       this.#principal,
@@ -365,6 +384,16 @@ export class DeviceIdentity {
       this.#storage,
       persona,
     );
+    const ref = new WeakRef(derived);
+    const unsubscribe = this.onRenewed(() => {
+      const target = ref.deref();
+      if (!target) {
+        unsubscribe();
+        return;
+      }
+      target.#applySourceRenewal(this.#statement, this.#expires);
+    });
+    return derived;
   }
 
   /** Issues an `IDENT-24` `reads-for` delegation from the person's root key to a persona. */

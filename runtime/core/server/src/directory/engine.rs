@@ -536,7 +536,9 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         &self,
         external: &dyn Fn(
             commonfabric_core_ir::identity::Id,
-        ) -> Option<commonfabric_core_store::instances::ExternalInstance>,
+        ) -> HostResult<
+            Option<commonfabric_core_store::instances::ExternalInstance>,
+        >,
         homes: &crate::exec_core::roots::Homes,
         reader: &commonfabric_core_exec::VerifiedPlan,
         world: &mut commonfabric_core_exec::World,
@@ -545,31 +547,51 @@ impl crate::exec_core::DirectoryLinks for Destinations {
         handle: commonfabric_core_ir::identity::Id,
         interface: commonfabric_core_ir::plan::InterfaceId,
         mark: &mut commonfabric_core_kernel::TimedLabel,
-    ) -> Option<commonfabric_core_store::instances::ExternalInstance> {
-        let peer = self.peer.upgrade()?;
+    ) -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>> {
+        let Some(peer) = self.peer.upgrade() else {
+            return Ok(None);
+        };
         if !peer.active() || !peer.verified.covers(&self.space) {
-            return None;
+            return Ok(None);
         }
-        peer.verified.live(crate::lifecycle::now()).ok()?;
-        let target = external(handle)
-            .or_else(|| homes.external(peer.session.principal, Some(&peer.verified), handle))?;
+        if peer.verified.live(crate::lifecycle::now()).is_err() {
+            return Ok(None);
+        }
+        let Some(target) = external(handle)?
+            .or_else(|| homes.external(peer.session.principal, Some(&peer.verified), handle))
+        else {
+            return Ok(None);
+        };
         if target.space == self.space || !peer.verified.covers(&target.space) {
-            return None;
+            return Ok(None);
         }
-        let directory = self.directory.upgrade()?;
-        let mut reads = self.reads.lock().unwrap();
-        let turn = reads.target(&directory, target.space)?;
-        let remote = turn.slot.live.as_ref()?;
-        remote.project_external_handle(
-            &peer,
-            reader,
-            world,
-            session,
-            (handle, interface, mark),
-            target,
-            labels,
-        )?;
-        Some(target)
+        let Some(directory) = self.directory.upgrade() else {
+            return Ok(None);
+        };
+        let Some(turn) = ({
+            let mut reads = self.reads.lock().unwrap();
+            reads.target(&directory, target.space)
+        }) else {
+            return Ok(None);
+        };
+        let Some(remote) = turn.slot.live.as_ref() else {
+            return Ok(None);
+        };
+        if remote
+            .project_external_handle(
+                &peer,
+                reader,
+                world,
+                session,
+                (handle, interface, mark),
+                target,
+                labels,
+            )
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(target))
     }
 }
 

@@ -151,6 +151,7 @@ impl Context<'_> {
         if matches!(want, S::Instance)
             && let Some(name) = id(e)
             && env.read.as_deref() != Some(name)
+            && !env.slots.iter().any(|(slot, _)| slot == name)
             && let Some(&index) = self.instances.get(name)
         {
             return Ok(Expr::Instance(index));

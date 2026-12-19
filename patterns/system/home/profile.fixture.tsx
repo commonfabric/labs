@@ -1,7 +1,7 @@
 // @jsxImportSource @commonfabric/pattern-language
 // @jsxImportSourceTypes @commonfabric/pattern-language
 
-/** Minimal attested profile fixture for Home's native pattern tests. */
+/** Shared attested profile fixture for native pattern tests. */
 
 import {
   type BlobRef,
@@ -29,8 +29,10 @@ interface State {
 
 const rename = handler<RequiresOwner<{ displayName: string }>, State>(
   ({ displayName }, state, { issuer }) => {
+    const trimmed = displayName.trim();
+    if (trimmed === "") throw new Error("Enter a name.");
     for (const r of state.records.slice()) state.records.remove(r);
-    state.records.push({ principal: issuer, displayName: displayName.trim() });
+    state.records.push({ principal: issuer, displayName: trimmed });
   },
 );
 
@@ -39,12 +41,12 @@ export const ProfileFixture = pattern((state: PatternState<State>) => {
     principalOf(r.principal, "represents-principal") === r.principal
   );
   return {
+    records: state.records,
     profile: record === undefined ? undefined : {
       principal: record.principal,
       displayName: record.displayName,
       picture: record.picture,
     },
-    records: state.records.map((r) => ({ principal: r.principal })),
     rename: rename(state),
     [UI]: <p>{record === undefined ? "No profile" : record.displayName}</p>,
   };

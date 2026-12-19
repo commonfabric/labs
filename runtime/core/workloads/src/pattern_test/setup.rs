@@ -252,6 +252,38 @@ pub(super) fn open<'a>(
                 );
                 continue;
             }
+            let inner = match root.types[slot.ty.0 as usize] {
+                TypeDef::Optional { value } => &root.types[value.0 as usize],
+                ref other => other,
+            };
+            if let TypeDef::Reference {
+                kind: commonfabric_core_ir::plan::RefKind::Instance { interface },
+            } = inner
+            {
+                let bytes: [u8; 32] = serde_json::from_value(v.clone()).map_err(debug)?;
+                let provider = instances
+                    .iter()
+                    .find(|i: &&Instance| i.id == bytes)
+                    .ok_or("missing instance binding")?;
+                bindings.insert(
+                    id,
+                    Binding {
+                        source: Source::Instance(
+                            commonfabric_core_store::instances::InstanceSource {
+                                instance: bytes,
+                                provider: provider.plan.verified().hash().0,
+                                consumer: executable_hash(root).map_err(debug)?.0,
+                                input: id.0,
+                                interface: interface.0,
+                                label: public,
+                            },
+                        ),
+                        fields: Map::new(),
+                        allow_skip: false,
+                    },
+                );
+                continue;
+            }
             let datum =
                 value::input_datum(root, slot.ty, v, &labels.public(), input_shapes.get(name))?;
             let value = client::encode_field(root, slot.ty, &datum).map_err(debug)?;
@@ -305,6 +337,9 @@ pub(super) fn open<'a>(
                     )
                     .map_err(|e| format!("instantiate: {e:?}"))?;
                 for (&id, binding) in &bindings {
+                    if matches!(binding.source, Source::Instance(_)) {
+                        continue;
+                    }
                     space
                         .bind(founder.session, view.instance_id, id, binding, START)
                         .map_err(|e| format!("bind: {e:?}"))?;

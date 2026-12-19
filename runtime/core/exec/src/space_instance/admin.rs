@@ -1447,13 +1447,7 @@ fn compatible_value(
         | (TypeDef::Bytes, Value::Bytes(_))
         | (TypeDef::Record { .. }, Value::Record(_))
         | (TypeDef::Union { .. }, Value::Union(..))
-        | (TypeDef::Vector { .. }, Value::Vector(_))
-        | (
-            TypeDef::Reference {
-                kind: commonfabric_core_ir::plan::RefKind::Instance { .. },
-            },
-            Value::Ref(_),
-        ) => true,
+        | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
         (TypeDef::Array { element }, Value::Array(items)) => items.iter().all(|item| match item {
             Some(item) => compatible_value(types, *element, item),
             None => matches!(types[element.0 as usize], TypeDef::Optional { .. }),
@@ -1636,12 +1630,16 @@ impl SpaceInstance {
         let mut members = Vec::new();
         for (&id, slot) in &plan.inputs {
             let ty = &plan.types[slot.ty.0 as usize];
+            let inner = match ty {
+                TypeDef::Optional { value } => &plan.types[value.0 as usize],
+                _ => ty,
+            };
             match bindings.get(&id) {
                 Some(value) if compatible(&plan, slot, value) => {}
                 Some(Binding {
                     source: Source::Instance(edge),
                     ..
-                }) if matches!(ty, TypeDef::Reference { kind: RefKind::Instance { interface } }
+                }) if matches!(inner, TypeDef::Reference { kind: RefKind::Instance { interface } }
                         if edge.interface == interface.0 && edge.consumer == saved.plan_hash.0 && edge.input == id.0) =>
                     {}
                 Some(Binding {

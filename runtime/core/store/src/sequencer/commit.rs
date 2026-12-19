@@ -227,9 +227,19 @@ impl PreparedBatch {
             crate::labels::LabelStore::commit_classes(writer, &self.classes)
                 .map_err(|_| Error::Format("Cannot commit event label classes"))?;
         }
-        for target in &self.externals {
-            writer.bind_external_instance(*target)?;
+        let mut external_records = Vec::new();
+        let mut seen_externals = std::collections::BTreeSet::new();
+        for &target in &self.externals {
+            let key = (target.space, *target.instance.as_bytes());
+            if seen_externals.insert(key) {
+                writer.bind_external_instance(target)?;
+                external_records.push(PlaneRecord::ExternalInstance {
+                    space: target.space,
+                    instance: *target.instance.as_bytes(),
+                });
+            }
         }
+        self.plane_records.extend(external_records);
         self.plane_records.extend(text_records);
         let (events, retry_keys): (Vec<_>, Vec<_>) = self.events.drain(..).unzip();
         let mut record = BatchRecord {

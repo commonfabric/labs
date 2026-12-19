@@ -150,35 +150,54 @@ async function browserRuntime(
   let device = rootDevice;
   const requestedPersona = sessionStorage.getItem(personaKey);
   if (requestedPersona && requestedPersona !== rootDevice.principal) {
-    const conn = await connectRoot(rootDevice.principal);
+    let conn: DeviceConnection | undefined;
     try {
+      conn = await connectRoot(rootDevice.principal);
       const rootHome = await directoryFor(
-        () => Promise.resolve(conn),
+        () => Promise.resolve(conn!),
         rootDevice.principal,
       );
       const saved = (await rootHome.personas()).find((p) =>
         p.principal === requestedPersona
       );
       if (saved) {
-        try {
-          device = rootDevice.asPersona({
+        const control = Uint8Array.fromBase64(saved.control);
+        const restore = (readsFor?: Bytes) =>
+          rootDevice.asPersona({
             principal: saved.principal,
-            control: Uint8Array.fromBase64(saved.control),
-            readsFor: saved.readsFor
-              ? Uint8Array.fromBase64(saved.readsFor)
-              : undefined,
+            control,
+            readsFor,
           });
+        try {
+          device = restore(
+            saved.readsFor ? Uint8Array.fromBase64(saved.readsFor) : undefined,
+          );
         } catch {
-          // If reads-for expired, clear the selection and fall back cleanly.
-          sessionStorage.removeItem(personaKey);
+          try {
+            const refreshed = await rootDevice.issueReadsFor(
+              saved.principal,
+              promptRoot,
+            );
+            await rootHome.updatePersonaReadsFor(
+              saved.principal,
+              refreshed.toBase64(),
+            );
+            device = restore(refreshed);
+          } catch {
+            // If renewal is declined, fall back to the persona without reads-for.
+            try {
+              device = restore();
+            } catch (error) {
+              sessionStorage.removeItem(personaKey);
+              throw error;
+            }
+          }
         }
       } else {
         sessionStorage.removeItem(personaKey);
       }
-    } catch {
-      sessionStorage.removeItem(personaKey);
     } finally {
-      conn.socket.close();
+      conn?.socket.close();
     }
   }
   const principal = device.principal;
@@ -480,7 +499,9 @@ async function browserRuntime(
               return Promise.resolve();
             },
             async createPersona() {
-              const label = globalThis.prompt("Persona label") ?? "";
+              const prompted = globalThis.prompt("Persona label");
+              if (prompted === null) return;
+              const label = prompted.trim();
               const created = await mintPersona(
                 server,
                 rootDevice,
@@ -544,10 +565,11 @@ async function browserRuntime(
               return undefined;
             }
             if (!active) return undefined;
-            inlinePatterns.set(sub.space, active);
+            const inlineKey = `${sub.space}/${sub.instance ?? ""}`;
+            inlinePatterns.set(inlineKey, active);
             return async () => {
-              if (inlinePatterns.get(sub.space) === active) {
-                inlinePatterns.delete(sub.space);
+              if (inlinePatterns.get(inlineKey) === active) {
+                inlinePatterns.delete(inlineKey);
               }
               await active.close();
             };
@@ -563,7 +585,10 @@ async function browserRuntime(
         }
       },
       async queryOutcome(event) {
-        if (inlinePatterns.has(event.space)) {
+        const hasInline = [...inlinePatterns.keys()].some((k) =>
+          k.startsWith(`${event.space}/`)
+        );
+        if (hasInline) {
           const conn = await connect(
             didFromDigest(Uint8Array.fromHex(event.space)),
           );
@@ -575,7 +600,8 @@ async function browserRuntime(
       send(bytes) {
         const message = decodeClientMessage(bytes);
         const target = message.kind === "event"
-          ? inlinePatterns.get(message.space) ?? pattern
+          ? inlinePatterns.get(`${message.space}/${message.instance}`) ??
+            pattern
           : pattern;
         return sendRowAction(bytes, target, primary.driver);
       },

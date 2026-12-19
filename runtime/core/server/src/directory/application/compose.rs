@@ -588,7 +588,15 @@ impl Live {
             LabelDictionary::new(),
             None,
         )?;
-        let mut nested = self.compose_projection(peer, &target, true, current, 0)?;
+        let previous = self.application.observed.take();
+        let busy = self.application.busy_sources.take();
+        let projection = self.compose_projection(peer, &target, true, current, 0);
+        let _ = self.application.observed.replace(previous);
+        let nested_busy = self.application.busy_sources.replace(busy);
+        if !nested_busy.is_empty() {
+            return None;
+        }
+        let mut nested = projection?;
         let frame = nested.frame(target.hash)?;
         let site = crate::exec_core::composition::ReferenceSite {
             handle,
@@ -938,11 +946,15 @@ impl Live {
             Id,
             Vec<(InterfaceId, commonfabric_core_kernel::TimedLabel)>,
         > = BTreeMap::new();
-        let has_wishes = installed
-            .plan
-            .inputs
-            .iter()
-            .any(|(id, slot)| slot.wish.is_some() && !current.world.inputs.contains_key(id));
+        let has_wishes = !installed.plan.interface.requires.is_empty()
+            && installed.plan.inputs.iter().any(|(id, slot)| {
+                slot.wish.is_some()
+                    && !current.world.inputs.contains_key(id)
+                    && commonfabric_core_exec::instances::contains_instance_handle(
+                        &installed.plan,
+                        slot.ty,
+                    )
+            });
         if targets.is_empty() && !has_wishes {
             return Some(current);
         }
@@ -961,7 +973,13 @@ impl Live {
                 &authority,
             );
             for (&input, slot) in &installed.plan.inputs {
-                if slot.wish.is_none() || host.world.inputs.contains_key(&input) {
+                if slot.wish.is_none()
+                    || host.world.inputs.contains_key(&input)
+                    || !commonfabric_core_exec::instances::contains_instance_handle(
+                        &installed.plan,
+                        slot.ty,
+                    )
+                {
                     continue;
                 }
                 let Ok(datum) = eval.wish(input, &mut current.labels) else {
@@ -1013,18 +1031,7 @@ impl Live {
                 ) {
                     current.provider_expiry.include(expiry);
                 } else {
-                    for export in std::iter::once(None).chain(
-                        d.plan.interface.requires[&interface]
-                            .outputs
-                            .keys()
-                            .copied()
-                            .map(Some),
-                    ) {
-                        host.world.member_unavailable.insert(
-                            (id, interface, export),
-                            commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
-                        );
-                    }
+                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
                 }
             }
         }

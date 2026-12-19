@@ -977,7 +977,10 @@ pub(super) fn resolve_external_handles(
     labels: &mut LabelDictionary,
     homes: &roots::Homes,
     resolver: Option<&dyn DirectoryLinks>,
-    external: &dyn Fn(Id) -> Option<commonfabric_core_store::instances::ExternalInstance>,
+    external: &dyn Fn(
+        Id,
+    )
+        -> HostResult<Option<commonfabric_core_store::instances::ExternalInstance>>,
     mut targets_read: Option<&mut BTreeSet<Target>>,
 ) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
     let plan = verified.executable();
@@ -1002,17 +1005,21 @@ pub(super) fn resolve_external_handles(
             ))?;
         }
     }
-    let has_wishes = plan
-        .inputs
-        .iter()
-        .any(|(id, slot)| slot.wish.is_some() && !world.inputs.contains_key(id));
+    let has_wishes = plan.inputs.iter().any(|(id, slot)| {
+        slot.wish.is_some()
+            && !world.inputs.contains_key(id)
+            && commonfabric_core_exec::instances::contains_instance_handle(plan, slot.ty)
+    });
     if has_wishes {
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let eval = Evaluator::new(verified, world, session, identity, &bindings, &authority);
         let public = labels.public();
         for (&input, slot) in &plan.inputs {
-            if slot.wish.is_none() || world.inputs.contains_key(&input) {
+            if slot.wish.is_none()
+                || world.inputs.contains_key(&input)
+                || !commonfabric_core_exec::instances::contains_instance_handle(plan, slot.ty)
+            {
                 continue;
             }
             let Ok(datum) = eval.wish(input, labels) else {
@@ -1046,11 +1053,13 @@ pub(super) fn resolve_external_handles(
             if let Some(targets) = targets_read.as_deref_mut() {
                 targets.insert(Target::Handle(*id.as_bytes()));
             }
-            if let Some(target) = resolver.and_then(|links| {
-                links.project_external(
+            let projected = match resolver {
+                Some(links) => links.project_external(
                     external, homes, verified, world, session, labels, id, interface, &mut mark,
-                )
-            }) {
+                )?,
+                None => None,
+            };
+            if let Some(target) = projected {
                 resolved.push(target);
             } else {
                 crate::directory::application::unavailable_instance(

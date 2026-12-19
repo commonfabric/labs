@@ -9,10 +9,10 @@ import {
   newSpace,
   spaceDigest,
   spaceRun,
+  stagedFollowRelease,
 } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
-  decodeRows,
   FrameWriter,
   type Genesis,
   readSpaceArguments,
@@ -377,58 +377,12 @@ async function stagedReleaseNumber(
   publisher: string,
 ): Promise<string> {
   const instance = await driver.spaceInstance();
-  const description = await driver.describe(instance);
-  const sub = 1;
-  let index = driver.messages.length;
-  const first = await driver.subscribe(sub, undefined, { instance, view: 17 });
-  if (first.kind !== "first") throw new Error("Follows unavailable");
-  let followId: string | undefined;
-  try {
-    while (true) {
-      const message = await driver.receive(index++);
-      if (
-        message.kind !== "first" &&
-        (message.kind !== "frame" ||
-          !message.deltas.some((d) => d.subId === sub))
-      ) continue;
-      const rows = decodeRows(message, sub, description);
-      if (rows.hasMore) throw new Error("Incomplete follows");
-      for (const edit of rows.edits) {
-        if (edit.kind !== "update") continue;
-        if (!followId) {
-          const active = edit.fields.get(3)?.value;
-          const id = edit.fields.get(4)?.value;
-          const from = edit.fields.get(5)?.value;
-          const pub = edit.fields.get(6)?.value;
-          if (
-            active?.kind === "bool" && active.value &&
-            id?.kind === "bytes" && id.value.toHex() === lineage &&
-            from?.kind === "bytes" && from.value.toHex() === source &&
-            pub?.kind === "bytes" && pub.value.toHex() === publisher
-          ) {
-            followId = edit.id;
-          }
-        }
-        if (!followId || edit.id !== followId) continue;
-        const active = edit.fields.get(3)?.value;
-        if (active?.kind === "bool" && !active.value) {
-          throw new Error("Follow withdrawn");
-        }
-        const state = edit.fields.get(17)?.value;
-        if (state?.kind !== "text" || state.value === "unavailable") continue;
-        const number = edit.fields.get(22)?.value;
-        if (state.value !== "staged" || number?.kind !== "bytes") {
-          throw new Error("Published system pattern release unavailable");
-        }
-        return number.value.toHex();
-      }
-      if (message.kind === "first" && !followId) {
-        throw new Error("Missing release follow");
-      }
-    }
-  } finally {
-    driver.unsubscribe(sub);
-  }
+  const number = await stagedFollowRelease(
+    driver,
+    instance,
+    { kind: "match", lineage, source, publisher },
+  );
+  return number.value.toHex();
 }
 
 async function roomProposal(

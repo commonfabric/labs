@@ -2289,7 +2289,20 @@ impl Execution<'_> {
                 &mut external,
             )
             .ok_or(ReasonClass::Invalid)?;
-            if !plan.interface.requires.is_empty() {
+            let mut edge_marks = BTreeMap::new();
+            for edge in edges {
+                edge_marks.insert(edge, argument.label.clone());
+            }
+            if installed.branch.is_none()
+                && !plan.interface.requires.is_empty()
+                && plan.inputs.iter().any(|(id, slot)| {
+                    slot.wish.is_some()
+                        && !world.inputs.contains_key(id)
+                        && commonfabric_core_exec::instances::contains_instance_handle(
+                            plan, slot.ty,
+                        )
+                })
+            {
                 let wish_bindings = BTreeMap::new();
                 let wish_authority = BTreeMap::new();
                 let eval = commonfabric_core_exec::eval::Evaluator::new(
@@ -2302,14 +2315,19 @@ impl Execution<'_> {
                 );
                 let mut wish_edges = Vec::new();
                 for (&input, slot) in &plan.inputs {
-                    if slot.wish.is_none() || world.inputs.contains_key(&input) {
+                    if slot.wish.is_none()
+                        || world.inputs.contains_key(&input)
+                        || !commonfabric_core_exec::instances::contains_instance_handle(
+                            plan, slot.ty,
+                        )
+                    {
                         continue;
                     }
                     let Ok(datum) = eval.wish(input, &mut labels) else {
                         continue;
                     };
                     let public = labels.public();
-                    let _ = commonfabric_core_exec::instances::visit_handles(
+                    commonfabric_core_exec::instances::visit_handles(
                         plan,
                         slot.ty,
                         &datum,
@@ -2318,10 +2336,21 @@ impl Execution<'_> {
                         &mut |id, interface, mark| {
                             wish_edges.push((id, interface, mark));
                         },
-                    );
+                    )
+                    .map_err(|_| ReasonClass::Policy)?;
                 }
-                for (id, interface, _) in wish_edges {
-                    edges.insert((id, interface));
+                for (id, interface, mark) in wish_edges {
+                    match edge_marks.entry((id, interface)) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(mark);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut slot) => {
+                            let joined = labels
+                                .join_ids(slot.get(), &mark)
+                                .map_err(|_| ReasonClass::Policy)?;
+                            slot.insert(joined);
+                        }
+                    }
                     if let Some(target) = self.application.homes.external(
                         peer.session.principal,
                         Some(&peer.verified),
@@ -2331,7 +2360,7 @@ impl Execution<'_> {
                     }
                 }
             }
-            if !edges.is_empty() {
+            if !edge_marks.is_empty() {
                 let live = self
                     .live
                     .filter(|_| installed.branch.is_none())
@@ -2344,13 +2373,13 @@ impl Execution<'_> {
                     world,
                     positions.space,
                 );
-                for edge in edges {
+                for ((id, interface), mut mark) in edge_marks {
                     live.project_handle(
                         peer,
                         &mut host,
                         &verified,
-                        (edge.0, edge.1, &mut argument.label.clone()),
-                        external.get(&edge.0).copied(),
+                        (id, interface, &mut mark),
+                        external.get(&id).copied(),
                         &mut labels,
                     )
                     .ok_or(ReasonClass::NotFound)?;

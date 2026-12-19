@@ -4,7 +4,6 @@
 /** Starts conversations through the shell and stores their returned addresses. */
 
 import {
-  type BlobRef,
   type Default,
   handler,
   type InstanceRef,
@@ -17,7 +16,6 @@ import {
   type PatternState,
   type PerUser,
   type Principal,
-  principalOf,
   type RequiresOwner,
   type TrustedActionWrite,
   UI,
@@ -26,6 +24,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import type { EditorSlot, LiveRoom } from "./adapter.tsx";
+import { displayName, type ProfileView, viewDisplayName } from "./rows.tsx";
 import {
   beginStart,
   type Conversation,
@@ -36,15 +35,6 @@ import {
   selection,
   type Starts,
 } from "./starts.ts";
-
-/** What a public profile space exports (`patterns/system/profile`). */
-interface ProfileView {
-  profile?: {
-    principal: Principal;
-    displayName: string;
-    picture?: BlobRef;
-  };
-}
 
 /** The source instance and lock IDs belong to the same installed room plan. */
 interface Manager extends Starts {
@@ -82,13 +72,9 @@ type Draft = Pick<
 const prepare: (s: Draft) => Verb<Start> = handler<RequiresOwner<Start>, Draft>(
   ({ direct }, s, { issuer }) => {
     if (s.prepared) throw new Error("Finish the pending room first.");
-    const profile = s.profile;
-    const record = profile === undefined ? undefined : profile.profile;
-    if (
-      record === undefined ||
-      principalOf(record.principal, "represents-principal") !== issuer ||
-      record.principal !== issuer || record.displayName.trim() === ""
-    ) throw new Error("Set up a profile from Home first.");
+    if (displayName(s.profile, issuer) === "") {
+      throw new Error("Set up a profile from Home first.");
+    }
     const title = direct ? "Direct chat" : s.name.trim();
     const recipient = direct ? s.recipient : undefined;
     if (
@@ -135,15 +121,9 @@ const selectRoom = handler<
 /** Personal room directory. Each creation uses the installed room's source. */
 export const FabriChatManager = pattern(
   (s: PatternState<Manager>, { viewer }) => {
-    const profile = s.profile;
-    const record = profile !== undefined && !isUnavailable(profile.profile)
-      ? profile.profile
-      : undefined;
-    const ready = record !== undefined && record.principal === viewer &&
-      principalOf(record.principal, "represents-principal") === viewer &&
-      record.displayName.trim() !== "";
+    const sender = viewDisplayName(s.profile, viewer);
+    const ready = sender !== "";
     const title = s.name;
-    const sender = record === undefined || !ready ? "" : record.displayName;
     const peer = s.recipient;
     const proposal = s.prepared ? s.proposals.at(0) : undefined;
     const move = moveShortcut(s);

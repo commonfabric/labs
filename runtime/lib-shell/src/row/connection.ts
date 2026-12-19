@@ -1,6 +1,7 @@
 /** A device-authenticated directory socket with out-of-band update handling. */
 
 import {
+  type Bytes,
   decodeControl,
   decodeRows,
   encodeControl,
@@ -184,17 +185,20 @@ export async function registerHome(
   }
 }
 
-/** A review follow stages the deployment's release without enabling automatic upgrades. */
-async function stagedHome(
+/** Waits for a review follow row in view 17 to stage its release number. */
+export async function stagedFollowRelease(
   driver: RowDriver,
   instance: string,
-  follow: string,
-) {
+  target:
+    | { kind: "id"; follow: string }
+    | { kind: "match"; lineage: string; source: string; publisher: string },
+): Promise<{ readonly kind: "bytes"; readonly value: Bytes }> {
   const description = await driver.describe(instance);
   const sub = 1;
   let index = driver.messages.length;
   const first = await driver.subscribe(sub, undefined, { instance, view: 17 });
-  if (first.kind !== "first") throw new Error("Home follows unavailable");
+  if (first.kind !== "first") throw new Error("Follows unavailable");
+  let followId = target.kind === "id" ? target.follow : undefined;
   try {
     while (true) {
       const message = await driver.receive(index++);
@@ -204,33 +208,60 @@ async function stagedHome(
           !message.deltas.some((d) => d.subId === sub))
       ) continue;
       const rows = decodeRows(message, sub, description);
-      if (rows.hasMore) throw new Error("Incomplete Home follows");
+      if (rows.hasMore) throw new Error("Incomplete follows");
       if (
-        message.kind === "first" &&
-        !rows.edits.some((e) => e.kind === "update" && e.id === follow)
+        target.kind === "id" && message.kind === "first" &&
+        !rows.edits.some((e) => e.kind === "update" && e.id === target.follow)
       ) {
-        throw new Error("Missing Home follow");
+        throw new Error("Missing follow");
       }
       for (const edit of rows.edits) {
-        if (edit.kind !== "update" || edit.id !== follow) continue;
+        if (edit.kind !== "update") continue;
+        if (!followId && target.kind === "match") {
+          const active = edit.fields.get(3)?.value;
+          const id = edit.fields.get(4)?.value;
+          const from = edit.fields.get(5)?.value;
+          const pub = edit.fields.get(6)?.value;
+          if (
+            active?.kind === "bool" && active.value &&
+            id?.kind === "bytes" && id.value.toHex() === target.lineage &&
+            from?.kind === "bytes" && from.value.toHex() === target.source &&
+            pub?.kind === "bytes" && pub.value.toHex() === target.publisher
+          ) {
+            followId = edit.id;
+          }
+        }
+        if (!followId || edit.id !== followId) continue;
         // A staging delta carries only changed columns. The follow ID
         // binds it to the publisher and lineage in the original event.
         const active = edit.fields.get(3)?.value;
         if (active?.kind === "bool" && !active.value) {
-          throw new Error("Home follow withdrawn");
+          throw new Error("Follow withdrawn");
         }
         const state = edit.fields.get(17)?.value;
         if (state?.kind !== "text" || state.value === "unavailable") continue;
         const number = edit.fields.get(22)?.value;
         if (state.value !== "staged" || number?.kind !== "bytes") {
-          throw new Error("Home release unavailable");
+          throw new Error("Release unavailable");
         }
-        return number;
+        return { kind: "bytes", value: number.value };
+      }
+      if (message.kind === "first" && !followId) {
+        throw new Error("Missing follow");
       }
     }
   } finally {
     driver.unsubscribe(sub);
   }
+}
+
+/** A review follow stages the deployment's release without enabling automatic upgrades. */
+function stagedHome(
+  driver: RowDriver,
+  instance: string,
+  follow: string,
+) {
+  return stagedFollowRelease(driver, instance, { kind: "id", follow });
 }
 
 async function installHome(
@@ -490,48 +521,49 @@ export async function mintPersona(
         `cf://${deployment.base.host}/${principal}/~root`,
       );
       if (
-        resolvedProfile.kind === "found" &&
-        resolvedProfile.target.kind === "instance" &&
-        resolvedHome.kind === "found" &&
-        resolvedHome.target.kind === "instance"
+        resolvedProfile.kind !== "found" ||
+        resolvedProfile.target.kind !== "instance" ||
+        resolvedHome.kind !== "found" ||
+        resolvedHome.target.kind !== "instance"
       ) {
-        const homeApi = await homeConn.driver.describe(resolvedHome.entity);
-        const addProfile = homeApi.exports.find((e) =>
-          e.kind === "verb" && e.name === "addProfile"
-        );
-        if (addProfile?.kind === "verb" && addProfile.event.kind === "record") {
-          const targetField = addProfile.event.fields.find((f) =>
-            f.name === "target" && f.type.kind === "instance"
-          );
-          const rootField = addProfile.event.fields.find((f) =>
-            f.name === "root"
-          );
-          if (targetField && rootField) {
-            const w = new FrameWriter("payload");
-            w.u32(2);
-            w.u32(rootField.id);
-            w.u8(4);
-            w.text(profileAddress);
-            w.u32(targetField.id);
-            w.u8(29);
-            w.bytes(Uint8Array.fromHex(resolvedProfile.space));
-            w.bytes(Uint8Array.fromHex(resolvedProfile.entity));
-            const added = await homeConn.driver.invoke(
-              homeConn.driver.event(
-                addProfile.id,
-                w.finish(),
-                crypto.getRandomValues(new Uint8Array(16)).toHex(),
-                {
-                  instance: resolvedHome.entity,
-                  planHash: homeApi.planHash,
-                },
-              ),
-            );
-            if (added.kind !== "committed") {
-              throw new Error("Registering persona profile in Home failed");
-            }
-          }
-        }
+        throw new Error("Could not resolve persona profile or Home root");
+      }
+      const homeApi = await homeConn.driver.describe(resolvedHome.entity);
+      const addProfile = homeApi.exports.find((e) =>
+        e.kind === "verb" && e.name === "addProfile"
+      );
+      if (addProfile?.kind !== "verb" || addProfile.event.kind !== "record") {
+        throw new Error("Home does not expose addProfile");
+      }
+      const targetField = addProfile.event.fields.find((f) =>
+        f.name === "target" && f.type.kind === "instance"
+      );
+      const rootField = addProfile.event.fields.find((f) => f.name === "root");
+      if (!targetField || !rootField) {
+        throw new Error("Home addProfile is missing required fields");
+      }
+      const w = new FrameWriter("payload");
+      w.u32(2);
+      w.u32(rootField.id);
+      w.u8(4);
+      w.text(profileAddress);
+      w.u32(targetField.id);
+      w.u8(29);
+      w.bytes(Uint8Array.fromHex(resolvedProfile.space));
+      w.bytes(Uint8Array.fromHex(resolvedProfile.entity));
+      const added = await homeConn.driver.invoke(
+        homeConn.driver.event(
+          addProfile.id,
+          w.finish(),
+          crypto.getRandomValues(new Uint8Array(16)).toHex(),
+          {
+            instance: resolvedHome.entity,
+            planHash: homeApi.planHash,
+          },
+        ),
+      );
+      if (added.kind !== "committed") {
+        throw new Error("Registering persona profile in Home failed");
       }
     } finally {
       homeConn.socket.close();

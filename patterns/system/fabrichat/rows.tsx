@@ -105,7 +105,7 @@ export function displayName(
 ) {
   if (profile === undefined) return "";
   const record = profile.profile;
-  return record !== undefined && record.principal === actor &&
+  return record !== undefined &&
       principalOf(record.principal, "represents-principal") === actor
     ? record.displayName.trim()
     : "";
@@ -118,7 +118,7 @@ export function viewDisplayName(
 ) {
   if (profile === undefined || isUnavailable(profile.profile)) return "";
   const record = profile.profile;
-  return record !== undefined && record.principal === actor &&
+  return record !== undefined &&
       principalOf(record.principal, "represents-principal") === actor
     ? record.displayName.trim()
     : "";
@@ -165,10 +165,14 @@ export const joinAsViewer = handler<
 >((_, s, { issuer }) => {
   const name = displayName(s.profile, issuer);
   const room = s.current;
-  if (
-    name === "" ||
-    s.members.some((p) => p.room === room && p.actor === issuer)
-  ) return;
+  if (name === "") return;
+  const existing = s.members.find((p) => p.room === room && p.actor === issuer);
+  if (existing !== undefined) {
+    if (existing.profile === undefined && s.profile !== undefined) {
+      existing.profile = s.profile;
+    }
+    return;
+  }
   s.members.push({ room, actor: issuer, name, profile: s.profile });
 });
 

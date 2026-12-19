@@ -7,8 +7,20 @@ import { serve } from "../demo/serve.ts";
 import { build } from "./build-browser.ts";
 
 const builtins = new Map([
-  ["lunch", "lunch-poll"],
-  ["note", "shared-note"],
+  [
+    "lunch",
+    {
+      entry: "../../../base/pattern-language/survey/lunch-poll/main.tsx",
+      bootstrap: "../demo/lunch-poll.json",
+    },
+  ],
+  [
+    "note",
+    {
+      entry: "../../../patterns/apps/shared-note/main.tsx",
+      bootstrap: "../demo/shared-note.json",
+    },
+  ],
 ]);
 
 const usage =
@@ -57,10 +69,10 @@ try {
     const directory = join(temp, slug);
     const file = (path: string) => fromFileUrl(new URL(path, import.meta.url));
     await build(
-      file(`../../../patterns/apps/${app}/main.tsx`),
+      file(app.entry),
       directory,
       undefined,
-      file(`../demo/${app}.json`),
+      file(app.bootstrap),
       args["cache-assets"],
     );
     instances.push({ slug, directory, fixture: true });

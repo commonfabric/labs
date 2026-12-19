@@ -248,7 +248,12 @@ fn compatible_interface(
     remote: InterfaceId,
     pairs: &mut Vec<(TypeId, TypeId)>,
 ) -> bool {
-    let Some(expected) = plan.interface.requires.get(&local) else {
+    let Some(expected) = plan
+        .interface
+        .requires
+        .get(&local)
+        .or_else(|| plan.interface.provides.get(&local))
+    else {
         return local == remote;
     };
     let Some(supplied) = imported
@@ -289,10 +294,15 @@ fn compatible_interface(
         (&expected.outputs, &supplied.outputs),
     ] {
         for want in ours.values() {
-            let Some(have) = theirs
-                .values()
-                .find(|have| have.name.accepts(&want.name) && want.ty.optional == have.ty.optional)
-            else {
+            let Some(have) = theirs.values().find(|have| {
+                have.name.accepts(&want.name)
+                    && want.ty.optional == have.ty.optional
+                    && match (want.ty.requires_integrity, have.ty.requires_integrity) {
+                        (None, None) => true,
+                        (Some(w), Some(h)) => plan.policies.get(&w) == imported.policies.get(&h),
+                        _ => false,
+                    }
+            }) else {
                 return false;
             };
             pairs.push((want.ty.ty, have.ty.ty));

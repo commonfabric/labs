@@ -209,6 +209,16 @@ pub async fn dev(cli: &Cli, args: &Dev) -> Result<Value> {
             },
             true,
         )?;
+    } else {
+        let policy = dir.join("data/creation.json");
+        if policy.is_file()
+            && let Ok(mut creation) = serde_json::from_slice::<Value>(&fs::read(&policy)?)
+            && let Some(map) = creation.as_object_mut()
+            && !map.contains_key("default")
+        {
+            map.insert("default".into(), json!(8));
+            keys::private(&policy, &serde_json::to_vec_pretty(&creation)?)?;
+        }
     }
     let entry = args
         .home_entry

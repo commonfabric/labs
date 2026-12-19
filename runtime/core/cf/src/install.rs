@@ -445,12 +445,9 @@ async fn home_root(
     if client
         .system_source("profile_root", profile_lineage)
         .is_some()
-        && lock
-            .exports
-            .active
-            .contains_key("input:entry#Home.profileRoot")
+        && let Some(&input_id) = lock.exports.active.get("input:entry#Home.profileRoot")
     {
-        initial.insert("profileRoot".into(), json!(hex::encode(profile_lineage)));
+        initial.insert(input_id.to_string(), json!(hex::encode(profile_lineage)));
     }
     let bindings =
         crate::source::instance_bindings(client, &base, lineage, Value::Object(initial), true)

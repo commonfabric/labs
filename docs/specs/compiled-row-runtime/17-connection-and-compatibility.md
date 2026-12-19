@@ -58,7 +58,7 @@ named features.
   | Part | Meaning |
   | --- | --- |
   | Identity | The principal identifier of the deployment's key |
-  | System patterns | Optional `system_patterns` with the deployment DID as `publisher` and publication `space`, and fixed `home_root` and `proposals` lineage identifiers |
+  | System patterns | Optional `system_patterns` with the deployment DID as `publisher` and publication `space`, and fixed `home_root`, `profile_root`, and `proposals` lineage identifiers |
   | Socket | The location of the session socket |
   | Offers | The features the server supports (CONN-5) |
   | Requires | The features a client must list to be served |
