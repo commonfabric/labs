@@ -448,6 +448,7 @@ impl<'p> Machine<'p, '_, '_> {
         if depth >= MAX_DEPTH {
             return Err(RunFault::ResourceLimit.into());
         }
+        self.charge(value.children().count() as u64)?;
         self.map_children(value, |vm, child| vm.freeze(child, depth + 1))
     }
 
@@ -459,9 +460,23 @@ impl<'p> Machine<'p, '_, '_> {
             if value.value.exceeds_depth() {
                 return Err(RunFault::ResourceLimit.into());
             }
-            let alias = value.alias.take();
-            value = self.map_children(value, Self::without_authorship)?;
-            value.alias = alias;
+            // A public field needs no rewrite if it already carries the
+            // selection or is a scalar that cannot expose fresh evidence.
+            // Charge the walk but share the unchanged fields across rows.
+            self.charge(value.children().count() as u64)?;
+            let unchanged = matches!(&*value.value, Value::Record(_))
+                && !value.has_aliases()
+                && value.children().all(|field| {
+                    field.label == self.labels.public()
+                        && (field.selected
+                            || (!matches!(*field.value, Value::Reference(_))
+                                && field.children().next().is_none()))
+                });
+            if !unchanged {
+                let alias = value.alias.take();
+                value = self.map_children(value, Self::without_authorship)?;
+                value.alias = alias;
+            }
         }
         value.selected = true;
         Ok(value)
@@ -472,7 +487,6 @@ impl<'p> Machine<'p, '_, '_> {
         value: Datum,
         mut visit: impl FnMut(&mut Self, Datum) -> Step<Datum>,
     ) -> Step<Datum> {
-        self.charge(value.children().count() as u64)?;
         let mut child = |value: &Datum| visit(self, value.clone());
         let data = match &*value.value {
             Value::Record(fields) => Value::Record(
