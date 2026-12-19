@@ -7,6 +7,7 @@
  * which include both ancestors and descendants.
  */
 
+import { LRUCache } from "@commonfabric/collections/cache";
 import type { NonDocumentPath } from "@commonfabric/memory/v2";
 
 import { canonicalizeLogicalPath } from "./canonical.ts";
@@ -60,20 +61,6 @@ export type ConsumedLabelSelection = {
   readonly keeps: (entry: LabelMapEntry) => boolean;
 };
 
-/**
- * The tries built, by the entries list they were built over and the name of
- * the selection. A list is indexed again by every transaction that reads the
- * document, and a resolved label map is memoized by its stored value, so the
- * same list arrives each time; the trie is pure data over it. An index never
- * writes to its trie after building it, and the entries are treated as
- * immutable from the first index over them, as the index's retention of
- * their paths already requires.
- */
-const builtRoots = new WeakMap<
-  readonly LabelMapEntry[],
-  Map<string | undefined, Node>
->();
-
 /** Helper for `ConsumedLabelIndex`, which builds the trie over `entries`. */
 const buildRoot = (
   entries: readonly LabelMapEntry[],
@@ -103,6 +90,34 @@ const buildRoot = (
   return root;
 };
 
+/** The tries built over one entries list, with the list's length. */
+type BuiltRoots = {
+  /** The number of entries in the list. */
+  readonly length: number;
+
+  /** The trie of each selection, by its name, or `undefined` for none. */
+  readonly roots: Map<string | undefined, Node>;
+};
+
+/**
+ * The most entries lists whose tries are kept between the indexes built over
+ * them. A transaction and its commit's preparation read the label maps of
+ * every document they touch, and each transaction reads them again, so the
+ * bound is above the most lists one transaction reads: with fewer, a list
+ * leaves the table before the next transaction reads it, and every list is
+ * indexed again in every transaction.
+ */
+export const CONSUMED_LABEL_INDEX_LISTS = 1024;
+
+/**
+ * The most entries, summed over the lists in the table, whose tries are kept.
+ * A trie's size grows with its entries and their depth, so the count of lists
+ * alone does not bound the memory the table holds. Like
+ * `CONSUMED_LABEL_INDEX_LISTS`, the bound is above the most entries one
+ * transaction reads.
+ */
+export const CONSUMED_LABEL_INDEX_ENTRIES = 32768;
+
 /** A collection-local snapshot of one validated label map. */
 export class ConsumedLabelIndex {
   #root: Node;
@@ -123,15 +138,16 @@ export class ConsumedLabelIndex {
     this.#onQuery = options.onQuery;
     // No selection is its own slot, apart from every selection key.
     const key = options.select?.key;
-    let roots = builtRoots.get(entries);
-    let root = roots?.get(key);
+    const id = ConsumedLabelIndex.#listIdOf(entries);
+    let built = ConsumedLabelIndex.#builtRoots.get(id);
+    let root = built?.roots.get(key);
     if (root === undefined) {
       root = buildRoot(entries, options.select?.keeps);
-      if (roots === undefined) {
-        roots = new Map();
-        builtRoots.set(entries, roots);
+      if (built === undefined) {
+        built = { length: entries.length, roots: new Map() };
+        ConsumedLabelIndex.#builtRoots.put(id, built);
       }
-      roots.set(key, root);
+      built.roots.set(key, root);
     }
     this.#root = root;
   }
@@ -195,5 +211,61 @@ export class ConsumedLabelIndex {
       : current.exact;
     for (const entry of finalEntries) candidates.push(entry);
     return candidates.sort((a, b) => a.ordinal - b.ordinal);
+  }
+
+  //
+  // Static members
+  //
+
+  /**
+   * The tries built over each list, by the name of the selection, for the
+   * lists indexed most recently, within the bounds of
+   * `CONSUMED_LABEL_INDEX_LISTS` and `CONSUMED_LABEL_INDEX_ENTRIES`. A list is
+   * indexed again by every transaction that reads the document, and a resolved
+   * label map is memoized by its stored value, so the same list arrives each
+   * time; the trie is pure data over it. An index never writes to its trie
+   * after building it, and the entries are treated as immutable from the first
+   * index over them, as the index's retention of their paths already requires.
+   * A list indexed again after it has left the table gets a new trie, equal to
+   * the one it had.
+   *
+   * The table is keyed by a number standing for the list, so that it does not
+   * keep the list alive: a list the program no longer holds leaves the table
+   * when it is collected, through `#forgetList`.
+   */
+  static #builtRoots = new LRUCache<number, BuiltRoots>({
+    capacity: CONSUMED_LABEL_INDEX_LISTS,
+    weigh: (_, built) => built.length,
+    maxWeight: CONSUMED_LABEL_INDEX_ENTRIES,
+  });
+
+  /** The number standing for each list in `#builtRoots`. */
+  static #listIds = new WeakMap<readonly LabelMapEntry[], number>();
+
+  /** The number the next list given one takes. */
+  static #nextListId = 0;
+
+  /** Removes a collected list's tries from `#builtRoots`. */
+  static #forgetList = new FinalizationRegistry<number>((id) => {
+    ConsumedLabelIndex.#builtRoots.delete(id);
+  });
+
+  /** How many lists have their tries kept. */
+  static get accessForTestingOnly(): { readonly size: number } {
+    return { size: ConsumedLabelIndex.#builtRoots.size };
+  }
+
+  /**
+   * Helper for the constructor, which returns the number standing for
+   * `entries` in `#builtRoots`, giving it one the first time.
+   */
+  static #listIdOf(entries: readonly LabelMapEntry[]): number {
+    let id = ConsumedLabelIndex.#listIds.get(entries);
+    if (id === undefined) {
+      id = ConsumedLabelIndex.#nextListId++;
+      ConsumedLabelIndex.#listIds.set(entries, id);
+      ConsumedLabelIndex.#forgetList.register(entries, id);
+    }
+    return id;
   }
 }
