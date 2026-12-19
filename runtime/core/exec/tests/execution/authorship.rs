@@ -2188,3 +2188,277 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
         }
     }
 }
+
+#[test]
+fn a_session_batch_keeps_direct_authorship_and_strips_loop_selections_with_linear_work() {
+    let mut plan = fixture();
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let text = plan_type(&mut plan, TypeDef::String);
+    let row = record_type(&mut plan, &[text]);
+    let array = plan_type(&mut plan, TypeDef::Array { element: row });
+    let event = record_type(&mut plan, &[array, row]);
+    let output = record_type(&mut plan, &[text, text, row]);
+    let zero = plan_constant(&mut plan, INT, Literal::Int { value: 0 });
+    let one = plan_constant(&mut plan, INT, Literal::Int { value: 1 });
+
+    // The loop projects the same batch on every iteration. Only the indexed
+    // row escapes through the helper, then a local in its caller.
+    let mut helper = PureBody::new(vec![event]);
+    let start = helper.constant(INT, zero);
+    let mut body = PureBody::new(vec![event, INT]);
+    let rows = body.add(
+        array,
+        Operation::RecordGet {
+            record: ValueId(0),
+            field: 0,
+        },
+    );
+    let item = body.array_get(row, rows, ValueId(1));
+    let step = body.constant(INT, one);
+    let next = body.add(
+        INT,
+        Operation::IntArithmetic {
+            op: Arithmetic::Add,
+            left: ValueId(1),
+            right: step,
+        },
+    );
+    let len = body.add(INT, Operation::ArrayLen { array: rows });
+    let more = body.add(
+        boolean,
+        Operation::IntCompare {
+            op: Comparison::Less,
+            left: next,
+            right: len,
+        },
+    );
+    let last = helper.add(
+        row,
+        Operation::Loop {
+            initial: vec![ValueId(0), start],
+            body: Box::new(Block {
+                parameters: body.parameters,
+                instructions: body.instructions,
+                result: Some(row),
+                exit: Exit::BranchIf {
+                    condition: more,
+                    yes: Branch {
+                        depth: 0,
+                        kind: BranchKind::Continue,
+                        arguments: vec![ValueId(0), next],
+                    },
+                    no: Branch {
+                        depth: 0,
+                        kind: BranchKind::Leave,
+                        arguments: vec![item],
+                    },
+                },
+            }),
+        },
+    );
+    let helper = helper.finish(&mut plan, row, last);
+    let mut caller = PureBody::new(vec![event]);
+    let original = caller.add(
+        row,
+        Operation::RecordGet {
+            record: ValueId(0),
+            field: 1,
+        },
+    );
+    let direct = caller.add(
+        text,
+        Operation::RecordGet {
+            record: original,
+            field: 0,
+        },
+    );
+    let last = caller.add(
+        row,
+        Operation::Call {
+            function: helper,
+            arguments: vec![ValueId(0)],
+        },
+    );
+    let local = LocalId(0);
+    let store = caller.instructions.len();
+    let saved = caller.add(row, Operation::LocalGet { local });
+    let selected = caller.add(
+        text,
+        Operation::RecordGet {
+            record: saved,
+            field: 0,
+        },
+    );
+    let result = caller.record(output, &[direct, selected, saved]);
+    caller.instructions.insert(
+        store,
+        instruction(None, Operation::LocalSet { local, value: last }),
+    );
+    let function = caller.finish(&mut plan, output, result);
+    plan.functions[function.0 as usize].locals.push(row);
+    plan.functions[function.0 as usize].calls.insert(helper);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "alice", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let world = world(&labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let mut evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    evaluator.origin = EventOrigin::Session;
+    let authored = labels
+        .intern(Label {
+            integrity: vec![author("alice")],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut run = |count| {
+        let rows: Vec<_> = (0..count)
+            .map(|i| {
+                let leaf = Datum::new(
+                    Value::Text(Text::from(i.to_string().as_str())),
+                    authored.clone(),
+                );
+                Datum::new(Value::Record([(0, leaf)].into()), authored.clone())
+            })
+            .collect();
+        let last = rows.last().unwrap().clone();
+        let batch = Datum::new(Value::Array(rows), labels.public());
+        let event = Datum::new(
+            Value::Record([(0, batch), (1, last)].into()),
+            labels.public(),
+        );
+        let expected = interpret(
+            &plan,
+            function,
+            vec![oracle_value(&event)],
+            &Environment {
+                origin: EventOrigin::Session,
+                world: &oracle_world(&world),
+                clearance: viewer.clearance(),
+                reader: None,
+                library: &BTreeMap::new(),
+                identity: &identity,
+                ingress: 0,
+            },
+            &mut labels,
+            1_000_000,
+        )
+        .unwrap();
+        let run = evaluator
+            .function(function, vec![event], &mut labels, 1_000_000)
+            .unwrap();
+        let result = run.result.unwrap();
+        assert_eq!(oracle_value(&result), expected.result.unwrap());
+        let Value::Record(fields) = &*result.value else {
+            panic!("expected projections")
+        };
+        let Value::Record(last) = &*fields[&2].value else {
+            panic!("expected the last row")
+        };
+        assert_eq!(
+            *fields[&0].value,
+            Value::Text(Text::from((count - 1).to_string().as_str()))
+        );
+        assert_eq!(
+            labels.resolve(&fields[&0].label).unwrap().integrity(),
+            &[author("alice")]
+        );
+        for leaf in [&fields[&1], &last[&0]] {
+            assert_eq!(leaf.value, fields[&0].value);
+            assert!(labels.resolve(&leaf.label).unwrap().integrity().is_empty());
+        }
+        [run.fuel_used, expected.fuel_used]
+    };
+    let small = run(250);
+    let large = run(500);
+    for (small, large) in small.into_iter().zip(large) {
+        assert!(large > small && large <= 2 * small);
+    }
+}
+
+#[test]
+fn a_selected_alias_sees_mutations_and_only_its_slice_loses_authorship() {
+    let mut plan = fixture();
+    let text = plan_type(&mut plan, TypeDef::String);
+    let row = record_type(&mut plan, &[text]);
+    let array = plan_type(&mut plan, TypeDef::Array { element: row });
+    let nested = plan_type(&mut plan, TypeDef::Array { element: array });
+    let mut body = PureBody::new(vec![row, INT]);
+    let item = ValueId(0);
+    let zero = ValueId(1);
+    let original = body.add(
+        array,
+        Operation::ArrayNew {
+            elements: vec![item],
+        },
+    );
+    let wrapper = body.add(
+        nested,
+        Operation::ArrayNew {
+            elements: vec![original],
+        },
+    );
+    let selected = body.array_get(array, wrapper, zero);
+    body.add(
+        INT,
+        Operation::ArrayPush {
+            array: original,
+            value: item,
+        },
+    );
+    let slice = body.add(
+        array,
+        Operation::ArraySlice {
+            array: selected,
+            start: zero,
+            end: None,
+        },
+    );
+    let both = body.add(
+        array,
+        Operation::ArrayConcat {
+            arrays: vec![slice, original],
+        },
+    );
+    let function = body.finish(&mut plan, array, both);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "alice", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let world = world(&labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let label = labels
+        .intern(Label {
+            integrity: vec![author("alice")],
+            ..Default::default()
+        })
+        .unwrap();
+    let leaf = Datum::new(Value::Text("hi".into()), label);
+    let args = vec![
+        Datum::new(Value::Record([(0, leaf)].into()), labels.public()),
+        Datum::new(Value::Int(0), labels.public()),
+    ];
+    let expected = oracle_run(&evaluator, function, &args, &mut labels)
+        .result
+        .unwrap();
+    let result = evaluator
+        .function(function, args, &mut labels, 65536)
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(oracle_value(&result), expected);
+    let Value::Array(items) = &*result.value else {
+        panic!("expected both arrays")
+    };
+    assert_eq!(items.len(), 4);
+    for (i, item) in items.iter().enumerate() {
+        let Value::Record(fields) = &*item.value else {
+            panic!("expected a row")
+        };
+        assert_eq!(
+            labels.resolve(&fields[&0].label).unwrap().integrity(),
+            if i < 2 { vec![] } else { vec![author("alice")] }
+        );
+    }
+}

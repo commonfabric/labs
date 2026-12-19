@@ -292,7 +292,8 @@ impl<'p> Machine<'p, '_, '_> {
             Operator::Sort { from, compare } => {
                 let input = rows(from)?;
                 self.reserve_query_values(input.len(), 256)?;
-                let mut ordered = self.sort(input, *compare, &[], calls, |row| &row.record)?;
+                let mut ordered =
+                    self.sort(input, *compare, &[], calls, |_, row| Ok(row.record.clone()))?;
                 for (index, row) in ordered.iter_mut().enumerate() {
                     row.order = self.query_order(QueryOrder::Ordinal(index as u64))?;
                 }
