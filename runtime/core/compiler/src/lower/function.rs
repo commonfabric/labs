@@ -402,8 +402,14 @@ impl Frame {
                     .merge(value);
             }
         }
+        changed |= self.merge_env(&inner.env);
+        changed
+    }
+
+    pub(super) fn merge_env(&mut self, env: &Map<Key, Binding>) -> bool {
+        let mut changed = false;
         for (key, binding) in &mut self.env {
-            let (target, value) = match (binding, inner.env.get(key)) {
+            let (target, value) = match (binding, env.get(key)) {
                 (Binding::Mutable(id, target, _), Some(Binding::Mutable(other, value, _)))
                     if id == other =>
                 {
@@ -861,8 +867,8 @@ impl<'a> Lower<'a, '_> {
         span: Span,
         policy: Option<PolicyId>,
         dynamic: bool,
-    ) -> Influence {
-        Influence {
+    ) -> Rc<Influence> {
+        Rc::new(Influence {
             file: f.file.clone(),
             start: span.start,
             length: span.end - span.start,
@@ -873,7 +879,7 @@ impl<'a> Lower<'a, '_> {
             input: None,
             policy: policy.map(|id| id.0),
             dynamic,
-        }
+        })
     }
 
     fn snapshot(&mut self, f: &mut Frame, span: Span) -> Result<()> {
@@ -965,7 +971,7 @@ impl<'a> Lower<'a, '_> {
             def.floor,
             def.write_ceiling.is_some() && def.write_ceiling != def.floor,
         );
-        read.input = Some(slot.input.0);
+        Rc::make_mut(&mut read).input = Some(slot.input.0);
         let trace: Trace = [read].into();
         let v = f
             .slots
@@ -1742,7 +1748,7 @@ impl<'a> Lower<'a, '_> {
     pub(super) fn branch_frame(&mut self, f: &Frame, index: u32) -> Result<Frame> {
         self.graph.budget.charge(
             &f.file,
-            64 * (f.env.len() + f.branch.len() + 1)
+            64 * (f.env.len() + 1) + flow::TRACE_ENTRY_WORK * f.branch.len()
                 // Each forwarded value copies two type IDs and one arm argument.
                 + f.types.len() * (2 * size_of::<TypeId>() + size_of::<ValueId>()),
         )?;
@@ -2438,7 +2444,8 @@ impl<'a> Lower<'a, '_> {
         }
         self.graph.budget.charge(
             &f.file,
-            64 * (arguments.len() + inner.env.len() + inner.branch.len() + 1),
+            64 * (arguments.len() + inner.env.len() + 1)
+                + flow::TRACE_ENTRY_WORK * inner.branch.len(),
         )?;
         if let Ty::Function(_, ret, _) = signature
             && !matches!(ret.as_ref(), Ty::Void | Ty::Undefined)
@@ -2713,7 +2720,7 @@ impl<'a> Lower<'a, '_> {
                     }
                     if inner.branch != f.branch {
                         for mut read in inner.branch.difference(&f.branch).cloned() {
-                            read.dynamic = true;
+                            Rc::make_mut(&mut read).dynamic = true;
                             after.insert(read);
                         }
                     }

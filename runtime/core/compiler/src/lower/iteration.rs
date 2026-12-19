@@ -10,6 +10,14 @@ pub(super) struct ComparatorArray<'f> {
     wrapped: Option<TypeId>,
 }
 
+// Enclosing passes carry the heap through merge_bindings. Locals created
+// inside the body and reducer parameters only exist at their own loop.
+pub(super) struct LoopEntry {
+    env: Map<Key, Binding>,
+    carried: Option<Value>,
+    returns: function::Allocations,
+}
+
 #[derive(Default)]
 struct WalkOptions {
     reverse: bool,
@@ -176,9 +184,24 @@ impl<'a> Lower<'a, '_> {
             || fold_start.is_some()
             || (passes_source && array.allocations.all_local)
             || !inner.project(&array.allocations, Element).ids.is_empty();
+        // Function IDs and block paths repeat when an enclosing loop
+        // replays. Resume each nested join from its previous lower bound.
+        let nested = self.loop_entries.is_some();
+        let key = (inner.id, inner.path.clone());
+        if replay {
+            let entries = self.loop_entries.get_or_insert_default();
+            if let Some(entry) = entries.get(&key) {
+                inner.merge_env(&entry.env);
+                inner.return_allocations.merge(&entry.returns);
+                if let (Some(acc), Some(previous)) = (&mut carried, &entry.carried) {
+                    acc.merge(previous);
+                }
+            }
+        }
         let plan = replay.then(|| self.plan.clone());
         let sinks = self.sinks.len();
         let notices = self.notices.len();
+        let mut grew = false;
         let (mut inner, reads, update) = loop {
             let mut body = inner.clone();
             let mut item = item.clone();
@@ -207,11 +230,25 @@ impl<'a> Lower<'a, '_> {
                 changed |= acc.merge(next);
             }
             if !changed {
+                if nested
+                    && grew
+                    && let Some(entries) = &mut self.loop_entries
+                {
+                    entries.insert(
+                        key,
+                        LoopEntry {
+                            env: inner.env,
+                            carried: carried.clone(),
+                            returns: inner.return_allocations,
+                        },
+                    );
+                }
                 break (body, reads, update);
             }
             self.graph
                 .budget
                 .charge(&f.file, 64 * (1 + body.env.len() + body.types.len()))?;
+            grew = true;
             // A body can emit rules and handlers that refer to new
             // functions. Restore them together. Interned types keep their
             // IDs because the name and variant tables also refer to them.
@@ -224,6 +261,9 @@ impl<'a> Lower<'a, '_> {
             self.sinks.truncate(sinks);
             self.notices.truncate(notices);
         };
+        if !nested {
+            self.loop_entries = None;
+        }
         let mut trace = array.trace;
         trace.extend(reads);
         if let Some(v) = &carried {

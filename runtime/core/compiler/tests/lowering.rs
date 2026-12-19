@@ -7030,6 +7030,185 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     }
 }
 
+// Scale the work limit with the small fixtures so each exercises the
+// cost of its loop shape without a full application around it.
+fn loop_work(helpers: &str, body: &str, budget: usize) {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { found: { text: string }[] };
+type Event = { rows: string[]; first: string; second: string; third: string };
+HELPERS
+const add = handler<Event, State>((e, s) => {
+  if (!e.first || !e.second || !e.third) throw new Error("missing name");
+  BODY
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let mut req = request(&source.replace("HELPERS", helpers).replace("BODY", body));
+    req.limits.work_budget = budget;
+    let (compiled, _) = accepted(&req);
+    let write = compiled
+        .flows
+        .iter()
+        .find(|f| f.sink == "write to found")
+        .unwrap();
+    assert!(write.value.iter().any(|r| r.read == "rows"));
+    assert!(write.branch.iter().any(|r| r.read == "third"));
+}
+
+#[test]
+fn path_filters_carry_reassigned_arrays_through_prefix_checks() {
+    loop_work(
+        r#"function prefix(a: string[], b: string[]): boolean {
+  let i = 0;
+  for (const part of a) {
+    if (part !== b.at(i)) return false;
+    i += 1;
+  }
+  return true;
+}"#,
+        r#"let fields = [e.rows];
+  for (const key of e.rows) {
+    const path = [key];
+    fields = fields.filter(f => !prefix(f, path) && !prefix(path, f));
+    fields = fields.concat([path]);
+  }
+  s.found.push({ text: fields.map(f => f.at(0) ?? "").join("") });"#,
+        120 * 1024,
+    );
+}
+
+#[test]
+fn repeated_display_name_helpers_keep_short_circuit_inputs() {
+    loop_work(
+        r#"function display(name: string): string {
+  if (name.endsWith("@group") || name.endsWith("@user")) return "";
+  const digits = name.startsWith("-") ? name.slice(1) : name;
+  return digits !== "" && digits.split("").every(c => c >= "0" && c <= "9") ? "" : name;
+}"#,
+        r#"const labels = e.rows.map(name => ({
+    title: display(name) || display(e.first),
+    sender: display(e.second) || display(name)
+  }));
+  for (const label of labels) s.found.push({ text: label.title || label.sender });"#,
+        54 * 1024,
+    );
+}
+
+#[test]
+fn nested_digit_scans_converge_inside_a_map_update() {
+    loop_work(
+        r#"function digits(text: string): number {
+  let count = 0;
+  for (const i of [0, 1]) {
+    const c = text.codePointAt(i) ?? 0;
+    if (c >= 48 && c <= 57) count += 1;
+  }
+  return count;
+}
+function kind(text: string): number {
+  let total = 0;
+  for (const i of [0, 2]) total += digits(text.slice(i, i + 2));
+  return total;
+}
+function title(text: string): string {
+  let hidden = false;
+  for (const part of text.split(",")) {
+    if (!hidden && part !== "") hidden = kind(part) > 0;
+  }
+  return hidden ? "" : text;
+}"#,
+        r#"const names = new Map<string, string>();
+  for (const row of e.rows) {
+    if (!names.has(row)) names.set(row, title(row));
+  }
+  s.found.push({ text: names.get(e.first) ?? "" });"#,
+        80 * 1024,
+    );
+}
+
+#[test]
+fn nested_membership_scans_keep_block_search_inputs() {
+    loop_work(
+        r#"function locate(rows: string[], key: string): number {
+  let index = 0;
+  for (const step of [4, 2, 1]) {
+    const next = rows.at(index + step);
+    if (next !== undefined && next < key) index += step;
+  }
+  return index;
+}"#,
+        r#"const blocks = [e.rows];
+  for (const head of e.rows.filter(x => x !== "")) {
+    for (const member of e.rows.filter(x => x === head)) {
+      const empty: string[] = [];
+      const block = blocks.find(b => b.includes(member)) ?? empty;
+      const index = locate(block, head);
+      const rows = block.slice(0, index).concat([head]).concat(block.slice(index));
+      s.found.push({ text: rows.at(0) ?? "" });
+    }
+  }"#,
+        106 * 1024,
+    );
+}
+
+#[test]
+fn nested_helper_scans_fit_the_default_work_budget() {
+    let mut helpers = String::new();
+    let mut increment = "v".to_owned();
+    for depth in 0..12 {
+        helpers.push_str(&format!(
+            r#"function scan{depth}(v: number): number {{
+  let count = 0;
+  for (const step of [1, 2]) {{
+    if (v >= step) count += {increment};
+  }}
+  return count;
+}}
+"#
+        ));
+        increment = format!("scan{depth}(v)");
+    }
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { count: number };
+HELPERS
+const add = handler<void, State>((_, s) => { s.count = scan11(s.count); });
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    accepted(&request(&source.replace("HELPERS", &helpers)));
+}
+
+#[test]
+fn large_branch_fanout_exhausts_the_default_work_budget() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { count: number };
+const add = handler<void, State>((_, s) => {
+  let count = s.count;
+  BODY
+  s.count = count;
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let source = source.replace("BODY", &"if (count > 0) count += 1;\n".repeat(480));
+    let diagnostic = refused(&request(&source), "D16");
+    assert_eq!(diagnostic.message, "work budget exhausted");
+}
+
+#[test]
+fn nested_loops_join_new_outer_aliases_after_the_first_pass() {
+    check_collection_write(
+        &["mode"],
+        r#"const left = new Set<string>();
+  const right = new Set<string>();
+  let current = left;
+  for (const outer of [1, 2]) {
+    let slot = left;
+    for (const inner of [1, 2]) {
+      slot.add(draft.mode);
+      slot = current;
+    }
+    current = right;
+  }
+  s.found.push({ active: right.has("open") });"#,
+    );
+}
+
 fn check_collection_write(inputs: &[&str], body: &str) {
     check_found_write(inputs, "{ active: boolean }", body);
 }

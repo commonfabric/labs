@@ -503,7 +503,7 @@ impl<'a> Lower<'a, '_> {
                 value.trace = v.trace;
                 let floor = self.member_floors.get(&(*interface, name.into())).copied();
                 let mut read = self.influence(f, name, span, floor, floor.is_none());
-                read.input = Some(input.0);
+                std::rc::Rc::make_mut(&mut read).input = Some(input.0);
                 value.trace.insert(read);
                 Ok(value)
             }
