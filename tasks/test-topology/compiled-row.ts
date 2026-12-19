@@ -10,6 +10,7 @@ const native = [
   "runtime/shell/test/row-assets.test.ts",
   "runtime/shell/test/row-entry.test.ts",
   "runtime/shell/test/row-shell-browser.test.ts",
+  "runtime/harness-console/test/console.browser.test.ts",
   "runtime/state-inspector/row/",
   "runtime/fuse/row-mount/live.test.ts",
   "runtime/core/workloads/mail/main.test.ts",
