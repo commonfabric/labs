@@ -1437,6 +1437,128 @@ it("shares the saved appearance with native controls and follows the system agai
     ).toBeNull();
   }, true));
 
+it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    await page.setViewportSize({ width: 1280, height: 840 });
+    const full = await install(
+      "patterns/showcase/iframe-firebreak-commons/main.tsx",
+      "root",
+    );
+    const hybrid = await install(
+      "patterns/examples/guest-list/main.tsx",
+      "root",
+    );
+    await writer(full, hybrid);
+    await open(full);
+    await page.locator("cf-iframe").locator("iframe").waitFor();
+    const fullBox = await page.evaluate(() => {
+      const nav = document.querySelector(".row-shell > nav")!
+        .getBoundingClientRect();
+      const host = document.querySelector("cf-iframe")!;
+      const frame = host.shadowRoot!.querySelector("iframe")!;
+      const style = getComputedStyle(frame);
+      return {
+        viewportWidth: globalThis.innerWidth,
+        viewportHeight: globalThis.innerHeight,
+        navHeight: nav.height,
+        host: host.getBoundingClientRect().toJSON(),
+        frame: frame.getBoundingClientRect().toJSON(),
+        borderTopWidth: style.borderTopWidth,
+      };
+    });
+    expect(fullBox.borderTopWidth).toBe("0px");
+    expect(Math.abs(fullBox.frame.width - fullBox.viewportWidth))
+      .toBeLessThanOrEqual(2);
+    expect(Math.abs(fullBox.frame.width - fullBox.host.width))
+      .toBeLessThanOrEqual(2);
+    expect(
+      Math.abs(
+        fullBox.frame.height - (fullBox.viewportHeight - fullBox.navHeight),
+      ),
+    ).toBeLessThanOrEqual(2);
+
+    // Shell rejection alerts and tall notices must not collapse or un-bleed a sole guest.
+    const underStress = await page.evaluate(() => {
+      const main = document.querySelector(".row-shell > main")!;
+      const alert = document.createElement("p");
+      alert.setAttribute("role", "alert");
+      alert.textContent = "Action refused";
+      main.prepend(alert);
+      const notices = document.querySelector(".row-shell > section")!;
+      const filler = document.createElement("div");
+      filler.style.height = "900px";
+      notices.append(filler);
+      const frame = document.querySelector("cf-iframe")!.shadowRoot!
+        .querySelector("iframe")!.getBoundingClientRect();
+      alert.remove();
+      filler.remove();
+      return {
+        width: frame.width,
+        height: frame.height,
+        viewportWidth: globalThis.innerWidth,
+      };
+    });
+    expect(Math.abs(underStress.width - underStress.viewportWidth))
+      .toBeLessThanOrEqual(2);
+    expect(underStress.height).toBeGreaterThanOrEqual(450);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobileBox = await page.evaluate(() => {
+      const nav = document.querySelector(".row-shell > nav")!
+        .getBoundingClientRect();
+      const frame = document.querySelector("cf-iframe")!.shadowRoot!
+        .querySelector("iframe")!.getBoundingClientRect();
+      return {
+        viewportWidth: globalThis.innerWidth,
+        viewportHeight: globalThis.innerHeight,
+        navHeight: nav.height,
+        width: frame.width,
+        height: frame.height,
+      };
+    });
+    expect(Math.abs(mobileBox.width - mobileBox.viewportWidth))
+      .toBeLessThanOrEqual(2);
+    expect(
+      Math.abs(
+        mobileBox.height - (mobileBox.viewportHeight - mobileBox.navHeight),
+      ),
+    ).toBeLessThanOrEqual(2);
+
+    await page.setViewportSize({ width: 1280, height: 840 });
+    await open(hybrid);
+    await page.locator("cf-iframe").locator("iframe").waitFor();
+    const hybridBox = await page.evaluate(() => {
+      const main = document.querySelector(".row-shell > main")!
+        .getBoundingClientRect();
+      const host = document.querySelector("cf-iframe")!;
+      const frame = host.shadowRoot!.querySelector("iframe")!;
+      const style = getComputedStyle(frame);
+      return {
+        mainWidth: main.width,
+        host: host.getBoundingClientRect().toJSON(),
+        frame: frame.getBoundingClientRect().toJSON(),
+        borderTopWidth: style.borderTopWidth,
+      };
+    });
+    expect(hybridBox.borderTopWidth).toBe("0px");
+    expect(hybridBox.mainWidth).toBeLessThanOrEqual(1024);
+    expect(hybridBox.frame.width).toBeGreaterThan(500);
+    expect(Math.abs(hybridBox.frame.width - hybridBox.host.width))
+      .toBeLessThanOrEqual(2);
+    expect(hybridBox.frame.height).toBeGreaterThanOrEqual(400);
+    expect(Math.abs(hybridBox.frame.height - hybridBox.host.height))
+      .toBeLessThanOrEqual(2);
+
+    await page.setViewportSize({ width: 1280, height: 1040 });
+    const tallHybrid = await page.evaluate(() => {
+      const frame = document.querySelector("cf-iframe")!.shadowRoot!
+        .querySelector("iframe")!.getBoundingClientRect();
+      return { height: frame.height, bottom: frame.bottom };
+    });
+    expect(tallHybrid.height).toBeGreaterThan(hybridBox.frame.height + 150);
+    expect(tallHybrid.bottom).toBeGreaterThanOrEqual(1000);
+  }, true));
+
 describe("row-assets", () => {
   it("renders an exported view while Home is still loading", () =>
     withPatterns(async ({ page, install, writer, open }) => {
