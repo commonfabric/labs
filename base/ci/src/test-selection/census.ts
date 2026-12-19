@@ -17,6 +17,7 @@ import {
   type Suite,
   unavailableUnits,
   type Unit,
+  unitsTouched,
 } from "../test-topology/suite.ts";
 import { pricedCalibration } from "./calibrate.ts";
 import {
@@ -256,13 +257,9 @@ export function census(
     const unavailable = unavailableUnits(suite);
     // A suite that maps the diff onto its units itself — the type-check
     // groups and the repository gates do, because only they know what
-    // each unit covers — says which it touched. Every other suite's unit
-    // is made mandatory by the diff naming it.
-    const touched = new Set<string>(
-      suite.unitsForChange !== undefined
-        ? suite.unitsForChange(changed)
-        : suite.units.filter((unit) => changed.has(unit)),
-    );
+    // each unit covers — says which it touched. Any suite's unit is also
+    // made mandatory by the diff naming it or a file it runs.
+    const touched = unitsTouched(suite, changed);
     for (const unit of suite.units) {
       if (unavailable.has(unit)) continue;
       const reason: SelectionReason | undefined = touched.has(unit)
