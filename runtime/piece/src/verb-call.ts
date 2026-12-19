@@ -20,13 +20,17 @@ import {
   type IExtendedStorageTransaction,
   isStream,
   isWithheldDelivery,
+  type MemorySpace,
   type NormalizedFullLink,
   type Runtime,
   sendEvent,
   startWithInputSources,
   transactionFailureMessage,
 } from "@commonfabric/runner";
-import { CfcReadCeilingError } from "@commonfabric/runner/cfc";
+import {
+  type CfcConfClause,
+  CfcReadCeilingError,
+} from "@commonfabric/runner/cfc";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isInstance, isObjectNotArray } from "@commonfabric/js-values/types";
 import { loadPiecePattern } from "./ops/piece-controller.ts";
@@ -409,6 +413,62 @@ async function prepareDispatch(
   return { value: judged.value, stream };
 }
 
+/** What {@link callVerb} takes beside the dispatch options. */
+export interface CallVerbOptions
+  extends Pick<SendVerbEventOptions, "invocation" | "sendEvent"> {
+  /**
+   * The confidentiality of what decided the event: for an agent's call, the
+   * label of everything its run read. The event's values are written to a
+   * document of their own under this confidentiality, and the verb is sent a
+   * link to it, so the handler reads them through that document and every
+   * write it makes carries the clauses by the runtime's own flow derivation.
+   * Absent or empty, the event is sent as it is.
+   */
+  eventConfidentiality?: readonly CfcConfClause[];
+}
+
+/**
+ * Writes `value` into a document of its own in `space`, declared as holding
+ * `confidentiality`, and returns that document's cell. The document is
+ * committed before the event that links to it is sent, so the handler reads
+ * it as stored. `space` is the piece's, so a handler the server runs reads it
+ * where it reads the stream, and the event the stream records holds the link
+ * rather than the values. Its cause is the invocation's where there is one, so a retry
+ * naming the same pair writes the same document again rather than another.
+ *
+ * @throws Error when the write does not commit.
+ */
+async function eventCarrier(
+  runtime: Runtime,
+  space: MemorySpace,
+  verb: string,
+  value: unknown,
+  confidentiality: readonly CfcConfClause[],
+  invocation: VerbInvocation | undefined,
+): Promise<Cell<unknown>> {
+  const tx = runtime.edit();
+  const carrier = runtime.getCell<unknown>(
+    space,
+    {
+      type: "piece.verb-event",
+      verb,
+      ...(invocation === undefined
+        ? { id: crypto.randomUUID() }
+        : { invocation }),
+    },
+    { ifc: { confidentiality: [...confidentiality] } },
+    tx,
+  );
+  carrier.set(value);
+  const { error } = await tx.commit().settled;
+  if (error !== undefined) {
+    throw new Error(
+      `the event's labelled copy was not written: ${describeFailure(error)}`,
+    );
+  }
+  return runtime.getCellFromLink(carrier.getAsNormalizedFullLink());
+}
+
 /**
  * The refusal of a call to `verb` that threw before its event was sent. A
  * read the read ceiling withholds is said in fixed text, since what was
@@ -445,7 +505,7 @@ export async function callVerb(
   piece: NormalizedFullLink,
   verb: string,
   event: unknown,
-  options: Pick<SendVerbEventOptions, "invocation" | "sendEvent"> = {},
+  options: CallVerbOptions = {},
 ): Promise<VerbCall> {
   const cell = runtime.getCellFromLink({ ...piece, schema: undefined });
   let pattern: Pattern;
@@ -484,9 +544,25 @@ export async function callVerb(
     return { status: "refused", message: refusedBeforeSending(verb, error) };
   }
   if ("status" in prepared) return prepared;
+  const { eventConfidentiality = [], ...sendOptions } = options;
+  let sending = prepared.value;
+  if (eventConfidentiality.length > 0 && sending !== undefined) {
+    try {
+      sending = await eventCarrier(
+        runtime,
+        piece.space,
+        verb,
+        sending,
+        eventConfidentiality,
+        options.invocation,
+      );
+    } catch (error) {
+      return { status: "refused", message: refusedBeforeSending(verb, error) };
+    }
+  }
   let sent: VerbEventCommitted | VerbHandlingFailed;
   try {
-    sent = await sendVerbEvent(prepared.stream, prepared.value, options);
+    sent = await sendVerbEvent(prepared.stream, sending, sendOptions);
   } catch (error) {
     return {
       status: "failed",
