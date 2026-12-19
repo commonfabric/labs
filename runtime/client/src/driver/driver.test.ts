@@ -257,6 +257,17 @@ describe("RowDriver", () => {
       await runServer(dir, async (connect) => {
         const driver = await connect();
         expect(driver.root.instanceId).not.toBe(driver.root.planHash);
+        const space = "ab".repeat(32);
+        const message = "Cannot use root defaults in another space";
+        await expect(driver.describe(undefined, { space })).rejects.toThrow(
+          message,
+        );
+        await expect(driver.read(4, { space })).rejects.toThrow(message);
+        await expect(driver.subscribe(1, undefined, { space, view: 4 })).rejects
+          .toThrow(message);
+        await expect(
+          driver.subscribe(1, undefined, { space, instance: "02".repeat(32) }),
+        ).rejects.toThrow(message);
         const first = await driver.subscribe(1);
         if (first.kind !== "first") throw new Error("Expected a baseline");
         expect(first.seq).toBe(1n);

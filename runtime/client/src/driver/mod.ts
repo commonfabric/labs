@@ -322,11 +322,20 @@ export class RowDriver {
     return result;
   }
 
+  /** Coordinates from the connected root are local to its space. */
+  #rootFor(space = this.#space) {
+    if (space !== this.#space) {
+      throw new Error("Cannot use root defaults in another space");
+    }
+    return this.root;
+  }
+
   /** Requests the structural interface in a space on this deployment. */
   async describe(
-    instance = this.root.instanceId,
+    instance?: string,
     { branch, space = this.#space }: { branch?: bigint; space?: string } = {},
   ) {
+    instance ??= this.#rootFor(space).instanceId;
     const requestId = ++this.#request;
     const description = await this.#exchange(
       { kind: "describe", requestId, instance, space, branch },
@@ -351,7 +360,8 @@ export class RowDriver {
     > = {},
     description?: Described,
   ) {
-    const instance = options.instance ?? this.root.instanceId;
+    const instance = options.instance ??
+      this.#rootFor(options.space).instanceId;
     const subId = 0xffff_ffff - this.#request;
     const first = await this.subscribe(subId, undefined, {
       ...options,
@@ -487,8 +497,6 @@ export class RowDriver {
       kind: "subscribe",
       subId,
       requestId: ++this.#request,
-      instance: options.instance ?? this.root.instanceId,
-      view: options.view ?? this.root.rootViewId,
       parameters: new Uint8Array(),
       window: { cursor: new Uint8Array(), count: 50 },
       heldPlanHashes: positions && this.#root && space === this.#space
@@ -498,6 +506,8 @@ export class RowDriver {
       positions,
       ...options,
       space,
+      instance: options.instance ?? this.#rootFor(space).instanceId,
+      view: options.view ?? this.#rootFor(space).rootViewId,
     };
     const reply = await this.#view(request);
     const next = reply.kind === "first"
