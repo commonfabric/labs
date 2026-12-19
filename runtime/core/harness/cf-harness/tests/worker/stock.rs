@@ -499,6 +499,9 @@ export const Work=pattern((s:PatternState<State>)=>{
     let (plan, lineage) = install_work(dir, &source);
     let instance = install_queue(dir);
     home(dir);
+    // The other writer's delegation must authenticate before the queue
+    // can reject the claim under its own policy.
+    installed::create(dir, 4, &key(4), &plan);
     let readers: &[u8] = if scenario == Scenario::PrivateKey {
         &[1]
     } else {
@@ -1038,8 +1041,10 @@ export const Work=pattern((s:PatternState<State>)=>{
 });"#,
     );
     installed::writer(dir, 10, 4);
-    installed::writer(dir, 10, 5);
-    installed::writer(dir, 10, 6);
+    for issuer in [5, 6] {
+        installed::create(dir, issuer, &key(issuer), &plan);
+        installed::writer(dir, 10, issuer);
+    }
     let (addr, stop, task) = installed::serve(dir).await;
     let mut ana = connect(dir, addr, 1, 1, &[]).await;
     let mut ben = connect(dir, addr, 4, 4, &[]).await;
