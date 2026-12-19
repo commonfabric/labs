@@ -259,3 +259,27 @@ fn a_key_thumbprint_is_the_digest_of_the_cose_key_that_the_shared_vector_names()
     // The principal's identifier is a different digest of the same key.
     assert_ne!(thumbprint, key.did().digest());
 }
+
+/// RFC 9964 gives a key, its thumbprint as the key's `kid`, and a signature
+/// that key made for a `COSE_Sign1`.
+#[test]
+fn a_key_thumbprint_and_a_signature_match_the_example_of_rfc_9964() {
+    let example: serde_json::Value =
+        serde_json::from_str(include_str!("vectors/rfc9964.json")).unwrap();
+    let bytes = |name: &str| hex::decode(example[name].as_str().unwrap()).unwrap();
+    let key: [u8; PUBLIC_KEY_LEN] = bytes("rawPublicKey").try_into().unwrap();
+    let thumbprint = commonfabric_core_identity::key_thumbprint(&key);
+    assert_eq!(thumbprint[..], bytes("thumbprint"));
+    // The example's `COSE_Key` is a map of five members: the `kid`, the three
+    // that the thumbprint covers, and the seed.
+    let cose_key = bytes("key");
+    assert_eq!(cose_key[..4], [0xa5, 0x02, 0x58, 0x20]);
+    assert_eq!(cose_key[4..36], thumbprint);
+    let covered = commonfabric_core_identity::cose::cose_key(&key);
+    assert_eq!(covered[0], 0xa3);
+    assert_eq!(covered[1..], cose_key[36..][..covered.len() - 1]);
+    // The signature covers a `Sig_structure`, under the empty context.
+    let signer = verify_signature(&key, &bytes("rawToBeSigned"), &bytes("rawSignature")).unwrap();
+    assert_eq!(signer, did_from_public_key(&key));
+    assert!(verify_signature(&key, &bytes("rawToBeSigned")[1..], &bytes("rawSignature")).is_err());
+}

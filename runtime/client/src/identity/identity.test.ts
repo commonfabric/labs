@@ -5,11 +5,15 @@ import { describe, it } from "@commonfabric/test-support/test";
 import vectors from "../../../core/identity/tests/vectors/hybrid-identity.json" with {
   type: "json",
 };
+import rfc9964 from "../../../core/identity/tests/vectors/rfc9964.json" with {
+  type: "json",
+};
 import {
   deriveChildSeed,
   deriveSecret,
   deriveXi,
   didFromDigest,
+  didFromPublicKey,
   didPeer2,
   keyThumbprint,
   parseDid,
@@ -129,7 +133,33 @@ describe("keyThumbprint()", () => {
     expect(keyThumbprint(key.publicKey)).not.toEqual(parseDid(key.did));
   });
 
+  it("returns the thumbprint that RFC 9964 gives its ML-DSA-65 example key", () => {
+    const publicKey = Uint8Array.fromHex(rfc9964.rawPublicKey);
+
+    expect(keyThumbprint(publicKey).toHex()).toBe(rfc9964.thumbprint);
+    // The example's `COSE_Key` holds the thumbprint as its `kid`, ahead of
+    // the three members the thumbprint covers.
+    expect(rfc9964.key.slice(0, 72)).toBe("a5025820" + rfc9964.thumbprint);
+    expect(rfc9964.key.slice(72, 92)).toBe("0107033830205907a042");
+  });
+
   it("throws given a key of another length", () => {
     expect(() => keyThumbprint(new Uint8Array(32))).toThrow(RangeError);
+  });
+});
+
+describe("verifySignature()", () => {
+  const publicKey = Uint8Array.fromHex(rfc9964.rawPublicKey);
+  const toBeSigned = Uint8Array.fromHex(rfc9964.rawToBeSigned);
+  const signature = Uint8Array.fromHex(rfc9964.rawSignature);
+
+  it("returns the signer of the `COSE_Sign1` that RFC 9964 gives as its ML-DSA-65 example", () => {
+    expect(verifySignature(publicKey, toBeSigned, signature))
+      .toBe(didFromPublicKey(publicKey));
+  });
+
+  it("returns no signer for that signature over other bytes", () => {
+    expect(verifySignature(publicKey, toBeSigned.subarray(1), signature))
+      .toBeUndefined();
   });
 });
