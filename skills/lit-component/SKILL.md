@@ -164,24 +164,10 @@ subtree with `copyThemeProperties`.
 `references/theme-system.md` for all available CSS variables and helper
 functions, and `references/component-patterns.md` for the `@consume` example.
 
-## Cell Integration
+## Runtime integration
 
-For components that work with reactive runtime data, declare the cell as
-`@property({ attribute: false })`, subscribe with
-`cell.sink(() =>
-this.requestUpdate())` when the `cell` property changes, and
-read with `cell.get()` in `render()` (guarding the no-cell case). The pitfalls
-that matter:
-
-- Clean up the previous subscription before subscribing to a new cell, and
-  unsubscribe in `disconnectedCallback()` (memory leaks)
-- Check `isCell(this.cell)` before subscribing
-- Mutate cells through transactions, never directly
-
-**Subscription boilerplate and complete Cell patterns:** See
-`references/cell-integration.md` for subscription management, nested property
-access with `.key()`, array cell manipulation, transaction-based mutations, and
-finding cells by equality.
+Use `ValueHandle` and `EventHandle` from `@commonfabric/ui-handles`. The host
+supplies component services. See `base/ui-handles/src/mod.ts`.
 
 ## Reactive Controllers
 
@@ -305,8 +291,6 @@ Load these references as needed for detailed guidance:
   and lifecycle methods
 - **`references/theme-system.md`** - Theme philosophy, `cf-theme` provider,
   CFTheme interface, CSS variables, and theming patterns
-- **`references/cell-integration.md`** - Comprehensive Cell integration patterns
-  including subscriptions, mutations, array handling, and common pitfalls
 - **`references/advanced-patterns.md`** - Advanced architectural patterns
   revealed by complex components: context provision, third-party integration,
   reactive controllers, path-based operations, diff-based rendering, and

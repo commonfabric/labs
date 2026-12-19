@@ -421,6 +421,10 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Runtime specifications superseded at cutover
 
+- [Adding Pieces](common/conventions/adding-pieces.md) — 2026-12-19; Cell runtime API guide.
+- [LLM Testing](features/llm-testing.md) — 2026-12-19; Cell runtime API guide.
+- [Bidirectional Sync with External Canonical Source](features/bidirectional-sync.md) — 2026-12-19; Cell runtime API guide.
+- [Transaction commit stages](features/transaction-commit.md) — 2026-12-19; Cell runtime API guide.
 - [cfc-render-boundary-composition.md](specs/cfc-render-boundary-composition.md) — Browser worker and live Cell render boundaries.
 - [PATTERN_TESTING_SPEC.md](specs/PATTERN_TESTING_SPEC.md) — Pattern testing.
 - [cell-reference-grammar.md](specs/cell-reference-grammar.md) — The cell reference grammar.

@@ -290,8 +290,8 @@ row stack:
   hardware") assume ~1 ms stable-media syncs. Calibrate native syncs with
   `cargo run --locked --release -p commonfabric-core-floors` (`F1-sqlite`). See
   `docs/development/compiled-row-reference-machine.md` for reference runs.
-  `runtime/runner/bench/server-controls/sync-check.ts` covers the Cell runtime.
-  Measure multi-user capacity on target Linux hardware.
+  `runtime/client/bench/server-controls/sync-check.ts` measures filesystem
+  flushes. Measure multi-user capacity on target Linux hardware.
 - **Never sleep to stabilize a measurement.** Wait on explicit protocol
   outcomes, frame deliveries, or DOM state
   (`docs/development/waiting-in-tests.md`).

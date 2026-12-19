@@ -531,4 +531,4 @@ defaultApp.result.addPiece.send({ piece: newPiece });
 ```
 
 Do **not** wish for `pieceRegistry` as a `Writable` — see
-[Adding Pieces](adding-pieces.md).
+[Adding Pieces](../../history/common/conventions/adding-pieces.md).

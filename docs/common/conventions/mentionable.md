@@ -42,7 +42,7 @@ return {
 - Exported mentionables appear in autocomplete but NOT in the sidebar piece list
 - This is for mentionables within your pattern's own scope — to add pieces to the
   global piece list, use the `addPiece` handler via `wish("#default")`.
-  See [Adding Pieces](adding-pieces.md).
+  See [Adding Pieces](../../history/common/conventions/adding-pieces.md).
 
 Mentionables are one deliberate way to make an unregistered child discoverable.
 They do not provide a complete piece listing and cannot expose an orphan. See

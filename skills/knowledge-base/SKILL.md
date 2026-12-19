@@ -38,9 +38,9 @@ These show reality, not aspirations.
 
 Core system implementation:
 
-- `runtime/runner/` - Execution engine
-- `runtime/runner/src/builder/` - Compilation
-- `runtime/memory/` - Storage layer
+- `runtime/core/exec/` - Execution engine
+- `runtime/core/compiler/` - Compilation
+- `runtime/core/store/` - Storage layer
 
 Code is always right about what it does.
 

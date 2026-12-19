@@ -65,22 +65,6 @@ says by how much in its job log, rather than being stopped with its later
 batches unrun. Raising a lane bound in `policy.ts` past the lane step's bound
 means raising that anchor in the same change.
 
-## A compile cache is keyed on a resolved fingerprint, not on the compiler's inputs listed in `hashFiles`
-
-The `tests` job keeps the pattern compile byte cache under `.ci-cache/compile`.
-It resolves the compiler-input fingerprint first, in a setup step that uses the
-`./.github/actions/compile-cache-key` composite action under the step id
-`compile-cache-key`, and key that directory's `actions/cache` entry, and its
-restore prefix, on that step's `fingerprint` output. Enumerating the compiler's
-inputs in a `hashFiles(...)` call instead puts a second description of
-`COMPILE_FINGERPRINT_INPUTS` in this file, and the two drift. The key also
-carries a `hashFiles()` over the pattern sources, so that a lane that restored
-an older entry saves a fresher one. The compile cache test
-in `tasks/ci-workflow.test.ts` holds all of that, including the step order: a
-cache step ahead of the step that resolves the value gets an empty segment in
-its key, which collapses entries from different compilers onto one another. "The
-Pattern Compile Cache Key" in `docs/development/CI_PERFORMANCE.md` has the rest.
-
 ## Tests are suites of the topology, not jobs
 
 `deno.yml` names no test. Every test, and every repository gate a lane can run,

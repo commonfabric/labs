@@ -109,7 +109,7 @@ describe("the repository's gate suites", () => {
     ]);
     // A `**` segment stands for any run of directories, so every
     // package's integration tree reaches the gate reading them.
-    expect(reached("runtime/runner/integration/example.ts")).toEqual([
+    expect(reached("runtime/navigation/integration/example.ts")).toEqual([
       "check-no-waitfor",
     ]);
     expect(reached("base/static/assets/types/dom.d.ts")).toEqual([]);
@@ -146,21 +146,16 @@ describe("the repository's gate suites", () => {
       .toContain("check-iframe-bundles");
     expect(reached("base/pattern-language/guest/connect.ts"))
       .toContain("check-iframe-bundles");
-    // Every file the CFC rule governs reaches the gate scanning it, by
-    // name within its directory, and a file beside them named otherwise
-    // does not.
-    expect(reached("runtime/runner/test/cfc-boundary.test.ts"))
+    expect(reached("runtime/core/kernel/src/decisions/mod.rs"))
       .toContain("check-cfc-correspondence");
-    expect(reached("runtime/memory/v2/cfc-label-tree.ts"))
+    expect(reached("runtime/client/src/render/mod.ts"))
       .toContain("check-cfc-correspondence");
-    expect(reached("runtime/runner/test/acl-manager.test.ts"))
-      .not.toContain("check-cfc-correspondence");
-    expect(reached("runtime/memory/v2/acl-heads.ts"))
+    expect(reached("runtime/core/cf/src/main.rs"))
       .not.toContain("check-cfc-correspondence");
     // An ordinary source file reaches no gate. What runs for it is what
     // the score chose, which is what keeps this feature a fraction of a
     // lane rather than the bulk of one.
-    expect(reached("runtime/runner/src/cell.ts")).toEqual([]);
+    expect(reached("runtime/navigation/src/view.ts")).toEqual([]);
     expect(reached("elsewhere/thing.txt")).toEqual([]);
   });
 
@@ -309,7 +304,7 @@ describe("the repository's gate suites", () => {
     const governed = (await repositoryFiles(root))
       .filter((file) => GOVERNED_SOURCE.some((pattern) => pattern.test(file)));
     expect(governed).toContain(
-      "runtime/html/src/worker/reconciler.ts",
+      "runtime/core/kernel/src/decisions/mod.rs",
     );
     for (const file of governed) {
       found.push(reachedBy("check-cfc-correspondence", file));
@@ -395,12 +390,12 @@ describe("the repository's gate suites", () => {
   it("checks only the package groups it was asked for", async () => {
     const typecheck = byId("typecheck");
     const [invocation] = await typecheck.command(
-      [{ unit: "memory", skip: [] }, { unit: "runner", skip: [] }],
+      [{ unit: "navigation", skip: [] }, { unit: "client", skip: [] }],
       context,
     );
-    expect(invocation!.command).toContain("--scope=memory");
-    expect(invocation!.command).toContain("--scope=runner");
-    expect(invocation!.command).not.toContain("--scope=cli");
+    expect(invocation!.command).toContain("--scope=navigation");
+    expect(invocation!.command).toContain("--scope=client");
+    expect(invocation!.command).not.toContain("--scope=shell");
   });
 
   it("maps a changed path to the groups whose check opens it", () => {
@@ -408,23 +403,23 @@ describe("the repository's gate suites", () => {
     // Nothing imports a test, so its own group is the only one it reaches.
     expect(
       typecheck.unitsForChange!(
-        new Set(["runtime/memory/test/commit-telemetry.test.ts"]),
+        new Set(["runtime/navigation/test/view.test.ts"]),
       ),
-    ).toEqual(["memory"]);
+    ).toEqual(["navigation"]);
     // A module other packages import reaches their groups too, and no
     // group it imports from.
     const shared = typecheck.unitsForChange!(
-      new Set(["runtime/runner/src/index.ts"]),
+      new Set(["runtime/navigation/src/index.ts"]),
     );
-    expect(shared).toContain("runner");
-    expect(shared).toContain("piece");
+    expect(shared).toContain("navigation");
+    expect(shared).toContain("ui");
     expect(shared).not.toContain("js-values");
     const protocol = typecheck.unitsForChange!(
       new Set(["runtime/client/src/protocol/mod.ts"]),
     );
     expect(protocol).toContain("client");
     expect(protocol).toContain("shell");
-    expect(protocol).not.toContain("runner");
+    expect(protocol).not.toContain("navigation");
     // A path no group checks makes nothing mandatory, rather than making
     // every group mandatory or throwing.
     expect(typecheck.unitsForChange!(new Set(["README.md"]))).toEqual([]);
@@ -435,7 +430,7 @@ describe("the repository's gate suites", () => {
     // the name separates them.
     expect(
       byId("typecheck").locate({
-        test: { k: "typecheck", s: "memory", n: "cfcheck a/b.tsx" },
+        test: { k: "typecheck", s: "navigation", n: "cfcheck a/b.tsx" },
       }),
     ).toBeUndefined();
   });

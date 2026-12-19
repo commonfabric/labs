@@ -87,8 +87,8 @@ const tree = async (
 };
 
 const MEMBERS = [
-  "runtime/runner",
-  "runtime/html",
+  "runtime/client",
+  "runtime/shell",
   "runtime/ui",
   "patterns",
   "runtime/integration",
@@ -104,8 +104,8 @@ describe("check-package-cycles", () => {
 
   describe("extractSpecifiers()", () => {
     it("returns the specifier of a static import", () => {
-      expect(extractSpecifiers(`import { h } from "@commonfabric/html";`))
-        .toEqual(["@commonfabric/html"]);
+      expect(extractSpecifiers(`import { h } from "@commonfabric/shell";`))
+        .toEqual(["@commonfabric/shell"]);
     });
 
     it("returns the specifier of a re-export", () => {
@@ -140,32 +140,32 @@ describe("check-package-cycles", () => {
 
   describe("isProductionSource()", () => {
     it("returns true for a source file inside a package", () => {
-      expect(isProductionSource("runtime/runner/src/cell.ts", MEMBERS)).toBe(
+      expect(isProductionSource("runtime/client/src/cell.ts", MEMBERS)).toBe(
         true,
       );
     });
 
     it("returns true for a `.tsx` source file", () => {
-      expect(isProductionSource("runtime/html/src/view.tsx", MEMBERS)).toBe(
+      expect(isProductionSource("runtime/shell/src/view.tsx", MEMBERS)).toBe(
         true,
       );
     });
 
     it("returns false for a file under a package's `test` directory", () => {
-      expect(isProductionSource("runtime/runner/test/cell.test.ts", MEMBERS))
+      expect(isProductionSource("runtime/client/test/cell.test.ts", MEMBERS))
         .toBe(false);
     });
 
     it("returns false for a file under a package's `integration` directory", () => {
       expect(
-        isProductionSource("runtime/runner/integration/setup.ts", MEMBERS),
+        isProductionSource("runtime/client/integration/setup.ts", MEMBERS),
       )
         .toBe(false);
     });
 
     it("returns false for a file nested below a `test` directory", () => {
       expect(
-        isProductionSource("runtime/runner/test/support/fake.ts", MEMBERS),
+        isProductionSource("runtime/client/test/support/fake.ts", MEMBERS),
       )
         .toBe(false);
     });
@@ -178,7 +178,7 @@ describe("check-package-cycles", () => {
     });
 
     it("returns false for a `.bench.ts` file", () => {
-      expect(isProductionSource("runtime/runner/src/cell.bench.ts", MEMBERS))
+      expect(isProductionSource("runtime/client/src/cell.bench.ts", MEMBERS))
         .toBe(false);
     });
 
@@ -194,7 +194,7 @@ describe("check-package-cycles", () => {
     });
 
     it("returns false for a file with no code extension", () => {
-      expect(isProductionSource("runtime/runner/README.md", MEMBERS)).toBe(
+      expect(isProductionSource("runtime/client/README.md", MEMBERS)).toBe(
         false,
       );
     });
@@ -220,13 +220,13 @@ describe("check-package-cycles", () => {
   describe("targetPackage()", () => {
     const workspace = {
       members: [
-        "runtime/runner",
+        "runtime/client",
         "runtime/sprocket-service",
         "runtime/a",
         "connectors/agents/connector",
       ],
       names: new Map([
-        ["@commonfabric/runner", "runner"],
+        ["@commonfabric/client", "client"],
         ["@commonfabric/sprocket", "sprocket-service"],
         ["@commonfabric/agents-connector", "connectors/agents/connector"],
       ]),
@@ -234,15 +234,19 @@ describe("check-package-cycles", () => {
 
     it("returns the package a bare specifier names", () => {
       expect(
-        targetPackage("runtime/a/x.ts", "@commonfabric/runner", workspace),
+        targetPackage("runtime/a/x.ts", "@commonfabric/client", workspace),
       )
-        .toBe("runner");
+        .toBe("client");
     });
 
     it("returns the package a subpath export names", () => {
       expect(
-        targetPackage("runtime/a/x.ts", "@commonfabric/runner/cfc", workspace),
-      ).toBe("runner");
+        targetPackage(
+          "runtime/a/x.ts",
+          "@commonfabric/client/address",
+          workspace,
+        ),
+      ).toBe("client");
     });
 
     it("returns the directory rather than the package name where they differ", () => {
@@ -279,10 +283,10 @@ describe("check-package-cycles", () => {
       expect(
         targetPackage(
           "runtime/a/src/x.ts",
-          "../../runner/src/cell.ts",
+          "../../client/src/cell.ts",
           workspace,
         ),
-      ).toBe("runner");
+      ).toBe("client");
     });
 
     it("returns the importing package for a specifier that stays inside it", () => {
@@ -437,8 +441,8 @@ describe("check-package-cycles", () => {
 
   describe("packageOfPath()", () => {
     it("returns the member holding the file", () => {
-      expect(packageOfPath("runtime/runner/src/cell.ts", MEMBERS))
-        .toBe("runner");
+      expect(packageOfPath("runtime/client/src/cell.ts", MEMBERS))
+        .toBe("client");
     });
 
     it("returns the nested member rather than the directory containing it", () => {
@@ -536,7 +540,7 @@ describe("check-package-cycles", () => {
       const root = dirname(dirname(fromFileUrl(import.meta.url)));
       const paths = await productionPaths(root, await readWorkspace(root));
 
-      expect(paths).toContain("runtime/runner/src/index.ts");
+      expect(paths).toContain("runtime/client/src/mod.ts");
       expect(paths).not.toContain("tasks/check-package-cycles.ts");
       expect(paths.filter((path) => path.endsWith(".test.ts"))).toEqual([]);
     });

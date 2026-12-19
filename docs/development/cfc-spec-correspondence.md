@@ -50,20 +50,16 @@ first.
 The vocabulary:
 
 - **Critical function.** A function the specification states as pseudocode
-  that this runtime executes. The set is the manifest's rows; where the
+  that this runtime executes. Where the
   "Pseudocode Coverage Matrix" in `cfc/formal/FORMALIZATION.md` has a row for
   one, that row names its Lean source.
 - **Kernel.** The runtime's copies of the critical functions, grouped by spec
   chapter, each opening with a header naming its chapter file, section,
   pseudocode name, and the hash of the block it was derived from. A kernel
   function takes no transaction, reads no dial, calls no hook, and records no
-  diagnostic. The kernel is being carved out of the boundary adapter one
-  function at a time; the plan names the order.
-- **Adapter.** Everything else under `runtime/runner/src/cfc/`. An adapter
-  gathers a kernel function's inputs from the transaction, calls it, and
-  interprets the result for this runtime: retry against terminal verdict,
-  diagnostics, dial posture, persistence. `prepare.ts` is the boundary
-  adapter.
+  diagnostic. Public decisions live in `runtime/core/kernel/src/decisions/`.
+- **Adapter.** Code that gathers a decision's inputs, calls the kernel and
+  interprets the result for the host.
 - **Pin.** The specs commit the snapshot at
   `tasks/spec-snapshot.json` records in its
   `specsCommit` field, which is the commit every kernel header's hash and
@@ -81,23 +77,10 @@ The vocabulary:
 
 ## The procedure
 
-1. **Read the specification before the code.** A change under
-   `runtime/runner/src/cfc/` or `runtime/runner/src/cfc.ts`, to the CFC
-   tests under `runtime/runner/test/`, to the memory package's CFC sources
-   (`runtime/memory/v2/cfc-*.ts`, which hold decisions the store shares with
-   the runtime, and `runtime/memory/v2/envelope-admission.ts`) or their tests
-   (`runtime/memory/test/v2-cfc-*.test.ts` and
-   `runtime/memory/test/v2-envelope-admission.test.ts`), to the render
-   boundaries in
-   `runtime/html/src/worker/reconciler.ts`,
-   `runtime/html/src/worker/display-fit.ts` and
-   `runtime/html/src/worker/display-fit-atoms.ts`, to
-   the Rust sources and tests under `runtime/core/harness/`, or to a
-   `docs/specs/cfc-*.md` document
-   starts by reading the governing section at the pin, and the kernel function
-   for any critical function the change touches, or, until that function has
-   been carved out, the adapter code that decides it today, which the kernel
-   manifest names. A `§` citation in the code you are about to change is the
+1. **Read the specification before the code.** Changes to the sources
+   listed in `GOVERNED_SOURCE` in `tasks/check-cfc-correspondence.ts` or to
+   a `docs/specs/cfc-*.md` document start with the governing section at the
+   pin and the kernel decision it describes. A `§` citation is the
    pointer; follow it. Then read every
    section the governing rule itself cites, not only the one named: a rule
    about an address or an identifier also answers to §2.4, whose rule that a
@@ -256,8 +239,8 @@ it. The procedure still applies; what changes is who completes which step.
 - **Say so.** The pull request description states that the change was made
   without access to the specification, so a reviewer with access knows to
   verify the classification rather than trust it.
-- **Use what is public.** The kernel manifest and spec snapshot under
-  `runtime/runner/src/cfc/kernel/` give the section numbers, the pseudocode
+- **Use what is public.** The decision headers and
+  `tasks/spec-snapshot.json` give the section numbers, the pseudocode
   function names and their hashes; `docs/specs/cfc-conformance-statement.md`
   says how this runtime answers §18.6.4; the `§` citations in the code and
   the sentences they quote say what each decision rests on; the labs CFC
@@ -279,22 +262,6 @@ it. The procedure still applies; what changes is who completes which step.
 
 `deno task check-cfc-correspondence` runs in CI as a repository gate and checks the following against the committed snapshot:
 
-- A manifest row in `runtime/runner/src/cfc/kernel/manifest.ts` naming a
-  function the snapshot does not define in the section the row says, or a
-  section `CRITICAL_SECTIONS` does not list; a function the snapshot defines
-  in a critical section that is neither a row nor a recorded companion; a row
-  marked `exact` or `adapted` whose kernel file does not export the function
-  under a `@spec` header for the row's section; a row marked `missing` whose
-  function the kernel does export; or a kernel export whose header names a
-  block that is neither a row nor a companion.
-- A function exported from a file under `runtime/runner/src/cfc/kernel/`
-  with no `@spec` header, with a header whose hash is not the snapshot's for
-  that function, or in a file whose value imports reach past the kernel.
-  Type-only imports are erased before anything runs and are not held to that;
-  a constant a kernel function needs is declared inside the kernel, since the
-  packages that hold such constants also export behavior. The manifest and the
-  header module are the ledger: they carry no header and are held to the
-  import rule.
 - A public decision under `runtime/core/kernel/src/decisions/` without a
   matching `@spec` header and pseudocode digest in the same snapshot. The Rust
   function uses the specification name in snake case. Those decision modules
@@ -302,15 +269,7 @@ it. The procedure still applies; what changes is who completes which step.
   Standard-library and host imports fail the lexical gate. Body equivalence
   and purity still rely on review. The Rust kernel and persistent label
   sources count toward the shared marker budget.
-
-- A row marked `missing` whose `decidedToday` names a symbol the file it
-  names does not declare at top level, or a file that does not exist. The
-  file is written relative to `runtime/runner/src/`, so a decision that
-  lives in another package, as the release authority in
-  `runtime/memory/v2/cfc-release-authority.ts` does, is named by a `../..`
-  path, and a function that moves takes its row with it.
-- A `§` citation in `runtime/runner/src/cfc.ts`, under
-  `runtime/runner/src/cfc/`, or in the memory package's CFC sources
+- A `§` citation in a Rust decision or harness source
   (`CITATION_SOURCE` in the task) naming a section number the snapshot does
   not list. A citation written on purpose to something else, such as a section
   of a labs document, is recorded in `EXEMPTIONS` in
@@ -320,12 +279,7 @@ it. The procedure still applies; what changes is who completes which step.
   existing section after a renumbering passes, and the second number of a
   range written without its own `§` is not read.
 - More than forty `SPEC-PENDING` markers across the files the CFC rule
-  governs, which `GOVERNED_SOURCE` in the task lists: the runner's CFC
-  sources and their tests, the memory package's CFC sources and their tests,
-  Rust sources under `runtime/core/kernel/src/` and
-  `runtime/core/store/src/labels/`, the render boundaries `reconciler.ts`,
-  `display-fit.ts` and `display-fit-atoms.ts` in `runtime/html`, and the Rust
-  harness sources and tests under `runtime/core/harness/`, or one on a line
+  governs, which `GOVERNED_SOURCE` in the task lists, or one on a line
   naming no `https://github.com/commonfabric/specs/pull/<n>`. A marker
   outside those files is not counted, and the rule does not reach there.
 
@@ -698,17 +652,13 @@ held inputs still go through the write gate in `loop/src/calls.rs`.
 
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by
-`runtime/runner/src/cfc/kernel/spec-header.ts`. The hash is the snapshot's
+`tasks/cfc-spec-header.ts`. The hash is the snapshot's
 for that function, so a specs change to the block fails the check once the
 snapshot is regenerated, and a header naming a block the specification no
 longer has fails the same way.
 
-Two things the plan describes are not in place. The specs-side job that
-clones labs and runs this check from the specification's side does not exist
-yet, so a specs change goes unnoticed here until someone regenerates the
-snapshot. And the kernel directory holds only the ledger: every manifest row
-reads `missing`, and the header and import rules are exercised by the
-check's unit test rather than by the tree.
+The gate checks the committed snapshot. Regenerate it to check the
+decisions against a new specification revision.
 
 The conformance statement the specification asks for is
 [`../specs/cfc-conformance-statement.md`](../specs/cfc-conformance-statement.md),

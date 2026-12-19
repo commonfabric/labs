@@ -134,22 +134,19 @@ module-graph cleanliness, "make invalid states unrepresentable") is a loud,
 Blocking finding even if the code "works." Fix what the diff touches; propose
 wider sweeps as follow-ups — don't boil the ocean.
 
-For a change under `runtime/runner/src/cfc/` or `runtime/runner/src/cfc.ts`, the
-CFC tests under `runtime/runner/test/`, the render boundaries in
-`runtime/html/src/worker/reconciler.ts`, `display-fit.ts` and
-`display-fit-atoms.ts`, the harness's CFC enforcement in
-`runtime/core/harness/`, or a `docs/specs/cfc-*.md` document, classify it
-yourself by `docs/development/cfc-spec-correspondence.md` before reading the
-author's classification: host arrangement, conforming implementation, or
-semantic gap. A semantic gap with no linked specs pull request, a kernel
-function given an input the pseudocode lacks, or a rule stated with MUST force
-in a labs document is Blocking. Count the `SPEC-PENDING` markers the diff adds:
-each names a specs pull request, the tree holds at most forty, and marked code
-runs at the strict default only when it is fail-closed. Reviewing a specs ruling
-pull request instead, check that its body says whether the entry was already
-answered at specs `main`, states the runtime's conformance under the current and
-the applied text, carries its proof, and, where it defers one, says why and
-names the `FUTURE-SPEC-WORK.md` entry.
+For changes to the Rust kernel, its callers, the compiler, the client, the
+harness's CFC enforcement in `runtime/core/harness/`, or a `docs/specs/cfc-*.md`
+document, classify it yourself by `docs/development/cfc-spec-correspondence.md`
+before reading the author's classification: host arrangement, conforming
+implementation, or semantic gap. A semantic gap with no linked specs pull
+request, a kernel function given an input the pseudocode lacks, or a rule stated
+with MUST force in a labs document is Blocking. Count the `SPEC-PENDING` markers
+the diff adds: each names a specs pull request, the tree holds at most forty,
+and marked code runs at the strict default only when it is fail-closed.
+Reviewing a specs ruling pull request instead, check that its body says whether
+the entry was already answered at specs `main`, states the runtime's conformance
+under the current and the applied text, carries its proof, and, where it defers
+one, says why and names the `FUTURE-SPEC-WORK.md` entry.
 
 `docs/history/` is exempt from the coherence sweep: those are frozen
 point-in-time records and are supposed to describe old behavior. The reverse
@@ -177,7 +174,6 @@ names drift, so confirm against the package's actual exports when you rely on it
 | cloning a `FabricValue`                      | `@commonfabric/data-model`                                                                                    | `structuredClone()` or `JSON.parse(JSON.stringify(...))` on `FabricValue` / cell data — drops cell links, dies on circular `$UI` trees            |
 | cloning a schema (for modification)          | `@commonfabric/data-model-schema`, several useful functions available                                         | `structuredClone()` or `JSON.parse(JSON.stringify(...))`                                                                                          |
 | (de)serializing `FabricValue`s / wire format | `@commonfabric/data-model/codec-json`                                                                         | invent a parallel serializer / `toJSON` for `FabricValue`s                                                                                        |
-| cell ↔ link conversion                       | `convertCellsToLinks` (`runtime/runner/src/cell.ts`)                                                          | re-implement link conversion (don't copy the internal `traverse*` helpers in `llm-dialog.ts`)                                                     |
 | identity / DID / keypairs                    | `@commonfabric/identity`                                                                                      | mint DIDs or keys ad hoc                                                                                                                          |
 | variable-length integer encoding             | `@commonfabric/bytes/leb128` (LEB128 or similar)                                                              | hand-roll varint encode / decode                                                                                                                  |
 | Merkle-tree hashing                          | **N/A — we don't do Merkle-tree hashing** (we have content hashes in `data-model`, not a classic Merkle tree) | invent or import a Merkle-tree library unless specifically asked                                                                                  |
@@ -351,7 +347,6 @@ file.
 - Comment style, `//` and JSDoc alike, file headers included:
   `docs/development/code-comment-style.md`
 - Compiler semantics: `docs/specs/compiled-row-runtime/03-compiler-and-plan.md`
-- CTS transformer implementation: `base/ts-transformers/AGENTS.md`
 - CFC and its specification: `docs/development/cfc-spec-correspondence.md`
 - Reactivity model: `docs/common/concepts/reactivity.md`
 - Debugging & gotchas: `docs/development/debugging/README.md`

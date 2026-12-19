@@ -61,8 +61,7 @@ including when to use this route rather than the browser integration lane.
 ## Shape of a unit test file
 
 First check which kind of file you are in. A `*.test.tsx` under
-`patterns`, and a scattering elsewhere such as those under
-`runtime/piece/test/vintages`, is a **pattern test** — itself a pattern,
+`patterns` is a **pattern test** — itself a pattern,
 driving another with `action()` and asserting with `assert()` from
 `commonfabric`, run by `deno task cf test`. Nothing in this section applies
 to one.

@@ -17,7 +17,7 @@ a line for each new document to the index below.
 
 ## Writes, storage, and sync
 
-- [`transaction-commit.md`](transaction-commit.md) — local readiness, commit
+- [`transaction-commit.md`](../history/features/transaction-commit.md) — local readiness, commit
   receipts, verdict and settlement stages, and explicit durability barriers
 
 - [`collection-indexes.md`](collection-indexes.md) — reactive grouping,
@@ -131,7 +131,7 @@ a line for each new document to the index below.
 - [`fetch-request-deadlines.md`](fetch-request-deadlines.md) — why the fetch
   builtins keep a wall-clock bound, what that bound actually measures, and what
   to check before changing when a request starts
-- [`bidirectional-sync.md`](bidirectional-sync.md) — building an importer that
+- [`bidirectional-sync.md`](../history/features/bidirectional-sync.md) — building an importer that
   syncs both ways with an external system that is the source of truth: identity,
   reconciliation, and write-back
 - [`vouched-ingest-channel-mint.md`](vouched-ingest-channel-mint.md) — the
@@ -193,6 +193,6 @@ a line for each new document to the index below.
 - [`cfc-denial-reporting.md`](cfc-denial-reporting.md) — how each Contextual
   Flow Control gate says what it turned away, what may be said at warning level
   and what reaches only debug, and how often a gate reports
-- [`llm-testing.md`](llm-testing.md) — testing patterns and server routes that
+- [`llm-testing.md`](../history/features/llm-testing.md) — testing patterns and server routes that
   call a language model, covering the test-environment guard, the mocks, and the
   conversation fixtures

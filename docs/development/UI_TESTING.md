@@ -170,79 +170,8 @@ agent-browser type @e3 "user@example.com"
 const path = ["x-root", "#shadow-root", "cf-input", "#shadow-root", "input"];
 ```
 
-## Example Test
-
-```typescript
-// Shown at module scope.
-import {
-  createTestSpace,
-  env,
-  waitForCondition,
-} from "@commonfabric/integration";
-import { ShellIntegration } from "@commonfabric/integration/shell-utils";
-import {
-  afterAll,
-  beforeAll,
-  describe,
-  it,
-} from "@commonfabric/test-support/test";
-import { type DID, Identity } from "@commonfabric/identity";
-import { PiecesController } from "@commonfabric/piece/ops";
-import {
-  clickCfButton,
-  fillCfInput,
-} from "./cfc-browser-helpers.ts";
-
-const { API_URL, FRONTEND_URL } = env;
-
-describe("shadow DOM component test", () => {
-  const shell = new ShellIntegration();
-  shell.bindLifecycle();
-
-  let identity: Identity;
-  let space: DID;
-  let cc: PiecesController;
-  let pieceId: string;
-
-  beforeAll(async () => {
-    identity = await Identity.generate({ implementation: "noble" });
-    // Opening a space never creates one, so the test makes its own.
-    space = await createTestSpace(identity);
-    cc = await PiecesController.initialize({
-      space,
-      apiUrl: new URL(API_URL),
-      identity: identity,
-    });
-    const piece = await cc.create(yourPatternCode, { start: true });
-    pieceId = piece.id;
-  });
-
-  afterAll(async () => {
-    if (cc) await cc.dispose();
-  });
-
-  it("should interact with shadow DOM components", async () => {
-    const page = shell.page();
-
-    // Setup: shell.goto() handles navigation, applyConsoleFormatter, and login
-    await shell.goto({
-      frontendUrl: FRONTEND_URL,
-      view: { spaceDid: space, pieceId },
-      identity,
-    });
-
-    await fillCfInput(page, "cf-input[role='textbox']", "Hello World");
-    await clickCfButton(page, "cf-button[role='button']");
-
-    // Verify the effect event-drivenly: waitForCondition resolves the instant
-    // the result text appears, with no test-side poll.
-    await waitForCondition(page, (probe) =>
-      probe.collect("#result").some((el) =>
-        probe.deepText(el).includes("Hello World")
-      ));
-  });
-});
-```
+For a browser test that exercises the shell, see
+`runtime/shell/test/row-shell-browser.test.ts`.
 
 ## Waiting Until the UI Is Interactive
 

@@ -1,6 +1,5 @@
 /** This repository's capability registry. */
 
-import { exists } from "@std/fs";
 import * as path from "@std/path";
 import {
   apt,
@@ -28,23 +27,6 @@ export interface LabsCapability extends Capability {
    */
   sharesCheckout?: true;
 }
-
-/**
- * What a lane keeps between runs, relative to the repository root. The
- * lane's workflow restores and saves each part of it with a cache step of
- * its own, so everything a lane wants restored has to sit at a path one
- * of those steps names, and it has to outlive the lane.
- */
-export const CACHE_DIR = ".ci-cache";
-
-/**
- * Where the pattern compile byte cache is kept, inside that directory.
- * The workflow caches the file's directory with one step, under a key
- * naming the compiler fingerprint, the lane and the pattern sources, and
- * restores from the prefix naming the fingerprint alone, because a
- * compiled pattern is reused only where its source is unchanged.
- */
-export const COMPILE_CACHE_FILE = `${CACHE_DIR}/compile/lane.json`;
 
 /** The FUSE headers and tools, installed where the runner lacks them. */
 const fuse: LabsCapability = {
@@ -116,27 +98,6 @@ const cf: LabsCapability = {
 };
 
 /**
- * The byte cache that lets an unchanged pattern reuse the last run's
- * emitted bytes. The workflow's cache action puts the file in place; this
- * points the compiler at it and gives it somewhere to write when the
- * action found nothing.
- */
-const compileCache: LabsCapability = {
-  id: "compile-cache",
-  description: "the pattern compile byte cache",
-  async open(context) {
-    const file = path.join(context.root, COMPILE_CACHE_FILE);
-    const env = { CF_COMPILE_CACHE_FILE: file };
-    if (context.dryRun) return exported(env);
-    const restored = await exists(file);
-    await Deno.mkdir(path.dirname(file), { recursive: true });
-    return restored
-      ? exported(env)
-      : { ...exported(env), incomparable: "cold" };
-  },
-};
-
-/**
  * The platform every suite of this repository runs on: the Linux runners
  * the lanes' job names, every one of whose suites runs whole on every push.
  */
@@ -152,6 +113,5 @@ export const CAPABILITIES: ReadonlyMap<string, LabsCapability> = new Map(
     platform(LINUX, "a Linux runner", "every-push"),
     fuse,
     cf,
-    compileCache,
   ].map((capability) => [capability.id, capability]),
 );

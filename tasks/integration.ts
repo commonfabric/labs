@@ -33,7 +33,6 @@ import { LABS_LOCAL } from "./local-recording.ts";
 export const ALL_PACKAGES = [
   "shell",
   "client",
-  "generated-patterns",
   "pattern-tests",
 ];
 /**
@@ -108,7 +107,7 @@ function hostEnvironment(host: IntegrationHost): Environment {
 /** Browser tests in the shell live alongside its other row tests. */
 export function integrationTestDir(pkg: string): string {
   if (pkg === "shell") return "test";
-  return pkg === "generated-patterns" ? "integration/patterns" : "integration";
+  return "integration";
 }
 
 /**
@@ -165,16 +164,11 @@ export async function findIntegrationTestFiles(
  * The files run in the order `seed` shuffles them into.
  */
 export function filteredTestCommand(
-  pkg: string,
   relDir: string,
   testFiles: string[],
   seed: number,
 ): string[] {
   const args = ["deno", "test", "--no-check", "-A", shuffleFlag(seed)];
-
-  if (pkg === "generated-patterns") {
-    args.push("--trace-leaks", "--parallel");
-  }
 
   for (const name of testFiles) {
     args.push(`./${relDir}/${name}`);
@@ -215,7 +209,7 @@ export async function runFilteredIntegration(
     return { success: false, code: 1 };
   }
 
-  const command = filteredTestCommand(pkg, relDir, testFiles, seed);
+  const command = filteredTestCommand(relDir, testFiles, seed);
   return await run(command, {
     cwd: packageDir,
     env,
@@ -302,20 +296,14 @@ export async function runPackageIntegration(
   const spool = recordsDir(hostEnvironment(host)) ?? run.scratch;
   const earlier = new Set(await resultsFiles(spool));
   env[RECORDS_DIR_VARIABLE] = spool;
-  const result = pkg === "generated-patterns" && !run.filter
-    ? await host.run(["deno", "task", "integration"], {
-      cwd: packageDir,
-      env,
-      inheritStdio: true,
-    })
-    : await runFilteredIntegration(
-      pkg,
-      packageDir,
-      env,
-      run.filter ?? "",
-      run.seed,
-      host.run,
-    );
+  const result = await runFilteredIntegration(
+    pkg,
+    packageDir,
+    env,
+    run.filter ?? "",
+    run.seed,
+    host.run,
+  );
   if (result.success) {
     console.log(`✅ ${pkg} integration tests passed`);
   } else {

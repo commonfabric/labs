@@ -494,7 +494,7 @@ handlers over them. That view can pair values from different moments, and an
 answer computed over it can be one the server never gives: `not-held` for a
 profile pointing at the inbox Home holds. So a client reads the answer, and
 then the profile's pointer, past its own speculation, as `readDurable()` does
-(see [Transaction Commit](transaction-commit.md)). It reads again on each
+(see [Transaction Commit](../history/features/transaction-commit.md)). It reads again on each
 change its subscription to the receipt delivers, and once the speculation
 layers over what it read have settled, since a write arriving beneath a layer
 changes nothing the subscription sees. A client's runtime can also settle

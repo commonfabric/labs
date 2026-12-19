@@ -1,7 +1,6 @@
 /** Page properties inspected by the integration driver. */
 import type { DID, Identity } from "@commonfabric/identity";
 import type { AppView } from "@commonfabric/navigation";
-import type { PatternCoverageData } from "@commonfabric/runner";
 
 export type SerializedIdentity = string;
 
@@ -25,7 +24,6 @@ declare global {
       getHomeSpaceCell?(): Promise<{ ref(): { space: string } }>;
       idle?(): Promise<void>;
       dispose(): Promise<void>;
-      getPatternCoverage?(): Promise<PatternCoverageData | null>;
     };
   };
 }

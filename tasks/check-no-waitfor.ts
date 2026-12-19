@@ -40,10 +40,7 @@ const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
 // "@commonfabric/integration". Each entry is a repo-relative path; the reason
 // for each is documented under "Where the polling `waitFor` stays" in
 // docs/development/waiting-in-tests.md.
-export const ALLOWLIST: ReadonlySet<string> = new Set([
-  // Headless cell pull: no page to attach an in-page waiter to.
-  "runtime/generated-patterns/integration/pattern-harness.ts",
-]);
+export const ALLOWLIST: ReadonlySet<string> = new Set([]);
 
 // Matches an import of the `@commonfabric/integration` package and captures the
 // named-imports clause between the braces. A leading default import is

@@ -26,19 +26,6 @@ if (
   Deno.exit(0);
 }
 
-// The two fixture corpora `tasks/typecheck.ts` exempts, for the reason it
-// gives. They hold data the tests beside them feed to a transformer rather
-// than modules this repository builds. The inputs among them name the ambient
-// wrappers that transformer supplies instead of importing them, so checking
-// one alone reports every such name as missing. Every other `test/fixtures`
-// directory in the workspace is type-checked, so none is listed here.
-if (
-  filePath.includes("base/schema-generator/test/fixtures/") ||
-  filePath.includes("base/ts-transformers/test/fixtures/")
-) {
-  Deno.exit(0);
-}
-
 // `--no-lock` stops `deno check` writing to the tree. Without it, `deno check`
 // rewrites `deno.lock` whenever a checked file's dependency graph names a
 // specifier the lock does not yet hold, which is what adding a dependency

@@ -36,7 +36,7 @@ boundaries. One consequence is worth carrying into every session:
 > **A piece created inside a handler is not registered automatically.**
 > Registration happens by sending the piece to the default pattern's `addPiece`
 > handler, which a handler can do deliberately
-> ([adding pieces](../conventions/adding-pieces.md)) and which instantiating a
+> ([adding pieces](../../history/common/conventions/adding-pieces.md)) and which instantiating a
 > child pattern does not do on its own. So `cf piece ls` and `cf piece search`
 > may not see the items a board created, however many there are — whether they
 > do is the pattern author's decision, not something the listing reports.

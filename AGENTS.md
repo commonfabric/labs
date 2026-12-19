@@ -24,16 +24,8 @@ two packages import each other.
 
 Inside `runtime/`, the shell uses `lib-shell`, the row client and UI controls.
 FUSE uses the row client. Keep the browser and mount independent of the Cell
-stack. Within that stack, `runner` and `memory` sit below `piece`, `html` and
-`navigation`. Avoid imports from a lower layer into a higher one.
-
-When a module looks as though it belongs to a higher layer but something lower
-needs it, decide by what the module actually touches rather than by what it is
-named after. The JSX factory is the worked example. `h()` resolves cells to
-links and returns a plain view-node object, which is data construction over
-runtime primitives, so it lives in `runner` alongside the schema that describes
-that object. Turning those view nodes into DOM is rendering, so that lives in
-`html`.
+stack. View construction belongs to the pattern language. The client renders
+templates through UI handles and services.
 
 ## Documentation Lifecycle
 
@@ -143,19 +135,13 @@ specification first, proof included; code may land ahead of a ruling only under
 a budgeted `SPEC-PENDING` marker. `docs/development/cfc-spec-correspondence.md`
 is the procedure: how to classify a change as host arrangement, conforming
 implementation, or semantic gap, how a gap is filed as a specs pull request, and
-what to do without access to the private specs repository. It governs
-`runtime/runner/src/cfc/` and `runtime/runner/src/cfc.ts`, the CFC tests under
-`runtime/runner/test/`, the memory package's CFC sources
-(`runtime/memory/v2/cfc-*.ts` and `runtime/memory/v2/envelope-admission.ts`) and
-their tests (`runtime/memory/test/v2-cfc-*.test.ts` and
-`runtime/memory/test/v2-envelope-admission.test.ts`), the render boundaries in
-`runtime/html/src/worker/reconciler.ts`,
-`runtime/html/src/worker/display-fit.ts` and
-`runtime/html/src/worker/display-fit-atoms.ts`, the Rust harness sources and
-tests under `runtime/core/harness/` (including `loop/src/labels.rs`,
-`sandbox/src/cfc.rs`, the Fabric provider and the export audit), and every
-`docs/specs/cfc-*.md`; the harness audit's clause derivation is
-`docs/specs/agent-harness/04-cfc-spec-correspondence.md`.
+what to do without access to the private specs repository. It governs the Rust
+kernel and its callers in `runtime/core/`, the compiler in
+`base/pattern-compiler/src/`, the client in `runtime/client/src/`, the Rust
+harness sources and tests under `runtime/core/harness/` (including
+`loop/src/labels.rs`, `sandbox/src/cfc.rs`, the Fabric provider and the export
+audit), and every `docs/specs/cfc-*.md`; the harness audit's clause derivation
+is `docs/specs/agent-harness/04-cfc-spec-correspondence.md`.
 
 `docs/README.md` maps the whole documentation tree, `docs/development/README.md`
 indexes the rest of the development documentation (configuration, benchmarks,
@@ -175,9 +161,6 @@ are easy to miss:
   `deno.jsonc` (without it the root test runner refuses to start), and a checked
   path in `tasks/typecheck.ts`. `.claude/rules/workspace-packages.md` has the
   detail.
-
-Working in `base/ts-transformers` or `base/schema-generator`? Start at that
-package's own `AGENTS.md`.
 
 #### Browser tests in agent sandboxes
 

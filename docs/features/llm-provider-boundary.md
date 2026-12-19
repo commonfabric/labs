@@ -130,7 +130,7 @@ the configured service.
 
 - [`base/llm/README.md`](../../base/llm/README.md) — what the caller's
   package contains
-- [`llm-testing.md`](llm-testing.md) — the test-environment guard, the client
+- [`llm-testing.md`](../history/features/llm-testing.md) — the test-environment guard, the client
   mocks, and driving the route against a stand-in model
 - [`gateway-request-provenance.md`](gateway-request-provenance.md) — how a
   request to the gateway says which workload produced it

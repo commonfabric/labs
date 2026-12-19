@@ -133,21 +133,10 @@ export class CFButton extends BaseElement {
 }
 ```
 
-### 4. Complex/Integrated Components
+### 4. Integrated components
 
-Components that deeply integrate with the runtime and Cell abstractions.
-
-**Examples:** `cf-render`, `cf-code-editor`, legacy tree editor implementations
-
-**Characteristics:**
-
-- Work with Cell properties
-- Manage subscriptions
-- Handle transactions for mutations
-- Complex lifecycle management
-- May use reactive controllers
-
-**Pattern:** See `references/cell-integration.md` for detailed patterns.
+Use the handles and services in `base/ui-handles/src/mod.ts` for live data and
+event delivery.
 
 ## File Structure
 
@@ -250,7 +239,7 @@ declare disabled: boolean;
 Import types with `type` keyword when possible:
 
 ```typescript
-import type { Cell } from "@commonfabric/runner";
+import type { ValueHandle } from "@commonfabric/ui-handles";
 import type { CFTheme } from "../theme-context.ts";
 ```
 

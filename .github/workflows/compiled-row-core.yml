@@ -12,16 +12,11 @@ on:
       - "runtime/lib-shell/**"
       - "runtime/ui/**"
       - "patterns/**"
-      - "runtime/transition/**"
+      - "runtime/integration/**"
       - "runtime/state-inspector/**"
       - "runtime/fuse/**"
       - "base/**"
-      - "runtime/runner/**"
-      - "runtime/memory/**"
-      - "runtime/piece/**"
-      - "runtime/html/**"
       - "runtime/navigation/**"
-      - "runtime/pattern-index/**"
       - "tasks/check-iframe-bundles.ts"
       - "tasks/iframe-guest-bundles.ts"
       - "tasks/pattern-files.ts"
@@ -84,11 +79,11 @@ jobs:
         working-directory: .
         run: |
           if git diff --quiet HEAD^1 HEAD -- bin/cf runtime/core runtime/client \
-            patterns runtime/transition runtime/state-inspector runtime/fuse \
-            runtime/runner/bench/server-controls \
+            patterns runtime/integration runtime/state-inspector runtime/fuse \
+            runtime/navigation \
             tasks/check-iframe-bundles.ts tasks/iframe-guest-bundles.ts tasks/pattern-files.ts \
             tasks/check-row-patterns.ts tasks/test-topology/compiled-row.ts .github/row-binaryen \
-            base/api/cfc-authoring.ts runtime/html/src/jsx.d.ts 'runtime/ui/src/v2/row-components*.ts' \
+            base/api/cfc-authoring.ts 'runtime/ui/src/v2/row-components*.ts' \
             base/pattern-language base/pattern-compiler docs/specs/compiled-row-runtime \
             docs/specs/agent-harness \
             docs/plans/compiled-row-runtime .github/workflows/compiled-row-core.yml; then
@@ -297,7 +292,7 @@ jobs:
             runtime/shell/test/row-assets.test.ts \
             runtime/shell/test/row-entry.test.ts
 
-  transition-and-scale:
+  inspection-and-scale:
     timeout-minutes: 60
     runs-on: ubuntu-24.04
     steps:
@@ -310,12 +305,12 @@ jobs:
       - *browser-build
       - *browser-assets
 
-      - name: 🧪 Run transition, scale, inspector, mount, vector and compiler tests
+      - name: 🧪 Run scale, inspector, mount, vector and compiler tests
         if: *browser
         run: |
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
-            runtime/transition/test/ runtime/state-inspector/row/ \
-            runtime/fuse/row-mount/ runtime/runner/bench/server-controls/ \
+            runtime/state-inspector/row/ \
+            runtime/fuse/row-mount/ \
             runtime/core/kernel/test-vectors/ \
             runtime/core/workloads/tests/ base/pattern-compiler/test/
 

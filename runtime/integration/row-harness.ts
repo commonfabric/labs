@@ -6,7 +6,7 @@
 import { join, resolve } from "@std/path";
 
 import { type DID, type Identity, isDID } from "@commonfabric/identity";
-import type { ACL } from "@commonfabric/memory/acl";
+
 import type { AppView } from "@commonfabric/navigation";
 import {
   encodeAddressComponent,
@@ -177,7 +177,7 @@ async function signedArgs(identity: Identity, args: string[]) {
 /** Creates an owned space and grants the requested test principals access. */
 export async function createRowSpace(
   identity: Identity,
-  grants: ACL = {},
+  grants: Record<string, "READ" | "WRITE" | "OWNER"> = {},
 ): Promise<DID> {
   // The directory opens browser subscriptions through the space root.
   // Reserve its lineage at genesis and give the first save that same lock.
@@ -185,7 +185,6 @@ export async function createRowSpace(
   const { address } = await run(identity, "create", "--root", lineage);
   const { space } = parseAddressStrict(address);
   if (!isDID(space)) throw new Error("Missing row space");
-  // Keep the pattern compiler off the legacy browser setup path.
   // deno-lint-ignore cf-imports/no-inline-module-import
   const { createPlanLock, serializePlanLock } = await import(
     "@commonfabric/pattern-compiler"

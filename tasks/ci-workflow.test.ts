@@ -1,13 +1,12 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { expandGlob } from "@std/fs";
-import { dirname, fromFileUrl, normalize, relative, resolve } from "@std/path";
+import { fromFileUrl, normalize, relative, resolve } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { getBinary } from "@astral/astral";
 import { COVERAGE_ARTIFACT } from "@commonfabric/test-support/records";
 import { test } from "@commonfabric/test-support/test";
 import { commandWords, withoutComments } from "./ci-workflow.ts";
 import { phaseOf } from "./ci-step-phases.ts";
-import { CAPABILITIES, COMPILE_CACHE_FILE } from "./ci-capabilities.ts";
 import {
   COVERAGE_REPORT_DIR,
   COVERAGE_REPORT_FILE,
@@ -1199,54 +1198,19 @@ test("the plan reaches the lanes as a count, a list of lanes, and arguments", as
   );
 });
 
-test("a lane keys its compile cache by compiler", async () => {
-  const job = (await parsedWorkflow("deno.yml")).jobs.tests;
-  const steps = job.steps ?? [];
-  const at = (id: string) => steps.findIndex((step) => step.id === id);
-  const cacheOf = (path: string) => {
-    const index = steps.findIndex((step) =>
-      step.uses?.startsWith("actions/cache@") && step.with?.path === path
-    );
-    assert(index >= 0, `nothing caches ${path}`);
-    return { index, step: steps[index]! };
-  };
-
-  // Each runs only in a lane opening the capability that reads what it
-  // restores, as the plan's dry run names them.
+test("a lane plans its capabilities before execution", async () => {
+  const steps = (await parsedWorkflow("deno.yml")).jobs.tests.steps ?? [];
   const plan = steps.find((step) => step.id === "plan");
   assertStringIncludes(plan?.run ?? "", " --dry-run");
-  assertEquals(plan?.name, "🗺️ Plan the lane");
   assertEquals(LANE_CAPABILITIES_OUTPUT, "capabilities");
-  const opens = (capability: string) =>
-    `contains(fromJSON(steps.plan.outputs.capabilities), '${capability}')`;
-  const compileCache = "compile-cache";
-  assert(CAPABILITIES.has(compileCache), "no capability opens the cache");
-  assertEquals(steps[at("compile-cache-key")]?.if, opens(compileCache));
-
-  const fingerprint = "${{ steps.compile-cache-key.outputs.fingerprint }}";
-  const compile = cacheOf(dirname(COMPILE_CACHE_FILE));
-  assertEquals(compile.step.if, opens(compileCache));
-  assert(
-    at("compile-cache-key") >= 0 && at("compile-cache-key") < compile.index,
-  );
-  assert(
-    String(compile.step.with?.key).startsWith(`cc-lane-${fingerprint}-`),
-    "the compile cache's key does not open with the compiler's fingerprint",
-  );
-  assertStringIncludes(String(compile.step.with?.key), "hashFiles(");
-  assertEquals(
-    String(compile.step.with?.["restore-keys"]).trim(),
-    `cc-lane-${fingerprint}-`,
-  );
 });
 
 test("a lane uploads what Status and a reader of a failure need", async () => {
   const ci = await parsedWorkflow("deno.yml");
   const job = ci.jobs.tests;
 
-  // The whole of what the lane converted, so a marker beside a report and
-  // the compile cache's state travel with the reports. The raw profiles
-  // are outside it, because the upload walks every directory under the
+  // Upload reports with their markers. Keep raw profiles outside the
+  // upload directory because the upload walks every directory under the
   // path it is given, and one directory of them can hold more entries
   // than the walk can take in one call.
   const coverage = namedStep(job, "📤 Upload the lane's coverage reports");
@@ -1842,7 +1806,7 @@ test("the Dashboard workflow records no tests", async () => {
 test("both browser jobs build the same assets before running native tests", async () => {
   const core = await parsedWorkflow("compiled-row-core.yml");
   const browser = core.jobs["browser-and-harness"].steps!;
-  const scale = core.jobs["transition-and-scale"].steps!;
+  const scale = core.jobs["inspection-and-scale"].steps!;
   const end = browser.findIndex((step) => step.run === "deno task row-assets");
   assert(end >= 0);
   assertEquals(scale.slice(0, end + 1), browser.slice(0, end + 1));
@@ -1881,7 +1845,8 @@ test("both browser jobs build the same assets before running native tests", asyn
       "runtime/ui",
       "runtime/fuse",
       "runtime/state-inspector",
-      "runtime/transition",
+      "runtime/integration",
+      "runtime/navigation",
     ]
   ) {
     assert(push.paths.includes(`${directory}/**`));

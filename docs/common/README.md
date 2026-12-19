@@ -79,7 +79,7 @@ For a compiled entry use the guide above, including for navigation and testing.
 
 - [conventions/wish.md](conventions/wish.md) — discovering pieces with `wish()`; scopes, favorites, profiles
 - [conventions/mentionable.md](conventions/mentionable.md) — exposing and consuming mentionable pieces
-- [conventions/adding-pieces.md](conventions/adding-pieces.md) — adding pieces to a space via the `addPiece` handler
+- [conventions/adding-pieces.md](../history/common/conventions/adding-pieces.md) — adding pieces to a space via the `addPiece` handler
 - [conventions/HOME_SPACE.md](conventions/HOME_SPACE.md) — home space, user identity, default patterns
 - [conventions/summary.md](conventions/summary.md) — the summary convention for pieces
 
