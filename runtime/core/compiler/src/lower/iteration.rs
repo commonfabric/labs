@@ -10,14 +10,6 @@ pub(super) struct ComparatorArray<'f> {
     wrapped: Option<TypeId>,
 }
 
-// Enclosing passes carry the heap through merge_bindings. Locals created
-// inside the body and reducer parameters only exist at their own loop.
-pub(super) struct LoopEntry {
-    env: Map<Key, Binding>,
-    carried: Option<Value>,
-    returns: function::Allocations,
-}
-
 #[derive(Default)]
 struct WalkOptions {
     reverse: bool,
@@ -121,19 +113,17 @@ impl<'a> Lower<'a, '_> {
             },
             array.trace.clone(),
         );
-        let mut leave = self.branch_frame(&inner, 0)?;
-        leave.block.exit = Exit::Branch {
+        let leave = Exit::Branch {
             target: Branch {
                 kind: BranchKind::Leave,
                 depth: 1,
                 arguments: carried.iter().map(|v| v.id).collect(),
             },
         };
-        let skip = self.branch_frame(&inner, 1)?;
         inner.effect(Operation::If {
             condition: done.id,
-            yes: Box::new(leave.into_arm()),
-            no: Box::new(skip.into_arm()),
+            yes: self.forwarding_arm(&inner, None, leave)?,
+            no: self.forwarding_arm(&inner, None, Exit::Yield { value: None })?,
         });
         let index = if reverse {
             let one = self.literal(&mut inner, TypeDef::Int, Literal::Int { value: 1 });
@@ -184,17 +174,24 @@ impl<'a> Lower<'a, '_> {
             || fold_start.is_some()
             || (passes_source && array.allocations.all_local)
             || !inner.project(&array.allocations, Element).ids.is_empty();
-        // Function IDs and block paths repeat when an enclosing loop
-        // replays. Resume each nested join from its previous lower bound.
-        let nested = self.loop_entries.is_some();
+        // Every assignment includes the entry branch, which is already
+        // present at every guard in the body. Seeding just that part of
+        // the join preserves each guard's difference with its arms. Derive
+        // all other influences and allocation identities afresh.
+        let nested = self.loop_assignments.is_some();
         let key = (inner.id, inner.path.clone());
-        if replay {
-            let entries = self.loop_entries.get_or_insert_default();
-            if let Some(entry) = entries.get(&key) {
-                inner.merge_env(&entry.env);
-                inner.return_allocations.merge(&entry.returns);
-                if let (Some(acc), Some(previous)) = (&mut carried, &entry.carried) {
-                    acc.merge(previous);
+        if replay && let Some(entry) = self.loop_assignments.get_or_insert_default().get(&key) {
+            for binding in inner.env.values_mut() {
+                if let Binding::Mutable(id, value, _) = binding
+                    && entry.contains(id)
+                {
+                    self.graph.budget.charge(
+                        &f.file,
+                        value.fact_work() + flow::TRACE_ENTRY_WORK * inner.branch.len(),
+                    )?;
+                    std::rc::Rc::make_mut(value)
+                        .trace
+                        .extend(inner.branch.iter().cloned());
                 }
             }
         }
@@ -203,6 +200,10 @@ impl<'a> Lower<'a, '_> {
         let notices = self.notices.len();
         let mut grew = false;
         let (mut inner, reads, update) = loop {
+            self.graph.budget.charge(
+                &f.file,
+                flow::TRACE_ENTRY_WORK * (inner.branch.len() + inner.return_allocations.ids.len()),
+            )?;
             let mut body = inner.clone();
             let mut item = item.clone();
             // Appended scalars carry their influences on the array itself.
@@ -225,23 +226,24 @@ impl<'a> Lower<'a, '_> {
             let Some(entry) = &plan else {
                 break (body, reads, update);
             };
-            let mut changed = inner.merge_bindings(&body);
+            let mut changed = inner.merge_bindings(&body, self.graph.budget)?;
             if let (Some(acc), Some(next)) = (&mut carried, &update) {
+                self.graph.budget.charge(&f.file, next.fact_work())?;
                 changed |= acc.merge(next);
             }
             if !changed {
                 if nested
                     && grew
-                    && let Some(entries) = &mut self.loop_entries
+                    && let Some(entries) = &mut self.loop_assignments
                 {
-                    entries.insert(
-                        key,
-                        LoopEntry {
-                            env: inner.env,
-                            carried: carried.clone(),
-                            returns: inner.return_allocations,
-                        },
-                    );
+                    let assigned = inner.assigned_since(f);
+                    if !assigned.is_empty() {
+                        self.graph.budget.charge(
+                            &f.file,
+                            flow::TRACE_ENTRY_WORK * (assigned.len() + key.1.len() + 1),
+                        )?;
+                        entries.insert(key, assigned);
+                    }
                 }
                 break (body, reads, update);
             }
@@ -262,14 +264,14 @@ impl<'a> Lower<'a, '_> {
             self.notices.truncate(notices);
         };
         if !nested {
-            self.loop_entries = None;
+            self.loop_assignments = None;
         }
         let mut trace = array.trace;
         trace.extend(reads);
         if let Some(v) = &carried {
             trace.extend(v.trace.iter().cloned());
         }
-        f.merge_bindings(&inner);
+        f.merge_bindings(&inner, self.graph.budget)?;
         if !f.pure {
             f.branch.extend(inner.branch.clone());
             f.branch.extend(trace.clone())
@@ -536,7 +538,7 @@ impl<'a> Lower<'a, '_> {
         let mut trace = value.trace;
         trace.extend(f.branch.iter().cloned());
         if let Some(source) = source {
-            f.restore_call_heap(source.caller);
+            f.restore_call_heap(source.caller, self.graph.budget)?;
         }
         Ok((self.finish(f, number, false)?, trace))
     }
@@ -1024,7 +1026,14 @@ impl<'a> Lower<'a, '_> {
                 false,
             );
             return self
-                .invoke_helper(f, inner, key, body, vec![Binding::Local(value)], &signature)?
+                .invoke_helper(
+                    f,
+                    inner,
+                    key,
+                    body,
+                    vec![Binding::Local(value.into())],
+                    &signature,
+                )?
                 .ok_or_else(|| f.fail("missing UTC result"));
         }
         if matches!(&target,Ty::Builtin(n) if n=="Number") {
@@ -1233,7 +1242,7 @@ impl<'a> Lower<'a, '_> {
                 let trace = self.append(f, &array, value);
                 array.trace.extend(trace);
             }
-            f.collection_write(&mut array);
+            f.collection_write(&mut array, self.graph.budget)?;
             return Ok(self.array_length(f, array));
         }
         if matches!(name, "has" | "get" | "set" | "add" | "delete") {
@@ -1305,7 +1314,7 @@ impl<'a> Lower<'a, '_> {
                         "An `Array.from` mapper cannot mutate its source `Map` or `Set`.",
                     ));
                 }
-                f.collection_write(&mut array);
+                f.collection_write(&mut array, self.graph.budget)?;
             }
             if matches!(name, "set" | "add") {
                 return Ok(f

@@ -639,7 +639,7 @@ impl<'a> Lower<'a, '_> {
         for name in crate::table::DIALOG_FIELDS {
             bindings.insert(
                 name.into(),
-                Binding::Local(self.member(f, state.clone(), name, c.span)?),
+                Binding::Local(self.member(f, state.clone(), name, c.span)?.into()),
             );
         }
         Ok(Binding::Dialog(bindings))

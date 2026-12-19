@@ -990,7 +990,7 @@ impl<'a> Lower<'a, '_> {
             inner.branch.extend(condition.trace.iter().cloned());
             self.narrow_wish(&mut inner, test, index == 1)?;
             let root = build(self, &mut inner, &mut arm, index)?;
-            f.merge_bindings(&inner);
+            f.merge_bindings(&inner, self.graph.budget)?;
             self.install_template(Some(&inner), id, root, &mut arm)?;
             // The renderer refreshes the active arm through its selector,
             // including when only a value inside that arm changes.
@@ -1167,7 +1167,7 @@ impl<'a> Lower<'a, '_> {
             && let Some(binding) = f.env.get(&(f.file.clone(), *symbol)).cloned()
         {
             let v = match binding {
-                Binding::Local(v) => Some(v),
+                Binding::Local(v) => Some(std::rc::Rc::unwrap_or_clone(v)),
                 Binding::Field(n) => Some(self.read(f, &n, open.span)?),
                 _ => None,
             };

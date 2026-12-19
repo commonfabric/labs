@@ -74,7 +74,7 @@ impl Frame {
         }
         for b in self.env.values_mut() {
             if let Binding::Local(v) = b {
-                shift(&mut v.id);
+                shift(&mut std::rc::Rc::make_mut(v).id);
             }
         }
         self.types.insert(at, ty);

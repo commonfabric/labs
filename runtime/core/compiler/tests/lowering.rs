@@ -7191,6 +7191,132 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
 }
 
 #[test]
+fn distinct_guard_reads_exhaust_the_trace_budget() {
+    // Both guards add one slot per condition. Only the individual field
+    // reads introduce distinct source locations into the branch trace.
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { flag: boolean; out: boolean };
+const run = handler<void, State>((_, s) => {
+  const flag = s.flag;
+  BODY
+  s.out = true;
+});
+export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
+    let guards = "if (s.flag) { const ok = true; }\n".repeat(120);
+    let mut req = request(&source.replace("BODY", &guards));
+    req.limits.work_budget = 300_000;
+    let diagnostic = refused(&req, "D16");
+    assert_eq!(diagnostic.message, "work budget exhausted");
+    req.modules.insert(
+        req.entry.clone(),
+        source.replace("BODY", &guards.replace("s.flag", "!flag")),
+    );
+    accepted(&req);
+}
+
+#[test]
+fn sibling_loops_share_unchanged_bindings_and_charge_growing_traces() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { out: string };
+const run = handler<{ text: string }, State>((e, s) => {
+  const wide = WIDE;
+  BINDINGS
+  let result = "";
+  for (const i of [1, 2]) {
+    LOOPS
+  }
+  s.out = result;
+});
+export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
+    let wide = vec!["e.text"; 64].join(" + ");
+    let bindings = (0..40)
+        .map(|i| format!("const copy{i} = wide;\n"))
+        .collect::<String>();
+    let loops = (0..12)
+        .map(|i| {
+            format!(
+                "let x{i} = \"\"; for (const j of [1, 2]) {{ result = x{i}; x{i} = copy{i}; }}\n"
+            )
+        })
+        .collect::<String>();
+    let source = source
+        .replace("WIDE", &wide)
+        .replace("BINDINGS", &bindings)
+        .replace("LOOPS", &loops);
+    let mut req = request(&source);
+    req.limits.work_budget = 900_000;
+    let (compiled, _) = accepted(&req);
+    let write = compiled
+        .flows
+        .iter()
+        .find(|f| f.sink == "write to out")
+        .unwrap();
+    assert_eq!(write.value.len(), 64);
+    req.limits.work_budget = 700_000;
+    assert_eq!(refused(&req, "D16").message, "work budget exhausted");
+}
+
+#[path = "lowering/nested.rs"]
+mod nested;
+
+#[test]
+fn nested_join_drops_conditional_influences_already_in_the_guard() {
+    // Collection reads and writes have local origins inside loops. The
+    // scalar version exercises the same join before reference verification.
+    let source = nested::HANDLER
+        .replace(
+            "flag: boolean; out: boolean",
+            "flag: { on: boolean }[]; out: { x: boolean }[]",
+        )
+        .replace("s.out = x;", "s.out.push({ x });")
+        .replace("b = s.flag;", "b = s.flag.length > 0;");
+    let (compiled, plan) = accepted(&request(&source));
+    let label = nested::check_write(&compiled.flows, &plan);
+    use commonfabric_core_ir::plan::LabelExpr;
+    assert!(
+        matches!(label, LabelExpr::Join { terms } if matches!(terms.as_slice(), [LabelExpr::Existence { .. }]))
+    );
+}
+
+#[test]
+fn nested_helper_call_sites_keep_disjoint_value_influences() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { first: { value: boolean }[]; second: { value: boolean }[] };
+type Event = { left: boolean; right: boolean };
+function scan(input: boolean): boolean {
+  let found: boolean = false;
+  let previous: boolean = false;
+  for (const j of [1, 2]) {
+    found = previous;
+    previous = input;
+  }
+  return found;
+}
+const run = handler<Event, State>((e, s) => {
+  let seen: boolean = false;
+  for (const i of [1, 2]) {
+    s.first.push({ value: scan(e.left) });
+    s.second.push({ value: scan(e.right) });
+    seen = e.left;
+  }
+});
+export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    for (sink, expected) in [("write to first", "left"), ("write to second", "right")] {
+        let write = compiled.flows.iter().find(|f| f.sink == sink).unwrap();
+        assert_eq!(
+            write
+                .value
+                .iter()
+                .map(|i| (i.read.as_str(), i.dynamic))
+                .collect::<Vec<_>>(),
+            [(expected, true)]
+        );
+        assert_eq!(write.decision, flow::Decision::DecidedAtRunTime);
+    }
+}
+
+#[test]
 fn nested_loops_join_new_outer_aliases_after_the_first_pass() {
     check_collection_write(
         &["mode"],

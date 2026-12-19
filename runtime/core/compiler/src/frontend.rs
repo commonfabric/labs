@@ -967,3 +967,50 @@ pub(crate) fn chain_links<'a>(
     links.drain(..start);
     links
 }
+
+#[cfg(test)]
+use crate::flow;
+#[cfg(test)]
+#[path = "../tests/lowering/nested.rs"]
+mod nested;
+
+#[cfg(test)]
+#[test]
+fn nested_join_keeps_only_the_static_flag_before_reference_verification() {
+    let request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), nested::HANDLER.into())].into(),
+        limits: Default::default(),
+        edits: Default::default(),
+        lock: None,
+        lock_mode: crate::LockMode::Init,
+    };
+    let mut budget = crate::limits::validate(&request).unwrap();
+    let arena = Allocator::default();
+    let Linked {
+        sources,
+        linked,
+        mut analysis,
+    } = link_sources(&request.entry, &request.modules, &arena, &mut budget, false).unwrap();
+    let facts = crate::types::check(&sources, &linked, &mut analysis, &mut budget).unwrap();
+    let graph = crate::resolve::Graph {
+        request: &request,
+        sources: &sources,
+        exports: &linked,
+        facts,
+        analysis: &analysis,
+        budget: &mut budget,
+    };
+    let mut inspected = false;
+    // A loop-carried scalar field reference has no verified write origin.
+    // Its flow verdict is available before the verifier checks the plan.
+    let result = crate::lower::build(graph, None, |plan, flows| {
+        use commonfabric_core_ir::plan::LabelExpr;
+        let label = nested::check_write(flows, plan);
+        assert!(
+            matches!(label, LabelExpr::Join { terms } if matches!(terms.as_slice(), [LabelExpr::Field { .. }]))
+        );
+        inspected = true;
+    });
+    assert!(inspected, "{result:?}");
+}
