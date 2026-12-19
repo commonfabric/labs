@@ -548,8 +548,9 @@ impl BrowserCore {
         if first.request_id == 0 {
             return Err(Refusal::InvalidInput);
         }
+        let old = self.snapshots.get(&id);
         let mut latest_request_id = first.request_id;
-        if let Some(old) = self.snapshots.get(&id)
+        if let Some(old) = old
             && first.request_id <= old.latest_request_id
         {
             // A live resync reuses the transport's last confirmed request.
@@ -588,7 +589,13 @@ impl BrowserCore {
             return Err(Refusal::Limit);
         }
         advance(&mut self.watermarks, &snapshot);
-        if !self.session_id_pending && self.session.as_ref() != Some(&first.session) {
+        // A changed session starts recovery. If a catch-up already started
+        // it, only a fresh request on a resumed subscription starts another.
+        let resumed_again =
+            old.is_some_and(|s| !s.awaiting_resume && first.request_id > s.latest_request_id);
+        if self.session.as_ref() != Some(&first.session)
+            && (!self.session_id_pending || resumed_again)
+        {
             self.begin_reconnect();
         }
         let replaced = self.snapshots.insert(id, snapshot);
@@ -772,7 +779,7 @@ impl BrowserCore {
         // Stage the only remaining fallible writes before consuming pending
         // events. Until then a failed frame leaves every replay unchanged.
         self.stage_rows(&mut replacement)?;
-        if starts_reconnect && !self.session_id_pending {
+        if starts_reconnect {
             self.begin_reconnect();
             self.session_id_pending = true;
         }

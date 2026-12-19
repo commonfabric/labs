@@ -3133,10 +3133,10 @@ fn mounted_siblings() -> (BrowserCore, First, First) {
     (core, first, sibling)
 }
 
-fn catch_up(sequence: u64, subscription: u32) -> Frame {
+fn catch_up(sequence: u64, subscription: u32, request_id: u32) -> Frame {
     let mut resume = delta(sequence, vec![]);
     resume.deltas[0].subscription = subscription;
-    resume.deltas[0].request_id = Some(2);
+    resume.deltas[0].request_id = Some(request_id);
     resume
 }
 
@@ -3147,7 +3147,7 @@ fn mixed_reconnect_keeps_the_replacement_session_after_unmount() {
     first.request_id = 2;
     first.session.id = vec![2];
     core.first(first).unwrap();
-    core.frame(catch_up(4, 2)).unwrap();
+    core.frame(catch_up(4, 2, 2)).unwrap();
     core.unsubscribe(1);
 
     sibling.sequence = 5;
@@ -3161,7 +3161,7 @@ fn mixed_reconnect_keeps_the_replacement_session_after_unmount() {
 #[test]
 fn mixed_reconnect_live_first_binds_the_session_while_a_sibling_is_waiting() {
     let (mut core, mut first, mut sibling) = mounted_siblings();
-    core.frame(catch_up(3, 1)).unwrap();
+    core.frame(catch_up(3, 1, 2)).unwrap();
     first.sequence = 4;
     first.request_id = 2;
     first.space_position = 4;
@@ -3184,7 +3184,7 @@ fn mixed_reconnect_live_first_binds_the_session_while_a_sibling_is_waiting() {
 fn incremental_reconnect() -> (BrowserCore, First) {
     let (mut core, mut first, _) = mounted_siblings();
     for sub in [1, 2] {
-        let resume = catch_up(2 + u64::from(sub), sub);
+        let resume = catch_up(2 + u64::from(sub), sub, 2);
         core.frame_with_labels(resume, vec![(1, Label::default())])
             .unwrap();
     }
@@ -3244,6 +3244,75 @@ fn a_new_subscription_request_can_replace_the_incremental_reconnect_dictionary()
     core.first_with_labels(first, vec![(1, replacement)])
         .unwrap();
     assert!(core.install_label(1, Label::default()).is_err());
+}
+
+#[test]
+fn consecutive_reconnects_keep_both_requests_bound_to_the_replacement_session() {
+    for incremental in [true, false] {
+        let (mut core, mut first, mut sibling) = mounted_siblings();
+        for (sequence, sub) in [(3, &mut first), (4, &mut sibling)] {
+            sub.sequence = sequence;
+            sub.space_position = sequence;
+            sub.request_id = 2;
+            sub.session.id = vec![2];
+            if incremental {
+                core.frame(catch_up(sequence, sub.subscription.id, 2))
+                    .unwrap();
+            } else {
+                core.first(sub.clone()).unwrap();
+            }
+        }
+
+        first.sequence = 5;
+        first.space_position = 5;
+        first.request_id = 3;
+        first.session.id = vec![3];
+        core.first(first.clone()).unwrap();
+        core.frame(catch_up(6, 2, 3)).unwrap();
+
+        sibling.sequence = 7;
+        sibling.space_position = 7;
+        sibling.request_id = 3;
+        for stale in [1, 2] {
+            sibling.session.id = vec![stale];
+            assert_eq!(core.first(sibling.clone()), Err(Refusal::InvalidInput));
+        }
+        first.sequence = 7;
+        core.first(first).unwrap();
+        sibling.sequence = 8;
+        sibling.session.id = vec![3];
+        core.first(sibling).unwrap();
+    }
+}
+
+#[test]
+fn consecutive_incremental_reconnects_retire_the_previous_live_request() {
+    let (mut core, mut first) = incremental_reconnect();
+    core.frame(catch_up(5, 2, 3)).unwrap();
+    first.sequence = 6;
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    first.request_id = 3;
+    first.session.id = vec![3];
+    core.first(first).unwrap();
+}
+
+#[test]
+fn a_waiting_sibling_can_start_a_new_session_before_recovery_finishes() {
+    let (mut core, mut first, mut sibling) = mounted_siblings();
+    first.sequence = 3;
+    first.request_id = 2;
+    first.session.id = vec![2];
+    core.first(first.clone()).unwrap();
+
+    sibling.sequence = 4;
+    sibling.request_id = 3;
+    sibling.session.id = vec![3];
+    core.first(sibling).unwrap();
+    first.sequence = 5;
+    first.session.id = vec![3];
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    first.request_id = 3;
+    core.first(first).unwrap();
 }
 
 #[test]
