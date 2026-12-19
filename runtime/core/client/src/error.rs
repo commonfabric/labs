@@ -20,6 +20,14 @@ pub enum ClientError {
     },
     #[error("{0}")]
     NotFound(String),
+    /// The deployment asked for the request again later: the space is
+    /// moving, waking or over a quota. The client retries for itself
+    /// first, as its [`BusyRetry`](crate::BusyRetry) policy allows.
+    #[error("{message}")]
+    Busy {
+        retry_after_ms: Option<u32>,
+        message: String,
+    },
     #[error("Event ID already journaled. Use outcome or replay. ({0})")]
     JournalAlreadyUsed(String),
     #[error("Unknown journal event {0}")]
@@ -61,6 +69,12 @@ impl ClientError {
                         .unwrap_or(message),
                 ),
                 Some("usage") => Self::Usage(message),
+                Some("busy") => Self::Busy {
+                    retry_after_ms: reply["retry_after_ms"]
+                        .as_u64()
+                        .and_then(|ms| u32::try_from(ms).ok()),
+                    message,
+                },
                 Some("not-found") => Self::NotFound(message),
                 _ if class.as_deref() == Some("not-found") => Self::NotFound(message),
                 _ => Self::Refused { class, message },
@@ -123,6 +137,19 @@ impl ClientError {
     pub fn is_refused(&self) -> bool {
         matches!(self, Self::Refused { .. })
     }
+
+    /// Reports a request to try again later.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Busy { .. })
+    }
+
+    /// How long a busy deployment asked the client to wait.
+    pub fn retry_after_ms(&self) -> Option<u32> {
+        match self {
+            Self::Busy { retry_after_ms, .. } => *retry_after_ms,
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -139,6 +166,23 @@ mod tests {
                 matches!(error, ClientError::Refused { class: Some(class), .. } if class == reason)
             );
         }
+    }
+
+    #[test]
+    fn busy_keeps_the_requested_delay() {
+        for (reply, expected) in [
+            (json!({"status":"busy","retry_after_ms":250}), Some(250)),
+            (json!({"status":"busy","retry_after_ms":0}), Some(0)),
+            (json!({"status":"busy"}), None),
+            (json!({"status":"busy","retry_after_ms":u64::MAX}), None),
+        ] {
+            let error = ClientError::classify(Failure(reply).into());
+            assert!(error.is_busy() && !error.is_refused(), "{error:?}");
+            assert_eq!(error.retry_after_ms(), expected);
+        }
+        let refused = ClientError::classify(Failure(json!({"status":"refused"})).into());
+        assert!(!refused.is_busy());
+        assert_eq!(refused.retry_after_ms(), None);
     }
 
     #[test]

@@ -114,6 +114,9 @@ struct Destination {
 pub struct Client {
     pub(crate) space_keys: Arc<std::sync::Mutex<BTreeMap<Id, Vec<u8>>>>,
     pub(crate) busy: Arc<std::sync::Mutex<std::collections::BTreeSet<Id>>>,
+    /// How requests answered `busy` are retried; `None` retries nothing.
+    pub(crate) busy_retry: Option<crate::BusyRetry>,
+    pub(crate) busy_hook: Option<crate::retry::BusyHook>,
     pub(crate) generations: Arc<std::sync::Mutex<BTreeMap<Id, u64>>>,
     pub(crate) interaction: Option<commonfabric_core_protocol::interaction::Session>,
     commands: mpsc::Sender<Command>,
@@ -457,6 +460,8 @@ impl Client {
         .await?;
         next.journal_root = self.journal_root.clone();
         next.auto_reconnect = self.auto_reconnect;
+        next.busy_retry = self.busy_retry;
+        next.busy_hook.clone_from(&self.busy_hook);
         Ok(next)
     }
 
@@ -569,6 +574,8 @@ impl Client {
             space_keys: Default::default(),
             generations: Default::default(),
             busy: Default::default(),
+            busy_retry: Some(crate::BusyRetry::default()),
+            busy_hook: None,
             routes: ready.routes,
             principal: ready.principal,
             token: ready.token,
@@ -633,6 +640,8 @@ impl Client {
             None,
         );
         client.system_patterns.clone_from(&self.system_patterns);
+        client.busy_retry = self.busy_retry;
+        client.busy_hook.clone_from(&self.busy_hook);
         Ok(client)
     }
 

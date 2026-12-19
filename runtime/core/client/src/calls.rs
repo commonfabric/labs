@@ -10,7 +10,9 @@ use commonfabric_core_protocol::space::{
 
 use crate::{
     Address, Client, Entity, Failure, Id, Json, LabeledOutcome, Result, Surface, at, json, now,
-    read::Target, space, usage, values,
+    read::Target,
+    retry::{BusyKind, Outage},
+    space, usage, values,
 };
 
 /// Called with the exact terms the person is asked to authorize.
@@ -163,7 +165,8 @@ impl Client {
     ) -> Result<LabeledOutcome> {
         let mut lease = self.clone();
         lease.auto_reconnect = false;
-        let target = lease.target(address, true).await?;
+        let mut outage = lease.outage(BusyKind::Write);
+        let target = outage.retrying(|| lease.target(address, true)).await?;
         if address.entity() == Some(&Entity::SpaceInstance)
             && target.description.lineage.0 != *b"commonfabric-space-instance-v001"
         {
@@ -176,7 +179,7 @@ impl Client {
             return Err(usage("This verb requires a person").into());
         }
         lease
-            .submit_target(target, args, id, None, &mut |_| Ok(false))
+            .submit_target(&mut outage, target, args, id, None, &mut |_| Ok(false))
             .await
     }
 
@@ -188,18 +191,24 @@ impl Client {
         required_surface: Option<Surface>,
         confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
     ) -> Result<LabeledOutcome> {
-        let t = self.target(address, true).await?;
+        // One budget for the whole call: resolving its target, then
+        // resending it while busy.
+        let mut outage = self.outage(BusyKind::Write);
+        let t = outage.retrying(|| self.target(address, true)).await?;
         if address.entity() == Some(&Entity::SpaceInstance)
             && t.description.lineage.0 != *b"commonfabric-space-instance-v001"
         {
             return Err("Unexpected space interface".into());
         }
-        self.submit_target(t, args, id, required_surface, confirm)
+        self.submit_target(&mut outage, t, args, id, required_surface, confirm)
             .await
     }
 
+    /// Confirms (if reviewed), journals and sends the call once, then
+    /// waits out `busy` replies within `outage`.
     async fn submit_target(
         &mut self,
+        outage: &mut Outage,
         t: Target,
         args: Json,
         id: Id,
@@ -264,15 +273,17 @@ impl Client {
             .await?
         };
         let bytes = ClientMessage::Event(event).encode_scoped(self.branch)?;
-        self.submit_labeled(
-            id,
-            &t.address,
-            &t.export.name,
-            (args, instances),
-            bytes,
-            reserved,
-        )
-        .await
+        let first = self
+            .submit_once(
+                id,
+                &t.address,
+                &t.export.name,
+                (args, instances),
+                bytes,
+                reserved,
+            )
+            .await;
+        self.settle_busy(outage, id, first).await
     }
 
     /// A recipient may have no membership until this event commits.
