@@ -953,8 +953,6 @@ async function profile(enabled: boolean) {
               reads.push({ name: "publish", result });
               await ada.read(ids.chat, "[UI]");
             }
-            // A refused cancellation keeps its occurrence. Target the new
-            // draft independently of any previous refusal.
             const cancel = await ada.click("Cancel", drafts);
             expect(cancel.instance).toBe(ids.chat);
             const after = await ada.read(ids.chat, "[UI]");
@@ -962,9 +960,8 @@ async function profile(enabled: boolean) {
             const remaining = after.dom!.buttons.filter((b) =>
               b === "Cancel"
             ).length;
-            expect(remaining).toBe(
-              cancel.kind === "committed" ? drafts : drafts + 1,
-            );
+            expect(cancel.kind).toBe("committed");
+            expect(remaining).toBe(drafts);
             reads.push({ name: "cancel", button, cancel, remaining });
           }
         }

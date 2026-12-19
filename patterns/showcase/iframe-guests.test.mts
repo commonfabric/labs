@@ -192,7 +192,7 @@ describe("compiled showcase guests", () => {
       { tempoBpm: 96, color: "", volume: 0.7 },
       { notes: [], muted: [] },
       "setTempo",
-      (f) => f.getByTestId("tempo").press("ArrowRight"),
+      (f) => f.locator('[data-testid="tempo"]:enabled').press("ArrowRight"),
     );
     expect(args).toEqual({ bpm: 97 });
   });

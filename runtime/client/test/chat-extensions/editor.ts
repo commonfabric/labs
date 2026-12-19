@@ -54,7 +54,7 @@ async function observe(page: Page, selector: string, absent = false) {
 }
 
 /** Uses the native browser entry with the prebuilt Wasm core. */
-async function editor(
+export async function mountSurvey(
   page: Page,
   person: Person,
   identity: string,
@@ -110,6 +110,25 @@ async function editor(
   await page.setContent(
     '<!doctype html><link rel="icon" href="data:,"><main id="app"></main><script type=module src="/main.js"></script>',
   );
+  return { page, errors, edits, sockets, navigations: () => navigations };
+}
+
+async function editor(
+  page: Page,
+  person: Person,
+  identity: string,
+  space: string,
+  source: string,
+  wasm: string,
+) {
+  const mounted = await mountSurvey(
+    page,
+    person,
+    identity,
+    space,
+    source,
+    wasm,
+  );
   const content = page.locator("cf-code-editor textarea");
   const confirmed = async (version: number) => {
     await observe(
@@ -131,14 +150,10 @@ async function editor(
       input.setSelectionRange(from, to);
     }, { from, to });
   return {
-    page,
+    ...mounted,
     content,
-    edits,
-    sockets,
-    errors,
     confirmed,
     select,
-    navigations: () => navigations,
   };
 }
 

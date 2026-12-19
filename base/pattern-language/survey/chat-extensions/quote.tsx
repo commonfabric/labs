@@ -14,12 +14,12 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import type { Private, ReactionInput } from "./interfaces.ts";
+import type { ReactionInput } from "./interfaces.ts";
 
 /** State of one quotation. */
 interface Input extends ReactionInput {
   /** Words to locate in the opening session. */
-  words?: PerSession<Private<string>>;
+  words?: PerSession<string>;
 
   /** Persistent range in the referenced body. */
   range?: TextRange;
@@ -33,11 +33,12 @@ const edit = handler<{ detail: { value: string } }, Input>(
 );
 
 const quote = handler<void, Input>((_, state) => {
-  const { message, words, range } = state;
+  const { message, range } = state;
+  const words = (state.words ?? "").trim();
   const text = message.text;
   if (
-    text === undefined || isUnavailable(text) || words === undefined ||
-    words.trim() === "" ||
+    text === undefined || isUnavailable(text) ||
+    words === "" ||
     range !== undefined
   ) return;
   const from = text.indexOf(words);

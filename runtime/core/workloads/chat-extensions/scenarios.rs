@@ -654,6 +654,13 @@ fn shared_and_private_note() {
         );
         edit(&mut space, &mut state, author, 2, 0, 0, "!");
         select(&mut space, &mut state, false);
+        for actor in ["Bea/2", "Ada"] {
+            assert!(
+                space
+                    .send(&d, &mut state, actor, "comment", vec![])
+                    .is_err()
+            );
+        }
         let submitted = space.send(&d, &mut state, "Bea", "comment", vec![]);
         let f = space.read(&d, &state, "Cy");
         assert_eq!(
@@ -662,17 +669,6 @@ fn shared_and_private_note() {
             !private
         );
         assert_eq!(space.output(&d, &state, "Cy", "activity").is_err(), private);
-        if !personal {
-            assert!(submitted.is_err());
-            if !private {
-                space.send(&d, &mut state, "Cy", "stamp", vec![]).unwrap();
-                assert_eq!(
-                    space.output(&d, &state, author, "summary").unwrap(),
-                    text("2023-11-14")
-                );
-            }
-            continue;
-        }
         let comment = created(&submitted.unwrap());
         let range = d.field(comment.relation, "range").unwrap();
         let highlight = |space: &mut Space, state: &State, actor: &str| {
@@ -722,7 +718,19 @@ fn shared_and_private_note() {
                 assert_eq!(highlight(&mut space, &state, viewer), (at, expected.into()));
             }
         }
-        space.send(&d, &mut state, author, "stamp", vec![]).unwrap();
+        space
+            .send(
+                &d,
+                &mut state,
+                if private { author } else { "Cy" },
+                "stamp",
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(
+            space.output(&d, &state, author, "summary").unwrap(),
+            text("2023-11-14")
+        );
         assert_eq!(
             highlight(&mut space, &state, "Bea"),
             (at + 11, String::new())
@@ -1054,6 +1062,75 @@ fn review_draft(space: &mut Space, d: &Declaration, lunch: &State, reaction: &Ro
     );
 }
 
+/// Like the signer test, isolate handler execution from Chat's admission of the send.
+fn session_offer() {
+    use commonfabric_core_exec::runtime::{Destination, WritePolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    let mut space = Space::new(&store);
+    let offer = Program::load(&mut store, "offer-help");
+    let d = offer.decl();
+    let id = |n| mint_instance(&space.identity, 1, SiteId(d.plan.hash().0), n);
+    let publish = id(81);
+    let mut inputs = [
+        ("team", handle(id(82))),
+        ("message", handle(id(83))),
+        ("publish", handle(publish)),
+    ]
+    .into_iter()
+    .map(|(k, v)| (d.input(k).unwrap(), space.datum(v)))
+    .collect::<std::collections::BTreeMap<_, _>>();
+    for (field, value) in [
+        ("team.members", space.roster(&["Ada", "Bea"])),
+        ("team.name", text("Helpers")),
+        ("message.summary", text("Lunch")),
+        ("message.activity", number(42.)),
+        ("message.text", Value::Undefined),
+        ("message.pinned", Value::Undefined),
+    ] {
+        let key = format!("member:{}.{}", d.name, field);
+        inputs.insert(InputId(d.lock.exports.active[&key]), space.datum(value));
+    }
+    let mut state = State::new(&d, id(84), inputs, &space.labels).unwrap();
+    let draft = space.record(vec![text("bring plates")]);
+    space
+        .send(&d, &mut state, "Ada", "edit", vec![draft])
+        .unwrap();
+    for actor in ["Ada/2", "Bea", "Ada"] {
+        let mut frame = space.read(&d, &state, actor);
+        frame.world.destinations.insert(
+            Destination::Verb(publish),
+            WritePolicy {
+                ceiling: space.labels.public(),
+                integrity: None,
+            },
+        );
+        let event = space.datum(space.record(vec![]));
+        space.ingress += 1;
+        let result = frame.run(
+            &d,
+            &space.identity,
+            &mut space.labels,
+            d.handler("offer").unwrap(),
+            event,
+            space.ingress,
+        );
+        if actor != "Ada" {
+            assert!(result.is_err());
+            continue;
+        }
+        let run = result.unwrap();
+        assert_eq!(
+            run.changes
+                .iter()
+                .filter(|change| change.destination == Destination::Verb(publish))
+                .count(),
+            1
+        );
+        state.commit(&d, frame, &run).unwrap();
+    }
+}
+
 fn distinct_signers() {
     use commonfabric_core_exec::runtime::{Destination, WritePolicy};
     let dir = tempfile::tempdir().unwrap();
@@ -1137,6 +1214,7 @@ pub(super) fn run(enabled: bool) {
     planner_posts_one_poll_twice();
     installer_binds_before_open();
     distinct_signers();
+    session_offer();
     shared_and_private_note();
     windows::protected_post();
     windows::bound_and_redirected_summaries();

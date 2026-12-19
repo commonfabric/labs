@@ -48,14 +48,29 @@ const worker = openWorkerCore(
   },
 );
 const readable = await pending;
-root.replaceChildren();
-registerComponents();
-selectViewer(root, config.viewers, config.viewer);
-const codec = editorCodec(
-  browserCoreCodec,
-  first.sub.instance,
-  config.localEditors,
-);
+function closeWorker() {
+  worker.close();
+  for (const url of [workerUrl, config.wasmUrl]) {
+    if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
+  }
+}
+
+/** Until the host owns the worker, a setup failure must release it here. */
+function startWithWorker<T>(setup: () => T): T {
+  try {
+    return setup();
+  } catch (error) {
+    closeWorker();
+    throw error;
+  }
+}
+
+const codec = startWithWorker(() => {
+  root.replaceChildren();
+  registerComponents();
+  selectViewer(root, config.viewers, config.viewer);
+  return editorCodec(browserCoreCodec, first.sub.instance, config.localEditors);
+});
 let submission: PromiseWithResolvers<void> | undefined;
 const actions: string[] = [];
 let toolbar: ReturnType<typeof mountHistory> | undefined;
@@ -152,8 +167,12 @@ const closeSession = async () => {
   await Promise.all([host.close(), saving]);
 };
 
+function createHost(options: ConstructorParameters<typeof BrowserHost>[0]) {
+  return startWithWorker(() => new BrowserHost(options));
+}
+
 /** The host that owns the adopted subscription and its live transport. */
-export const host = new BrowserHost({
+export const host = createHost({
   root,
   document: first.document,
   sessionId: config.session,
@@ -332,10 +351,7 @@ export const host = new BrowserHost({
     clearTimeout(retry);
     mounted.disconnect();
     removeEventListener("pagehide", closeSession);
-    worker.close();
-    for (const url of [workerUrl, config.wasmUrl]) {
-      if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
-    }
+    closeWorker();
   },
   transport: firstTransport(first.request, first.first, {
     listen(target) {

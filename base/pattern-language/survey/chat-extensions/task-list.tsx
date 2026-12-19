@@ -85,7 +85,9 @@ export const TaskList = pattern((state: PatternState<Input>) => {
         </button>
         {rows.map((row) => (
           <p>
-            {row.summary} {row.details.due === undefined
+            {row.summary} {row.details.due === undefined ||
+                !(row.details.due >= -62135596800 &&
+                  row.details.due < 253402300800)
               ? ""
               : new Date(row.details.due * 1000).toISOString().slice(0, 10)}
           </p>

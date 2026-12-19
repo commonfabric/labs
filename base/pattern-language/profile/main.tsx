@@ -84,7 +84,7 @@ export const HomeRoot = pattern((s: PatternState<Home>, { viewer }) => {
         />
         <button
           type="button"
-          style="margin-top:12px;padding:10px 16px;border-radius:12px;cursor:pointer"
+          style="margin-top:12px;padding:10px 16px;border:0;border-radius:12px;cursor:pointer;background-color:var(--cf-theme-color-primary);color:var(--cf-theme-color-primary-foreground)"
           onClick={save(s)}
         >
           Save name
