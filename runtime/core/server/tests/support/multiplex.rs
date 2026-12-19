@@ -1,7 +1,7 @@
 //! Signed sessions on the production directory listener.
 use super::*;
 use commonfabric_core_abi::session::{Closing, Further, RELEASE_SESSION, Routing, release};
-use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Revocation};
+use commonfabric_core_identity::{Covered, PUBLIC_KEY_LEN, ReadDelegation, ReadsFor, Revocation};
 use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::lifecycle::renew_bytes;
 use serde_json::json;
@@ -124,8 +124,10 @@ async fn compare_world(dir: &Path, app: &Inbox, shared: bool) -> Vec<Vec<u8>> {
         assert!(
             matches!(further(&mut person,&server,vec![control()],None).await,(1,Control::Welcome{principal,..}) if principal==did(&id(2)))
         );
+        // The last byte of the signature, which the issuer's key follows.
         let mut invalid = control();
-        *invalid.last_mut().unwrap() ^= 1;
+        let at = invalid.len() - PUBLIC_KEY_LEN - 1;
+        invalid[at] ^= 1;
         assert!(matches!(
             further(&mut person, &server, vec![invalid], None).await,
             (_, Control::Refused { .. })
@@ -461,7 +463,8 @@ async fn t_ident_14() {
     .unwrap();
     let bytes = grant.encode().unwrap();
     let mut bad = bytes.clone();
-    *bad.last_mut().unwrap() ^= 1;
+    let at = bad.len() - PUBLIC_KEY_LEN - 1;
+    bad[at] ^= 1;
     assert!(matches!(
         further(&mut owner, &server, vec![control()], Some(&bad)).await,
         (_, Control::Refused { .. })

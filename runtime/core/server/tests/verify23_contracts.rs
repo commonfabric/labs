@@ -938,7 +938,9 @@ async fn t_conn_14_ident_14_profile_grant_and_revocation_survive_restart() {
     .unwrap();
     let bytes = grant.encode().unwrap();
     let mut bad = chain.clone();
-    *bad[0].last_mut().unwrap() ^= 1;
+    // The last byte of the signature, which the issuer's key follows.
+    let at = bad[0].len() - commonfabric_core_identity::PUBLIC_KEY_LEN - 1;
+    bad[0][at] ^= 1;
     assert!(matches!(
         profile(&mut owner, server.addr, bad, &bytes).await,
         (
