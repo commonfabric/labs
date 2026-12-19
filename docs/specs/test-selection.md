@@ -704,7 +704,9 @@ Two rules force a test in.
   known to have arrived after it, and a consumer with no manifest has no
   such commit, so the whole corpus stays mandatory there.
 - **What the change touches must run.** A changed test file's identities
-  are mandatory. Everything else a change forces in goes through one
+  are mandatory, and so are those of every unit whose suite says it runs
+  that file, such as a unit holding a directory's tests and run whole.
+  Everything else a change forces in goes through one
   rule, and there is no second rule beside it: a declaration names the
   paths a change reaches something by, and what a change reaches is what
   it forces. That is how a unit which is not a file — a type-check group

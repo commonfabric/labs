@@ -15,6 +15,7 @@ import {
   type PublishDeps,
   SHARD_CHUNK,
   type StoreAccess,
+  throughClient,
 } from "./test-selection-publish.ts";
 import {
   AliasResolver,
@@ -405,6 +406,30 @@ describe("test-selection-publish", () => {
       expect(
         inputChoice({ settled: false, foldedRaw: false, rollup: false }),
       ).toBe("raw");
+    });
+  });
+
+  describe("throughClient()", () => {
+    it("sends a request as it was asked, through the client it was given", async () => {
+      const server = Deno.serve(
+        { hostname: "127.0.0.1", port: 0, onListen() {} },
+        (request) => new Response(request.headers.get("x-asked") ?? "none"),
+      );
+      const client = Deno.createHttpClient({ http1: true, http2: false });
+      try {
+        const fetchImpl = throughClient(client);
+        const response = await fetchImpl(
+          `http://127.0.0.1:${server.addr.port}/`,
+          { headers: { "x-asked": "yes" } },
+        );
+        expect(await response.text()).toBe("yes");
+        client.close();
+        await expect(
+          fetchImpl(`http://127.0.0.1:${server.addr.port}/`),
+        ).rejects.toThrow();
+      } finally {
+        await server.shutdown();
+      }
     });
   });
 

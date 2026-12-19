@@ -265,9 +265,11 @@ describe("WebSocketRowTransport", {
           const restored = { space: 3n, generation };
           expect(discontinuity(held, restored)).toBe(reason);
           let requestId = 0;
+          const openings: (string | undefined)[] = [];
           transport.listen({
-            connected(v) {
+            connected(v, reason) {
               if (v) {
+                openings.push(reason);
                 transport.send(
                   encodeMessage({ ...subscribe(held), requestId: ++requestId }),
                 );
@@ -280,6 +282,7 @@ describe("WebSocketRowTransport", {
           const retry = next(server);
           server.send(baseline(1n, 1, restored));
           const message = decodeClientMessage(await retry);
+          expect(openings).toEqual([undefined, "positionReset"]);
           if (message.kind !== "subscribe") {
             throw new Error("Expected fresh subscription");
           }

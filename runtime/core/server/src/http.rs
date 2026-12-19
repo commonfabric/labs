@@ -334,6 +334,26 @@ impl PlanAssets {
         self.hydrate(store, next, stack, pending)
     }
 
+    /// Resolves the live top-level plans and their imports at the writer cut.
+    pub(crate) fn directory(
+        space: &commonfabric_core_exec::space_instance::SpaceInstance,
+        root: Option<commonfabric_core_store::instances::Instance>,
+    ) -> HostResult<Arc<Self>> {
+        let store = space.store();
+        let mut plans = BTreeSet::new();
+        plans.extend(root.map(|r| r.plan));
+        store.read(|snapshot| {
+            for view in space.rule_instances().filter(|v| v.owning_row.is_none()) {
+                if let Some(row) = snapshot.instance(view.instance_id)? {
+                    plans.insert(row.plan);
+                }
+            }
+            Ok(())
+        })?;
+        let first = *plans.first().ok_or("Missing directory plan")?;
+        Self::load_plans(store, first, &mut None, Some(&plans))
+    }
+
     pub(crate) fn from_store(store: &Store, root: PlanHash) -> HostResult<Arc<Self>> {
         Self::load_retained(store, root, &mut None)
     }
@@ -343,8 +363,18 @@ impl PlanAssets {
         root: PlanHash,
         cache: &mut Option<RetainedPlans>,
     ) -> HostResult<Arc<Self>> {
+        Self::load_plans(store, root, cache, None)
+    }
+
+    fn load_plans(
+        store: &Store,
+        root: PlanHash,
+        cache: &mut Option<RetainedPlans>,
+        directory: Option<&BTreeSet<PlanHash>>,
+    ) -> HostResult<Arc<Self>> {
         let mut next = Self::default();
-        let mut stack = vec![root];
+        let mut stack =
+            directory.map_or_else(|| vec![root], |plans| plans.iter().copied().collect());
         let previous = cache.as_ref().filter(|entry| entry.root == root);
         let mut matched = 0;
         for (hash, bytes) in store.retained_plan_bytes()? {
@@ -373,7 +403,15 @@ impl PlanAssets {
             return Ok(previous.assets.clone());
         }
         let providers = next.registered.clone();
-        let assets = Self::default().hydrate(store, next, stack, BTreeMap::new())?;
+        let mut assets = Self::default().hydrate(store, next, stack, BTreeMap::new())?;
+        if let Some(plans) = directory {
+            // A live instance can also supply an import to another root.
+            Arc::get_mut(&mut assets)
+                .expect("fresh assets")
+                .libraries
+                .retain(|id| !plans.contains(id));
+            return Ok(assets);
+        }
         *cache = Some(RetainedPlans {
             root,
             providers,

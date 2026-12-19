@@ -1146,6 +1146,88 @@ fn click(instance: u32) -> Gesture {
 }
 
 #[test]
+fn preview_refuses_an_unreviewed_click_without_consuming_an_ordinal() {
+    let mut core = BrowserCore::default();
+    core.first(baseline(&fixture())).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 1);
+    assert!(matches!(
+        core.gesture_with(click(instance), 0., true, Ok),
+        Err(Refusal::Refused)
+    ));
+    let event = core.submit(click(instance), 0.).unwrap().event.unwrap();
+    assert!(event.id.ends_with(&1u64.to_le_bytes()));
+    assert!(event.dependencies.is_empty());
+}
+
+#[test]
+fn reviewed_previews_leave_the_published_cut_and_next_event_unchanged() {
+    let mut plan = fixture();
+    plan.interface.reviewed_writers.insert(HANDLER);
+    plan.policies.insert(
+        PolicyId(0),
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: Some(Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [PolicyAtom {
+                        kind: atom_kind::REVIEWED_HANDLER,
+                        parameters: vec![AtomParameter::Int {
+                            value: HANDLER.0.into(),
+                        }],
+                        guards: Default::default(),
+                        evidence: Default::default(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            }),
+        },
+    );
+    let TemplateNode::Element { events, .. } =
+        &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    let binding = events.get_mut(&"click".into()).unwrap();
+    binding.target = EventBindingTarget::Reviewed {
+        handler: HANDLER,
+        node: 0,
+        discloses: [HoleId(0)].into(),
+    };
+    binding.prediction = Prediction::ConfirmedOnly;
+    let mut core = BrowserCore::default();
+    let mut first = baseline(&plan);
+    first.policy.bindings.insert(PolicyId(0), 0);
+    core.first(first).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 1);
+    for _ in 0..2 {
+        let preview = core.gesture_with(click(instance), 1., true, Ok).unwrap();
+        assert!(preview.render.changes.is_empty() && preview.children.is_empty());
+        assert!(preview.event.unwrap().id.ends_with(&1u64.to_le_bytes()));
+    }
+    assert!(matches!(
+        core.gesture_with(click(instance), 1000., true, Ok),
+        Err(Refusal::Refused)
+    ));
+    let committed = core.submit(click(instance), 2.).unwrap().event.unwrap();
+    assert!(committed.id.ends_with(&1u64.to_le_bytes()));
+    assert!(committed.dependencies.is_empty());
+    assert!(
+        core.submit(click(instance), 3.)
+            .unwrap()
+            .event
+            .unwrap()
+            .id
+            .ends_with(&2u64.to_le_bytes())
+    );
+}
+
+#[test]
 fn independent_creates_and_empty_prediction_masks() {
     for masked in [false, true] {
         let mut plan = fixture();
@@ -3037,6 +3119,419 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
     })
     .unwrap();
     assert_eq!(core.next_deadline(1000.), None);
+}
+
+fn mounted_siblings() -> (BrowserCore, First, First) {
+    let mut core = BrowserCore::default();
+    let first = baseline(&fixture());
+    core.first(first.clone()).unwrap();
+    let mut sibling = first.clone();
+    sibling.subscription.id = 2;
+    sibling.subscription.instance = vec![3];
+    sibling.sequence = 2;
+    core.first(sibling.clone()).unwrap();
+    (core, first, sibling)
+}
+
+fn catch_up(sequence: u64, subscription: u32, request_id: u32) -> Frame {
+    let mut resume = delta(sequence, vec![]);
+    resume.deltas[0].subscription = subscription;
+    resume.deltas[0].request_id = Some(request_id);
+    resume
+}
+
+#[test]
+fn mixed_reconnect_keeps_the_replacement_session_after_unmount() {
+    let (mut core, mut first, mut sibling) = mounted_siblings();
+    core.reconnect();
+    first.sequence = 3;
+    first.request_id = 2;
+    first.session.id = vec![2];
+    core.first(first).unwrap();
+    core.frame(catch_up(4, 2, 2)).unwrap();
+    core.unsubscribe(1);
+
+    sibling.sequence = 5;
+    sibling.request_id = 2;
+    sibling.space_position = 5;
+    assert_eq!(core.first(sibling.clone()), Err(Refusal::InvalidInput));
+    sibling.session.id = vec![2];
+    core.first(sibling).unwrap();
+}
+
+#[test]
+fn mixed_reconnect_live_first_binds_the_session_while_a_sibling_is_waiting() {
+    let (mut core, mut first, mut sibling) = mounted_siblings();
+    core.reconnect();
+    core.frame(catch_up(3, 1, 2)).unwrap();
+    first.sequence = 4;
+    first.request_id = 2;
+    first.space_position = 4;
+    first.session.id = vec![2];
+    core.first(first.clone()).unwrap();
+
+    first.sequence = 5;
+    first.session.id = vec![1];
+    assert_eq!(core.first(first), Err(Refusal::InvalidInput));
+    sibling.sequence = 5;
+    assert_eq!(core.first(sibling.clone()), Err(Refusal::InvalidInput));
+    // Naming S2 cannot make the sibling's S1 request current.
+    sibling.session.id = vec![2];
+    assert_eq!(core.first(sibling.clone()), Err(Refusal::InvalidInput));
+    sibling.request_id = 2;
+    core.first(sibling).unwrap();
+    core.unsubscribe_session(&[2]).unwrap();
+}
+
+fn incremental_reconnect() -> (BrowserCore, First) {
+    let (mut core, mut first, _) = mounted_siblings();
+    core.reconnect();
+    for sub in [1, 2] {
+        let resume = catch_up(2 + u64::from(sub), sub, 2);
+        core.frame_with_labels(resume, vec![(1, Label::default())])
+            .unwrap();
+    }
+    first.session.id = vec![2];
+    first.request_id = 2;
+    first.sequence = 5;
+    first.space_position = 5;
+    (core, first)
+}
+
+#[test]
+fn incremental_reconnect_accepts_a_live_first_and_keeps_the_catch_up_dictionary() {
+    let (mut core, mut first) = incremental_reconnect();
+    let conflict = Label {
+        confidentiality: vec![vec![Atom::Expires(2)]],
+        ..Default::default()
+    };
+    assert_eq!(
+        core.first_with_labels(first.clone(), vec![(1, conflict)]),
+        Err(Refusal::InvalidInput)
+    );
+    core.first(first.clone()).unwrap();
+    core.unsubscribe(1);
+
+    first.sequence += 1;
+    first.subscription.id = 2;
+    first.subscription.instance = vec![3];
+    first.session.id = vec![1];
+    assert!(core.first(first.clone()).is_err());
+    first.session.id = vec![2];
+    core.first(first).unwrap();
+}
+
+#[test]
+fn incremental_reconnect_accepts_a_new_sibling_on_the_resumed_session() {
+    let (mut core, mut first) = incremental_reconnect();
+    first.subscription.id = 3;
+    first.subscription.instance = vec![4];
+    first.request_id = 1;
+    let mut other = first.clone();
+    other.session.principal = "other".into();
+    assert_eq!(core.first(other), Err(Refusal::Refused));
+    core.first(first).unwrap();
+    assert!(core.unsubscribe_session(&[1]).is_err());
+    core.unsubscribe_session(&[2]).unwrap();
+}
+
+#[test]
+fn a_new_subscription_request_can_replace_the_incremental_reconnect_dictionary() {
+    let (mut core, mut first) = incremental_reconnect();
+    core.reconnect();
+    first.request_id += 1;
+    first.session.id = vec![3];
+    let replacement = Label {
+        confidentiality: vec![vec![Atom::Expires(2)]],
+        ..Default::default()
+    };
+    core.first_with_labels(first, vec![(1, replacement)])
+        .unwrap();
+    assert!(core.install_label(1, Label::default()).is_err());
+}
+
+#[test]
+fn consecutive_reconnects_keep_both_requests_bound_to_the_replacement_session() {
+    for incremental in [true, false] {
+        let (mut core, mut first, mut sibling) = mounted_siblings();
+        core.reconnect();
+        for (sequence, sub) in [(3, &mut first), (4, &mut sibling)] {
+            sub.sequence = sequence;
+            sub.space_position = sequence;
+            sub.request_id = 2;
+            sub.session.id = vec![2];
+            if incremental {
+                core.frame(catch_up(sequence, sub.subscription.id, 2))
+                    .unwrap();
+            } else {
+                core.first(sub.clone()).unwrap();
+            }
+        }
+
+        core.reconnect();
+        first.sequence = 5;
+        first.space_position = 5;
+        first.request_id = 3;
+        first.session.id = vec![3];
+        core.first(first.clone()).unwrap();
+        core.frame(catch_up(6, 2, 3)).unwrap();
+
+        sibling.sequence = 7;
+        sibling.space_position = 7;
+        sibling.request_id = 3;
+        for stale in [1, 2] {
+            sibling.session.id = vec![stale];
+            assert_eq!(core.first(sibling.clone()), Err(Refusal::InvalidInput));
+        }
+        first.sequence = 7;
+        core.first(first).unwrap();
+        sibling.sequence = 8;
+        sibling.session.id = vec![3];
+        core.first(sibling).unwrap();
+    }
+}
+
+#[test]
+fn consecutive_incremental_reconnects_retire_the_previous_live_request() {
+    let (mut core, mut first) = incremental_reconnect();
+    core.reconnect();
+    core.frame(catch_up(5, 2, 3)).unwrap();
+    first.sequence = 6;
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    first.request_id = 3;
+    first.session.id = vec![3];
+    core.first(first).unwrap();
+}
+
+#[test]
+fn a_replacement_after_repeated_catch_up_keeps_the_resumed_request_live() {
+    let (mut core, mut first) = incremental_reconnect();
+    core.reconnect();
+    core.frame(catch_up(5, 1, 3)).unwrap();
+    let mut sibling = first.clone();
+    sibling.subscription.id = 2;
+    sibling.subscription.instance = vec![3];
+    sibling.sequence = 6;
+    sibling.session.id = vec![3];
+    sibling.request_id = 3;
+    core.first(sibling).unwrap();
+
+    first.sequence = 7;
+    first.session.id = vec![3];
+    first.request_id = 3;
+    core.first(first).unwrap();
+}
+
+#[test]
+fn interrupted_incremental_reconnect_accepts_the_sibling_that_resumed_first() {
+    let (mut core, mut first, mut sibling) = mounted_siblings();
+    core.reconnect();
+    core.frame(catch_up(3, 1, 2)).unwrap(); // S2 resumes A only.
+    core.reconnect();
+    core.frame(catch_up(4, 2, 3)).unwrap(); // S3 resumes B before A.
+    core.frame(catch_up(5, 1, 4)).unwrap();
+
+    first.sequence = 6;
+    first.space_position = 6;
+    first.session.id = vec![2];
+    first.request_id = 2;
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+
+    sibling.sequence = 6;
+    sibling.space_position = 6;
+    sibling.request_id = 3;
+    assert_eq!(core.first(sibling.clone()), Err(Refusal::InvalidInput));
+    sibling.session.id = vec![3];
+    let mut changed = sibling.clone();
+    changed.subscription.window.count = Some(1);
+    assert_eq!(core.first(changed), Err(Refusal::InvalidInput));
+    core.first(sibling).unwrap();
+
+    // Binding S3 through B keeps A's resumed request live.
+    first.sequence = 7;
+    first.request_id = 4;
+    for stale in [1, 2] {
+        first.session.id = vec![stale];
+        assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    }
+    first.session.id = vec![3];
+    core.first(first).unwrap();
+    core.unsubscribe_session(&[3]).unwrap();
+}
+
+#[test]
+fn binding_the_last_resumed_subscription_keeps_its_sibling_live() {
+    let (mut core, mut a, mut b) = mounted_siblings();
+    core.reconnect();
+    core.frame(catch_up(3, 1, 2)).unwrap();
+    core.reconnect();
+    core.frame(catch_up(4, 2, 3)).unwrap();
+    core.frame(catch_up(5, 1, 4)).unwrap();
+
+    for (sequence, request, sub) in [(6, 4, &mut a), (7, 3, &mut b)] {
+        sub.sequence = sequence;
+        sub.space_position = sequence;
+        sub.request_id = request;
+        sub.session.id = vec![3];
+        core.first(sub.clone()).unwrap();
+    }
+    core.unsubscribe_session(&[3]).unwrap();
+}
+
+#[test]
+fn a_sibling_resumed_before_the_last_reconnect_cannot_bind_the_session() {
+    let (mut core, mut a, mut b) = mounted_siblings();
+    core.reconnect();
+    core.frame(catch_up(3, 1, 2)).unwrap();
+    core.frame(catch_up(4, 2, 3)).unwrap();
+    core.reconnect();
+    core.frame(catch_up(5, 1, 4)).unwrap();
+
+    b.sequence = 6;
+    b.space_position = 6;
+    b.request_id = 3;
+    b.session.id = vec![2];
+    assert_eq!(core.first(b), Err(Refusal::InvalidInput));
+
+    a.sequence = 6;
+    a.space_position = 6;
+    a.request_id = 4;
+    a.session.id = vec![3];
+    core.first(a).unwrap();
+}
+
+#[test]
+fn a_new_subscription_cannot_change_sessions_after_the_last_unmount() {
+    let (mut core, mut first, _) = mounted_siblings();
+    core.unsubscribe(1);
+    core.unsubscribe(2);
+    first.subscription.id = 3;
+    first.sequence = 3;
+    first.session.id = vec![2];
+    assert_eq!(core.first(first.clone()), Err(Refusal::Refused));
+    core.reconnect();
+    core.first(first).unwrap();
+}
+
+#[test]
+fn incremental_reconnect_rejects_the_retired_session_for_every_first() {
+    let (mut core, mut first) = incremental_reconnect();
+    first.session.id = vec![1];
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    first.request_id = 3;
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    first.subscription.id = 3;
+    first.subscription.instance = vec![4];
+    first.request_id = 1;
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    first.session.id = vec![2];
+    core.first(first).unwrap();
+}
+
+#[test]
+fn a_waiting_sibling_can_start_a_new_session_before_recovery_finishes() {
+    let (mut core, mut first, mut sibling) = mounted_siblings();
+    core.reconnect();
+    first.sequence = 3;
+    first.request_id = 2;
+    first.session.id = vec![2];
+    core.first(first.clone()).unwrap();
+
+    core.reconnect();
+    sibling.sequence = 4;
+    sibling.request_id = 3;
+    sibling.session.id = vec![3];
+    core.first(sibling).unwrap();
+    first.sequence = 5;
+    first.session.id = vec![3];
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    first.request_id = 3;
+    core.first(first).unwrap();
+}
+
+#[test]
+fn reconnect_keeps_the_resumed_siblings_class_and_deadline_in_either_order() {
+    for first_before_frame in [true, false] {
+        let mut core = BrowserCore::default();
+        let mut first = baseline(&fixture());
+        first.rows[0].row.labels.existence = 1;
+        let expires = Label {
+            confidentiality: vec![vec![Atom::Expires(2)]],
+            ..Label::default()
+        };
+        core.first_with_labels(first.clone(), vec![(1, expires.clone())])
+            .unwrap();
+        let mut sibling = first.clone();
+        sibling.subscription.id = 2;
+        sibling.subscription.instance = vec![3];
+        sibling.sequence = 2;
+        core.first(sibling).unwrap();
+        core.tick(1000.).unwrap();
+
+        core.reconnect();
+        first.session.id = vec![2];
+        first.request_id = 2;
+        first.sequence = if first_before_frame { 3 } else { 4 };
+        let mut resume = delta(7 - first.sequence, vec![]);
+        resume.deltas[0].subscription = 2;
+        resume.deltas[0].request_id = Some(2);
+        let replace = |core: &mut BrowserCore| {
+            core.first_with_labels(first, vec![(1, Label::default())])
+                .unwrap();
+        };
+        if first_before_frame {
+            replace(&mut core);
+            core.frame(resume).unwrap();
+        } else {
+            core.frame(resume).unwrap();
+            replace(&mut core);
+        }
+        core.tick(1000.).unwrap();
+        assert_eq!(core.next_deadline(1000.), Some(3));
+        let mut conflict = delta(5, vec![]);
+        conflict.deltas[0].subscription = 2;
+        assert_eq!(
+            core.frame_with_labels(conflict, vec![(1, Label::default())]),
+            Err(Refusal::InvalidInput)
+        );
+        let mut next = delta(5, vec![]);
+        next.deltas[0].subscription = 2;
+        core.frame(next).unwrap();
+        core.tick(1000.).unwrap();
+        assert_eq!(core.next_deadline(1000.), Some(3));
+        assert!(core.install_label(1, expires).is_err());
+    }
+}
+
+#[test]
+fn reconnect_without_reads_for_installs_the_redacted_class_atomically() {
+    let mut first = baseline(&fixture());
+    first.rows[0].row.labels.existence = 1;
+    let class = |atom| Label {
+        confidentiality: vec![vec![Atom::User("reader".into()), atom]],
+        ..Label::default()
+    };
+    let delegated = class(Atom::User("issuer".into()));
+    let redacted = class(Atom::Redacted { digest: [7; 32] });
+    let mut core = BrowserCore::default();
+    core.first_with_labels(first.clone(), vec![(1, delegated.clone())])
+        .unwrap();
+    first.sequence += 1;
+    first.request_id += 1;
+    assert!(
+        core.first_with_labels(first.clone(), vec![(1, redacted.clone())])
+            .is_err()
+    );
+    first.session.id = vec![2];
+    first.space_position = 0;
+    assert!(
+        core.first_with_labels(first.clone(), vec![(1, redacted.clone())])
+            .is_err()
+    );
+    core.install_label(1, delegated.clone()).unwrap();
+    first.space_position = 1;
+    core.first_with_labels(first, vec![(1, redacted)]).unwrap();
+    assert!(core.install_label(1, delegated).is_err());
 }
 
 #[test]

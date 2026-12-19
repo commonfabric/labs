@@ -29,8 +29,8 @@ use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Target};
 pub mod release;
 pub use image::{
-    ConfirmedRow, RowEdit, encode_field, materialize, session_key, storage_columns, update_rows,
-    valid_input,
+    ConfirmedRow, RowEdit, decode_field, encode_field, materialize, session_key, storage_columns,
+    update_rows, valid_input,
 };
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
@@ -255,8 +255,13 @@ fn apply_session(
 
 struct Snapshot {
     views: views::Image,
+    // Decoded rows share this core's label dictionary. Each paint still
+    // applies overlays and checks the current session and display clearance.
+    delivered: views::Delivered,
     policy: BrowserPolicy,
-    session: BrowserSession,
+    classes: PlanTable<u32, TimedLabel>,
+    // A reconnect has started since the last known resume.
+    awaiting_resume: bool,
     // A refused window consumes its ID but leaves the confirmed window in place.
     confirmed_request_id: u32,
     latest_request_id: u32,
@@ -271,7 +276,8 @@ struct Snapshot {
 /// A validated replacement waiting for all subscriptions to stage successfully.
 struct Replacement {
     delta: ConfirmedDelta,
-    views: Option<views::Image>,
+    classes: PlanTable<u32, TimedLabel>,
+    views: Option<(views::Image, views::Delivered)>,
     support: PlanSet<Id>,
     deadlines: Deadlines,
 }
@@ -314,8 +320,13 @@ pub struct BrowserCore {
     // survive a failed publication and precede the next diff.
     staged: Vec<Change>,
     session: Option<BrowserSession>,
+    // Catch-ups carry no session ID. Keep the retired ID until a First
+    // names the new session, even across several interrupted reconnects.
+    session_id_pending: bool,
     last_sequence: u64,
     last_event: u64,
+    // A remote submission can reuse only a fully published paint at this cut.
+    painted: Option<(u64, i64)>,
     counters: EvalCounters,
 }
 
@@ -339,6 +350,11 @@ impl BrowserCore {
         }
         self.classes.insert(id, label);
         Ok(())
+    }
+
+    /// The last confirmed child windows for this subscription, in wire order.
+    pub fn confirmed_mounts(&self, id: u32) -> Option<&[views::Mount]> {
+        self.snapshots.get(&id)?.policy.mounts.as_deref()
     }
 
     /// Returns the digests of the plans admitted to this core.
@@ -373,7 +389,54 @@ impl BrowserCore {
         changes: views::Changes,
     ) -> Result<(), Refusal> {
         self.require_sequence(first.sequence)?;
-        self.with_labels(classes, |core| core.baseline(first, support, changes))
+        let reconnect = self.starts_new_dictionary(&first)?;
+        self.with_labels(reconnect, |core| {
+            for (id, label) in classes {
+                core.install_label(id, label)?;
+            }
+            core.baseline(first, support, changes)
+        })
+    }
+
+    /// Checks the session binding and returns whether a replacement can
+    /// expose a different set of label atoms to the same viewer.
+    fn starts_new_dictionary(&self, first: &First) -> Result<bool, Refusal> {
+        let Some(current) = &self.session else {
+            return Ok(false);
+        };
+        if current.principal != first.session.principal {
+            return Err(Refusal::Refused);
+        }
+        if current.id == first.session.id {
+            if self.session_id_pending {
+                return Err(Refusal::InvalidInput);
+            }
+            return Ok(false);
+        }
+        let old = self.snapshots.get(&first.subscription.id);
+        if (self.session_id_pending && self.snapshots.is_empty())
+            || old.is_some_and(|s| first.request_id > s.latest_request_id)
+        {
+            return Ok(true);
+        }
+        // A live First or a new sibling names the session whose dictionary
+        // the catch-up extended. Other subscriptions can still be waiting.
+        if self.session_id_pending {
+            return Ok(false);
+        }
+        Err(if old.is_some() {
+            Refusal::InvalidInput
+        } else {
+            Refusal::Refused
+        })
+    }
+
+    /// Marks the start of a new socket session before its first delivery.
+    pub fn reconnect(&mut self) {
+        self.session_id_pending = self.session.is_some() || !self.snapshots.is_empty();
+        for snapshot in self.snapshots.values_mut() {
+            snapshot.awaiting_resume = true;
+        }
     }
 
     /// Applies a frame and its label dictionary entries as one delivery.
@@ -392,19 +455,37 @@ impl BrowserCore {
         views: views::Frames,
     ) -> Result<(), Refusal> {
         self.require_sequence(frame.sequence)?;
-        self.with_labels(classes, |core| core.advance_frame(frame, views))
+        self.with_labels(false, |core| {
+            for (id, label) in classes {
+                core.install_label(id, label)?;
+                // A frame extends each touched baseline, even if a sibling
+                // has already established a new session dictionary.
+                for delta in &frame.deltas {
+                    if let Some(previous) = core
+                        .snapshots
+                        .get(&delta.subscription)
+                        .and_then(|snapshot| snapshot.classes.get(&id))
+                        && previous != &core.classes[&id]
+                    {
+                        return Err(Refusal::InvalidInput);
+                    }
+                }
+            }
+            core.advance_frame(frame, views)
+        })
     }
 
     fn with_labels(
         &mut self,
-        classes: Vec<(u32, commonfabric_core_kernel::Label)>,
+        reconnect: bool,
         apply: impl FnOnce(&mut Self) -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
-        let previous = self.classes.clone();
-        let result = classes
-            .into_iter()
-            .try_for_each(|(id, label)| self.install_label(id, label))
-            .and_then(|()| apply(self));
+        let previous = if reconnect {
+            std::mem::take(&mut self.classes)
+        } else {
+            self.classes.clone()
+        };
+        let result = apply(self);
         if result.is_err() {
             self.classes = previous;
         }
@@ -413,7 +494,7 @@ impl BrowserCore {
 
     /// Installs a verified baseline and stages the corresponding view changes.
     pub fn first(&mut self, first: First) -> Result<(), Refusal> {
-        self.baseline(first, vec![], Default::default())
+        self.first_with_labels(first, vec![])
     }
 
     fn baseline(
@@ -422,17 +503,6 @@ impl BrowserCore {
         mut support: Vec<ConfirmedRow>,
         changes: views::Changes,
     ) -> Result<(), Refusal> {
-        self.require_sequence(first.sequence)?;
-        self.presence
-            .retain(|(sub, _), _| *sub != first.subscription.id);
-        if self.session.as_ref().is_some_and(|current| {
-            current.principal != first.session.principal
-                || (current.id != first.session.id
-                    && !self.snapshots.is_empty()
-                    && !self.snapshots.contains_key(&first.subscription.id))
-        }) {
-            return Err(Refusal::Refused);
-        }
         if self
             .snapshots
             .get(&first.subscription.id)
@@ -483,15 +553,15 @@ impl BrowserCore {
         if first.request_id == 0 {
             return Err(Refusal::InvalidInput);
         }
+        let old = self.snapshots.get(&id);
         let mut latest_request_id = first.request_id;
-        if let Some(old) = self.snapshots.get(&id)
+        if let Some(old) = old
             && first.request_id <= old.latest_request_id
         {
             // A live resync reuses the transport's last confirmed request.
-            if first.request_id != old.confirmed_request_id
+            if old.awaiting_resume
+                || first.request_id != old.confirmed_request_id
                 || old.request != request
-                || old.session != first.session
-                || self.session.as_ref() != Some(&first.session)
             {
                 return Err(Refusal::InvalidInput);
             }
@@ -499,13 +569,16 @@ impl BrowserCore {
         }
         let mut views = views::Image::new();
         views::apply(&mut views, &changes)?;
-        views::restore(plan.executable(), &views, &mut self.labels)?;
-        let deadlines = self.deadlines(&first.rows, &first.policy, &views)?;
+        let delivered = views::restore(plan.executable(), &views, &mut self.labels)?;
+        let (deadlines, classes) =
+            self.snapshot_labels(&first.rows, &first.policy, &views, None)?;
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let snapshot = Snapshot {
             views,
+            delivered,
             policy: first.policy,
-            session: first.session.clone(),
+            classes,
+            awaiting_resume: false,
             confirmed_request_id: first.request_id,
             latest_request_id,
             request,
@@ -521,12 +594,19 @@ impl BrowserCore {
             return Err(Refusal::Limit);
         }
         advance(&mut self.watermarks, &snapshot);
+        // A replacement can also open a session for callers that deliver
+        // the new baseline directly. Only mark siblings after validation.
+        if !self.session_id_pending && self.session.as_ref().is_some_and(|s| s != &first.session) {
+            self.reconnect();
+        }
+        self.presence.retain(|(sub, _), _| *sub != id);
         let replaced = self.snapshots.insert(id, snapshot);
         if replaced.is_some() {
             self.trees.remove(id);
             self.subscriptions.unsubscribe(id, &mut self.staged);
         }
         self.session = Some(first.session);
+        self.session_id_pending = false;
         self.plans = plans;
         self.last_sequence = first.sequence;
         self.rebase();
@@ -560,8 +640,8 @@ impl BrowserCore {
             let views = if let Some(edits) = changes.remove(&delta.subscription) {
                 let mut next = snapshot.views.clone();
                 views::apply(&mut next, &edits)?;
-                views::restore(plan.executable(), &next, &mut self.labels)?;
-                Some(next)
+                let delivered = views::restore(plan.executable(), &next, &mut self.labels)?;
+                Some((next, delivered))
             } else {
                 None
             };
@@ -582,8 +662,12 @@ impl BrowserCore {
             if !policy.succeeds(&snapshot.policy) {
                 return Err(Refusal::Refused);
             }
-            let deadlines =
-                self.deadlines(&rows, policy, views.as_ref().unwrap_or(&snapshot.views))?;
+            let (deadlines, classes) = self.snapshot_labels(
+                &rows,
+                policy,
+                views.as_ref().map_or(&snapshot.views, |(next, _)| next),
+                Some(snapshot),
+            )?;
             let mut support = snapshot.support.clone();
             for edit in &delta.edits {
                 match edit {
@@ -598,16 +682,11 @@ impl BrowserCore {
                     }
                 }
             }
-            image::materialize(
-                policy,
-                plan.executable(),
-                rows,
-                &mut self.labels,
-                &self.classes,
-            )?;
+            image::materialize(policy, plan.executable(), rows, &mut self.labels, &classes)?;
             replacement.insert(
                 delta.subscription,
                 Replacement {
+                    classes,
                     delta,
                     views,
                     support,
@@ -797,6 +876,7 @@ impl BrowserCore {
         for (
             id,
             Replacement {
+                classes,
                 delta,
                 views,
                 support,
@@ -814,11 +894,13 @@ impl BrowserCore {
             } = delta;
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
             snapshot.confirmed.finish(true);
-            if let Some(next) = views {
+            if let Some((next, delivered)) = views {
                 snapshot.views = next;
+                snapshot.delivered = delivered;
             }
             snapshot.support = support;
             snapshot.deadlines = deadlines;
+            snapshot.classes = classes;
             if let Some(mut policy) = policy {
                 // A viewer policy refresh can omit static compiler bindings.
                 if policy.children.is_empty() {
@@ -832,6 +914,8 @@ impl BrowserCore {
                 snapshot.confirmed_request_id = id;
                 if let Some(window) = window {
                     snapshot.request.window = window;
+                } else {
+                    snapshot.awaiting_resume = false;
                 }
             }
             snapshot.space_position = space_position;
@@ -954,7 +1038,23 @@ impl BrowserCore {
         now_ms: f64,
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
+        self.gesture_with(gesture, now_ms, false, publish)
+    }
+
+    /// A preview resolves a reviewed invocation at the published cut. It
+    /// reserves no ordinal and publishes neither a paint nor a pending edit.
+    pub fn gesture_with<R>(
+        &mut self,
+        gesture: Gesture,
+        now_ms: f64,
+        preview: bool,
+        publish: impl FnOnce(Submission) -> Result<R, Refusal>,
+    ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
+        if preview && (self.painted != Some((self.last_sequence, time)) || !self.staged.is_empty())
+        {
+            return Err(Refusal::Refused);
+        }
         let mut gesture = gesture;
         let (id, plan, template, row, child) =
             if let Some((id, mount)) = self.subscriptions.mounted(&gesture.instance) {
@@ -1017,6 +1117,9 @@ impl BrowserCore {
             }
             (binding, None)
         };
+        if preview && !matches!(binding.target, EventBindingTarget::Reviewed { .. }) {
+            return Err(Refusal::Refused);
+        }
         let session_local = binding.prediction == Prediction::SessionLocal;
         if !session_local && self.pending.len() >= MAX_PENDING {
             return Err(Refusal::Limit);
@@ -1327,31 +1430,33 @@ impl BrowserCore {
                     Some(target),
                 ),
             };
-            self.pending.push(Pending {
-                id: event_id.clone(),
-                subscription: id,
-                space: request.space.clone(),
-                instance: request.instance.clone(),
-                plan,
-                ordinal,
-                time: session.event_time(),
-                handler,
-                confirmed_mixed,
-                remote_reset: remote.filter(|_| !projected).and_then(|id| {
-                    session_reset(&verified, id, &world, &fields, &self.labels.public())
-                }),
-                args,
-                session_values: session_values.clone(),
-                template,
-                holes: match &binding.prediction {
-                    Prediction::Predict { holes } => holes.clone(),
-                    _ => Default::default(),
-                },
-                allocations: observed.allocations,
-                edits,
-                dependencies: dependencies.clone(),
-                causes: causes.clone(),
-            });
+            if !preview {
+                self.pending.push(Pending {
+                    id: event_id.clone(),
+                    subscription: id,
+                    space: request.space.clone(),
+                    instance: request.instance.clone(),
+                    plan,
+                    ordinal,
+                    time: session.event_time(),
+                    handler,
+                    confirmed_mixed,
+                    remote_reset: remote.filter(|_| !projected).and_then(|id| {
+                        session_reset(&verified, id, &world, &fields, &self.labels.public())
+                    }),
+                    args,
+                    session_values: session_values.clone(),
+                    template,
+                    holes: match &binding.prediction {
+                        Prediction::Predict { holes } => holes.clone(),
+                        _ => Default::default(),
+                    },
+                    allocations: observed.allocations,
+                    edits,
+                    dependencies: dependencies.clone(),
+                    causes: causes.clone(),
+                });
+            }
             Some(Event {
                 subscription: id,
                 id: event_id,
@@ -1375,13 +1480,27 @@ impl BrowserCore {
                 session_values,
             })
         };
-        let result = self.tick_with(now_ms, |render| {
+        // A remote handler has no predicted edits. Keep its dependencies and
+        // session captures pending, and publish only the invocation when every
+        // subscription already reflects the same delivery and clock tick.
+        let unchanged = remote.is_some()
+            && self.painted == Some((self.last_sequence, time))
+            && self.staged.is_empty();
+        let submit = |render: BrowserBatch| {
             publish(Submission {
                 render: render.roots,
                 children: render.children,
                 event,
             })
-        });
+        };
+        if preview {
+            return submit(BrowserBatch::default());
+        }
+        let result = if unchanged {
+            submit(BrowserBatch::default())
+        } else {
+            self.tick_with(now_ms, submit)
+        };
         if session_local {
             let overlay = self.session_local.pop().expect("staged overlay");
             if result.is_ok() {
@@ -1451,6 +1570,7 @@ impl BrowserCore {
         for snapshot in self.snapshots.values_mut() {
             snapshot.deadlines.painted_at = Some(time);
         }
+        self.painted = Some((self.last_sequence, time));
         self.trees = trees;
         self.subscriptions = subscriptions;
         self.staged.clear();
@@ -1487,6 +1607,7 @@ impl BrowserCore {
     }
 
     fn remove_subscription(&mut self, id: u32) {
+        self.painted = None;
         self.trees.remove(id);
         self.snapshots.remove(&id);
         self.presence.retain(|(sub, _), _| *sub != id);
@@ -1531,8 +1652,12 @@ impl BrowserCore {
     // Policy and grant positions are scoped to each space. The contiguous
     // delivery number invalidates dictionary decisions across all spaces.
     fn delivery_policy(&mut self, id: u32) -> Result<BrowserPolicy, Refusal> {
-        let snapshot = self.snapshots.get(&id).ok_or(Refusal::Missing)?;
+        let snapshot = self.snapshots.get_mut(&id).ok_or(Refusal::Missing)?;
+        // Child windows belong to the confirmed snapshot. Event execution
+        // and clearance refresh only need the policy parameters.
+        let mounts = snapshot.policy.mounts.take();
         let mut policy = snapshot.policy.clone();
+        snapshot.policy.mounts = mounts;
         let high = self.watermarks[&snapshot.request.space];
         if high.grants > policy.position.grants || high.policy > policy.position.policy {
             return Err(Refusal::Refused);
@@ -1559,7 +1684,7 @@ impl BrowserCore {
             plan.executable(),
             snapshot.confirmed.rows(&[]),
             &mut self.labels,
-            &self.classes,
+            &snapshot.classes,
         )?;
         apply_session(
             &mut world,
@@ -1749,13 +1874,16 @@ impl BrowserCore {
                 continue;
             }
             let mut world = self.world(&request, &policy)?;
-            let views = &self.snapshots[&request.id].views;
-            let mut delivered = views::restore(verified.executable(), views, &mut self.labels)?;
+            let snapshot = &self.snapshots[&request.id];
+            let views = &snapshot.views;
+            let mut delivered = snapshot.delivered.clone();
             views::overlay(
                 &Evaluator::new(
                     &verified, &world, &session, &identity, &bindings, &authority,
                 ),
                 &policy,
+                &request,
+                &self.session_local,
                 &mut delivered,
                 &mut self.labels,
             )?;
@@ -1763,7 +1891,7 @@ impl BrowserCore {
             if views.contains_key(&(request.view, 0)) {
                 sub.window = ViewWindow::default();
             }
-            let support = &self.snapshots[&request.id].support;
+            let support = &snapshot.support;
             let compose = |world: &World,
                            labels: &mut LabelDictionary,
                            counters: &mut EvalCounters| {
@@ -1809,7 +1937,7 @@ impl BrowserCore {
                 let mut roots = subscriptions.browser_scene(request.id, scene)?;
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);
-                let result = if let Some(mounts) = &policy.mounts {
+                let result = if let Some(mounts) = &snapshot.policy.mounts {
                     trees.windows(
                         request.id,
                         subscriptions,
@@ -1823,7 +1951,7 @@ impl BrowserCore {
                         &mut counters,
                     )
                 } else {
-                    slots::Library::new(self, &mut labels, &policy, &sub, &evaluator, views)
+                    slots::Library::new(self, &mut labels, &policy, &sub, &evaluator, snapshot)
                         .and_then(|library| {
                             trees.refresh(
                                 slots::Paint {
@@ -1974,12 +2102,16 @@ impl Deadlines {
 }
 
 impl BrowserCore {
-    fn deadlines(
+    // A reconnect can replace one baseline and resume another in either order.
+    // Pin only the classes used by this image so a sibling First cannot
+    // reinterpret held rows or drop their expiry information.
+    fn snapshot_labels(
         &self,
         rows: &[ConfirmedRow],
         policy: &BrowserPolicy,
         views: &views::Image,
-    ) -> Result<Deadlines, Refusal> {
+        previous: Option<&Snapshot>,
+    ) -> Result<(Deadlines, PlanTable<u32, TimedLabel>), Refusal> {
         let mut result = Deadlines::default();
         let mut classes = PlanKeys::new();
         for row in rows {
@@ -1992,8 +2124,13 @@ impl BrowserCore {
                 classes.insert(*class);
             }
         }
+        let mut pinned = PlanTable::new();
         for id in classes.iter().chain(policy.bindings.values()) {
-            if let Some(label) = self.classes.get(id) {
+            if let Some(label) = previous
+                .and_then(|s| s.classes.get(id))
+                .or_else(|| self.classes.get(id))
+            {
+                pinned.insert(*id, label.clone());
                 let shape = self.labels.resolve(label).map_err(|_| Refusal::Refused)?;
                 result.include(shape.confidentiality());
             }
@@ -2026,7 +2163,7 @@ impl BrowserCore {
                 }
             }
         }
-        Ok(result)
+        Ok((result, pinned))
     }
 }
 

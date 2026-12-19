@@ -11,6 +11,16 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 
+/// A required input is unavailable or the viewer lost clearance for the projection.
+#[derive(Debug)]
+pub(super) struct UnavailableProjection;
+impl std::fmt::Display for UnavailableProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Projection unavailable")
+    }
+}
+impl std::error::Error for UnavailableProjection {}
+
 /// Replaces refused text with an absent value or a blank required string.
 /// Packing checks the original rows first. The replacement goes through the
 /// same projection and release checks as every other field (CLIENT-62).
@@ -66,6 +76,41 @@ pub(super) struct Read<'a> {
 }
 
 impl Read<'_> {
+    pub(super) fn release_links(
+        &self,
+        plan: &ExecutablePlan,
+        audience: views::LinkAudience,
+        image: &mut views::Image,
+        links: &mut links::LinkWindow,
+        targets: &mut BTreeSet<Target>,
+    ) {
+        if let Some(resolver) = self.host.directory_links.get(&self.actor.id) {
+            links.release_checked(
+                plan,
+                self.actor,
+                audience,
+                Some((
+                    |handle| resolver.inside(self.store, handle),
+                    |url: &str| resolver.outside(url),
+                )),
+                image,
+                targets,
+            );
+            if resolver.busy() {
+                *links = Default::default();
+            }
+        } else {
+            links.release(
+                plan,
+                self.actor,
+                audience,
+                self.host.links.as_deref(),
+                image,
+                targets,
+            );
+        }
+    }
+
     fn check_existence(&self) -> HostResult<()> {
         if !crate::describe::visible(
             self.store,
@@ -128,7 +173,29 @@ impl Read<'_> {
         demand: &mut Demand,
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
-        self.project_at(verified, demand, worlds, false)
+        let actual = self.project_at(verified, demand, worlds, false);
+        if cursor::check_loads() {
+            // Compare complete checked windows, including child mounts, with
+            // a fresh dictionary and no retained rows or query indexes.
+            let mut cold = Demand::new(
+                self.assets,
+                verified.executable(),
+                demand.subscription.clone(),
+                self.policy,
+                self.host.installations[&self.policy.instance]
+                    .selection
+                    .directory
+                    .is_some(),
+            )?;
+            cold.controls.clone_from(&demand.controls);
+            let expected = self.project_at(verified, &mut cold, &mut Worlds::default(), false);
+            assert!(
+                actual.as_ref().map_err(ToString::to_string)
+                    == expected.as_ref().map_err(ToString::to_string),
+                "Incremental projection disagrees with fresh hydration"
+            );
+        }
+        actual
     }
 
     fn project_at(
@@ -142,15 +209,35 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
-        let projection = &mut *worlds.project(
+        let mut projection = worlds.project(
             verified,
-            self.actor.principal,
+            self.host.viewer(
+                self.actor,
+                self.policy.instance,
+                columns::Source::Store(self.store),
+            ),
             self.policy,
             self.labels,
             self.root,
             None,
         )?;
-        self.evaluate_at(verified, demand, projection, historical)
+        demand.targets_read.clear();
+        if self.host.has_instances(self.policy.instance) {
+            demand.cache.park();
+            self.host.compose_inputs(
+                &mut projection,
+                self.actor,
+                self.session,
+                self.policy,
+                self.labels,
+                columns::Source::Store(self.store),
+                &|id| crate::describe::visible(self.store, self.actor.principal, self.labels, id),
+                Some(demand),
+                0,
+            )?;
+        }
+        let (projection, worlds) = projection.split();
+        self.evaluate_at(verified, demand, projection, worlds, historical)
     }
 
     pub(super) fn evaluate(
@@ -158,9 +245,11 @@ impl Read<'_> {
         verified: &commonfabric_core_exec::VerifiedPlan,
         demand: &mut Demand,
         projection: &mut world::Projection,
+        worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
         self.check_existence()?;
-        self.evaluate_at(verified, demand, projection, false)
+        demand.targets_read.clear();
+        self.evaluate_at(verified, demand, projection, worlds, false)
     }
 
     fn evaluate_at(
@@ -168,6 +257,7 @@ impl Read<'_> {
         verified: &commonfabric_core_exec::VerifiedPlan,
         demand: &mut Demand,
         projection: &mut world::Projection,
+        worlds: &mut Worlds,
         historical: bool,
     ) -> HostResult<world::Output> {
         if demand.position != self.policy.position {
@@ -176,6 +266,10 @@ impl Read<'_> {
             demand.position = self.policy.position;
         }
         let plan = verified.executable();
+        if !plan.interface.field_scopes.is_empty() {
+            // Session column edits leave the durable relation revision unchanged.
+            demand.cache.park();
+        }
         let has_text = collaborative::enabled(plan);
         if has_text {
             // A changed position invalidates views of its holder even when
@@ -186,16 +280,20 @@ impl Read<'_> {
         }
         self.roots
             .check_local(self.actor, self.labels, projection.classes.keys().copied())?;
+        self.host
+            .bind_local_roles(plan, self.policy, self.session, projection, |id| {
+                crate::describe::visible(self.store, self.actor.principal, self.labels, id)
+            })?;
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(self.actor, plan, world);
-        homes.track(self.roots, self.actor, plan, self.policy, demand);
+        homes.track(self.roots, self.actor, plan, self.policy, demand, false);
         if !plan.interface.text_contracts.is_empty() {
             demand.cache.park();
         }
-        let result = (|| {
+        let result = (|| -> HostResult<world::Output> {
             for (field, (_, packed)) in &demand.controls {
                 let key = client::session_key(
                     self.policy.instance,
@@ -230,14 +328,15 @@ impl Read<'_> {
                 .iter()
                 .map(|p| commonfabric_core_exec::eval::constant_datum(p, &dictionary.public()))
                 .collect::<Vec<_>>();
-            let mut result = demand
-                .slots
-                .iter()
-                .map(|id| (*id, views::Output::default()))
-                .collect::<views::Image>();
+            let mut result = demand.empty_views();
             let mut applied = BTreeMap::new();
             let mut view_id = request.view;
             let mut step = "provider";
+            let restrict_index = !plan.interface.field_scopes.is_empty()
+                || self.host.installations[&self.policy.instance]
+                    .selection
+                    .scoped();
+            let mut counters = EvalCounters::default();
             let walk = self.store.read_accounted(|snapshot| {
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
@@ -245,7 +344,7 @@ impl Read<'_> {
                 let ready = self
                     .sites
                     .get(&lineage)
-                    .filter(|_| !historical)
+                    .filter(|_| !historical && !restrict_index)
                     .map(|sites| text::ready_sites(snapshot, lineage, request.plan, sites))
                     .transpose()?;
                 let postings = ready.as_deref().map(|sites| {
@@ -286,7 +385,6 @@ impl Read<'_> {
                 }
                 evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
-                let mut counters = EvalCounters::default();
                 let walk = views::walk(plan, request, |id, window| {
                     view_id = id;
                     step = "window";
@@ -296,18 +394,13 @@ impl Read<'_> {
                         .unwrap_or_default();
                     let view = &plan.views[&id];
                     let q = &plan.queries[&view.query];
-                    let args = if window.is_none()
-                        || q.parameters
-                            .iter()
-                            .any(|p| p.source == ParameterSource::Caller)
-                    {
-                        params.as_slice()
-                    } else {
-                        &[]
-                    };
                     let mut evaluate = || {
                         let source = q.nodes.first().and_then(|n| match n.operator {
-                            Operator::Scan { relation } if !historical && !has_text => {
+                            Operator::Scan { relation }
+                                if !historical && !has_text && !restrict_index
+                                    // Indexed reads bypass display-only masking.
+                                    && !demand.display_views.contains(&id) =>
+                            {
                                 Some(indexed::Source::Sqlite(snapshot, key(plan, relation)))
                             }
                             _ => None,
@@ -317,41 +410,20 @@ impl Read<'_> {
                             classes: &projection.classes,
                         });
                         step = "read_view";
-                        let mut output = evaluator.read_view(
+                        let (output, mut packed) = super::window::project_view(
+                            &evaluator,
+                            request,
+                            &display,
                             id,
-                            args,
-                            access,
+                            window,
+                            &params,
                             dictionary,
-                            16_777_216,
                             &mut counters,
+                            access,
+                            demand.projected_only,
+                            demand.project_children,
+                            Refusal::Refused,
                         )?;
-                        step = "window";
-                        if let Some(w) = window {
-                            output = evaluator.template_window(
-                                view.query,
-                                w,
-                                args,
-                                &output,
-                                dictionary,
-                                16_777_216,
-                                &mut counters,
-                            )?;
-                        } else {
-                            if let Some(after) = request.window.after {
-                                let at = output
-                                    .rows
-                                    .iter()
-                                    .position(|r| r.id == after)
-                                    .ok_or(Refusal::Refused)?;
-                                output.rows.drain(..=at);
-                            }
-                            if let Some(count) = request.window.count {
-                                output.rows.truncate(count as usize);
-                            }
-                        }
-                        step = "pack";
-                        let mut packed =
-                            views::pack(&evaluator, &display, id, &output, dictionary)?;
                         if let Some(properties) = demand.text_properties.get(&id) {
                             step = "component_property";
                             redact_properties(
@@ -395,7 +467,7 @@ impl Read<'_> {
                             session: self.actor.id.0,
                             id: u64::from(request.id),
                         };
-                        let value = demand
+                        demand
                             .cache
                             .acquire(key, consumer, self.policy.time, 0, &current, |_| Cached {
                                 value: evaluate(),
@@ -409,15 +481,16 @@ impl Read<'_> {
                                 ranges: vec![],
                                 bytes: 0,
                             })
-                            .clone()?;
-                        result.insert((id, slot), value.clone());
-                        value
+                            .clone()?
                     } else {
                         evaluate()?
                     };
                     step = "restore";
-                    let mut restored =
-                        views::restore(plan, &BTreeMap::from([((id, slot), rows)]), dictionary)?;
+                    let mut window = BTreeMap::from([((id, slot), rows)]);
+                    let mut restored = views::restore(plan, &window, dictionary)?;
+                    if demand.remote.contains(&id) {
+                        result.insert((id, slot), window.pop_first().expect("single window").1);
+                    }
                     Ok(restored
                         .remove(&(view.query, slot))
                         .ok_or(Refusal::Missing)?
@@ -437,6 +510,29 @@ impl Read<'_> {
                 }
                 Ok(walk)
             })?;
+            if matches!(walk, Err(Refusal::Refused))
+                && demand.projected_only
+                && counters.clearance_denied
+            {
+                return Err(Box::new(UnavailableProjection));
+            }
+            if matches!(walk, Err(Refusal::InvalidInput | Refusal::Missing))
+                && self.host.has_instances(self.policy.instance)
+                && world
+                    .member_unavailable
+                    .values()
+                    .any(|v| matches!(*v.value, commonfabric_core_exec::Value::Bool(true)))
+            {
+                return Err(Box::new(UnavailableProjection));
+            }
+            if matches!(walk, Err(Refusal::Refused))
+                && demand.projected_only
+                && counters
+                    .refused_wish
+                    .is_some_and(|id| demand.wishes.contains(&id))
+            {
+                return Err(Box::new(roots::WishRefused));
+            }
             walk.map_err(|e| Failure::new(step, e).at("projection", view_id))?;
             let evaluator = Evaluator::new(
                 verified,
@@ -446,34 +542,74 @@ impl Read<'_> {
                 &bindings,
                 &authority,
             );
-            views::check(evaluator, request, display, &result, dictionary)
-                .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
             let audience = views::LinkAudience::new(self.store.members());
-            if let Some(resolver) = self.host.directory_links.get(&self.actor.id) {
-                demand.links.release_checked(
-                    plan,
-                    self.actor,
-                    audience,
-                    Some((
-                        |handle| resolver.inside(self.store, handle),
-                        |url: &str| resolver.outside(url),
-                    )),
-                    &mut result,
-                    &mut demand.targets_read,
+            let mounts = if demand.project_children {
+                // A mounted reader shares one authorized snapshot per projection.
+                // The parent browser policy receives only its own inputs.
+                let roster = std::cell::OnceCell::new();
+                let with_members = |labels: &LabelDictionary| {
+                    roster
+                        .get_or_init(|| {
+                            let auth = self.roots.sessions.get(&self.actor.id)?;
+                            if !auth.cap().can_read() || auth.live(crate::lifecycle::now()).is_err()
+                            {
+                                return None;
+                            }
+                            let mut mounted = self.policy.clone();
+                            mounted.space_members =
+                                self.roots.roles.participants(self.actor.principal)?;
+                            Some(mounted.session(self.session, 0, labels).ok()?.0)
+                        })
+                        .as_ref()
+                };
+                let owners = views::checked_owners(
+                    &evaluator,
+                    request,
+                    display.clone(),
+                    &result,
+                    dictionary,
+                )
+                .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
+                let previous = demand.leaves.begin(
+                    session.clearance(),
+                    &display,
+                    self.host.publication.role_revision,
                 );
-                if resolver.busy() {
-                    demand.links = Default::default();
-                }
+                let mut children = mounts::Windows {
+                    owners: Some(owners),
+                    previous,
+                    read: self,
+                    demand,
+                    worlds,
+                    applied: &mut applied,
+                    mounts: vec![],
+                };
+                mounts::collect(
+                    &mut children,
+                    &evaluator,
+                    request,
+                    &display,
+                    &result,
+                    dictionary,
+                    0,
+                    0,
+                    audience,
+                    &with_members,
+                )
+                .ok_or("Child projection unavailable")?;
+                Some(children.mounts)
             } else {
-                demand.links.release(
-                    plan,
-                    self.actor,
-                    audience,
-                    self.host.links.as_deref(),
-                    &mut result,
-                    &mut demand.targets_read,
-                );
-            }
+                views::check(evaluator, request, display, &result, dictionary)
+                    .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
+                None
+            };
+            self.release_links(
+                plan,
+                audience,
+                &mut result,
+                &mut demand.links,
+                &mut demand.targets_read,
+            );
             // The browser overlays its local drafts on direct editor copies.
             // Release reconstructs session singletons at their declared defaults.
             // After checking the live sinks, send that baseline for private
@@ -513,7 +649,7 @@ impl Read<'_> {
                     restore_editor(output, *column, control, default);
                 }
             }
-            Ok((result, applied))
+            Ok((result, applied, mounts))
         })();
         world.rows.extend(saved);
         result
@@ -583,6 +719,9 @@ fn retained_image(
 
     let store = read.store();
     let mut relations = demand.relations.clone();
+    if demand.project_children {
+        relations.extend(&demand.captures);
+    }
     for view in &demand.mounted {
         relations.extend(demand::collections(
             plan,
@@ -660,6 +799,17 @@ impl ExecSpaceCore {
         sub: u32,
         requested: crate::protocol::Positions,
     ) -> HostResult<crate::protocol::FrameMessage> {
+        self.resume_window(read, actor, sub, requested, false)
+    }
+
+    pub(crate) fn resume_window(
+        &self,
+        read: CoreRead,
+        actor: ActingSession,
+        sub: u32,
+        requested: crate::protocol::Positions,
+        same_session: bool,
+    ) -> HostResult<crate::protocol::FrameMessage> {
         let host = &self.bindings;
         let peer = host
             .peers
@@ -670,18 +820,37 @@ impl ExecSpaceCore {
         let subscription = current.subscription.clone();
         let verified = host.assets.entries[&subscription.plan].installed.verified();
         let plan = verified.executable();
-        let mut policy = host.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
-        let mut demand = Demand::new(&host.assets, plan, subscription.clone(), &policy)?;
+        let mut policy = host.policy(
+            subscription.instance.as_slice().try_into()?,
+            plan,
+            read.labels,
+            actor,
+            policy_time(read.sequencer)?,
+        )?;
+        let mut demand = Demand::new(
+            &host.assets,
+            plan,
+            subscription.clone(),
+            &policy,
+            host.installations[&policy.instance]
+                .selection
+                .directory
+                .is_some(),
+        )?;
         // These inputs have no historical representation in the row log.
         if collaborative::enabled(plan)
-            || !host.seed.members.is_empty()
+            || host.has_instances(policy.instance)
+            || plan.reads_membership()
+            || demand.project_children
+            || !host.installations[&policy.instance].members.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())
+            || !plan.interface.field_scopes.is_empty()
             || !current.controls.is_empty()
         {
             return Err("Subscription requires a fresh baseline".into());
         }
         let old = retained_image(&read, requested, policy.partition, plan, &demand)?;
-        let (views, applied) = Read {
+        let (views, applied, mounts) = Read {
             roots: &host.roots,
             sites: &host.sites,
             assets: &host.assets,
@@ -696,17 +865,61 @@ impl ExecSpaceCore {
             store: read.store(),
         }
         .project_at(&verified, &mut demand, &mut Worlds::default(), true)?;
-        host.bind_slots(&mut policy, &demand, &applied)?;
-        let rows = world::rows(
+        policy.mounts = mounts;
+        let inputs = policy.inputs.clone();
+        let mut rows = world::rows(
             old.sequenced(),
             plan,
-            actor.principal,
+            host.reader(actor.principal, policy.instance),
             demand.relations.iter().copied(),
         )?;
-        let support = demand.support(old.sequenced(), plan, actor.principal, &rows)?;
+        rows.extend(demand.prediction_rows(
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &peer.session,
+            },
+            old.sequenced(),
+            host.reader(actor.principal, policy.instance),
+            read.labels,
+            &views,
+        )?);
+        host.bind_slots(&mut policy, &demand, &applied, &rows)?;
+        let support = demand.support(
+            old.sequenced(),
+            plan,
+            host.reader(actor.principal, policy.instance),
+            &rows,
+        )?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
-        let classes = classes.into_iter().collect::<Vec<_>>();
+        // Positions carry no record of the old reads-for delegation. Only
+        // another user's identity can change exposure under redact_for_viewer.
+        let depends_on_reader = |atom: &Atom| matches!(atom, Atom::User(id) | Atom::DisplayableToUser(id) if id != &peer.session.principal);
+        let resume_classes = |classes: BTreeMap<u32, Label>| -> HostResult<Vec<_>> {
+            if !same_session
+                && classes.values().any(|label| {
+                    label
+                        .confidentiality
+                        .iter()
+                        .flatten()
+                        .any(depends_on_reader)
+                        || label.integrity.iter().any(|atom| {
+                            matches!(
+                                atom,
+                                IntegrityAtom::PolicyCertified {
+                                    enforcer: Some(enforcer),
+                                    ..
+                                } if depends_on_reader(enforcer)
+                            )
+                        })
+                })
+            {
+                return Err("Label exposure requires a fresh baseline".into());
+            }
+            Ok(classes.into_iter().collect())
+        };
+        let classes = resume_classes(classes)?;
         let reader = take_reader(&mut policy);
         let baseline = client::First {
             policy: policy.clone(),
@@ -735,13 +948,25 @@ impl ExecSpaceCore {
         if !changes.is_empty() {
             projections.insert(sub, changes);
         }
+        policy.inputs = inputs;
         let root = host.root.as_ref().ok_or("Missing current image")?;
-        let rows = world::rows(
+        let mut rows = world::rows(
             root,
             plan,
-            actor.principal,
+            host.reader(actor.principal, policy.instance),
             current.relations.iter().copied(),
         )?;
+        rows.extend(current.prediction_rows(
+            Release {
+                plan: &verified,
+                policy: &policy,
+                session: &peer.session,
+            },
+            root,
+            host.reader(actor.principal, policy.instance),
+            read.labels,
+            next_views,
+        )?);
         let mut remaining = baseline
             .rows
             .iter()
@@ -772,7 +997,13 @@ impl ExecSpaceCore {
                 id: row.row.id,
             });
         }
-        host.bind_slots(&mut policy, current, &current.applied)?;
+        policy.mounts = peer
+            .recipient
+            .policy(sub)
+            .ok_or("Missing current policy")?
+            .mounts
+            .clone();
+        host.bind_slots(&mut policy, current, &current.applied, &rows)?;
         let release = Release {
             plan: &verified,
             session: &peer.session,
@@ -802,7 +1033,7 @@ impl ExecSpaceCore {
         for row in peer.recipient.support(sub) {
             classes.extend(table(read.labels, &policy, std::slice::from_ref(row))?);
         }
-        let classes = classes.into_iter().collect::<Vec<_>>();
+        let classes = resume_classes(classes)?;
         let delivery = checked(with_release_reader(reader.clone(), || {
             CheckedFrame::check_views(
                 &frame,

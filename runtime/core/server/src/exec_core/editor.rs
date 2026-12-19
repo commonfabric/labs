@@ -40,10 +40,14 @@ impl BrowserBindings {
         actor: ActingSession,
         editor: Editor,
         hash: PlanHash,
+        instance: &[u8],
     ) -> Option<InputId> {
         let demand = self.demand_for(actor, editor)?;
         let view = ViewId(editor.view);
-        if demand.subscription.plan != hash || !demand.mounted.contains(&view) {
+        if demand.subscription.instance != instance
+            || demand.subscription.plan != hash
+            || !demand.mounted.contains(&view)
+        {
             return None;
         }
         let plan = self.assets.root(hash)?.installed.verified();
@@ -86,11 +90,17 @@ impl ExecSpaceCore {
             .ok_or("Missing subscription")?;
         let hash = demand.subscription.plan;
         let input = host
-            .editor_input(actor, editor, hash)
+            .editor_input(actor, editor, hash, &demand.subscription.instance)
             .ok_or("Unknown editor")?;
         let verified = self.assets.entries[&hash].installed.verified();
         let plan = verified.executable();
-        let policy = host.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
+        let policy = host.policy(
+            demand.subscription.instance.as_slice().try_into()?,
+            plan,
+            read.labels,
+            actor,
+            policy_time(read.sequencer)?,
+        )?;
         if !host.roots.can_read(actor)
             || !crate::describe::visible(
                 read.store(),
@@ -103,7 +113,11 @@ impl ExecSpaceCore {
         }
         let projection = &mut *read.worlds.project(
             &verified,
-            actor.principal,
+            host.viewer(
+                actor,
+                policy.instance,
+                columns::Source::Store(read.sequencer.store()),
+            ),
             &policy,
             read.labels,
             host.root.as_ref().ok_or("Missing image")?,
@@ -282,16 +296,5 @@ impl EditorProjection<'_> {
             len,
             updates,
         })
-    }
-}
-
-impl Receipts {
-    pub(crate) fn editor_event(
-        &mut self,
-        snapshot: &binding::Snapshot<'_>,
-        generation: u64,
-        key: Retry,
-    ) -> binding::Result<Option<commonfabric_core_store::log::LoggedEvent>> {
-        self.index.lookup(snapshot, generation, key)
     }
 }

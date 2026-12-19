@@ -298,6 +298,7 @@ impl BrowserCore {
                 rows.insert(number, (name.as_str().into(), value));
             }
         }
+        self.painted = None;
         self.presence.insert((sub, field), rows);
         Ok(())
     }

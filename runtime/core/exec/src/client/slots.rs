@@ -408,8 +408,9 @@ impl<'a> Library<'a> {
         policy: &'a BrowserPolicy,
         request: &'a Subscription,
         evaluator: &Evaluator<'a>,
-        image: &views::Image,
+        snapshot: &super::Snapshot,
     ) -> Result<Self, Refusal> {
+        let image = &snapshot.views;
         let mut bases = PlanTable::new();
         let mut minimum = Vec::new();
         let mut pending = vec![request.plan];
@@ -448,7 +449,7 @@ impl<'a> Library<'a> {
             // An unmounted creation site can require policies supplied only by
             // a future instance. Retain its exact refusal for any attempted
             // mount, including it in provider ambiguity checks in the meantime.
-            let base = crate::cfc::resolve(plan, &evidence, &core.classes, labels, &mut world)
+            let base = crate::cfc::resolve(plan, &evidence, &snapshot.classes, labels, &mut world)
                 .map(|_| world);
             bases.insert(hash, base);
         }

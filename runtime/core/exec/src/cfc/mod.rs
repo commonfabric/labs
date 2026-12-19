@@ -603,7 +603,9 @@ pub(crate) fn field_write_policy(
 
 /// Resolves static declarations locally and dynamic declarations from the
 /// authenticated bindings at this position. Missing evidence fails closed.
-pub(crate) fn resolve(
+/// Start with a fresh world or refresh the same declarations and bindings
+/// after only the clock or consumed evidence position advanced.
+pub fn resolve(
     plan: &ir::ExecutablePlan,
     policy: &crate::client::BrowserPolicy,
     classes: &ir::PlanTable<u32, TimedLabel>,

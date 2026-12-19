@@ -33,7 +33,11 @@ struct QueryMask;
 #[cfg(not(target_arch = "wasm32"))]
 mod lookup;
 #[cfg(not(target_arch = "wasm32"))]
+mod slice;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use lookup::LookupCache;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use slice::Slices;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod postings;
 mod search;
@@ -112,9 +116,12 @@ pub(super) fn evaluate(
     #[cfg(not(target_arch = "wasm32"))] grouped_counts: Option<BTreeMap<Id, i64>>,
 ) -> Result<QueryOutput, Refusal> {
     #[cfg(not(target_arch = "wasm32"))]
-    let original = evaluator.mounted.map(|_| (counts.clone(), branch.clone()));
+    let original = (evaluator.mounted.is_some() || evaluator.slice_view == Some(query))
+        .then(|| (counts.clone(), branch.clone()));
     counts.query_evaluations += 1;
     counts.unavailable = None;
+    counts.refused_wish = None;
+    counts.clearance_denied = false;
     let mut read = Read {
         evaluator,
         observation: branch,
@@ -140,17 +147,18 @@ pub(super) fn evaluate(
         && let Some((before, branch)) = original
     {
         *read.counts = before;
-        return recompute(
+        return evaluate(
             &Evaluator {
                 mounted: None,
+                slice_view: None,
                 ..*evaluator
             },
-            query,
-            arguments,
+            (query, arguments, display),
             branch,
             read.labels,
             budget,
             read.counts,
+            None,
         );
     }
     // Comparisons and operation-library calls charge the shared meter directly.
@@ -271,6 +279,7 @@ impl Read<'_, '_> {
             .can_access_id(clearance, label)
             .map_err(|_| Refusal::Refused)?
         {
+            self.counts.clearance_denied = true;
             return Err(cfc::Cause::Clearance.refused());
         }
         Ok(())
@@ -280,6 +289,7 @@ impl Read<'_, '_> {
         if !cfc::readable(value, self.evaluator.session.clearance(), self.labels)
             .map_err(|_| Refusal::Refused)?
         {
+            self.counts.clearance_denied = true;
             return Err(cfc::Cause::Clearance.refused());
         }
         self.observe(&value.label)
@@ -363,6 +373,15 @@ impl Read<'_, '_> {
                     .guards
                     .iter()
                     .any(|g| g.parameter == input.parameter && g.path == input.path)
+            })
+            .inspect(|entry| {
+                if entry.path.is_empty()
+                    && let ParameterSource::Input { input } = params[&entry.parameter].0.source
+                    && self.evaluator.plan.inputs[&input].wish.is_some()
+                    && !self.evaluator.world.inputs.contains_key(&input)
+                {
+                    self.counts.refused_wish = Some(input);
+                }
             })
             .filter_map(|input| crate::availability::Unavailable::from_datum(&input.reason));
         if let Some(reason) = crate::availability::Unavailable::first(reasons) {
@@ -653,6 +672,30 @@ impl Read<'_, '_> {
             }
             self.charge(rows.len())?;
             results.push(rows);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if results.is_empty()
+            && end >= 2
+            && demand[0].uses == 1
+            && demand[1].uses == 1
+            && demand[2].uses != 0
+            && self.evaluator.slice_view == Some(id)
+        {
+            let saved = (
+                self.observation.clone(),
+                self.counts.clone(),
+                self.fuel.remaining(),
+                self.row_bytes,
+            );
+            if let Some(rows) = self.indexed_slice(query, &params) {
+                results.extend([vec![], vec![], rows]);
+            } else {
+                self.omitted_fuel = 0;
+                self.observation = saved.0;
+                *self.counts = saved.1;
+                self.fuel = Fuel::new(saved.2);
+                self.row_bytes = saved.3;
+            }
         }
         let mut filtered: Option<Rows> = None;
         for (i, node) in query
@@ -998,7 +1041,12 @@ impl Read<'_, '_> {
                 }
                 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
                 if arguments.is_empty() && self.evaluator.plan.inputs[input].wish.is_some() {
-                    let output = self.evaluator.wish_rows(*input, self.labels)?;
+                    let output =
+                        self.evaluator
+                            .wish_rows(*input, self.labels)
+                            .inspect_err(|_| {
+                                self.counts.refused_wish = Some(*input);
+                            })?;
                     return self.bound_output(output);
                 }
                 let mut values = PlanTable::new();

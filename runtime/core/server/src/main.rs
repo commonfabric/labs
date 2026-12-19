@@ -2,6 +2,11 @@
 
 #![deny(unsafe_code)]
 
+// Projection workers allocate and return rows across thread boundaries.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(target_arch = "wasm32")]
 fn main() {}
 

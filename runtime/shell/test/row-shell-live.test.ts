@@ -26,8 +26,6 @@ import {
   encodeSpaceMessage,
   type EventMessage,
   type EventOutcome,
-  FrameReader,
-  FrameWriter,
   genesisSigningBytes,
   inviteArguments,
   outcomeQuery,
@@ -42,7 +40,6 @@ import {
   committed,
   receive,
 } from "../../client/conformance/matrix.ts";
-import { readValue } from "../../client/src/protocol/outcome.ts";
 import { provision } from "../../client/demo/serve.ts";
 import { run, withServer } from "../../client/integration/browser.ts";
 import {
@@ -71,7 +68,7 @@ import {
   joinRowSpace,
   leaveRowSpace,
   membershipTarget,
-  personalDirectory,
+  openDirectory,
   resumeRun,
 } from "../src/row/mod.ts";
 import { installGlobals } from "./browser-globals.ts";
@@ -689,13 +686,12 @@ async function checkOutsider(
   );
 }
 
-/** The single-space engine addresses handlers directly. The directory uses verbs. */
+/** Opens Home on the same connection used for projected reads and verb calls. */
 async function openPersonal(
   d: Deployment,
   home: Installed,
   device: DeviceIdentity,
   lock: {
-    handlers: { active: Record<string, number> };
     views: { active: Record<string, number> };
   },
 ) {
@@ -715,68 +711,9 @@ async function openPersonal(
     const first = await driver.subscribe(1, undefined, { instance, view });
     expect(first.kind).toBe("first");
     const description = await driver.describe(instance);
+    expect(description.planHash).toBe(home.planHash);
     driver.unsubscribe(1);
-    const personal = personalDirectory({
-      principal: device.principal,
-      description,
-      async read(view) {
-        const exp = description.exports.find((e) =>
-          e.id === view && e.kind !== "verb"
-        )!;
-        const slot = lock.views.active["entry#Home." + exp.name];
-        const first = await driver.subscribe(2, undefined, {
-          instance,
-          view: slot,
-          once: true,
-        });
-        if (first.kind !== "first") throw new Error("Missing Home baseline");
-        // The engine supplies the session and executable coordinates followed by
-        // private state and one view. Check the coordinates before projecting it.
-        const ids = new FrameReader(first.identifiers, "payload");
-        ids.identifier();
-        expect(ids.text()).toBe(device.principal);
-        expect(ids.identifier()).toBe(home.space);
-        expect(ids.identifier()).toBe(instance);
-        expect(ids.bytes(32).toHex()).toBe(description.planHash);
-        expect(ids.u32()).toBe(slot);
-        const rows = new FrameReader(first.rows, "payload");
-        // Skip each state row (relation, id, version, label, optional occurrence
-        // and expiry) and its labeled fields. The remaining bytes are view edits.
-        rows.list(() => {
-          rows.bytes(48);
-          if (rows.bool()) rows.u64();
-          if (rows.bool()) rows.u64();
-          rows.list(() => {
-            rows.bytes(8);
-            if (rows.bool()) readValue(rows);
-          });
-        });
-        const body = new FrameWriter("payload");
-        body.u32(0);
-        body.bytes(rows.rest());
-        const metadata = new FrameWriter("payload");
-        metadata.u32(2);
-        metadata.bytes(Uint8Array.fromHex(instance));
-        metadata.bytes(Uint8Array.fromHex(description.planHash));
-        metadata.u32(view);
-        metadata.u8(0);
-        return decodeRows(
-          { ...first, identifiers: metadata.finish(), rows: body.finish() },
-          2,
-          description,
-        );
-      },
-      invoke(name, args, id) {
-        const handler = lock.handlers.active["model.ts#" + name] ??
-          lock.handlers.active["inbox.ts#" + name];
-        return driver.invoke(
-          driver.event(handler, args, id, {
-            instance,
-            planHash: home.planHash,
-          }),
-        );
-      },
-    });
+    const personal = await openDirectory(driver, device.principal, instance);
     return { ...connection, personal };
   } catch (error) {
     await connection[Symbol.asyncDispose]();

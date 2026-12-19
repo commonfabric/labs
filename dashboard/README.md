@@ -1019,24 +1019,29 @@ place. While the system asks for reduced motion, and when the board is shown
 afresh, slots change at once.
 
 The controller that sizes the `cf-spot` fleet (`tofu/ci-runners` in the infra
-repository) streams a report of each of its passes, which the server reads
-(`runner-controller.ts`) and passes to every page. While the dashboard is
-connected to the controller, the `cf-spot` box shows the VMs its latest pass
-that succeeded named as idle, as booting, and as neither, rather than the idle
-runners GitHub lists, while that pass ended as recently as the controller must
-report for the dashboard to count as connected, so for up to five minutes of
-failed passes, or eleven for a controller that only observes, and holds a place
-for each VM it had asked for that the cloud provider had not yet made. A machine
-running a job is busy, whatever the pass said of it. A VM the pass named as
-neither idle nor booting that runs no job the page knows of still counts against
-the fleet's ceiling, and its place is not free, until a later pass deletes it,
-which frees the place for another VM. Such a VM is finishing if the page showed
-it running a job: its job has ended, and the controller has yet to delete it.
-The page remembers that while the controller names the VM as neither idle nor
-booting, and, while it shows the box without a report, while the VM keeps its
-place. Otherwise the VM is unknown: the page does not know what it is doing, as
-for a VM whose job the page has not yet heard of, or one whose job ended before
-the page opened. A job running on a machine the page cannot name runs on one of
+repository) streams a report of each of its passes, and of each VM as soon as it
+deletes it, by a pass or as the VM's job completes, which the server reads
+(`runner-controller.ts`) and passes to every page. A VM so deleted leaves the
+lists of the pass the page holds at once, as if that pass had not named it, and
+the pass the controller opens each connection with leaves out the VMs deleted
+since it, so that those deleted while the dashboard was away are gone too, even
+when a pass has failed since. While the dashboard is connected to the
+controller, the `cf-spot` box shows the VMs its latest pass that succeeded named
+as idle, as booting, and as neither, rather than the idle runners GitHub lists,
+while that pass ended as recently as the controller must report for the
+dashboard to count as connected, so for up to five minutes of failed passes, or
+eleven for a controller that only observes, and holds a place for each VM it had
+asked for that the cloud provider had not yet made. A machine running a job is
+busy, whatever the pass said of it. A VM the pass named as neither idle nor
+booting that runs no job the page knows of still counts against the fleet's
+ceiling, and its place is not free, until the controller deletes it, which frees
+the place for another VM. Such a VM is finishing if the page showed it running a
+job: its job has ended, and the controller has yet to delete it. The page
+remembers that while the controller names the VM as neither idle nor booting,
+and, while it shows the box without a report, while the VM keeps its place.
+Otherwise the VM is unknown: the page does not know what it is doing, as for a
+VM whose job the page has not yet heard of, or one whose job ended before the
+page opened. A job running on a machine the page cannot name runs on one of
 these VMs, unknown ones first, and stands for it: the job has a place of its
 own, and that VM has none. A machine missing from the controller's latest report
 is gone, and leaves its place empty, when the controller names all its VMs. With

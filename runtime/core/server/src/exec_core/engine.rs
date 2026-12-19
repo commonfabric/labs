@@ -495,6 +495,10 @@ impl LoadedInstance {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn pages(&self) -> Arc<super::cursor::Pages> {
+        self.bindings.pages.clone()
+    }
+
     /// The application verifies dynamic instance plans outside the configured
     /// installation. Share the same leases for their authenticated bindings.
     pub(crate) fn track_directory_instance(
@@ -562,17 +566,22 @@ impl ExecSpaceCore {
                         && self
                             .bindings
                             .installations
-                            .get(&root.lineage)
+                            .get(root.id.as_bytes())
                             .is_some_and(|state| {
                                 &state.descriptor == current && state.owner == *root.id.as_bytes()
                             })
                 }
-                None => !self.bindings.installations.contains_key(&root.lineage),
+                None => !self.bindings.installations.contains_key(root.id.as_bytes()),
             }
         {
             return Ok(());
         }
-        let assets = match PlanAssets::from_store(store, root.plan) {
+        let assets = if descriptor.is_some() {
+            PlanAssets::directory(core, Some(root))
+        } else {
+            PlanAssets::from_store(store, root.plan)
+        };
+        let assets = match assets {
             Ok(assets) => assets,
             Err(error) => {
                 use commonfabric_core_verify::PlanRejection;
@@ -597,7 +606,7 @@ impl ExecSpaceCore {
                 assets.entries[&root.plan].installed.verified().executable(),
             )?;
             self.configure_directory(assets, vec![PrincipalId(space)], seed);
-            self.bind_directory_instances(core);
+            self.bind_directory_instances(core)?;
             self.bindings.preflight(store)?;
             self.image = self.bindings.load(store)?;
         } else {
@@ -742,6 +751,7 @@ impl ExecSpaceCore {
         store: &Store,
         report: &BatchReport,
     ) -> HostResult<()> {
+        self.bindings.pages.advance(report);
         let image = self.image.as_mut().ok_or("Missing directory image")?;
         let before = image.sequenced().positions().batch;
         if before.checked_add(1) != Some(report.durable.batch) && before != report.durable.batch {
@@ -967,6 +977,27 @@ impl ExecSpaceCore {
         Ok(())
     }
 
+    /// Sequences authenticated exports against the same image as UI events.
+    /// The row protocol keeps the original invocation target for redelivery.
+    pub(crate) fn submit_verbs(
+        &mut self,
+        sequencer: &mut Sequencer<'_>,
+        events: Vec<QueuedEvent>,
+        handler: &mut dyn commonfabric_core_store::sequencer::BatchHandler,
+        options: BatchOptions<'_>,
+    ) -> binding::Result<BatchReport> {
+        let image = self
+            .image
+            .as_mut()
+            .ok_or(binding::Error::Format("Missing verb image"))?;
+        let count = events.len();
+        let report = sequencer.submit_with_image(events, handler, options, image)?;
+        if let Some(observer) = &self.observer {
+            observer(count, sequencer.store().take_work());
+        }
+        Ok(report)
+    }
+
     /// Runs the directory's authenticated handler, including the commit
     /// checker and plane writer for reviewed claims, on the open image.
     /// Callers retain the original signed inputs and row-client outcomes.
@@ -977,10 +1008,7 @@ impl ExecSpaceCore {
         handler: &mut impl commonfabric_core_store::sequencer::BatchHandler,
         options: BatchOptions<'_>,
     ) -> HostResult<(BatchReport, BatchDelivery)> {
-        let image = self.image.as_mut().ok_or("Missing image")?;
-        let report = resources
-            .sequencer
-            .submit_with_image(events, handler, options, image)?;
+        let report = self.submit_verbs(resources.sequencer, events, handler, options)?;
         let delivery = self.row_committed(resources, &report, Default::default())?;
         Ok((report, delivery))
     }
@@ -994,6 +1022,7 @@ impl ExecSpaceCore {
         report: &BatchReport,
         exports: BTreeMap<Text, PublishedExport>,
     ) -> HostResult<BatchDelivery> {
+        self.bindings.pages.advance(report);
         let image = self.image.as_mut().ok_or("Missing image")?;
         let head = &report.durable;
         if head != resources.sequencer.durable() {

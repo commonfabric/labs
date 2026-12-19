@@ -412,12 +412,28 @@ impl Value {
         value
     }
 
-    /// Compares scalar keys using same-value-zero, including undefined.
+    /// Compares key contents with SameValueZero. Callers observe labels separately.
+    /// Ordinary datum equality still distinguishes labels and signed zeros.
     pub(crate) fn same_key(&self, other: &Self) -> bool {
         match (self.key_payload(), other.key_payload()) {
             (Self::Number(a), Self::Number(b)) => {
                 let (a, b) = (f64::from_bits(a.bits()), f64::from_bits(b.bits()));
                 commonfabric_core_oplib::collections::number_equal(a, b, true)
+            }
+            (Self::Record(a), Self::Record(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((k, x), (l, y))| k == l && x.value.same_key(&y.value))
+            }
+            (Self::Object(a), Self::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((k, x), (l, y))| k == l && x.value.same_key(&y.value))
+            }
+            (Self::Array(a), Self::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.value.same_key(&y.value))
             }
             (left, right) => left == right,
         }
@@ -496,6 +512,38 @@ fn union_scalar_keys_agree_in_scans_and_indexes() {
     }
     assert!(!zero.same_key(&text));
     assert!(ScalarKey::new(&zero) != ScalarKey::new(&text));
+}
+
+#[test]
+fn record_keys_compare_nested_values_independently_of_labels() {
+    use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
+
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let secret = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::Expires(5)]],
+            ..Label::default()
+        })
+        .unwrap();
+    let record = |field, n, label| {
+        let number = Datum::new(Value::Number(Number::new(n)), label);
+        let item = Datum::new(Value::Some(number), public.clone());
+        Value::Record(PlanTable::from([(
+            field,
+            Datum::new(Value::Array(vec![item]), public.clone()),
+        )]))
+    };
+    let zero = record(1, 0.0, public.clone());
+    let labeled = record(1, 0.0, secret.clone());
+    assert_ne!(zero, labeled);
+    assert!(zero.same_key(&labeled));
+    assert!(zero.same_key(&record(1, -0.0, public.clone())));
+    assert!(record(1, f64::NAN, secret.clone()).same_key(&record(1, f64::NAN, public.clone())));
+    assert!(!zero.same_key(&record(1, 1.0, secret.clone())));
+    assert!(!zero.same_key(&record(2, 0.0, secret)));
+    assert!(!zero.same_key(&Value::Record(PlanTable::new())));
+    assert!(ScalarKey::new(&zero).is_none());
 }
 
 #[test]

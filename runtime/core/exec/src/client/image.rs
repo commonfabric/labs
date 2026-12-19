@@ -614,6 +614,16 @@ pub(crate) fn parse_id(bytes: &[u8; 32]) -> Id {
     Id::from_bytes(*bytes)
 }
 
+/// Decodes a self-contained field with its resolved label on every component.
+pub fn decode_field(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    value: Stored,
+    label: &TimedLabel,
+) -> Result<Datum, Refusal> {
+    decode(plan, ty, value, label, &PlanTable::new(), 0)
+}
+
 pub(super) fn decode(
     plan: &ExecutablePlan,
     ty: TypeId,

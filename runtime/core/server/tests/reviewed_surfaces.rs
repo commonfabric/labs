@@ -145,11 +145,13 @@ fn sign(payload: &serde_json::Value, signer: u8) -> Vec<u8> {
 }
 
 struct MountedAction {
+    view: u32,
     review: Review,
     binding: TemplateReview,
     hash: [u8; 32],
     verb: u32,
     saved: u32,
+    lock: PlanLock,
 }
 
 async fn mount(
@@ -157,8 +159,17 @@ async fn mount(
     root: bool,
     policy: impl FnOnce(serde_json::Value) -> serde_json::Value,
 ) -> (Server, Socket, Socket, MountedAction) {
+    mount_source(dir, root, policy, SOURCE).await
+}
+
+async fn mount_source(
+    dir: &Path,
+    root: bool,
+    policy: impl FnOnce(serde_json::Value) -> serde_json::Value,
+    source: &str,
+) -> (Server, Socket, Socket, MountedAction) {
     let entry = "main.tsx".to_owned();
-    let modules = std::collections::BTreeMap::from([(entry.clone(), SOURCE.to_owned())]);
+    let modules = std::collections::BTreeMap::from([(entry.clone(), source.to_owned())]);
     let CompileResponse::Analyzed {
         executable: Some(compiled),
         ..
@@ -185,7 +196,7 @@ async fn mount(
     let template = plan.templates.values().next().unwrap();
     let template_hash = template_hash(template).unwrap();
     let mut settings = policy(json!({
-        "plan": hex::encode(hash), "verb": export.handler.0,
+        "plan": hex::encode(hash), "kind": "template", "verb": export.handler.0,
         "template": hex::encode(template_hash), "action": "0",
         "purpose": "save", "inputs": {"0": "detail"}
     }));
@@ -245,11 +256,13 @@ async fn mount(
         owner,
         browser,
         MountedAction {
+            view: template.view.0,
             review,
             binding,
             hash,
             verb: verb.0,
             saved: saved.0,
+            lock: compiled.updated_lock,
         },
     )
 }
@@ -259,6 +272,27 @@ fn endorse_plan(surface: serde_json::Value) -> serde_json::Value {
 }
 
 impl MountedAction {
+    async fn resume(&self, addr: SocketAddr) -> (Socket, ServerMessage) {
+        let mut reconnect = socket::authenticate(addr, 10, 1).await;
+        let request = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id: 1,
+            request_id: 42,
+            space: self.review.space_id.to_vec(),
+            instance: self.binding.owning_row.to_vec(),
+            view: self.view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: Some(self.binding.positions),
+            include_changes: true,
+        });
+        let bytes = exchange(&mut reconnect, request.encode().unwrap()).await;
+        (reconnect, ServerMessage::decode(&bytes).unwrap())
+    }
+
     async fn request(&self, browser: &mut Socket, binding: TemplateReview) -> Vec<u8> {
         exchange(
             browser,
@@ -321,6 +355,10 @@ impl MountedAction {
             "{committed:?}"
         );
         refused(&invoke(browser, self.message(11, Some(proof))).await);
+        self.assert_saved(server, "committed").await;
+    }
+
+    async fn assert_saved(&self, server: &Server, expected: &str) {
         let mut reader = server.connect(2).await;
         let current = subscribe(
             &mut reader,
@@ -328,7 +366,7 @@ impl MountedAction {
             self.saved,
         )
         .await;
-        let encoded = arguments(&[(1, Value::text(&"committed".into()))].into()).unwrap();
+        let encoded = arguments(&[(1, Value::text(&expected.into()))].into()).unwrap();
         assert!(
             current
                 .rows
@@ -374,6 +412,145 @@ async fn explicit_binding_endorses_only_its_configured_inputs_even_on_an_endorse
     })
     .await;
     action.assert_refused(&mut browser).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_position() {
+    use commonfabric_core_exec::{Datum, Value as Input, client::session_key};
+    use commonfabric_core_ir::plan::{FieldId, PlanHash, RelationId};
+
+    let dir = tempfile::tempdir().unwrap();
+    // A remote view makes the draft a server-side input to REFRESH.
+    let source = SOURCE
+        .replace("type Default,", "type Default, type PerSession, type Wish,")
+        .replace(
+            "type State = {",
+            r#"type State = { alias?: Wish<string,"home","alias">; draft: PerSession<Default<string, "">>;"#,
+        )
+        .replace(
+            "s.saved = detail.value;",
+            "s.saved = detail.value + s.draft;",
+        )
+        .replace("{s.saved}</div>", r#"{s.saved}{s.draft}{s.alias??"Guest"}</div>"#);
+    let (server, _owner, browser, action) =
+        mount_source(dir.path(), true, endorse_plan, &source).await;
+    let mut event = socket::browser_event(&browser, 10, PlanHash(action.hash), &[10; 32]);
+    drop(browser);
+    let (mut reconnect, reply) = action.resume(server.addr).await;
+    let ServerMessage::First(first) = reply else {
+        panic!("Expected a checked session baseline, got {reply:?}");
+    };
+    assert_eq!(first.positions, action.binding.positions);
+    assert!(!first.dictionaries.identifiers.is_empty());
+
+    let (&relation, fields) = action
+        .lock
+        .fields
+        .iter()
+        .find(|(_, fields)| fields.active.contains_key("draft"))
+        .unwrap();
+    let partition = u32::from_le_bytes(id(1)[..4].try_into().unwrap()).max(1);
+    event.session_values.insert(
+        (
+            session_key(action.binding.owning_row, RelationId(relation), partition),
+            FieldId(fields.active["draft"]),
+        ),
+        Datum::new(
+            Input::Text(" draft".into()),
+            commonfabric_core_kernel::LabelDictionary::new().public(),
+        ),
+    );
+    let bytes = commonfabric_core_abi::Core::encode_event(&event).unwrap();
+    let ClientMessage::Event(draft) = ClientMessage::decode(&bytes).unwrap() else {
+        panic!()
+    };
+    let proof = sign(&action.payload(&mut reconnect).await, 1);
+    let mut message = action.message(10, Some(proof));
+    message.session_values = draft.session_values.clone();
+    let frame = invoke(&mut reconnect, message).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    // The next draft uses the browser queue again. It must be able to
+    // allocate an ingress ID immediately after the directory's commit.
+    let mut refresh = action.message(11, None);
+    refresh.handler = commonfabric_core_exec::client::views::REFRESH.0;
+    refresh.arguments.clear();
+    refresh.session_values = draft.session_values;
+    let next = invoke(&mut reconnect, refresh).await;
+    assert!(
+        matches!(next.outcomes[0].kind, Outcome::Committed { .. }),
+        "{next:?}"
+    );
+    action.assert_saved(&server, "committed draft").await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reconnect_after_review_receives_the_committed_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, mut browser, action) = mount(dir.path(), false, endorse_plan).await;
+    let proof = sign(&action.payload(&mut browser).await, 1);
+    let frame = invoke(&mut browser, action.message(10, Some(proof))).await;
+    assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+    let prior = action.binding.positions;
+    let (_, reply) = action.resume(server.addr).await;
+    let (positions, rows) = match reply {
+        ServerMessage::First(first) => (first.positions, first.rows),
+        ServerMessage::Frame(mut frame) => {
+            let change = frame.deltas.remove(0);
+            (change.positions, change.delta)
+        }
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        positions.space > prior.space,
+        "{positions:?} after {prior:?}"
+    );
+    let encoded = arguments(&[(1, Value::text(&"committed".into()))].into()).unwrap();
+    assert!(rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..]));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn first_reviewed_write_reuses_the_browser_writer_reservation() {
+    // The work recorder fixes its path for the lifetime of the process.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("work.jsonl");
+    if std::env::var_os("CF_REVIEW_WORK_CHILD").is_none() {
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .env("CF_REVIEW_WORK_CHILD", "1")
+                .env("CF_WORK_LOG", &log)
+                .args([
+                    "--exact",
+                    "first_reviewed_write_reuses_the_browser_writer_reservation"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let events = fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|r| r["request"] == "event")
+            .collect::<Vec<_>>();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["writer"]["transactions"], 1, "{events:?}");
+        assert_eq!(events[0]["writer"]["syncs"], 1, "{events:?}");
+        return;
+    }
+    let (server, _owner, mut browser, action) = mount(dir.path(), true, endorse_plan).await;
+    let proof = sign(&action.payload(&mut browser).await, 1);
+    fs::write(std::env::var_os("CF_WORK_LOG").unwrap(), []).unwrap();
+    let committed = invoke(&mut browser, action.message(10, Some(proof))).await;
+    assert!(matches!(
+        committed.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
     server.stop().await;
 }
 

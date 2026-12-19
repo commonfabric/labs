@@ -427,6 +427,37 @@ impl LabelStore {
         Ok(tx)
     }
 
+    /// Allocates a provisional class on a read snapshot used for batch evaluation.
+    /// Later events in the batch can resolve the same class before it commits.
+    pub fn stage_class(&mut self, label: &FactoredLabel) -> Result<LabelClassId> {
+        if let Some(id) = self.find_class(label) {
+            return Ok(id);
+        }
+        if self.path.is_some() || self.classes.is_empty() {
+            return Err(Error::Write("Expected a batch label snapshot"));
+        }
+        let id = self.next_class(0)?;
+        let class = Class::from_label(label);
+        let handle = self.dictionary.intern(class.label.clone())?;
+        self.add_class(id, class, handle);
+        Ok(id)
+    }
+
+    /// Installs accepted classes after the plane writer has used its snapshot.
+    pub(crate) fn commit_classes(
+        writer: &Writer<'_>,
+        classes: &[(LabelClassId, FactoredLabel)],
+    ) -> Result<()> {
+        let base = Self::load_db(&writer.db().read_only())?;
+        let mut tx = base.batch_writer(writer)?;
+        for (id, shape) in classes {
+            if tx.intern_class_shape(shape)? != *id {
+                return Err(Error::Write("Batch label class changed"));
+            }
+        }
+        Ok(())
+    }
+
     /// Persists a verified single-use claim in the caller's sequencer batch.
     /// Reopen this snapshot after commit to observe the new grant position.
     pub fn consume_in_batch(&self, writer: &Writer<'_>, claim: ConsumedClaim) -> Result<()> {
@@ -546,6 +577,15 @@ impl LabelStore {
     /// Returns the currently declared policies.
     pub fn policies(&self) -> &PolicySet {
         &self.policies
+    }
+
+    /// The grant log is create-only and each ID can be revoked once.
+    /// Only consumed claims can advance the log without changing this pair.
+    pub fn grant_revision(&self) -> (usize, usize) {
+        (
+            self.grant_state.active.len(),
+            self.grant_state.revoked.len(),
+        )
     }
 
     /// Returns an unrevoked grant by ID for evaluation against the current event.

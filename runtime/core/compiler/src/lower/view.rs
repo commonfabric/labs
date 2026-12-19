@@ -2491,13 +2491,20 @@ impl<'a> Lower<'a, '_> {
                     label: label.clone(),
                 },
             );
-            if template.is_some() {
-                let def = &self.plan.queries[&query];
-                // A room projection belongs only to the live view. It cannot
-                // also be exported as a durable query.
-                if !def.presence_fields(&self.plan).is_empty() {
+            let def = &self.plan.queries[&query];
+            if !def.presence_fields(&self.plan).is_empty() {
+                if template.is_some() {
+                    // Room projections belong only to the live view.
                     continue;
                 }
+                return Err(self.graph.error(
+                    file,
+                    e.span(),
+                    "LANG-132",
+                    format!("Output `{name}` reads presence. Use `present()` in the UI and remove this export."),
+                ));
+            }
+            if template.is_some() {
                 self.plan.interface.queries.insert(
                     ExportQueryId(view.0),
                     ExportQuery {

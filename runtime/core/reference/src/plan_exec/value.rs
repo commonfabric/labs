@@ -344,12 +344,28 @@ impl Value {
         value
     }
 
-    /// Compares scalar keys using same-value-zero, including undefined.
+    /// Compares key contents with SameValueZero. Callers observe labels separately.
+    /// Ordinary datum equality still distinguishes labels and signed zeros.
     pub(crate) fn same_key(&self, other: &Self) -> bool {
         match (self.key_payload(), other.key_payload()) {
             (Self::Number(a), Self::Number(b)) => {
                 let (a, b) = (f64::from_bits(a.bits()), f64::from_bits(b.bits()));
                 commonfabric_core_oplib::collections::number_equal(a, b, true)
+            }
+            (Self::Record(a), Self::Record(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((k, x), (l, y))| k == l && x.value.same_key(&y.value))
+            }
+            (Self::Object(a), Self::Object(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((k, x), (l, y))| k == l && x.value.same_key(&y.value))
+            }
+            (Self::Array(a), Self::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.value.same_key(&y.value))
             }
             (left, right) => left == right,
         }
@@ -428,6 +444,20 @@ fn union_scalar_keys_agree_in_scans_and_indexes() {
     }
     assert!(!zero.same_key(&text));
     assert!(ScalarKey::new(&zero) != ScalarKey::new(&text));
+}
+
+#[test]
+fn nested_keys_follow_scalar_equality() {
+    let public = commonfabric_core_kernel::LabelDictionary::new().public();
+    let key = |n| {
+        let number = Datum::new(Value::Number(Number::new(n)), public.clone());
+        let array = Datum::new(Value::Array(vec![number]), public.clone());
+        let record = Datum::new(Value::Record([(1, array)].into()), public.clone());
+        Value::Object(vec![("field".into(), record)])
+    };
+    assert!(key(-0.0).same_key(&key(0.0)));
+    assert!(key(f64::NAN).same_key(&key(f64::NAN)));
+    assert!(!key(0.0).same_key(&key(f64::NAN)));
 }
 
 #[test]

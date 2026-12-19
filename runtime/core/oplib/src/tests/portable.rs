@@ -139,6 +139,27 @@ fn truth_operations_match_all_boolean_vectors() {
 }
 
 #[test]
+fn collection_membership_rejects_compound_keys() {
+    for key in [Data::Record(vec![]), Data::Array(vec![])] {
+        for (family, op) in [
+            (Family::Map, "has"),
+            (Family::Set, "has"),
+            (Family::Array, "includes"),
+        ] {
+            assert_eq!(
+                collections::run(
+                    family,
+                    op,
+                    vec![Data::Array(vec![]), key.clone()],
+                    &mut Fuel::new(100_000)
+                ),
+                Err(Error::InvalidOperands)
+            );
+        }
+    }
+}
+
+#[test]
 fn local_operations_match_reference_vectors() {
     let suites = [
         (Family::Array, include_str!("../../vectors/array.json")),

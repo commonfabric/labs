@@ -49,6 +49,12 @@ impl Core {
                 read.u64()?;
                 return collaborative::map(read);
             }
+            // A reserved non-finite prefix distinguishes a reviewed preview
+            // from a committing gesture, even for a zero host clock.
+            let preview = bytes[wire::HEADER.len()..].starts_with(&(u64::MAX - 1).to_le_bytes());
+            if preview {
+                read.u64()?;
+            }
             let now_ms = time(&mut read)?;
             let gesture = Gesture {
                 instance: render::read_instance(&mut read, 0)?,
@@ -60,7 +66,7 @@ impl Core {
             read.finish()?;
             let mut output = self
                 .browser
-                .submit_with(gesture, now_ms, |result| {
+                .gesture_with(gesture, now_ms, preview, |result| {
                     encode_reply(|| {
                         let mut output = Writer::success();
                         render::commands(&mut output, &result.render, &result.children)?;
@@ -85,7 +91,9 @@ impl Core {
                     }
                     other => Err(refusal(other)),
                 })?;
-            presence::append(self, &mut output, None);
+            if !preview {
+                presence::append(self, &mut output, None);
+            }
             Ok(output)
         })())
     }
@@ -150,8 +158,13 @@ impl Core {
         if fragment == 0x46 {
             return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
         }
+        if fragment == 0x47 {
+            read.finish()?;
+            self.browser.reconnect();
+            return Ok(Writer::success());
+        }
         let tag = match fragment {
-            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 => fragment & 15,
+            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 | 0x55 => fragment & 15,
             0..=3 | 8..=12 => return Err(Error::Encoding),
             // An opaque kind consumes neither a delivery ordinal nor an acknowledgment.
             _ => return Ok(Writer::success()),
@@ -197,7 +210,7 @@ impl Core {
                 let params = list(&mut metadata, |read| literal(read, 0))?;
                 let after = optional(&mut metadata, |read| read.fixed::<32>())?;
                 let count = optional(&mut metadata, |read| read.u32())?;
-                let mut policy = read_policy(&mut metadata)?;
+                let mut policy = read_policy(&mut metadata, None, &mut |_| {})?;
                 let extension = metadata.rest();
                 if !extension.is_empty() {
                     let mut extra = Reader::payload(extension);
@@ -269,11 +282,14 @@ impl Core {
                 } else {
                     PlanTable::new()
                 };
-                let mut policies = frame_policies(identifiers.rest())?;
+                let table = identifiers.rest();
+                let label_bytes = blob(&mut read)?;
+                let prior = reusable_subscription(fragment, table, read.remaining())
+                    .and_then(|id| self.browser.confirmed_mounts(id));
+                let mut policies = frame_policies(table, prior)?;
                 if bindings.keys().any(|id| policies.contains_key(id)) {
                     return Err(Error::Encoding);
                 }
-                let label_bytes = blob(&mut read)?;
                 let mut projected = Vec::new();
                 let mut deltas = list(&mut read, |read| {
                     let subscription = read.u32()?;
@@ -482,16 +498,53 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
 
 use evidence::decode as decode_binary;
 
-fn frame_policies(table: &[u8]) -> Result<PlanTable<u32, Option<BrowserPolicy>>> {
+// Only the trusted host marks a negotiated live frame. Match both tables
+// before allowing a reference to allocate a copy of a confirmed window.
+fn reusable_subscription(fragment: u8, table: &[u8], deltas: &[u8]) -> Option<u32> {
+    if fragment != 0x55
+        || !table.starts_with(&1u32.to_le_bytes())
+        || deltas.get(..8)? != table.get(..8)?
+        || deltas.get(8..12)? != [0; 4]
+    {
+        return None;
+    }
+    Some(u32::from_le_bytes(table[4..8].try_into().ok()?))
+}
+
+#[test]
+fn compact_windows_require_one_matching_negotiated_live_delta() {
+    let table = [1u32, 7, 0].map(u32::to_le_bytes).concat();
+    assert_eq!(reusable_subscription(0x55, &table, &table), Some(7));
+    for tag in [5, 0x25] {
+        assert_eq!(reusable_subscription(tag, &table, &table), None);
+    }
+    for header in [[2u32, 7, 0], [1, 8, 0], [1, 7, 2]] {
+        assert_eq!(
+            reusable_subscription(0x55, &table, &header.map(u32::to_le_bytes).concat()),
+            None
+        );
+    }
+}
+
+fn frame_policies(
+    table: &[u8],
+    prior: Option<&[commonfabric_core_exec::client::views::Mount]>,
+) -> Result<PlanTable<u32, Option<BrowserPolicy>>> {
     if table.is_empty() {
         return Ok(PlanTable::new());
     }
-    unique(policy_entries(table)?)
+    unique(policy_entries(table, prior)?)
 }
 
-fn policy_entries(table: &[u8]) -> Result<Vec<(u32, Option<BrowserPolicy>)>> {
+fn policy_entries(
+    table: &[u8],
+    prior: Option<&[commonfabric_core_exec::client::views::Mount]>,
+) -> Result<Vec<(u32, Option<BrowserPolicy>)>> {
     let mut read = Reader::payload(table);
-    let mut entries = list(&mut read, |r| Ok((r.u32()?, Some(read_policy(r)?))))?;
+    let mut entries = list(&mut read, |r| {
+        let id = r.u32()?;
+        Ok((id, Some(read_policy(r, prior, &mut |_| {})?)))
+    })?;
     // Extension tables follow the subscription order on the wire. Attach
     // them before indexing the policies by subscription ID.
     if !read.remaining().is_empty() {
@@ -539,7 +592,11 @@ fn policy_inputs(read: &mut Reader) -> Result<PlanTable<InputId, FieldUse>> {
     })
 }
 
-fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
+fn read_policy(
+    read: &mut Reader,
+    prior: Option<&[commonfabric_core_exec::client::views::Mount]>,
+    record: &mut impl FnMut(usize),
+) -> Result<BrowserPolicy> {
     let position = commonfabric_core_kernel::MemoPosition {
         policy: read.u64()?,
         grants: read.u64()?,
@@ -583,9 +640,23 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
+        record(read.remaining().len());
+        // A retained ordinal consumes its prefix. This bounds expansion by
+        // one copy of the preceding window even for a malformed frame.
+        let mut next = 0;
         Some(list(read, |r| {
-            Ok(commonfabric_core_exec::client::views::Mount {
-                parent: r.u32()?,
+            let parent = r.u32()?;
+            if parent == u32::MAX {
+                let index = r.u32()? as usize;
+                if index < next {
+                    return Err(Error::Encoding);
+                }
+                let mount = prior.and_then(|p| p.get(index)).ok_or(Error::Encoding)?;
+                next = index + 1;
+                return Ok(mount.clone());
+            }
+            let mount = commonfabric_core_exec::client::views::Mount {
+                parent,
                 template: TemplateId(r.u32()?),
                 row: id_from_bytes(&r.fixed()?),
                 slot: r.u32()?,
@@ -593,7 +664,9 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
                 plan: PlanHash(r.fixed()?),
                 view: ViewId(r.u32()?),
                 changes: views::read(r)?,
-            })
+            };
+            record(r.remaining().len());
+            Ok(mount)
         })?)
     } else {
         None
@@ -1276,6 +1349,21 @@ impl Core {
 /// selected delivery, after backpressure and subscription cancellation.
 #[cfg(feature = "tooling")]
 pub fn released_mounts(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
+    mount_delivery(bytes, delta).map(|delivery| delivery.ids)
+}
+
+/// Returns identifier provenance and the exact redacted byte ranges of
+/// complete child windows for a single policy selected for transmission.
+#[cfg(feature = "tooling")]
+#[derive(Default)]
+pub struct MountDelivery {
+    pub ids: Vec<[u8; 32]>,
+    pub windows: Vec<std::ops::Range<usize>>,
+    pub policy: Option<std::ops::Range<usize>>,
+}
+
+#[cfg(feature = "tooling")]
+pub fn mount_delivery(bytes: &[u8], delta: bool) -> Option<MountDelivery> {
     use commonfabric_core_exec::client::views::Edit;
     let mut input = Reader::payload(bytes);
     let count = if delta {
@@ -1292,11 +1380,20 @@ pub fn released_mounts(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
         1
     };
     let mut ids = vec![];
+    let mut offsets = vec![];
+    let policy = (count == 1)
+        .then(|| (bytes.len() - input.remaining().len() + if delta { 4 } else { 0 })..bytes.len());
     for _ in 0..count {
         if delta {
             input.u32().ok()?;
         }
-        for m in read_policy(&mut input).ok()?.mounts.unwrap_or_default() {
+        let policy = read_policy(&mut input, None, &mut |remaining| {
+            if count == 1 {
+                offsets.push(bytes.len() - remaining);
+            }
+        })
+        .ok()?;
+        for m in policy.mounts.unwrap_or_default() {
             ids.push(*m.instance.as_bytes());
             for edit in m.changes.values().flatten() {
                 if let Edit::Update { id, fields, .. } = edit {
@@ -1313,7 +1410,15 @@ pub fn released_mounts(bytes: &[u8], delta: bool) -> Option<Vec<[u8; 32]>> {
             }
         }
     }
-    Some(ids)
+    if let Some(start) = offsets.first_mut() {
+        *start += 4; // Skip the list count before the first mount.
+    }
+    let ranges = offsets.windows(2).map(|w| w[0]..w[1]).collect();
+    Some(MountDelivery {
+        ids,
+        windows: ranges,
+        policy,
+    })
 }
 
 #[cfg(test)]
@@ -1443,6 +1548,10 @@ mod tests {
         assert_eq!(core.deliver(&unknown), b"CRAB\x01\0");
         unknown[6..10].fill(255);
         assert_eq!(core.deliver(&unknown)[5], 1);
+
+        // A reconnect has an empty body and consumes no delivery ordinal.
+        assert_eq!(core.deliver(b"CRAB\x01\x47\x01\0\0\0\0")[5], 1);
+        assert_eq!(core.deliver(b"CRAB\x01\x47\0\0\0\0"), b"CRAB\x01\0");
 
         // A valid refusal with an extension, delivered at ordinal one.
         let mut request = *b"CRAB\x01\x06\x1c\0\0\0\x01\0\0\0\0\0\0\0\x07\0\0\0\x01\0\0\0\0\x01\0\0\0\x99\x02\0\0\0ab";

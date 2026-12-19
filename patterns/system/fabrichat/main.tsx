@@ -243,7 +243,10 @@ export const FabriChat = pattern(
     const current = s.current;
 
     const all = s.messages.filter((m) => m.room === current);
-    const main = all.filter((m) => m.root === undefined);
+    const main = s.messages.filter((m) =>
+      m.room === current && m.root === undefined
+    );
+    const older = main.slice(-(s.count + 1), -s.count);
 
     const likes = new Map<Message, number>();
     const hearts = new Map<Message, number>();
@@ -375,7 +378,7 @@ export const FabriChat = pattern(
               </div>
             )}
             <div style="overflow:auto;flex-grow:1;padding:0 10px">
-              {main.length > visible.length && s.count < 100 && (
+              {s.count < 100 && older.map((_message) => (
                 <button
                   type="button"
                   style={actionStyle}
@@ -383,7 +386,7 @@ export const FabriChat = pattern(
                 >
                   Show earlier messages
                 </button>
-              )}
+              ))}
               {visible.map((m) => (
                 <div>
                   <MessageRow content={bubble(m, viewer)} />
@@ -549,27 +552,28 @@ export const FabriChat = pattern(
                   </button>
                 </div>
               ))}
-              {all.filter((m) => m === editedMessage).map((m) => (
-                <div>
-                  <p>Save changes in {title} · {m.stamp}</p>
-                  <cf-textarea
-                    aria-label="Message"
-                    value={s.draft}
-                    oncf-input={input(s)}
-                    discloses={[title, m.stamp]}
-                    oncf-submit={() => save({ message: m })}
-                  />
-                  <button
-                    type="button"
-                    style={actionStyle}
-                    disabled={unavailable || removing}
-                    discloses={[title, m.stamp]}
-                    onClick={() => save({ message: m })}
-                  >
-                    Save
-                  </button>
-                </div>
-              ))}
+              {editing &&
+                all.filter((m) => m === editedMessage).map((m) => (
+                  <div>
+                    <p>Save changes in {title} · {m.stamp}</p>
+                    <cf-textarea
+                      aria-label="Message"
+                      value={s.draft}
+                      oncf-input={input(s)}
+                      discloses={[title, m.stamp]}
+                      oncf-submit={() => save({ message: m })}
+                    />
+                    <button
+                      type="button"
+                      style={actionStyle}
+                      disabled={unavailable || removing}
+                      discloses={[title, m.stamp]}
+                      onClick={() => save({ message: m })}
+                    >
+                      Save
+                    </button>
+                  </div>
+                ))}
               {!editing && (
                 <div>
                   <p>Post in {title}</p>

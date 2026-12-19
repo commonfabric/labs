@@ -1,5 +1,5 @@
 //! Reads first rows from class-led order and grouping indexes. A subscription
-//! owns its derived order only after the bounded walk runs out of work.
+//! can reuse a fallback order while it fits the retained demand budget.
 
 use super::*;
 use commonfabric_core_store::{
@@ -36,6 +36,28 @@ struct Derived {
     order: BTreeMap<Order, RowId>,
     by_group: BTreeMap<Vec<u8>, Order>,
     witnesses: BTreeMap<RowId, Vec<u8>>,
+}
+
+impl Derived {
+    // Limit both the number of tree entries and their variable-size keys.
+    // The fallback can grow on an incremental update as well as a cold read.
+    fn fits(&self, count: usize) -> bool {
+        const MAX_GROUPS: usize = 1024;
+        const MAX_KEY_BYTES: usize = 1024 * 1024;
+        if self.by_group.len() > count.saturating_mul(4).min(MAX_GROUPS) {
+            return false;
+        }
+        let order_bytes = |(rank, (_, position, _)): &Order| rank.capacity() + position.capacity();
+        let bytes = self.classes.capacity() * size_of::<u32>()
+            + self.order.keys().map(order_bytes).sum::<usize>()
+            + self
+                .by_group
+                .iter()
+                .map(|(key, order)| key.capacity() + order_bytes(order))
+                .sum::<usize>()
+            + self.witnesses.values().map(Vec::capacity).sum::<usize>();
+        bytes <= MAX_KEY_BYTES
+    }
 }
 
 struct Read<'a> {
@@ -243,7 +265,7 @@ impl Read<'_> {
             self.indexes.ordered,
         ));
         let epoch = snapshot.stable_epoch();
-        if let Some(mut state) = held.take()
+        let state = if let Some(mut state) = held.take()
             && state.source == source
             && now >= state.time
             && (state.position < head.space_position || (epoch.is_some() && state.epoch == epoch))
@@ -261,7 +283,7 @@ impl Read<'_> {
             }
             state.epoch = epoch;
             state.time = now;
-            *held = Some(state);
+            state
         } else {
             if self.indexes.grouped != self.indexes.ordered
                 && let Some(ids) = self.walk(order_classes, count)?
@@ -280,16 +302,13 @@ impl Read<'_> {
             };
             snapshot.record_combined_build();
             self.build(&mut state)?;
+            state
+        };
+        let ids = state.order.values().take(count).copied().collect();
+        if state.fits(count) {
             *held = Some(state);
         }
-        Ok(held
-            .as_ref()
-            .unwrap()
-            .order
-            .values()
-            .take(count)
-            .copied()
-            .collect())
+        Ok(ids)
     }
 }
 

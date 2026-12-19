@@ -8,7 +8,7 @@ use crate::{
 };
 use commonfabric_core_exec::{Reference, Value};
 
-use crate::exec_core::PublishedSpaceHead;
+use crate::exec_core::{PublishedSpaceHead, columns::flag_key};
 use commonfabric_core_kernel::Label;
 use std::sync::Weak;
 
@@ -210,7 +210,7 @@ impl Foreign {
 }
 
 #[derive(Clone)]
-pub(super) struct Program {
+pub(crate) struct Program {
     assets: std::sync::Arc<PlanAssets>,
     hash: PlanHash,
     lock: PlanLock,
@@ -220,22 +220,29 @@ pub(super) struct Program {
 impl Program {
     pub(super) fn load(live: &Live, p: &InstancePlan) -> Option<Self> {
         let assets = live.application.assets(live.core.store(), p.hash).ok()?;
-        let lock = PlanLock::parse(std::str::from_utf8(p.lock.as_ref()?).ok()?).ok()?;
+        Self::installed(assets, p.hash, p.lock.as_ref()?)
+    }
+
+    pub(crate) fn installed(
+        assets: std::sync::Arc<PlanAssets>,
+        hash: PlanHash,
+        bytes: &[u8],
+    ) -> Option<Self> {
+        let plan = assets.entries.get(&hash)?.installed.verified();
+        let lock = PlanLock::parse(std::str::from_utf8(bytes).ok()?).ok()?;
         let name = lock
             .relations
             .active
             .iter()
             .find_map(|(path, n)| {
-                p.plan
-                    .relations
+                plan.relations
                     .contains_key(&RelationId(*n))
                     .then(|| path.rsplit_once('/').map(|(root, _)| root.to_owned()))?
             })
             .or_else(|| {
                 // A provider can export a view without any singleton state.
                 lock.views.active.iter().find_map(|(path, n)| {
-                    p.plan
-                        .interface
+                    plan.interface
                         .outputs
                         .contains_key(&ViewId(*n))
                         .then(|| path.rsplit_once('.').map(|(root, _)| root.to_owned()))?
@@ -243,13 +250,78 @@ impl Program {
             })?;
         Some(Self {
             assets,
-            hash: p.hash,
+            hash,
             lock,
             name,
         })
     }
 
-    pub(super) fn declaration(&self) -> Declaration<'_> {
+    pub(crate) fn input_name(&self, id: InputId) -> Option<&str> {
+        let prefix = format!("input:{}.", self.name);
+        self.lock.exports.active.iter().find_map(|(name, &number)| {
+            (number == id.0)
+                .then(|| name.strip_prefix(&prefix))
+                .flatten()
+        })
+    }
+
+    /// Resolves both the member operations and the compiler's scalar parameters
+    /// from one checked projection of this occurrence.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_input(
+        &self,
+        input: &str,
+        site: crate::exec_core::composition::ReferenceSite,
+        provider: &Program,
+        frame: &Frame,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        source: Option<&mut LabelDictionary>,
+        world: &mut World,
+        session: &commonfabric_core_exec::cfc::Session,
+    ) -> HostResult<BTreeMap<InputId, commonfabric_core_exec::Datum>> {
+        let reader = self.declaration();
+        let id = site.handle;
+        let interface = site.interface;
+        let mark = site.label.clone();
+        frame.project_reference(
+            &reader.plan,
+            site,
+            &provider.declaration(),
+            identity,
+            labels,
+            source.map(|d| (d, mark)),
+            world,
+            session,
+        )?;
+        let mut arguments = BTreeMap::new();
+        for (&export, required) in &reader.plan.interface.requires[&interface].outputs {
+            let name = String::from_utf16(&required.name.current.to_utf16())?;
+            let Some(&argument) = self
+                .lock
+                .exports
+                .active
+                .get(&format!("member:{}.{}.{}", self.name, input, name))
+            else {
+                continue;
+            };
+            if let Some(value) = world.member_values.get(&(id, interface, Some(export))) {
+                arguments.insert(InputId(argument), value.clone());
+            }
+        }
+        for (&q, query) in &reader.plan.queries {
+            for param in &query.parameters {
+                if let ParameterSource::Input { input } = param.source
+                    && let Some(value) = arguments.get(&input)
+                {
+                    world.query_parameters.insert((q, param.id), value.clone());
+                }
+            }
+        }
+        Ok(arguments)
+    }
+
+    pub(crate) fn declaration(&self) -> Declaration<'_> {
         Declaration {
             plan: self.assets.entries[&self.hash].installed.verified(),
             lock: &self.lock,
@@ -268,7 +340,12 @@ impl Projection {
                     .chain([&r.row.labels.existence, &r.row.labels.derived])
             })
             .chain(self.policy.bindings.values())
-            .map(|&id| Some((id, ui::portable(reads::resolved_class(&self.classes, id)?)?)))
+            .map(|&id| {
+                Some((
+                    id,
+                    bindings::portable(cursor::resolved_class(&self.classes, id)?)?,
+                ))
+            })
             .collect()
     }
 
@@ -710,6 +787,29 @@ impl Execution<'_> {
     }
 }
 
+pub(crate) fn unavailable_instance(
+    world: &mut World,
+    plan: &ExecutablePlan,
+    id: Id,
+    interface: InterfaceId,
+    mark: commonfabric_core_kernel::TimedLabel,
+) {
+    for export in std::iter::once(None).chain(
+        plan.interface.requires[&interface]
+            .outputs
+            .keys()
+            .copied()
+            .map(Some),
+    ) {
+        let slot = (id, interface, export);
+        world.member_values.remove(&slot);
+        world.member_unavailable.insert(
+            slot,
+            commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
+        );
+    }
+}
+
 impl Live {
     pub(super) fn compose_projection(
         &self,
@@ -867,33 +967,14 @@ impl Live {
                     ) {
                         current.provider_expiry.include(expiry);
                     } else {
-                        for export in std::iter::once(None).chain(
-                            d.plan.interface.requires[&interface]
-                                .outputs
-                                .keys()
-                                .copied()
-                                .map(Some),
-                        ) {
-                            host.world.member_unavailable.insert(
-                                (id, interface, export),
-                                commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
-                            );
-                        }
+                        unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
                     }
                 }
                 continue;
             }
             let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
                 for (_, _, interface, mark) in edges {
-                    let contract = d.plan.interface.requires.get(&interface)?;
-                    for export in
-                        std::iter::once(None).chain(contract.outputs.keys().copied().map(Some))
-                    {
-                        host.world.member_unavailable.insert(
-                            (id, interface, export),
-                            commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
-                        );
-                    }
+                    unavailable_instance(&mut host.world, &d.plan, id, interface, mark);
                 }
                 continue;
             };
@@ -971,19 +1052,34 @@ impl Live {
                     continue;
                 }
                 let contract = d.plan.interface.requires.get(&interface)?;
-                let input = host.world.inputs.iter().find_map(|(i, (k, f))| {
-                    if *k != row || *f != field {
-                        return None;
-                    }
-                    let prefix = format!("input:{}.", d.name);
-                    d.lock.exports.active.iter().find_map(|(name, &n)| {
-                        if n == i.0 {
-                            name.strip_prefix(&prefix)
-                        } else {
-                            None
-                        }
-                    })
-                });
+                if let Some(input) = host.world.inputs.iter().find_map(|(i, (k, f))| {
+                    (*k == row && *f == field)
+                        .then(|| program.input_name(*i))
+                        .flatten()
+                }) {
+                    current.home_inputs.extend(
+                        program
+                            .project_input(
+                                input,
+                                crate::exec_core::composition::ReferenceSite {
+                                    handle: id,
+                                    interface,
+                                    label: mark,
+                                    audience: current.labels.public(),
+                                    role: current.policy.viewer_role?,
+                                },
+                                &provider,
+                                &frame,
+                                &self.application.identity,
+                                &mut current.labels,
+                                None,
+                                &mut host.world,
+                                &host.session,
+                            )
+                            .ok()?,
+                    );
+                    continue;
+                }
                 let has_view = crate::http::root_view(&target.plan).is_some();
                 let flag = |b| commonfabric_core_exec::Datum::new(Value::Bool(b), mark.clone());
                 host.world
@@ -1015,34 +1111,6 @@ impl Live {
                         );
                     }
                     let name = String::from_utf16(&required.name.current.to_utf16()).ok()?;
-                    // A read does not grant a writable endpoint. An optional
-                    // setter stays absent until the host supplies a grant.
-                    // A declared value that fails its read remains unavailable.
-                    if let Some(slot) = input
-                        && let Some(&number) = d
-                            .lock
-                            .exports
-                            .active
-                            .get(&format!("member:{}.{}.{}", d.name, slot, name))
-                        && let Some(def) = d.plan.inputs.get(&InputId(number))
-                        && absent(def.ty)
-                    {
-                        let argument = InputId(number);
-                        let absent =
-                            commonfabric_core_exec::Datum::new(Value::Undefined, mark.clone());
-                        current.home_inputs.insert(argument, absent.clone());
-                        for (&q, query) in &d.plan.queries {
-                            for param in &query.parameters {
-                                if matches!(param.source,ParameterSource::Input{input} if input==argument)
-                                {
-                                    host.world
-                                        .query_parameters
-                                        .insert((q, param.id), absent.clone());
-                                }
-                            }
-                        }
-                        continue;
-                    }
                     let Ok(value) = frame.export(
                         &pd,
                         &self.application.identity,
@@ -1055,28 +1123,18 @@ impl Live {
                             .insert((id, interface, Some(export)), flag(true));
                         continue;
                     };
-                    if let Some(input) = input {
-                        if d.lock
-                            .exports
-                            .active
-                            .contains_key(&format!("member:{}.{}.{}", d.name, input, name))
-                        {
-                            host.bind_export(&d, input, &pd, &value).ok()?;
+                    match host.project(&d, &row, field, &pd, &value, &mut current.labels) {
+                        Ok(true) => {
+                            exports.insert((id, interface, export), value);
                         }
-                    } else {
-                        match host.project(&d, &row, field, &pd, &value, &mut current.labels) {
-                            Ok(true) => {
-                                exports.insert((id, interface, export), value);
-                            }
-                            Ok(false) => {}
-                            Err(_)
-                                if required.ty.optional
-                                    || matches!(
-                                        d.plan.types[required.ty.ty.0 as usize],
-                                        TypeDef::Optional { .. }
-                                    ) => {}
-                            Err(_) => return None,
-                        }
+                        Ok(false) => {}
+                        Err(_)
+                            if required.ty.optional
+                                || matches!(
+                                    d.plan.types[required.ty.ty.0 as usize],
+                                    TypeDef::Optional { .. }
+                                ) => {}
+                        Err(_) => return None,
                     }
                 }
             }
@@ -1419,50 +1477,6 @@ impl Child {
 
 use commonfabric_core_ir::identity::SiteId;
 use commonfabric_core_store::instances::StateKey;
-
-fn flag_key(plan: &ExecutablePlan, column: &FieldUse) -> SiteId {
-    let mut bytes = b"CF/directory/user-column/1".to_vec();
-    bytes.extend(column.relation.0.to_le_bytes());
-    bytes.extend(column.field.0.to_le_bytes());
-    SiteId(commonfabric_core_ir::bundle::content_hash(
-        &[&plan.header.lineage.0[..], &bytes].concat(),
-    ))
-}
-
-/// Only the full principal selects a durable override. A session override
-/// must never turn into an ordinary field of a shared occurrence.
-pub(super) fn flags(
-    snapshot: &binding::Snapshot,
-    plan: &ExecutablePlan,
-    principal: &[u8; 32],
-    rows: &mut [ConfirmedRow],
-) -> binding::Result<()> {
-    for (column, scope) in &plan.interface.field_scopes {
-        if *scope != Scope::PerUser || plan.relations[&column.relation].scope != Scope::PerSpace {
-            continue;
-        }
-        let ids = rows
-            .iter()
-            .filter(|r| r.relation == column.relation)
-            .map(|r| Id::from_bytes(r.row.id))
-            .collect::<Vec<_>>();
-        let key = StateKey {
-            site: flag_key(plan, column),
-            lineage: plan.header.lineage,
-            partition: principal,
-        };
-        for chunk in ids.chunks(256) {
-            let values = snapshot.owned_state(key, chunk)?;
-            for row in rows.iter_mut().filter(|r| r.relation == column.relation) {
-                if let Some(v) = values.get(&Id::from_bytes(row.row.id)) {
-                    row.row.fields.insert(column.field.0, v.value.clone());
-                    row.row.field_labels.insert(column.field.0, v.label);
-                }
-            }
-        }
-    }
-    Ok(())
-}
 
 impl Effects {
     pub(super) fn flag(

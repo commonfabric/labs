@@ -364,7 +364,7 @@ pub fn join_frame_identifiers(
 ) -> Option<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
     let mut entries = Vec::new();
     for table in tables {
-        entries.extend(super::policy_entries(table).ok()?);
+        entries.extend(super::policy_entries(table, None).ok()?);
     }
     let policies = entries
         .iter()
@@ -623,12 +623,59 @@ mod tests {
                 assert_eq!(meta.u32().unwrap(), 1);
                 assert_eq!(meta.u32().unwrap(), 1);
             }
-            let mut decoded = read_policy(&mut meta).unwrap();
+            let mut decoded = read_policy(&mut meta, None, &mut |_| {}).unwrap();
             read_slots(&mut meta, &mut decoded).unwrap();
             read_targets(&mut meta, &mut decoded).unwrap();
             meta.finish().unwrap();
             assert_eq!(decoded.targets, policy.targets);
         }
+    }
+
+    #[cfg(feature = "tooling")]
+    #[test]
+    fn retained_windows_use_the_confirmed_subscription_and_preserve_changed_slots() {
+        use super::super::{Reader, id_from_bytes, mount_delivery, read_policy};
+        use commonfabric_core_exec::client::views::Mount;
+        use commonfabric_core_ir::plan::{PlanHash, TemplateId, ViewId};
+        let window = |slot| Mount {
+            parent: 0,
+            template: TemplateId(1),
+            row: id_from_bytes(&[1; 32]),
+            slot,
+            instance: id_from_bytes(&[2; 32]),
+            plan: PlanHash([3; 32]),
+            view: ViewId(1),
+            changes: Default::default(),
+        };
+        let prior = [window(1), window(2)];
+        let expected = BrowserPolicy {
+            mounts: Some(vec![window(3), window(1), window(2)]),
+            viewer_role: Some(commonfabric_core_store::schema::Role::Reader),
+            ..Default::default()
+        };
+        let mut write = Writer::payload();
+        write.u32(1).unwrap();
+        write.u32(5).unwrap();
+        policy(&mut write, &expected, &Clone::clone).unwrap();
+        let table = write.finish();
+        let ranges = mount_delivery(&table, true).unwrap().windows;
+        assert_eq!(ranges.len(), 3);
+        let decode = |index: u32, previous: Option<&[Mount]>| {
+            let mut patch = table[8..ranges[1].start].to_vec();
+            for n in [0, index] {
+                patch.extend(u32::MAX.to_le_bytes());
+                patch.extend(n.to_le_bytes());
+            }
+            patch.extend(&table[ranges[2].end..]);
+            let mut read = Reader::payload(&patch);
+            let result = read_policy(&mut read, previous, &mut |_| {})?;
+            read.finish()?;
+            Ok::<_, Error>(result)
+        };
+        assert!(decode(1, Some(&prior)).unwrap() == expected);
+        assert!(decode(1, None).is_err());
+        assert!(decode(0, Some(&prior)).is_err());
+        assert!(decode(2, Some(&prior)).is_err());
     }
 
     #[test]
@@ -672,7 +719,7 @@ mod tests {
         };
         let message = build(&[9, 2, 7]);
         let table = encode(&message);
-        let policies = frame_policies(&table).unwrap();
+        let policies = frame_policies(&table, None).unwrap();
         #[cfg(feature = "tooling")]
         {
             let first = encode(&build(&[9]));
@@ -683,7 +730,7 @@ mod tests {
             for (range, delta) in ranges.into_iter().zip(&message.deltas) {
                 let mut entry = Reader::payload(&joined[range]);
                 assert_eq!(entry.u32().unwrap(), delta.subscription);
-                super::super::read_policy(&mut entry).unwrap();
+                super::super::read_policy(&mut entry, None, &mut |_| {}).unwrap();
                 entry.finish().unwrap();
             }
             assert!(join_frame_policies(&first, &first).is_none());
@@ -692,7 +739,7 @@ mod tests {
             let decoded = policies.get(&delta.subscription).unwrap().as_ref().unwrap();
             assert_eq!(decoded.targets, delta.policy.unwrap().targets);
         }
-        assert!(frame_policies(&table[..table.len() - 1]).is_err());
+        assert!(frame_policies(&table[..table.len() - 1], None).is_err());
     }
 
     #[test]
