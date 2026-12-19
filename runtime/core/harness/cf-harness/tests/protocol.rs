@@ -986,3 +986,148 @@ fn t_run_6_decisions_and_handles_are_private_on_every_control_reply() {
             .starts_with("AGENT-32")
     );
 }
+
+#[test]
+fn prompt_declarations_bind_retries_messages_and_follow_ups() {
+    let world = World::new(vec![held(says("First.")), says("Second.")], json!({}));
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let open =
+        json!({"profile":{"name":"main"},"idempotency_key":"declared","promptConfidentiality":[]});
+    let first = client.raw("open", "session.open", open.clone());
+    let session = &first["result"]["session"]["session"];
+    assert!(session.is_string(), "{first}");
+    assert_eq!(
+        client.raw("retry", "session.open", open.clone())["result"]["session"]["session"],
+        *session
+    );
+    let mut missing = open.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("promptConfidentiality");
+    assert!(client.raw("missing", "session.open", missing)["error"].is_object());
+    for (index, invalid) in [
+        json!(null),
+        json!("public"),
+        json!([[]]),
+        json!([{"user":"me"}]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let reply = client.raw(
+            &format!("bad-{index}"),
+            "session.open",
+            json!({"profile":{"name":"main"},"promptConfidentiality":invalid}),
+        );
+        assert!(reply["error"].is_object(), "{reply}");
+    }
+    let parts = json!([{"role":"context","text":"Read."}]);
+    let start =
+        json!({"session":session,"parts":parts,"promptConfidentiality":[],"idempotency_key":"one"});
+    let turn = client.raw("start", "turn.start", start.clone());
+    assert!(turn["result"].is_object(), "{turn}");
+    assert!(world.gateway.wait_for_step(0, LIMIT));
+    let changed =
+        json!({"session":session,"parts":parts,"promptConfidentiality":[[{"user":"other"}]]});
+    assert!(client.raw("message", "turn.message", changed.clone())["error"].is_object());
+    assert!(
+        client.raw(
+            "ok",
+            "turn.message",
+            json!({"session":session,"parts":parts,"promptConfidentiality":[]})
+        )["result"]
+            .is_object()
+    );
+    world.gateway.release(0);
+    let id = SessionId::from(session.as_str().unwrap());
+    client.after_runs(&id, 1);
+    assert_eq!(
+        client.raw("same", "turn.start", start)["result"],
+        turn["result"]
+    );
+    assert!(
+        client.raw(
+            "turn-retry",
+            "turn.start",
+            json!({"session":session,"parts":parts,"idempotency_key":"one"})
+        )["error"]
+            .is_object()
+    );
+    assert!(client.raw("changed", "turn.start", changed)["error"].is_object());
+    assert!(client.say(&id, "No declaration.").is_err());
+    assert!(
+        client.raw(
+            "next",
+            "turn.start",
+            json!({"session":session,"parts":parts,"promptConfidentiality":[]})
+        )["result"]
+            .is_object()
+    );
+    client.after_runs(&id, 2);
+    let unknown = client.open(None).unwrap().session;
+    assert!(
+        client.raw(
+            "late",
+            "turn.start",
+            json!({"session":unknown,"parts":parts,"promptConfidentiality":[]})
+        )["error"]
+            .is_object()
+    );
+}
+
+#[test]
+fn a_declared_private_prompt_must_fit_before_the_first_model_request() {
+    let world = World::new(vec![says("Unreachable.")], json!({}));
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let label = json!([[{"user":"baker"}]]);
+    let open = client.raw(
+        "open",
+        "session.open",
+        json!({"profile":{"name":"main"},"promptConfidentiality":label}),
+    );
+    let session = &open["result"]["session"]["session"];
+    assert!(session.is_string(), "{open}");
+    for (id, parts) in [
+        ("private", json!([{"role":"context","text":"Private."}])),
+        ("empty", json!([])),
+    ] {
+        let started = client.raw(
+            id,
+            "turn.start",
+            json!({"session":session,"parts":parts,"promptConfidentiality":label}),
+        );
+        assert_eq!(started["error"]["class"], "ceiling", "{started}");
+    }
+    assert!(world.gateway.recorded().is_empty());
+}
+
+#[test]
+fn an_empty_turn_carries_the_declared_label_through_replay() {
+    let label = json!({"confidentiality":[[{"user":"baker"}]],"integrity":[]});
+    let world = World::new(
+        vec![says("Done.")],
+        json!({"ceiling":label,
+        "prompt_confidentiality":label["confidentiality"]}),
+    );
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    let started = client.raw("empty", "turn.start", json!({"session":session,"parts":[]}));
+    assert!(started["result"].is_object(), "{started}");
+    let events = client.after_runs(&session, 1);
+    assert_eq!(events.last().unwrap()["kind"], "run-completed");
+    let path = world.export_directory("empty");
+    let export = client.export(&session, &path);
+    assert!(serving.end().success());
+    let turn = String::from_utf8_lossy(&export["events.jsonl"])
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|e| e["kind"] == "turn-started")
+        .unwrap();
+    assert_eq!(turn["labels"]["event"], label);
+    assert_eq!(turn["labels"]["conversation"], label);
+    harness_audit::audit(&path, None).unwrap();
+}

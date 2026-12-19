@@ -226,6 +226,41 @@ describe("what a lane must run whatever the score says", () => {
     ).toBeUndefined();
   });
 
+  it("runs a unit holding a directory's tests when the change edits one of them", () => {
+    // A browser half is one unit named for no file, whose runner runs every
+    // test file it holds. Its suite says which files those are.
+
+    const browser = suite({
+      id: "workspace-unit",
+      units: ["runtime/bakery#browser-test"],
+      whole: ["runtime/bakery#browser-test"],
+      sourcesOf: (unit) =>
+        unit === "runtime/bakery#browser-test"
+          ? ["runtime/bakery/test/oven.browser.test.ts"]
+          : [],
+    });
+    const manifest = manifestOf([{
+      test: { k: "browser", s: "bakery", n: "oven > heats" },
+      unit: "runtime/bakery#browser-test",
+    }]);
+    const key = testIdentityKey({
+      k: "browser",
+      s: "bakery",
+      n: "oven > heats",
+    });
+    const of = (changed: string[]) =>
+      census(
+        [browser],
+        manifest,
+        new Set(changed),
+        new Set(),
+        TEST_DIALS,
+        NONE,
+      ).mandatory.get(key);
+    expect(of(["runtime/bakery/test/oven.browser.test.ts"])).toBe("changed");
+    expect(of(["runtime/bakery/src/oven.ts"])).toBeUndefined();
+  });
+
   it("leaves a gate the corpus already knows to the score", () => {
     // A gate is a test of the tree like any other: what it is worth is
     // what decides, so a gate that has no new real test failures stops

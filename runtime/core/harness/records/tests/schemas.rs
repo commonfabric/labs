@@ -2390,6 +2390,8 @@ fn only_writes_can_declare_a_well_formed_sink() {
 
 #[test]
 fn a_malformed_prompt_declaration_refuses_the_profile() {
+    let bundle = committed(BUNDLE_FILE);
+    let validator = Validator { bundle: &bundle };
     let mut p = example("Profile.assistant.json");
     for invalid in [
         Value::Null,
@@ -2397,7 +2399,8 @@ fn a_malformed_prompt_declaration_refuses_the_profile() {
         json!([[]]),
         json!([[{"other":"ada"}]]),
     ] {
-        p["prompt_confidentiality"] = invalid;
+        p["prompt_confidentiality"] = invalid.clone();
+        assert!(validator.check("Profile", &p).is_err(), "{invalid}");
         assert!(serde_json::from_value::<Profile>(p.clone()).is_err());
     }
 }

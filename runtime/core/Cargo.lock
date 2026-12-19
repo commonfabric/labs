@@ -873,6 +873,7 @@ name = "harness-browsing"
 version = "0.0.0"
 dependencies = [
  "commonfabric-core-kernel",
+ "getrandom 0.4.4",
  "harness-kit",
  "harness-loop",
  "harness-records",

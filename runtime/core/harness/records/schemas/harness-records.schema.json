@@ -4517,14 +4517,7 @@
           ]
         },
         "prompt_confidentiality": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Confidentiality"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/Confidentiality",
           "description": "Confidentiality of the material the host supplies in the prompt."
         },
         "providers": {
@@ -4702,6 +4695,16 @@
       "required": [
         "profiles"
       ],
+      "type": "object"
+    },
+    "PromptDeclaration": {
+      "description": "The prompt declaration in a runner manifest.",
+      "properties": {
+        "promptConfidentiality": {
+          "$ref": "#/$defs/Confidentiality",
+          "description": "The prompt's confidentiality, absent if unknown."
+        }
+      },
       "type": "object"
     },
     "PromptEvidence": {
@@ -6633,6 +6636,10 @@
         "profile": {
           "$ref": "#/$defs/ProfileChoice",
           "description": "The profile's name, or the profile."
+        },
+        "prompt_confidentiality": {
+          "$ref": "#/$defs/Confidentiality",
+          "description": "The submitter's prompt declaration, fixed across the conversation."
         }
       },
       "required": [
@@ -6658,8 +6665,19 @@
       "type": "object"
     },
     "SessionParams": {
-      "description": "The parameters of a method that takes a session and nothing else: `session.get`, `session.close`, and `turn.cancel`.",
+      "description": "The parameters of a method that names a session: `session.get`, `session.close`, and `turn.cancel`.",
       "properties": {
+        "resume": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PromptDeclaration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A manifest supplied on resume, checked by session.get."
+        },
         "session": {
           "$ref": "#/$defs/SessionId",
           "description": "The session."
@@ -7394,6 +7412,10 @@
           ],
           "description": "The name of the profile, where the session was opened from a named one."
         },
+        "prompt_from_request": {
+          "description": "The caller supplied the profile's prompt label at session open.",
+          "type": "boolean"
+        },
         "providers": {
           "description": "The providers.",
           "items": {
@@ -7558,14 +7580,7 @@
           ]
         },
         "prompt_confidentiality": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Confidentiality"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/Confidentiality",
           "description": "Confidentiality of the material the host supplies in the prompt."
         },
         "providers": {
@@ -7848,6 +7863,11 @@
             "call"
           ],
           "type": "object"
+        },
+        {
+          "const": "prompt",
+          "description": "The host's declaration for the whole prompt.",
+          "type": "string"
         },
         {
           "additionalProperties": false,
@@ -8930,6 +8950,10 @@
           },
           "type": "array"
         },
+        "prompt_confidentiality": {
+          "$ref": "#/$defs/Confidentiality",
+          "description": "The submitter's prompt declaration, fixed across the conversation."
+        },
         "session": {
           "$ref": "#/$defs/SessionId",
           "description": "The session."
@@ -8979,6 +9003,10 @@
             "$ref": "#/$defs/PromptPart"
           },
           "type": "array"
+        },
+        "prompt_confidentiality": {
+          "$ref": "#/$defs/Confidentiality",
+          "description": "The submitter's prompt declaration, fixed across the conversation."
         },
         "session": {
           "$ref": "#/$defs/SessionId",

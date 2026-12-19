@@ -1247,6 +1247,7 @@ impl Direct {
 
     fn call<'a>(&'a self, tool: &'a ToolName, input: &'a Value) -> Call<'a> {
         Call {
+            observations: None,
             ifc: None,
             context: &self.context,
             tool,
@@ -1306,6 +1307,7 @@ async fn t_tool_13_expired_lease_and_new_turn_refusal_differ_from_transport_loss
         direct
             .provider
             .invoke(Call {
+                observations: None,
                 ifc: None,
                 context: &context,
                 ..call

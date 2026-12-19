@@ -386,26 +386,26 @@ export async function mountHistoryScrubber(
   const root = host.attachShadow({ mode: "open" });
   root.innerHTML = `
     <style>
-      :host{container-type:inline-size;font:14px/1.5 system-ui;color:#183639;font-variant-numeric:tabular-nums}
-      fieldset{min-width:0;border:1px solid #d7e3e4;background:white;border-radius:18px;
+      :host{container-type:inline-size;font:14px/1.5 system-ui;color:var(--font-color);font-variant-numeric:tabular-nums}
+      fieldset{min-width:0;border:1px solid var(--shell-divider);background:var(--shell-surface);border-radius:18px;
         padding:18px;margin:0;box-shadow:0 5px 20px #17393608}
       section,nav,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
       nav{margin:16px 0 6px;flex-wrap:nowrap}
       footer{margin-top:14px}
       [hidden],:empty:is(output,aside,ol){display:none}
       strong{font-size:16px;margin-right:auto}
-      b{font-weight:600;background:#ddf6ef;color:#165d51;border-radius:12px;padding:5px 10px}
-      b[data-branch]{background:#fff1d3;color:#784410}
-      button,select{cursor:pointer;background:#fff;border:1px solid #cbd8d9;
+      b{font-weight:600;background:light-dark(#ddf6ef,#16483e);color:var(--shell-accent);border-radius:12px;padding:5px 10px}
+      b[data-branch]{background:light-dark(#fff1d3,#523815);color:light-dark(#784410,#ffdda3)}
+      button,select{cursor:pointer;background:var(--shell-surface);border:1px solid var(--shell-divider);
         border-radius:10px;font:inherit;font-weight:550;color:inherit;padding:7px 11px;max-width:100%}
-      button:enabled:hover,select:enabled:hover{background:#eaf3f2}
+      button:enabled:hover,select:enabled:hover{background:var(--shell-surface-hover)}
       button:disabled,input:disabled{opacity:.48;cursor:default}
-      #merge{color:white;background:#11645c;border-color:#11645c}
+      #merge{color:white;background:var(--shell-action);border-color:transparent}
       #merge:enabled:hover{background:#174b47}
-      #discard,aside{color:#9a3429}
+      #discard,aside{color:var(--shell-danger)}
       #recover{margin-left:auto}
-      input{flex:1;min-width:40px;accent-color:#11645c;cursor:pointer}
-      time,small{color:#52676b;font-size:13px}
+      input{flex:1;min-width:40px;accent-color:var(--shell-accent);cursor:pointer}
+      time,small{color:var(--shell-text-muted);font-size:13px}
       small{margin-left:auto}
       output,aside{display:block;margin-top:12px;font-weight:600}
       ol{margin:4px 0;max-height:9em;overflow:auto}

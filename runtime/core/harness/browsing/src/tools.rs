@@ -18,6 +18,12 @@ pub(crate) fn descriptor(name: &ToolName) -> Option<ToolDescriptor> {
     let target = json!({"type":"string","minLength":1,"maxLength":80});
     let mut references = Vec::new();
     let (title, effect, properties, required) = match name.as_str() {
+        "browser_passage" => (
+            "Select up to 500 characters of observed text and cite the returned [[passage-…]] in the answer",
+            ToolEffect::Read,
+            json!({"text":{"type":"string","minLength":1,"maxLength":500}}),
+            vec!["text"],
+        ),
         "browser_observe" => (
             "Read quoted page material",
             ToolEffect::Read,
@@ -137,7 +143,8 @@ impl Operation {
         let field = |name: &str| input.get(name)?.as_str().map(str::to_owned);
         let target = || {
             field("target").filter(|s| {
-                (1..=80).contains(&s.len())
+                !crate::passage::names_passage(s)
+                    && (1..=80).contains(&s.len())
                     && s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
             })
@@ -145,7 +152,8 @@ impl Operation {
         match call.tool.as_str() {
             "browser_navigate" if input.len() == 1 => {
                 let url = field("url")?;
-                policy.allows(&url).then_some(Self::Navigate { url })
+                (policy.allows(&url) && !crate::passage::names_passage(&url))
+                    .then_some(Self::Navigate { url })
             }
             "browser_observe" if input.len() == 1 => Some(Self::Observe {
                 kind: serde_json::from_value(input.get("kind")?.clone()).ok()?,
@@ -157,7 +165,10 @@ impl Operation {
                 } else {
                     field("text")?
                 };
-                if text.len() > MAX_VALUE || text.contains('\0') {
+                if text.len() > MAX_VALUE
+                    || text.contains('\0')
+                    || crate::passage::names_passage(&text)
+                {
                     return None;
                 }
                 Some(Self::Type {

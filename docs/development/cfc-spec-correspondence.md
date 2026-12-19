@@ -681,6 +681,21 @@ The browsing and web providers live in `runtime/core/harness/browsing/` and
 §13.13.19 and §13.14 respectively, including the label of each result
 released to the model. Changes to prompt authority also require §14.2.2.
 
+For passages, [specs#130](https://github.com/commonfabric/specs/pull/130)
+governs the private observation record, the address clause and the conditions
+for later use (BD34 and BD35). Check the read in `browsing/src/host.rs`, the
+selection in `browsing/src/passage.rs` and replay in `audit/src/passages.rs`.
+An address or its digest must never enter the observation atom.
+
+Two refusals implement
+[specs#132](https://github.com/commonfabric/specs/pull/132) ahead of its
+ruling. Under `runtime/core/harness/`, `loop/src/session.rs` checks the
+recorded prompt declaration on restore, including a run with no declaration.
+`cf-harness/src/service.rs` checks each new turn and in-flight message before
+a retry can return a stored turn. Each site carries the `SPEC-PENDING` marker.
+Both rules can only refuse an operation. The prompt label, observations and
+held inputs still go through the write gate in `loop/src/calls.rs`.
+
 The header a kernel function carries is one `@spec` tag in its doc comment,
 `@spec <chapter-file> §<section> <name> sha256:<hash>`, parsed by
 `runtime/runner/src/cfc/kernel/spec-header.ts`. The hash is the snapshot's

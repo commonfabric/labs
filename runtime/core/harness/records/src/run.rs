@@ -150,6 +150,8 @@ pub enum Check {
 pub enum Subject {
     /// A tool call, or its outcome.
     Call(CallId),
+    /// The host's declaration for the whole prompt.
+    Prompt,
     /// The prompt part at this position of the turn's or the message's
     /// parts.
     PromptPart(u32),

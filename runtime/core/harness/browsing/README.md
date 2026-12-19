@@ -126,3 +126,32 @@ send `{"kind":"screenshot","bytes":N}` followed outside the JSON frame by
 exactly N PNG bytes. The host supplies a valid PNG. The provider checks framing
 and dimensions up to 4096 by 4096 and limits the attachment to the smaller of 2
 MiB and the profile's `image/png` allowance.
+
+## Passage references
+
+To let a role select a passage, grant `browser_passage` and set `person` in the
+provider settings to the subject of the address clause. Set `locked_down` only
+for a site-bound session with that policy. Set `takeover` when the initial
+connection adopts a locked-down session from another job. A reset opens an
+isolated page with no prior input.
+
+A host may report `tls: true` on a reply when the connection passed certificate
+verification. It reports interventions on other surfaces in `actions` before
+returning the affected view. The actions `evaluate`, `fill`, `type`, `select`,
+`press`, `handoff`, `sign-in` by the owner and `takeover` mark the connection
+for its lifetime. Click and check leave the mark unchanged. The provider marks
+its own typing before sending it. When the host confirms the bound `site`
+separately, an empty or unparseable `url` leaves the passage without an address.
+A cross-origin commit fails the exchange.
+
+The only input to `browser_passage` is `{"text":"Rye loaf"}`. It selects the
+latest matching text, DOM or title the role saw in this run. The reference
+`[[passage-<id>]]` may appear in the answer. The private record preserves the
+read's spacing up to 500 characters, then uses the collapsed form. Its
+`BrowserObserved` atom covers the collapsed text, site, read time and connection
+only for a read before the first intervention. The address loses credentials and
+fragment and adds the person's site-specific `url-address` clause.
+
+The owner can use `harness_audit::cited_passages` on a signed export to resolve
+up to 50 distinct references in answer order. Only the display may read the
+address. No later job receives it through this interface.

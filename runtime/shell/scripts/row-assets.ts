@@ -68,16 +68,15 @@ async function build(out: string) {
   const main = assetPath("main.js", sha256(js).toHex());
   const script = assetPath("worker.js", sha256(worker).toHex());
   const module = assetPath(wasm, sha256(binary).toHex());
-  const html = new TextEncoder().encode(`<!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer">
-<title>Common Fabric</title>
-<link rel="icon" href="data:,">
-</head><body>
-<script type="module" src="${main}" data-worker="${script}" data-wasm="${module}"></script>
-</body></html>`);
+  const template = await Deno.readTextFile(
+    join(root, "runtime/shell/public/index.html"),
+  );
+  const entry = 'src="/scripts/bootstrap.js"';
+  if (!template.includes(entry)) throw new Error("Missing shell bootstrap");
+  const html = new TextEncoder().encode(template.replace(
+    entry,
+    `src="${main}" data-worker="${script}" data-wasm="${module}"`,
+  ));
   const files = {
     "index.html": html,
     "main.js": js,
@@ -129,6 +128,7 @@ if (!watch) {
       "runtime/client/src",
       "runtime/shell/src",
       "runtime/shell/scripts",
+      "runtime/shell/public",
       "runtime/ui/src",
       "runtime/lib-shell/src",
       "runtime/core/abi/browser-codec.ts",

@@ -3,7 +3,19 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
     <meta name="referrer" content="no-referrer">
+    <script>
+    // Paint the saved scheme while the shell module downloads.
+    try {
+      const scheme = localStorage.getItem("cf-theme-preference");
+      if (scheme === "light" || scheme === "dark") {
+        document.documentElement.style.colorScheme = scheme;
+      }
+    } catch {
+      // The color-scheme metadata follows the device without storage.
+    }
+    </script>
     <title>Common Fabric</title>
     <link rel="icon" href="data:,">
   </head>

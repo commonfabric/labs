@@ -214,8 +214,25 @@ impl<'a> Schema<'a> {
                 _ => {}
             }
         }
+        // Resolve optional and union keys once per type in dependency order.
+        let mut scalar_keys = vec![false; plan.types.len()];
         for id in ordered {
             let ty = schema.ty(id)?;
+            if let TypeDef::Map { key, .. } | TypeDef::Set { element: key } = ty {
+                require(scalar_keys[key.0 as usize], OperandType)?;
+            }
+            scalar_keys[id.0 as usize] = match ty {
+                TypeDef::Optional { value } => scalar_keys[value.0 as usize],
+                TypeDef::Union { cases } => cases.values().all(|case| scalar_keys[case.0 as usize]),
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. } | RefKind::Instance { .. },
+                }
+                | TypeDef::Blob
+                | TypeDef::FunctionLocal {
+                    ty: FunctionType::Null,
+                } => true,
+                _ => kind::accepts(ty, kind::ORDERED | kind::PRINCIPAL | kind::UNIT),
+            };
             let mut unstorable = matches!(
                 ty,
                 TypeDef::FunctionLocal { .. } | TypeDef::Map { .. } | TypeDef::Set { .. }

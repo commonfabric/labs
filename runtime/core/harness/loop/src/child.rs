@@ -463,6 +463,7 @@ impl Run {
                     session: session.clone(),
                     profile,
                     child_profiles: self.live.child_profiles.clone(),
+                    prompt_confidentiality: None,
                     idempotency_key: None,
                     credential_owner: Some(self.live.snapshot.credential.owner.clone()),
                     attribution: self.live.snapshot.attribution.clone(),

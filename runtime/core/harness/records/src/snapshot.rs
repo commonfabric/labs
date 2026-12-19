@@ -212,6 +212,9 @@ pub struct ParentRef {
 /// the configuration that bears authority still agrees with it (RUN-5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Snapshot {
+    /// The caller supplied the profile's prompt label at session open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_from_request: bool,
     /// The record's schema.
     pub schema: Stamp<Snapshot>,
     /// The session.

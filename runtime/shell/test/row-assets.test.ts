@@ -1369,6 +1369,196 @@ function spacesPicker(page: Page) {
     .getByRole("button", { name: "My Spaces" });
 }
 
+it("shares the saved appearance with native controls and follows the system again", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    const room = await install("patterns/examples/counter/main.tsx", "root");
+    await writer(room);
+    await page.emulateMedia({ colorScheme: "light" });
+    await open(room);
+    const increment = page.getByRole("button", { name: "+ Increment" });
+    const colors = () =>
+      increment.evaluate((button) => {
+        const control = getComputedStyle(button);
+        const header = getComputedStyle(
+          document.querySelector(".row-shell > nav")!,
+        );
+        return [
+          header.backgroundColor,
+          control.color,
+          control.colorScheme,
+        ];
+      });
+    const appearance = page.getByRole("combobox", { name: "Appearance" });
+    await increment.waitFor();
+    expect(
+      await increment.evaluate((button) =>
+        getComputedStyle(button).borderRadius
+      ),
+    ).toBe("8px");
+    const light = await colors();
+    expect(light[2]).toBe("light");
+    await spacesPicker(page).click();
+    await appearance.selectOption("dark");
+    await page.keyboard.press("Escape");
+    const dark = await colors();
+    expect(dark[2]).toBe("dark");
+    expect(dark[0]).not.toBe(light[0]);
+    expect(dark[1]).not.toBe(light[1]);
+    await increment.click();
+    await page.getByText("Counter is the 1st number").waitFor();
+    await settled(page);
+    // A response without the module isolates the first paint from shell startup.
+    await page.route(
+      "**/main.js",
+      (route) => route.fulfill({ contentType: "text/javascript", body: "" }),
+      { times: 1 },
+    );
+    await page.reload();
+    expect(await increment.count()).toBe(0);
+    expect(
+      await page.evaluate(() =>
+        getComputedStyle(document.documentElement).colorScheme
+      ),
+    ).toBe("dark");
+    await page.reload();
+    await increment.waitFor();
+    expect(await colors()).toEqual(dark);
+    await spacesPicker(page).click();
+    await appearance.selectOption("auto");
+    await page.keyboard.press("Escape");
+    expect(await colors()).toEqual(light);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.locator('main > cf-theme[style*="color-scheme: dark"]').waitFor({
+      state: "attached",
+    });
+    expect(await colors()).toEqual(dark);
+    expect(
+      await page.evaluate(() => localStorage.getItem("cf-theme-preference")),
+    ).toBeNull();
+  }, true));
+
+it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    await page.setViewportSize({ width: 1280, height: 840 });
+    const full = await install(
+      "patterns/showcase/iframe-firebreak-commons/main.tsx",
+      "root",
+    );
+    const hybrid = await install(
+      "patterns/examples/guest-list/main.tsx",
+      "root",
+    );
+    await writer(full, hybrid);
+    await open(full);
+    await page.locator("cf-iframe").locator("iframe").waitFor();
+    const fullBox = await page.evaluate(() => {
+      const nav = document.querySelector(".row-shell > nav")!
+        .getBoundingClientRect();
+      const host = document.querySelector("cf-iframe")!;
+      const frame = host.shadowRoot!.querySelector("iframe")!;
+      const style = getComputedStyle(frame);
+      return {
+        viewportWidth: globalThis.innerWidth,
+        viewportHeight: globalThis.innerHeight,
+        navHeight: nav.height,
+        host: host.getBoundingClientRect().toJSON(),
+        frame: frame.getBoundingClientRect().toJSON(),
+        borderTopWidth: style.borderTopWidth,
+      };
+    });
+    expect(fullBox.borderTopWidth).toBe("0px");
+    expect(Math.abs(fullBox.frame.width - fullBox.viewportWidth))
+      .toBeLessThanOrEqual(2);
+    expect(Math.abs(fullBox.frame.width - fullBox.host.width))
+      .toBeLessThanOrEqual(2);
+    expect(
+      Math.abs(
+        fullBox.frame.height - (fullBox.viewportHeight - fullBox.navHeight),
+      ),
+    ).toBeLessThanOrEqual(2);
+
+    // Shell rejection alerts and tall notices must not collapse or un-bleed a sole guest.
+    const underStress = await page.evaluate(() => {
+      const main = document.querySelector(".row-shell > main")!;
+      const alert = document.createElement("p");
+      alert.setAttribute("role", "alert");
+      alert.textContent = "Action refused";
+      main.prepend(alert);
+      const notices = document.querySelector(".row-shell > section")!;
+      const filler = document.createElement("div");
+      filler.style.height = "900px";
+      notices.append(filler);
+      const frame = document.querySelector("cf-iframe")!.shadowRoot!
+        .querySelector("iframe")!.getBoundingClientRect();
+      alert.remove();
+      filler.remove();
+      return {
+        width: frame.width,
+        height: frame.height,
+        viewportWidth: globalThis.innerWidth,
+      };
+    });
+    expect(Math.abs(underStress.width - underStress.viewportWidth))
+      .toBeLessThanOrEqual(2);
+    expect(underStress.height).toBeGreaterThanOrEqual(450);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobileBox = await page.evaluate(() => {
+      const nav = document.querySelector(".row-shell > nav")!
+        .getBoundingClientRect();
+      const frame = document.querySelector("cf-iframe")!.shadowRoot!
+        .querySelector("iframe")!.getBoundingClientRect();
+      return {
+        viewportWidth: globalThis.innerWidth,
+        viewportHeight: globalThis.innerHeight,
+        navHeight: nav.height,
+        width: frame.width,
+        height: frame.height,
+      };
+    });
+    expect(Math.abs(mobileBox.width - mobileBox.viewportWidth))
+      .toBeLessThanOrEqual(2);
+    expect(
+      Math.abs(
+        mobileBox.height - (mobileBox.viewportHeight - mobileBox.navHeight),
+      ),
+    ).toBeLessThanOrEqual(2);
+
+    await page.setViewportSize({ width: 1280, height: 840 });
+    await open(hybrid);
+    await page.locator("cf-iframe").locator("iframe").waitFor();
+    const hybridBox = await page.evaluate(() => {
+      const main = document.querySelector(".row-shell > main")!
+        .getBoundingClientRect();
+      const host = document.querySelector("cf-iframe")!;
+      const frame = host.shadowRoot!.querySelector("iframe")!;
+      const style = getComputedStyle(frame);
+      return {
+        mainWidth: main.width,
+        host: host.getBoundingClientRect().toJSON(),
+        frame: frame.getBoundingClientRect().toJSON(),
+        borderTopWidth: style.borderTopWidth,
+      };
+    });
+    expect(hybridBox.borderTopWidth).toBe("0px");
+    expect(hybridBox.mainWidth).toBeLessThanOrEqual(1024);
+    expect(hybridBox.frame.width).toBeGreaterThan(500);
+    expect(Math.abs(hybridBox.frame.width - hybridBox.host.width))
+      .toBeLessThanOrEqual(2);
+    expect(hybridBox.frame.height).toBeGreaterThanOrEqual(400);
+    expect(Math.abs(hybridBox.frame.height - hybridBox.host.height))
+      .toBeLessThanOrEqual(2);
+
+    await page.setViewportSize({ width: 1280, height: 1040 });
+    const tallHybrid = await page.evaluate(() => {
+      const frame = document.querySelector("cf-iframe")!.shadowRoot!
+        .querySelector("iframe")!.getBoundingClientRect();
+      return { height: frame.height, bottom: frame.bottom };
+    });
+    expect(tallHybrid.height).toBeGreaterThan(hybridBox.frame.height + 150);
+    expect(tallHybrid.bottom).toBeGreaterThanOrEqual(1000);
+  }, true));
+
 describe("row-assets", () => {
   it("renders an exported view while Home is still loading", () =>
     withPatterns(async ({ page, install, writer, open }) => {

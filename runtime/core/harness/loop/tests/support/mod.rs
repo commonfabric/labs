@@ -1071,6 +1071,7 @@ impl World {
         OpenRequest {
             session: session.into(),
             profile: ProfileChoice::Name("main".into()),
+            prompt_confidentiality: None,
             idempotency_key: None,
             credential_owner: None,
             attribution: Attribution::default(),

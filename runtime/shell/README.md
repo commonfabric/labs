@@ -10,6 +10,12 @@ Use the Common Fabric logo to open My Spaces, switch spaces, or create a space.
 Select the title to return to the current space's root. Members, History and
 Inspector stay in the header.
 
+In My Spaces, choose System, Light or Dark under Appearance. System follows the
+device. The shell remembers a light or dark choice in this browser. Changing
+appearance updates the open pattern without reloading it. Native HTML controls
+inside the pattern mount use the same theme defaults as iframe guests. A pattern
+can override those defaults with its own styles.
+
 History lets owners preview retained positions in the space and return to Live.
 When opened from the header, it shows the first view that needs no arguments. If
 there is no such view, History shows a read-only preview of the first output

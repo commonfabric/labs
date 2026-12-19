@@ -4,6 +4,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 mod host;
+mod passage;
 mod policy;
 mod tools;
 
@@ -57,6 +58,7 @@ struct Session {
     id: SessionId,
     ceiling: Label,
     png_limit: u64,
+    prompt: Option<harness_records::Confidentiality>,
 }
 
 /// A role's private page. The loop supplies the destination label from
@@ -111,6 +113,9 @@ impl Browsing {
         {
             return Ok(refused(Class::authority()));
         }
+        if call.tool.as_str() == "browser_passage" {
+            return passage::select(&self.policy, session, call);
+        }
         let change = self.effect_of(call.tool, call.input) != EffectClass::Read;
         if change && call.context.evidence.is_empty() {
             return Ok(refused(Class::evidence()));
@@ -142,7 +147,7 @@ impl Browsing {
         let work = async {
             if call.tool.as_str() == "browser_reset" && call.input == &serde_json::json!({}) {
                 slot.take();
-                *slot = Page::connect(&self.policy).await;
+                *slot = Page::connect(&self.policy, false).await;
                 return Ok(if slot.is_some() {
                     ToolOutcome::of(Disposition::Ok)
                 } else {
@@ -204,6 +209,10 @@ impl Browsing {
 }
 
 impl Provider for Browsing {
+    fn selects_observation(&self, tool: &ToolName) -> bool {
+        tool.as_str() == "browser_passage"
+    }
+
     fn open<'a>(
         &'a self,
         opening: Opening<'a>,
@@ -226,12 +235,13 @@ impl Provider for Browsing {
                     id: opening.session.clone(),
                     ceiling: opening.profile.ceiling.clone(),
                     png_limit,
+                    prompt: opening.profile.prompt_confidentiality.clone(),
                 })
                 .map_err(|_| configuration("A browser instance belongs to one session."))?;
             let mut slot = self.page.lock().await;
             let connect = timeout(
                 Duration::from_millis(self.policy.timeout_ms),
-                Page::connect(&self.policy),
+                Page::connect(&self.policy, self.policy.takeover),
             );
             *slot = tokio::select! {
                 biased;

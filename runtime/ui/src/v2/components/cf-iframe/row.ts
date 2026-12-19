@@ -19,9 +19,21 @@ export class RowCFIframe extends BaseElement {
     BaseElement.baseStyles,
     css`
       :host {
-        display: block;
+        display: flex;
+        flex-direction: column;
         width: 100%;
         height: 100%;
+        min-height: 0;
+      }
+
+      iframe {
+        display: block;
+        flex: 1 1 auto;
+        width: 100%;
+        height: 100%;
+        min-height: inherit;
+        border: 0;
+        background: transparent;
       }
     `,
   ];

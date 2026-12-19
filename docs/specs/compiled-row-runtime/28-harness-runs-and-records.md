@@ -63,12 +63,15 @@ agent's work
   session that goes on after the connection that opened it has closed.
 - **RUN-4.** Sessions, turns, runs, requests, and events have identifiers
   that do not change (AH-INT-1). Opening a session may carry an
-  idempotency key, and a second opening with the same key returns the
-  first session and starts nothing. Starting a turn may carry one too.
+  idempotency key. A second opening with the same key and prompt label
+  returns the first session and starts nothing. Starting a turn may carry a
+  key too. Both operations check the declaration before returning a stored
+  result. An absent declaration differs from an empty one.
 - **RUN-5.** A session is restored only under the authority it was opened
   with. The workspace, the mounts, the policy, the model, the credential's
-  owner, and each provider's entry are checked against the snapshot, and a
-  difference refuses the restore (AH-INT-4, AH-ART-4).
+  owner, the prompt declaration and each provider's entry are checked
+  against the snapshot. A difference refuses the restore (AH-INT-4,
+  AH-ART-4).
 - **RUN-25.** When `serve` starts, and when `run` is given a session's
   identifier, each stored session concerned that has a run in flight is
   restored, and its run is resumed as AGENT-47 says or, where the configuration
@@ -107,6 +110,15 @@ agent's work
 
   A prompt part of `turn.start` and of `turn.message` is the part of
   AGENT-50: a role, bytes, a label, and evidence.
+
+  A caller authorized to supply a profile may declare
+  `prompt_confidentiality` on `session.open`. The declaration covers the
+  entire prompt. It uses the kernel's confidentiality clauses. The wire
+  reader also accepts `promptConfidentiality`. A caller that declares a
+  label repeats it on every `turn.start` and `turn.message`. A named
+  profile may instead supply a fixed label for the session. A conflicting
+  declaration is refused. Resuming a run without adding prompt parts keeps
+  its recorded label. A supplied run manifest must agree with that label.
 - **RUN-8.** Every stored event of a session has a position, and positions
   rise by one. A stored event is durable before it is sent, so no caller
   holds a position the store does not. A caller that reconnects follows
@@ -359,7 +371,8 @@ Each test runs through
   `events.stop` for one, only the other's arrive.
 - **T-RUN-4. Idempotency.** Two `session.open` requests with one key
   return one session, and the scripted gateway receives the requests of one
-  turn. The same holds when the second arrives after a restart.
+  turn. The same holds when the second arrives after a restart. Changing
+  the declaration on a retry or a follow-up fails before a model request.
 - **T-RUN-5. Restore.** A stored session whose snapshot is edited to name
   another workspace, another credential's owner, or a wider mount is
   refused on restore, and no model request is sent. A store with one event

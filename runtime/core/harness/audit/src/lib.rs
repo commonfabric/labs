@@ -3,6 +3,8 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 mod files;
+mod passages;
+pub use passages::{CitedResult, cited_passages};
 mod references;
 mod replay;
 mod usage;
@@ -37,6 +39,10 @@ pub struct Verified {
 /// Verify an export without opening a home, store or gateway. Failures
 /// identify the broken clause without echoing any private record.
 pub fn audit(directory: &Path, signer: Option<&str>) -> Result<Verified> {
+    verify(directory, signer).map(|(verified, _)| verified)
+}
+
+fn verify(directory: &Path, signer: Option<&str>) -> Result<(Verified, Records)> {
     let mut files = files::read(directory)?;
     let seal: ExportSeal =
         files::decode(&files.remove("seal.json").ok_or("RUN-18: missing seal")?)?;
@@ -74,10 +80,11 @@ pub fn audit(directory: &Path, signer: Option<&str>) -> Result<Verified> {
             && verified_signer.is_some_and(|signer| signer.as_str() == seal.signer),
         "RUN-19: invalid signer or signature",
     )?;
-    Ok(verified)
+    Ok((verified, root))
 }
 
 struct Records {
+    passages: passages::ByRun,
     grant: Option<Vec<PromptEvidence>>,
     snapshot: Snapshot,
     events: Vec<Event>,
@@ -122,7 +129,7 @@ fn session(
     let reports = files::lines::<TerminalReport>(&take("reports.jsonl")?)?;
     let usage: UsageLedger = files::decode(&take("usage.json")?)?;
     require(
-        matches!(snapshot.schema.revision, 2 | 3)
+        matches!(snapshot.schema.revision, 2..=5)
             && matches!(handles.schema.revision, 1 | 2)
             && usage.schema == Stamp::current()
             && handles.session == snapshot.session
@@ -160,7 +167,8 @@ fn session(
         (Some(link), Some(parent)) => Some(parent.bindings(&link.call)?),
         _ => None,
     };
-    let records = Records {
+    let mut records = Records {
+        passages: BTreeMap::new(),
         grant,
         snapshot,
         events,
@@ -202,6 +210,7 @@ fn session(
         )?;
     }
     records.replay(parent, &descendants, &usage)?;
+    records.collect_passages(descendants)?;
     require(
         records
             .events

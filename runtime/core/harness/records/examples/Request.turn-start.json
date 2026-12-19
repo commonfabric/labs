@@ -3,6 +3,7 @@
   "method": "turn.start",
   "params": {
     "session": "ses_7f3a",
+    "prompt_confidentiality": [],
     "parts": [
       {
         "role": "direct-command",

@@ -444,3 +444,46 @@ fn run_21_the_homes_commands_say_whose_credentials_it_uses_and_show_none() {
     assert!(text(&world.output("whoami", &[]).stdout).contains("has none"));
     assert!(world.output("config", &["check"]).status.success());
 }
+
+#[test]
+fn runner_manifest_binds_a_session_before_any_model_request() {
+    let world = World::new(vec![says("One."), says("Two.")], json!({}));
+    let file = world.export_directory("run-manifest.json");
+    let path = file.to_str().unwrap();
+    let mut manifest = json!({"source":"agent-runner","type":"cf-harness.loom-run-manifest","version":1,"cfc":{"promptConfidentiality":[]}});
+    std::fs::write(&file, manifest.to_string()).unwrap();
+    let first = world.output(
+        "run",
+        &[
+            "--profile",
+            "main",
+            "--run-manifest",
+            path,
+            "--keep-open",
+            "--json",
+            "One",
+        ],
+    );
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let report: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let id = report["session"].as_str().unwrap();
+    let follow = || world.output("run", &["--session", id, "--run-manifest", path, "Two"]);
+    assert_eq!(text(&follow().stdout), "Two.\n");
+    for extra in [
+        json!({"owner":"other"}),
+        json!({"source":"unknown"}),
+        json!({"cfc":{"mode":"disabled"}}),
+        json!({"cfc":{}}),
+    ] {
+        let mut bad = manifest.clone();
+        bad.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        std::fs::write(&file, bad.to_string()).unwrap();
+        assert!(!follow().status.success());
+    }
+    manifest["cfc"]["promptConfidentiality"] = json!([[{"user":"other"}]]);
+    std::fs::write(&file, manifest.to_string()).unwrap();
+    assert!(!follow().status.success());
+    assert_eq!(world.gateway.recorded().len(), 2);
+}
