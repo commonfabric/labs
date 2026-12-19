@@ -727,20 +727,16 @@ impl Machine<'_, '_, '_> {
                 (*datum.value).clone()
             }
             LocalGet { local } => {
-                let mut slot = frame
+                let slot = frame
                     .locals
                     .borrow()
                     .get(local.0 as usize)
                     .and_then(Clone::clone)
                     .ok_or(RunFault::InvalidPlan)?;
-                let datum = self.datum(&slot)?;
-                slot.datum.label = self.with_branch(datum)?.label;
-                return Ok(Some(slot));
+                return self.transfer(slot).map(Some);
             }
             LocalSet { local, value } => {
-                let mut slot = frame.slot(*value)?;
-                let datum = self.datum(&slot)?;
-                slot.datum.label = self.with_branch(datum)?.label;
+                let mut slot = self.transfer(frame.slot(*value)?)?;
                 if !frame.unconditional() {
                     slot.datum = self.without_authorship(slot.datum)?;
                 }

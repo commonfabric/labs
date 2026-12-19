@@ -335,14 +335,22 @@ impl<'p> Machine<'p, '_, '_> {
         ids.iter().map(|id| self.frozen_arg(frame, *id)).collect()
     }
 
+    /// Moving a collection handle observes its label. Walking its selected
+    /// children here would charge for a snapshot that the move discards.
+    fn transfer(&mut self, mut slot: Slot) -> Step<Slot> {
+        if let Some(cell) = &slot.mutable {
+            slot.datum.label = self
+                .labels
+                .join_ids(&slot.datum.label, &cell.borrow().datum.label)?;
+        }
+        self.operand(&slot.datum.label)?;
+        slot.datum = self.with_branch(slot.datum)?;
+        Ok(slot)
+    }
+
     fn branch_arguments(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Slot>> {
         ids.iter()
-            .map(|id| {
-                let mut slot = frame.slot(*id)?;
-                let datum = self.datum(&slot)?;
-                slot.datum.label = self.with_branch(datum)?.label;
-                Ok(slot)
-            })
+            .map(|id| self.transfer(frame.slot(*id)?))
             .collect()
     }
 
@@ -718,30 +726,23 @@ impl<'p> Machine<'p, '_, '_> {
                 .iter()
                 .map(|&id| {
                     let mut slot = frame.slot(id)?;
-                    let datum = self.datum(&slot)?;
-                    slot.datum.label = if slot.mutable.is_none()
-                        && matches!(&*datum.value, Value::Text(_))
-                        && let Some(branch) = &self.branch
+                    if slot.mutable.is_none()
+                        && matches!(&*slot.datum.value, Value::Text(_))
+                        && let Some(branch) = self.branch.clone()
                     {
-                        self.labels.observe(&datum.label, branch)?
+                        self.operand(&slot.datum.label)?;
+                        slot.datum.label = self.labels.observe(&slot.datum.label, &branch)?;
+                        Ok(slot)
                     } else {
-                        self.with_branch(datum)?.label
-                    };
-                    Ok(slot)
+                        self.transfer(slot)
+                    }
                 })
                 .collect::<Step<Vec<_>>>()?,
         )
     }
 
     fn exit_value(&mut self, frame: &Frame<'p>, value: Option<ValueId>) -> Step<Option<Slot>> {
-        value
-            .map(|id| {
-                let mut slot = frame.slot(id)?;
-                let datum = self.datum(&slot)?;
-                slot.datum.label = self.with_branch(datum)?.label;
-                Ok(slot)
-            })
-            .transpose()
+        value.map(|id| self.transfer(frame.slot(id)?)).transpose()
     }
 
     /// Strip selection-dependent evidence before any consumer can use the
