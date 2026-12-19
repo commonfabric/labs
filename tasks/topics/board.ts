@@ -12,6 +12,10 @@ import { sha256 } from "@commonfabric/content-hash";
 import type { Topic } from "./topic.ts";
 
 export const launcher = fromFileUrl(new URL("../../bin/cf", import.meta.url));
+export const DEFAULT_TOPICS_BOARD =
+  "cf://watershed.saga-castor.ts.net/did:peer:3zQmNwKmwFBKtBSM3iCah3MUXD5rC9eqeyHYdvhGq3gZBG2t/cfrow1:0089e3b2e5206a968aa38d045f4343d6743e9c709877bad7332b9c93094f3adc";
+export const DEFAULT_TOPICS_DEPLOYMENT =
+  "did:peer:3zQmYMJzM1B5uaqe4yVm6pPebWpzMoopFjd82yphzgadYQLC";
 export const row = z.string().regex(
   /^cf:\/\/[^/]+\/[^/]+\/cfrow1:[a-f0-9]{64}$/,
 );
@@ -30,15 +34,19 @@ export function pathOf(file: string) {
 
 /** Selects the same signer and deployment as cf. */
 export async function boardFor(identity?: string): Promise<Board> {
-  const address = Deno.env.get("TOPICS_BOARD")?.replace(/\/$/, "");
-  if (!address || !row.safeParse(address).success) {
+  const custom = Deno.env.get("TOPICS_BOARD")?.replace(/\/$/, "");
+  const address = custom || DEFAULT_TOPICS_BOARD;
+  if (!row.safeParse(address).success) {
     throw new Error(
-      "Set TOPICS_BOARD to the full cf:// instance address of the migrated Topics board.",
+      "TOPICS_BOARD must be a full cf:// instance address (cf://<host>/<space-did>/cfrow1:<hex>).",
     );
   }
   const key = identity ?? Deno.env.get("CF_KEY_FILE");
   const env: Record<string, string> = {};
   if (key) env.CF_KEY_FILE = pathOf(key);
+  if (!custom && !Deno.env.get("CF_DEPLOYMENT")) {
+    env.CF_DEPLOYMENT = DEFAULT_TOPICS_DEPLOYMENT;
+  }
   if (!Deno.env.get("CF_SERVER")) {
     const host = new URL(address).host;
     env.CF_SERVER = (/^(localhost|127\.0\.0\.1|\[::1\])(:|$)/.test(host)
@@ -51,7 +59,7 @@ export async function boardFor(identity?: string): Promise<Board> {
   const scope = JSON.stringify([
     address,
     env.CF_SERVER ?? Deno.env.get("CF_SERVER"),
-    Deno.env.get("CF_DEPLOYMENT"),
+    env.CF_DEPLOYMENT ?? Deno.env.get("CF_DEPLOYMENT"),
     did,
   ]);
   const id = sha256(new TextEncoder().encode(scope)).toHex();

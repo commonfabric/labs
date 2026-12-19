@@ -16,13 +16,20 @@ Set `TOPICS_LABS_ROOT` to run another checkout's Topics task with the same Deno
 executable. Relative paths start at the caller's directory. Read the selected
 checkout's Topics skill for its board settings and commands.
 
-`TOPICS_BOARD` is the full `cf://` instance address of the migrated board. Use
-the deployment's authorized signer in `CF_KEY_FILE` and its `CF_DEPLOYMENT` pin.
-The client derives the WebSocket origin from the board unless `CF_SERVER` is
-set. Confirm the target and signer with `bin/cf identity` and
-`bin/cf describe "$TOPICS_BOARD"` when in doubt. See `skills/cf/SKILL.md` and
-`docs/development/cf.md` for connection settings. If the board or key is
-missing, ask for the configured address or key path. Never print or inspect key
+By default `deno task -q topics` targets the team Topics board on Watershed:
+
+- **Board (`TOPICS_BOARD`):**
+  `cf://watershed.saga-castor.ts.net/did:peer:3zQmNwKmwFBKtBSM3iCah3MUXD5rC9eqeyHYdvhGq3gZBG2t/cfrow1:0089e3b2e5206a968aa38d045f4343d6743e9c709877bad7332b9c93094f3adc`
+- **Deployment (`CF_DEPLOYMENT`):**
+  `did:peer:3zQmYMJzM1B5uaqe4yVm6pPebWpzMoopFjd82yphzgadYQLC`
+
+Override `TOPICS_BOARD` with another full `cf://` instance address when needed.
+Use an authorized signer in `CF_KEY_FILE` (the default board automatically pins
+the Watershed `CF_DEPLOYMENT` unless overridden). The client derives the
+WebSocket origin from the board unless `CF_SERVER` is set. Confirm the target
+and signer with `bin/cf identity` and `bin/cf describe` when in doubt. See
+`skills/cf/SKILL.md` and `docs/development/cf.md` for connection settings. If
+the key is missing, ask for the configured key path. Never print or inspect key
 material, search for keys or substitute a signer.
 
 ## Reading and following

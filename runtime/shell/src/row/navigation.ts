@@ -187,10 +187,10 @@ export const shellStyles = `
     & p { display:grid; grid-template-columns:1fr auto; align-items:center;
       margin:3px 0; padding-right:5px; border-radius:8px }
     & p:has([aria-current]) { background:var(--shell-highlight); color:var(--shell-accent) }
-    & p a { display:block; font-size:13px; padding:0 }
+    & p a { display:block; font-size:13px; padding:0; white-space:nowrap;
+      overflow:hidden; text-overflow:ellipsis }
     & p a:hover { text-decoration:underline; background:transparent }
-    & p a[data-address] { font:12px/1.45 var(--font-primary) }
-    & p span { padding:8px 10px }
+    & p span { min-width:0; padding:8px 10px }
     & small { display:block; font-size:12px; font-weight:400; color:var(--shell-text-muted) }
     & p button { border:0; background:transparent; font-size:12px; color:var(--shell-text-muted) }
     & p button:enabled:hover { color:var(--shell-danger); background:light-dark(#ffede9,#452820) }

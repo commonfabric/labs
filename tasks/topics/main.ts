@@ -17,9 +17,9 @@ import { write } from "./write.ts";
 
 const help = `Usage: deno task -q topics <command> [options]
 
-Set TOPICS_BOARD to the cf:// instance and CF_KEY_FILE to your authorized
-signing key. CF_SERVER, CF_DEPLOYMENT and CF_JOURNAL work as in cf.
--i, --identity FILE overrides CF_KEY_FILE.
+Defaults to the team Topics board on Watershed (override with TOPICS_BOARD).
+Set CF_KEY_FILE to your authorized signing key. CF_SERVER, CF_DEPLOYMENT and
+CF_JOURNAL work as in cf. -i, --identity FILE overrides CF_KEY_FILE.
 
   search [words...]        Match words and the last prefix, or list activity.
   similar [text]           Rank related titles and bodies by relevant words.

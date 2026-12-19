@@ -597,9 +597,10 @@ it("T-CLIENT-27 reviews the proposed grant in Chrome and delivers one owner even
 /** Home records the visit in the background. Count every write after it finishes. */
 async function waitForVisit(page: Page, address: string) {
   const did = address.split("/")[3];
-  await page.locator("aside a").filter({ hasText: did }).waitFor({
-    state: "attached",
-  });
+  await page.locator(".row-shell > aside").getByTitle(did, { exact: true })
+    .waitFor({
+      state: "attached",
+    });
 }
 
 it("previews a recorded output and reads the pattern source in Chrome", () =>
@@ -1445,6 +1446,38 @@ it("shares the saved appearance with native controls and follows the system agai
     ).toBeNull();
   }, true));
 
+it("shows the mounted root title and reads other titles on the same socket", () =>
+  withPatterns(async ({ page, install, writer, open }) => {
+    const room = await install(
+      "patterns/examples/presence-status/main.tsx",
+      "root",
+    );
+    await writer(room);
+    await open(room);
+    const picker = spacesPicker(page);
+    const menu = page.locator(".row-shell > aside");
+    const listing = menu.getByRole("link", {
+      name: "Availability",
+      exact: true,
+    });
+    await picker.click();
+    await listing.waitFor();
+    expect(await listing.getAttribute("aria-current")).toBe("location");
+    expect(await listing.getAttribute("title")).toBe(room.split("/")[3]);
+    await menu.getByRole("link", { name: "Personal space" }).click();
+    await page.locator("main").getByRole("heading", { name: "My Spaces" })
+      .waitFor();
+    const sockets: string[] = [];
+    page.on("websocket", (socket) => sockets.push(socket.url()));
+    await picker.click();
+    await listing.waitFor({ timeout: 10000 });
+    expect(await listing.getAttribute("aria-current")).toBeNull();
+    expect(sockets).toEqual([]);
+    await listing.click();
+    await page.getByRole("button", { name: "Available", exact: true })
+      .waitFor();
+  }, true));
+
 it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
   withPatterns(async ({ page, install, writer, open }) => {
     await page.setViewportSize({ width: 1280, height: 840 });
@@ -1604,8 +1637,10 @@ describe("row-assets", () => {
         home.release();
       }
       await spacesPicker(page).click();
-      await page.locator("aside").getByRole("link", { name: did, exact: true })
-        .waitFor();
+      await page.locator("aside").getByRole("link", {
+        name: "Counter: 1",
+        exact: true,
+      }).waitFor();
       expect(
         await increment.evaluate((button) =>
           button.getBoundingClientRect().top
@@ -1636,10 +1671,11 @@ describe("row-assets", () => {
       await picker.focus();
       await page.keyboard.press("Enter");
       const listing = page.locator("aside").getByRole("link", {
-        name: did,
+        name: "Counter: 0",
         exact: true,
       });
       await listing.waitFor();
+      expect(await listing.getAttribute("title")).toBe(did);
       expect(await listing.count()).toBe(1);
       expect(await page.locator("aside").innerText()).toContain("writer");
       expect(await listing.getAttribute("aria-current")).toBe("location");

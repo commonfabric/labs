@@ -389,10 +389,12 @@ async function browserRuntime(
             [...inlinePatterns.values()].map((p) => p.whenSettled()),
           );
         };
-        const viewCallbacks = (heading?: HTMLElement) => ({
+        const viewCallbacks = (
+          showTitle?: (value: string | undefined) => void,
+        ) => ({
           onTitleChange(value: string | undefined) {
-            if (!heading) return;
-            heading.textContent = value || "";
+            if (!showTitle) return;
+            showTitle(value);
             title = value;
             document.title = value || current.address;
           },
@@ -418,7 +420,7 @@ async function browserRuntime(
           device,
           session,
           connect,
-          async (root, sub, heading) => {
+          async (root, sub, showTitle) => {
             const active = await mountPattern(
               root,
               sub,
@@ -445,7 +447,7 @@ async function browserRuntime(
                     report(error);
                   }
                 },
-              viewCallbacks(heading),
+              viewCallbacks(showTitle),
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();
