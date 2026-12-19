@@ -285,6 +285,28 @@ fn a_delegation_names_the_issuer_whose_key_signs_it() {
     assert_eq!(contextual.verify(200), Err(IdentityError::InvalidSignature));
 }
 
+/// A stored revocation that an earlier build signed in the ML-DSA context
+/// of its signer's DID is refused, and a reader can tell that this is why.
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
+#[test]
+fn an_old_style_revocation_is_refused_and_recognized() {
+    let key = SigningKey::from_seed(&[3; 32]);
+    let mut record = Revocation::sign(&key, key.did().clone(), Target::Id([7; 16])).unwrap();
+    record.verify(&[], 200, |_| false).unwrap();
+    assert!(!record.signed_old_style(&[]));
+
+    record.signature = key
+        .try_sign_hybrid_deterministic(&record.signing_bytes())
+        .unwrap()
+        .to_vec();
+    assert!(record.verify(&[], 200, |_| false).is_err());
+    assert!(record.signed_old_style(&[]));
+
+    *record.signature.last_mut().unwrap() ^= 1;
+    assert!(record.verify(&[], 200, |_| false).is_err());
+    assert!(!record.signed_old_style(&[]));
+}
+
 #[test]
 fn rejects_noncanonical_sets_and_flags() {
     let did = MlDsa65Did::from_digest([4; 32]);

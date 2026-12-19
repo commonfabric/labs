@@ -142,6 +142,20 @@ impl SignedStatement {
     }
 }
 
+/// Reports whether the signature of `signed` is an old-style one that
+/// verifies: one an earlier build made in the ML-DSA context of the signer's
+/// DID. [`verify_statement`] refuses such a statement. A reader of stored
+/// statements calls this to say why.
+pub fn signed_old_style(signed: &SignedStatement) -> bool {
+    let signer = match &signed.statement {
+        Statement::Upgrade(u) => &u.server,
+        Statement::Publication(p) => p.chain.last().map_or(&p.publisher, |l| &l.delegate),
+    };
+    signed.statement.signing_bytes().is_ok_and(|bytes| {
+        crate::verify_hybrid_signature(signer.as_str(), &bytes, &signed.signature).is_ok()
+    })
+}
+
 /// Checks the expected publisher or server. The source checks revocation
 /// at session admission. Historical links use the source's recorded time.
 pub fn verify_statement(
