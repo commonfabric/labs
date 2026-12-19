@@ -705,6 +705,9 @@ enum Source {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Projection {
     Direct,
+    GuardedDirect,
+    GuardedCheck,
+    GuardedSend,
     ArrayGet,
     GuardedField,
     LoopRecord,
@@ -1031,8 +1034,21 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
                 Projection::ArrayGet => get(INT, 0, INDEX),
                 _ => get(boolean, 0, FLAG),
             };
-            let mut body = vec![first, get(nested, 0, A), get(nested, 0, B)];
+            let guard = || branch(vec![], Exit::Return { value: None });
+            let mut body = vec![first];
+            if projection == Projection::GuardedDirect {
+                body.push(guard());
+            }
+            body.push(get(nested, 0, A));
+            let record = match projection {
+                Projection::GuardedDirect | Projection::GuardedCheck | Projection::GuardedSend => 5,
+                _ => {
+                    body.push(get(nested, 0, B));
+                    8
+                }
+            };
             match projection {
+                Projection::GuardedDirect | Projection::GuardedCheck | Projection::GuardedSend => {}
                 Projection::ArrayGet => {
                     let array = plan_type(&mut plan, TypeDef::Array { element: nested });
                     body.extend([
@@ -1138,12 +1154,15 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
                     ),
                 ]),
             }
+            body.push(text(record));
+            if projection == Projection::GuardedCheck {
+                body.push(guard());
+            }
             body.extend([
-                text(8),
                 instruction(
                     Some(boolean),
                     Operation::LabelMeets {
-                        value: ValueId(9),
+                        value: ValueId(record + 1),
                         requirement: ALICE,
                     },
                 ),
@@ -1153,25 +1172,28 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
                         fields: vec![
                             RecordEntry {
                                 field: KEY.0,
-                                value: ValueId(9),
+                                value: ValueId(record + 1),
                             },
                             RecordEntry {
                                 field: COUNT.0,
-                                value: ValueId(10),
+                                value: ValueId(record + 2),
                             },
                         ],
                     },
                 ),
-                instruction(
-                    None,
-                    Operation::SendMember {
-                        member: ValueId(3),
-                        interface: INTERFACE,
-                        verb: RECEIVE,
-                        event: ValueId(11),
-                    },
-                ),
             ]);
+            if projection == Projection::GuardedSend {
+                body.push(guard());
+            }
+            body.push(instruction(
+                None,
+                Operation::SendMember {
+                    member: ValueId(3),
+                    interface: INTERFACE,
+                    verb: RECEIVE,
+                    event: ValueId(record + 3),
+                },
+            ));
             body
         }
         Source::MixedOverwrite => {
@@ -1484,7 +1506,7 @@ fn check_intermediate(source: Source) {
         };
         assert_eq!(
             *fields[&COUNT.0].value,
-            Value::Bool(!selected),
+            Value::Bool(!selected || projection == Projection::GuardedSend),
             "LabelMeets for {projection:?}"
         );
         let expected = if selected {
@@ -1553,6 +1575,21 @@ fn a_conditional_write_drops_nested_authorship() {
 #[test]
 fn an_early_return_controls_subsequent_row_writes() {
     check_intermediate(Source::AfterReturnGuard);
+}
+
+#[test]
+fn an_early_return_strips_authorship_from_a_direct_member_projection() {
+    check_intermediate(Source::Forward(Projection::GuardedDirect));
+}
+
+#[test]
+fn an_early_return_strips_authorship_when_label_meets_checks_an_earlier_projection() {
+    check_intermediate(Source::Forward(Projection::GuardedCheck));
+}
+
+#[test]
+fn an_early_return_strips_nested_authorship_from_a_prebuilt_member_message() {
+    check_intermediate(Source::Forward(Projection::GuardedSend));
 }
 
 #[test]

@@ -367,9 +367,8 @@ impl Machine<'_, '_, '_> {
 
     /// Only the handler's entry block before a possible early exit can
     /// establish an unconditional copy from the event.
-    pub(super) fn in_unconditional_entry(&self, frame: &Frame<'_>) -> bool {
-        frame.path.is_empty()
-            && !frame.control_dependent
+    fn in_unconditional_entry(&self, frame: &Frame<'_>) -> bool {
+        frame.unconditional()
             && self
                 .handler
                 .is_some_and(|id| self.plan.handlers[&id].function == frame.function)

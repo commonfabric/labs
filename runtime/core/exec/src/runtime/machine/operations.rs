@@ -310,7 +310,12 @@ impl Machine<'_, '_, '_> {
                 return self.select(payload.clone());
             }
             LabelMeets { requirement, .. } => {
-                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
+                let label = if frame.unconditional() {
+                    value.label
+                } else {
+                    self.labels.without_authorship(&value.label)?
+                };
+                Value::Bool(self.meets_requirement(*requirement, &label)?)
             }
             BlobType { .. } | BlobSize { .. } => {
                 let Value::Blob(file) = &*value.value else {
@@ -1027,7 +1032,7 @@ impl Machine<'_, '_, '_> {
             }
             LocalSet { local, value } => {
                 let mut slot = self.transfer(frame.slot(*value)?.clone())?;
-                if !frame.path.is_empty() {
+                if !frame.unconditional() {
                     slot.datum = self.without_authorship(slot.datum)?;
                 }
                 frame.locals.borrow_mut()[local.0 as usize] = Some(slot);

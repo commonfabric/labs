@@ -605,7 +605,12 @@ impl Machine<'_, '_, '_> {
             }
             LabelMeets { value, requirement } => {
                 let value = self.arg(frame, *value)?;
-                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
+                let label = if frame.unconditional() {
+                    value.label
+                } else {
+                    self.labels.without_authorship(&value.label)?
+                };
+                Value::Bool(self.meets_requirement(*requirement, &label)?)
             }
             BlobType { value } | BlobSize { value } => {
                 let input = self.arg(frame, *value)?;
@@ -736,7 +741,7 @@ impl Machine<'_, '_, '_> {
                 let mut slot = frame.slot(*value)?;
                 let datum = self.datum(&slot)?;
                 slot.datum.label = self.with_branch(datum)?.label;
-                if !frame.path.is_empty() {
+                if !frame.unconditional() {
                     slot.datum = self.without_authorship(slot.datum)?;
                 }
                 let mut locals = frame.locals.borrow_mut();

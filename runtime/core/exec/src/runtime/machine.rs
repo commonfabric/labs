@@ -200,6 +200,10 @@ impl<'a> Frame<'a> {
         })
     }
 
+    fn unconditional(&self) -> bool {
+        self.path.is_empty() && !self.control_dependent
+    }
+
     fn slot(&self, value: ValueId) -> Step<&Slot> {
         self.slots
             .get(value.0 as usize)
@@ -595,7 +599,7 @@ impl<'p> Machine<'p, '_, '_> {
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         let value = self.arg(frame, id)?;
         let snapshot = self.freeze(value, 0)?;
-        if frame.path.is_empty() {
+        if frame.unconditional() {
             Ok(snapshot)
         } else {
             self.without_authorship(snapshot)
@@ -797,6 +801,20 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate_value(&data)?;
         let mut snapshot = Datum::new(data, value.label);
         snapshot.query_cursor = value.query_cursor;
+        // Rebuilding a range to strip evidence changes its identity. Keep
+        // the text binding only for a copy of the exact position record.
+        if matches!(*value.value, Value::Record(_))
+            && let Some((_, source, write @ super::collaborative::TextWrite::Position { .. })) =
+                self.overlay
+                    .text_values
+                    .iter()
+                    .rev()
+                    .find(|(original, ..)| Rc::ptr_eq(original, &value.value))
+        {
+            self.overlay
+                .text_values
+                .push((snapshot.value.clone(), source.clone(), write.clone()));
+        }
         Ok(snapshot)
     }
 
@@ -1030,7 +1048,7 @@ impl<'p> Machine<'p, '_, '_> {
                     Exit::Return { value } | Exit::Yield { value } => {
                         let mut args = self.branch_arguments(top, value.as_slice())?;
                         if matches!(exit, Exit::Return { .. })
-                            && !top.path.is_empty()
+                            && !top.unconditional()
                             && let Some(slot) = args.first_mut()
                         {
                             slot.datum = self.without_authorship(slot.datum.clone())?;
@@ -1051,8 +1069,9 @@ impl<'p> Machine<'p, '_, '_> {
             if let Some(parent) = stack.last_mut() {
                 self.publish(parent, output)?;
                 #[cfg(not(target_arch = "wasm32"))]
+                // Resuming a saved prefix starts with an unconditional frame.
                 if parent.next == 4
-                    && parent.path.is_empty()
+                    && parent.unconditional()
                     && let Some((project, entry, fuel)) = prefix.take()
                 {
                     project.save(self, parent, entry, fuel);
@@ -1071,7 +1090,7 @@ impl<'p> Machine<'p, '_, '_> {
     /// result. A mutable slot holds a handle until its contents are read.
     fn publish(&mut self, frame: &mut Frame<'_>, output: Option<Slot>) -> Step<()> {
         let instruction = &frame.block.instructions[frame.next - 1];
-        if instruction.operation.merges_values() && self.in_unconditional_entry(frame) {
+        if instruction.operation.merges_values() && frame.unconditional() {
             frame.control_dependent = instruction.operation.may_exit_function();
         }
         if instruction.result.is_some() {
@@ -1080,7 +1099,7 @@ impl<'p> Machine<'p, '_, '_> {
                 None => self.result(Value::Undefined, false)?,
             };
             if instruction.operation.merges_values()
-                || (!frame.path.is_empty() && slot.mutable.is_none())
+                || (!frame.unconditional() && slot.mutable.is_none())
             {
                 slot.datum = self.without_authorship(slot.datum)?;
             }
