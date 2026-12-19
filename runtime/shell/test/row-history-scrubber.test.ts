@@ -118,7 +118,7 @@ export const PollHistory = pattern((s: PatternState<Poll>) => ({
 /** Captures the binding handed to the app at each subscription change. */
 function fixture() {
   const saved = new Map<bigint, SpaceBranch>();
-  const views: (bigint | undefined)[] = [];
+  const views: (bigint | undefined | "closed")[] = [];
   const calls: (bigint | undefined)[] = [];
   const report: MergeOutcome[] = [{ ingress: 1n, status: "committed" }, {
     ingress: 2n,
@@ -174,7 +174,7 @@ function fixture() {
       return Promise.resolve();
     },
     close() {
-      views.push(undefined);
+      views.push("closed");
     },
   });
   return {
@@ -252,7 +252,7 @@ describe("HistoryScrubberController", () => {
     await controller.connect();
     await controller.scrub(1n);
     await controller.scrub(3n);
-    expect(views).toEqual([undefined, 11n, 12n]);
+    expect(views).toEqual([undefined, "closed", 11n, 12n]);
     expect([...saved.keys()]).toEqual([12n]);
     await controller.live();
     expect(saved.size).toBe(0);
@@ -291,7 +291,7 @@ describe("HistoryScrubberController", () => {
     await controller.connect();
     await controller.scrub(3n);
     await controller.recover(() => false);
-    expect(views).toEqual([undefined, 11n]);
+    expect(views).toEqual([undefined, "closed", 11n]);
     await click();
     expect(calls).toEqual([11n]);
     await controller.disconnect();
@@ -364,6 +364,18 @@ describe("HistoryScrubberController", () => {
     expect(controller.state.active?.id).toBe(11n);
     await controller.discard();
     expect(controller.state.active).toBeUndefined();
+    expect(saved.size).toBe(0);
+    await controller.disconnect();
+  });
+
+  it("returns to Live when the owner closes History during a fork", async () => {
+    const { controller, saved, views } = fixture();
+    await controller.connect();
+    const scrub = controller.scrub(1n);
+    expect(controller.state.busy).toBe(true);
+    await Promise.all([scrub, controller.live()]);
+    expect(controller.state.active).toBeUndefined();
+    expect(views.at(-1)).toBeUndefined();
     expect(saved.size).toBe(0);
     await controller.disconnect();
   });

@@ -56,6 +56,10 @@ type MountCallbacks =
   & {
     /** Host styling inherited by native controls and sandboxed guests. */
     theme?: HostTheme;
+    /** Keeps a rehearsal branch alive from submission through its receipt. */
+    onSubmit?: () => void;
+    /** Refreshes the timeline after a pattern action settles. */
+    onCommit?: () => void;
   };
 
 /** The worker and core of a build, served from the page's own origin. */
@@ -334,7 +338,14 @@ export async function mountPattern(
               e.clientEventId === message.clientEventId
             )
           ) {
-            session.submit(message, "Pattern action");
+            // The core supplies the binding. This mount owns its branch.
+            callbacks.onSubmit?.();
+            session.submit(
+              sub.branch === undefined
+                ? message
+                : { ...message, branch: sub.branch },
+              "Pattern action",
+            );
           }
           return true;
         },
@@ -352,6 +363,7 @@ export async function mountPattern(
           refused(outcome.reason);
         } else if (outcome.kind === "committed") {
           alert.remove();
+          callbacks.onCommit?.();
         }
       },
       onError: report,
@@ -371,6 +383,7 @@ export async function mountPattern(
       whenSettled: () => host.whenSettled(),
       close: () => {
         closed = true;
+        reporting.retire();
         alert.remove();
         provider.remove();
         return host.close();

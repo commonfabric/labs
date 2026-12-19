@@ -39,10 +39,14 @@ export interface HistoryView {
     branch: bigint | undefined,
     invoke: Invoke,
     changed: () => void,
+    preserve?: () => void,
   ): Promise<void>;
 
   /** Releases the last subscription. */
-  close(): void;
+  close(): void | Promise<void>;
+
+  /** Pattern gestures run on a separate socket and must finish before a move. */
+  withSettledView?(move: () => Promise<void>): Promise<void>;
 }
 
 /** A projected baseline or incremental edit with branch-bound actions. */
@@ -179,14 +183,26 @@ export class HistoryScrubberController extends EventTarget {
     return this.#run(() => this.#refresh());
   }
 
+  #move(action: () => Promise<void>) {
+    return this.#run(() => this.#view.withSettledView?.(action) ?? action());
+  }
+
   /** Previews a retained position. The last slider stop follows main. */
   scrub(position: bigint) {
     if (position === this.#ticks.at(-1)?.position) return this.live();
-    return this.#run(async () => {
+    return this.#move(async () => {
       if (!this.#ticks.some((t) => t.position === position)) {
         throw new Error("Unknown history position");
       }
-      const id = await this.#client.branch(position);
+      // Creating a branch can retire the live engine before the fork reply.
+      if (!this.#active) await this.#view.close();
+      let id: bigint;
+      try {
+        id = await this.#client.branch(position);
+      } catch (error) {
+        if (!this.#active) await this.#show(undefined);
+        throw error;
+      }
       await this.#switch({
         id,
         basePosition: position,
@@ -198,7 +214,7 @@ export class HistoryScrubberController extends EventTarget {
 
   /** Reopens retained work without adopting it as an ephemeral preview. */
   resume(id: bigint) {
-    return this.#run(async () => {
+    return this.#move(async () => {
       const saved = this.#branches.find((b) => b.id === id);
       if (!saved) throw new Error("Branch unavailable");
       if (id !== this.#active?.id) {
@@ -208,13 +224,16 @@ export class HistoryScrubberController extends EventTarget {
   }
 
   /** Follows main and leaves modified work available in the branch picker. */
-  live() {
-    return this.#run(() => this.#switch(undefined));
+  async live() {
+    // Escape can arrive after a branch renders but before its metadata does.
+    while (this.#busy) await this.#busy;
+    if (this.#closed || !this.#active) return;
+    return this.#move(() => this.#switch(undefined));
   }
 
   /** Replays the selected branch and retains its per-event report on main. */
   merge() {
-    return this.#run(async () => {
+    return this.#move(async () => {
       const report = await this.#client.merge(this.#selected().id);
       this.#active = undefined;
       this.#outcomes = report;
@@ -225,7 +244,7 @@ export class HistoryScrubberController extends EventTarget {
 
   /** Explicitly removes the selected branch, including any local work. */
   discard() {
-    return this.#run(async () => {
+    return this.#move(async () => {
       await this.#client.discard(this.#selected().id);
       this.#active = undefined;
       await this.#switch(undefined);
@@ -234,7 +253,7 @@ export class HistoryScrubberController extends EventTarget {
 
   /** Reviews recovery of the base position, independently of local edits. */
   recover(confirm: ConfirmRecovery) {
-    return this.#run(async () => {
+    return this.#move(async () => {
       if (await this.#client.recover(this.#selected().basePosition, confirm)) {
         await this.#switch(undefined);
       }
@@ -247,11 +266,11 @@ export class HistoryScrubberController extends EventTarget {
     if (this.#busy) await this.#busy;
     const active = this.#active;
     this.#active = undefined;
-    try {
-      this.#view.close();
-    } finally {
-      if (active?.preview) await this.#client.discard(active.id);
-    }
+    // Send the discard during pagehide, before the directory socket closes.
+    await Promise.all([
+      this.#view.close(),
+      active?.preview && this.#client.discard(active.id),
+    ]);
   }
 
   #selected() {
@@ -338,28 +357,36 @@ export class HistoryScrubberController extends EventTarget {
         // The toolbar reports refresh failures through its change listener.
         this.refresh().catch(() => {});
       },
+      () => {
+        // A pattern event can still be in flight when the page closes.
+        if (active) active.preview = false;
+      },
     );
   }
 
-  /** Keeps the old preview available until its replacement is ready. */
+  /** Removes an unused fork before opening an engine that discard would retire. */
   async #switch(next: Active | undefined) {
     const previous = this.#active;
+    if (!next && previous?.preview) {
+      await this.#discardEmpty(previous.id);
+      this.#active = undefined;
+    }
     try {
       await this.#show(next);
     } catch (error) {
       if (next?.preview) await this.#client.discard(next.id);
-      await this.#show(previous);
+      await this.#show(this.#active);
       throw error;
     }
     this.#active = next;
     this.#outcomes = undefined;
-    if (previous?.preview) {
-      const saved = (await this.#client.branches()).find((b) =>
-        b.id === previous.id
-      );
-      if (saved?.events === 0n) await this.#client.discard(previous.id);
-    }
+    if (next && previous?.preview) await this.#discardEmpty(previous.id);
     await this.#refresh();
+  }
+
+  async #discardEmpty(id: bigint) {
+    const saved = (await this.#client.branches()).find((b) => b.id === id);
+    if (saved?.events === 0n) await this.#client.discard(id);
   }
 }
 
@@ -380,6 +407,7 @@ function label(tick?: HistoryTick) {
 export async function mountHistoryScrubber(
   parent: HTMLElement,
   controller: HistoryScrubberController,
+  exit: () => Promise<void>,
 ) {
   const host = document.createElement("div");
   host.hidden = true;
@@ -388,12 +416,14 @@ export async function mountHistoryScrubber(
     <style>
       :host{container-type:inline-size;font:14px/1.5 system-ui;color:var(--font-color);font-variant-numeric:tabular-nums}
       fieldset{min-width:0;border:1px solid var(--shell-divider);background:var(--shell-surface);border-radius:18px;
-        padding:18px;margin:0;box-shadow:0 5px 20px #17393608}
+        padding:12px 16px;margin:0;box-shadow:0 8px 32px #0f172a24,0 2px 8px #0f172a10}
       section,nav,footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-      nav{margin:16px 0 6px;flex-wrap:nowrap}
+      nav{margin:8px 0 4px;flex-wrap:nowrap}
       footer{margin-top:14px}
       [hidden],:empty:is(output,aside,ol){display:none}
-      strong{font-size:16px;margin-right:auto}
+      fieldset[data-unavailable] :is(nav,select,footer,nav+section,output,ol){display:none}
+      strong{font-size:14px;margin-right:auto}
+      #close,#refresh{border:0;font-size:18px;line-height:1;padding:7px 9px}
       b{font-weight:600;background:light-dark(#ddf6ef,#16483e);color:var(--shell-accent);border-radius:12px;padding:5px 10px}
       b[data-branch]{background:light-dark(#fff1d3,#523815);color:light-dark(#784410,#ffdda3)}
       button,select{cursor:pointer;background:var(--shell-surface);border:1px solid var(--shell-divider);
@@ -410,7 +440,7 @@ export async function mountHistoryScrubber(
       output,aside{display:block;margin-top:12px;font-weight:600}
       ol{margin:4px 0;max-height:9em;overflow:auto}
       @container (max-width:580px){
-        fieldset{padding:14px}
+        fieldset{padding:10px 12px}
         b[data-branch],select{order:1;flex-basis:100%}
         nav{margin-top:10px}
         footer:not([hidden]){display:grid;grid-template-columns:1fr 1fr}
@@ -421,6 +451,7 @@ export async function mountHistoryScrubber(
       <section><strong>Space history</strong><b role="status"></b>
         <select aria-label="Saved branches"></select>
         <button id="refresh" aria-label="Refresh history" title="Refresh history">↻</button>
+        <button id="close" aria-label="Close history" title="Close history">×</button>
       </section>
       <nav aria-label="Timeline">
         <button id="back" aria-label="Step back">←</button>
@@ -457,11 +488,15 @@ export async function mountHistoryScrubber(
   function render() {
     const { owner, active, branches, ticks, outcomes, busy, error } =
       controller.state;
-    host.hidden = !owner;
-    if (!owner) return;
+    host.hidden = false;
+    panel.toggleAttribute("data-unavailable", !owner);
     alert.textContent = error;
     panel.disabled = busy;
     panel.setAttribute("aria-busy", String(busy));
+    if (!owner) {
+      badge.textContent = busy ? "Loading…" : "History unavailable";
+      return;
+    }
     const last = ticks.length - 1;
     const index = active
       ? ticks.findIndex((t) => t.position === active.basePosition)
@@ -549,21 +584,24 @@ export async function mountHistoryScrubber(
     );
   };
   parent.append(host);
+  // The last pattern control must scroll clear of the overlay at every width.
+  const page = parent.parentElement!;
+  const size = new ResizeObserver(() => {
+    page.style.setProperty("--history-space", parent.offsetHeight + "px");
+  });
+  size.observe(parent);
   controller.addEventListener("change", render);
   async function unmount() {
     globalThis.removeEventListener("pagehide", leave);
     controller.removeEventListener("change", render);
+    size.disconnect();
     review.abort();
     host.remove();
     await controller.disconnect();
   }
   const leave = () => run(unmount());
+  button("close").onclick = () => run(exit());
   globalThis.addEventListener("pagehide", leave, { once: true });
-  try {
-    await controller.connect();
-    return unmount;
-  } catch (error) {
-    await unmount();
-    throw error;
-  }
+  await run(controller.connect());
+  return unmount;
 }

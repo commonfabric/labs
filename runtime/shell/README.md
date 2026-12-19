@@ -22,15 +22,18 @@ appearance updates the open pattern without reloading it. Native HTML controls
 inside the pattern mount use the same theme defaults as iframe guests. A pattern
 can override those defaults with its own styles.
 
-History lets owners preview retained positions in the space and return to Live.
-When opened from the header, it shows the first view that needs no arguments. If
-there is no such view, History shows a read-only preview of the first output
-that needs no arguments. A direct link to a view or output that needs no
-arguments keeps that projection and its available actions. Actions in a preview
-apply to its private branch. The preview shows released data and does not replay
-the pattern's interface or personal controls. Inspector lists the plan hash and
-exported interfaces. Show source history requests the entry module and any
-earlier versions available for restoration.
+History opens a timeline over the current pattern. Owners can step through
+retained positions and use the pattern's interface at each position. Actions in
+a preview apply to its private branch. Close History or choose Return to Live to
+follow the space again. Edited branches remain under Saved branches.
+
+A direct link to a view or output that needs no arguments keeps that projection
+and its available actions. For a pattern without an interface, History shows the
+first view that needs no arguments, or a read-only preview of the first output
+that needs no arguments.
+
+Inspector lists the plan hash and exported interfaces. Show source history
+requests the entry module and any earlier versions available for restoration.
 
 When you open a pattern in another space, the shell starts the pattern's
 subscription before loading My Spaces. If an address is missing, the shell

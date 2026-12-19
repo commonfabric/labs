@@ -67,8 +67,9 @@ export function spaceNavigation(
   space.append(name, title);
   if (!panel) space.setAttribute("aria-current", "page");
   nav.append(picker, space);
+  const historyLink = element("a");
   for (const tool of ["members", "history", "inspector"] as const) {
-    const link = element("a");
+    const link = tool === "history" ? historyLink : element("a");
     link.href = href(tool);
     link.title = tool[0].toUpperCase() + tool.slice(1);
     link.setAttribute("aria-label", link.title);
@@ -84,7 +85,7 @@ export function spaceNavigation(
   menu.append(element("h2", "My Spaces"), personalLink);
   action(menu, "Create a space", create).prepend(icon("plus"));
   menu.append(list, appearanceControl());
-  return { nav, menu, title, list };
+  return { nav, menu, title, list, historyLink };
 }
 
 /** Shell styles stay outside the pattern's controls and embedded hosts. */
@@ -164,7 +165,7 @@ export const shellStyles = `
     & bdi { overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
       font-size:14px; font-weight:600; color:var(--font-color) }
     & bdi:empty { display:none }
-    & a:not(:first-of-type)[aria-current] { color:var(--shell-accent); background:var(--shell-highlight) }
+    & a:not(:first-of-type):is([aria-current],[aria-expanded=true]) { color:var(--shell-accent); background:var(--shell-highlight) }
     & a:hover { color:var(--font-color) }
   }
   > :is(nav,aside) svg { display:block }
@@ -201,7 +202,15 @@ export const shellStyles = `
     & > label select { margin:0; cursor:pointer }
     & p output { grid-column:1/-1; padding-inline:10px }
   }
-  > header { padding-top:20px }
+  > header {
+    position:fixed; z-index:2; inset:auto 0 max(12px,env(safe-area-inset-bottom));
+    max-width:44rem; max-height:48dvh; overflow:auto; padding:0;
+    width:calc(100% - 24px); border-radius:18px;
+    box-shadow:0 8px 36px #0f172a28,0 2px 6px #0f172a12
+  }
+  &:has(> header:not([hidden]) > :not([hidden])) > main {
+    margin-bottom:calc(var(--history-space, 14rem) + 12px + max(12px,env(safe-area-inset-bottom)))
+  }
   > section { padding-block:16px }
   > section:empty, > section:has(> section:only-child:empty) { display:none }
   > .row-panel {
