@@ -233,14 +233,16 @@ fn wake_body(
     lineage: Id,
     time: u64,
 ) -> Result<Vec<u8>> {
-    let mut body = b"cf-row/wake-followers\0".to_vec();
+    let mut body = b"cf-row/wake-followers-v2\0".to_vec();
     body.extend(deployment.digest());
     body.extend(key.did().digest());
     body.extend(time.to_le_bytes());
     body.extend(crate::releases::space_id(source)?);
     body.extend(lineage);
     body.extend(source.to_string().as_bytes());
-    body.extend(key.try_sign(&body)?.as_ref());
+    // The signature follows the command, and the operator's key follows it.
+    body.extend(key.try_sign_bare(&body)?);
+    body.extend(key.public_key());
     Ok(body)
 }
 
@@ -1149,7 +1151,7 @@ impl Connection {
 #[cfg(test)]
 mod wake_tests {
     use super::*;
-    use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
+    use commonfabric_core_identity::SIGNATURE_LEN;
 
     #[tokio::test]
     async fn wake_uses_discovery_and_operator_post_without_opening_a_socket_session() {
@@ -1200,8 +1202,12 @@ mod wake_tests {
                 if method.starts_with("POST") {
                     let mut bytes = vec![0; length];
                     reader.read_exact(&mut bytes).unwrap();
-                    let (body, sig) = bytes.split_at(length - PRINCIPAL_SIGNATURE_LEN);
-                    verify_principal_signature(operator.as_str(), body, sig).unwrap();
+                    let (body, proof) = bytes.split_at(length - SIGNATURE_LEN - PUBLIC_KEY_LEN);
+                    let (sig, key) = proof.split_at(SIGNATURE_LEN);
+                    assert_eq!(
+                        verify_signature(key.try_into().unwrap(), body, sig).unwrap(),
+                        operator
+                    );
                 }
                 let text = reply.to_string();
                 write!(
@@ -1226,9 +1232,14 @@ mod wake_tests {
         let source = MlDsa65Did::from_digest([6; 32]);
         let address = crate::parse_lenient(&format!("cf://example.com/{source}"), None).unwrap();
         let request = wake_body(&operator, &server, &address, [5; 32], 777).unwrap();
-        let (body, sig) = request.split_at(request.len() - PRINCIPAL_SIGNATURE_LEN);
-        verify_principal_signature(operator.did().as_str(), body, sig).unwrap();
-        let mut expected = b"cf-row/wake-followers\0".to_vec();
+        let (body, proof) = request.split_at(request.len() - SIGNATURE_LEN - PUBLIC_KEY_LEN);
+        let (sig, key) = proof.split_at(SIGNATURE_LEN);
+        assert_eq!(key, operator.public_key());
+        assert_eq!(
+            verify_signature(operator.public_key(), body, sig).unwrap(),
+            *operator.did()
+        );
+        let mut expected = b"cf-row/wake-followers-v2\0".to_vec();
         expected.extend(server.digest());
         expected.extend(operator.did().digest());
         expected.extend(777u64.to_le_bytes());

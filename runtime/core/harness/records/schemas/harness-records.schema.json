@@ -2634,14 +2634,14 @@
       "type": "object"
     },
     "ExportSeal": {
-      "description": "A proof over the complete export, written last. The signer identifies the session key so a reader can compare it with a previously pinned key.",
+      "description": "A signature over the complete export, written last. The signer identifies the session key so a reader can compare it with a previously pinned key.",
       "properties": {
         "digest": {
           "$ref": "#/$defs/Digest",
           "description": "The last link of the chain over all files except this one."
         },
-        "proof": {
-          "description": "The principal signature in hexadecimal.",
+        "key": {
+          "description": "The signing key in hexadecimal. The signer's DID is derived from it, and the signature does not cover it.",
           "type": "string"
         },
         "schema": {
@@ -2667,6 +2667,10 @@
           "$ref": "#/$defs/SessionId",
           "description": "The root session."
         },
+        "signature": {
+          "description": "The signature alone, in hexadecimal.",
+          "type": "string"
+        },
         "signer": {
           "description": "The signing key's DID.",
           "type": "string"
@@ -2677,7 +2681,8 @@
         "session",
         "digest",
         "signer",
-        "proof"
+        "key",
+        "signature"
       ],
       "type": "object"
     },

@@ -186,14 +186,16 @@ impl Client {
             let mut proof = self.principal.digest().to_vec();
             proof.extend((now() + 3_600_000).to_le_bytes());
             let claim = [
-                b"cf-row/releases/viewer\0".as_slice(),
+                b"cf-row/releases/viewer-v2\0".as_slice(),
                 &self.deployment.digest(),
                 &space_id(&s.address)?,
                 &s.lineage,
                 &proof,
             ]
             .concat();
-            proof.extend(self.credentials.signer.try_sign(&claim)?);
+            // The signature follows the claim, and the issuer's key follows it.
+            proof.extend(self.credentials.signer.try_sign_bare(&claim)?);
+            proof.extend(self.credentials.signer.public_key());
             args["viewerProof"] = json!(hex::encode(proof));
         }
         self.owner_call(base, "follow", args, id).await
