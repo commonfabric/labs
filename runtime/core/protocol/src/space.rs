@@ -400,10 +400,12 @@ mod event {
         })
     }
 
-    /// Evidence carries the exact signed domain and all six fields before the proof.
+    /// Evidence carries the exact signed domain and all six fields, then the
+    /// signature alone, then the signer's key.
     pub fn decode_evidence(bytes: &[u8]) -> Option<ReviewEvidence> {
-        let (signed, signature) = bytes.split_at_checked(bytes.len().checked_sub(PROOF_BYTES)?)?;
-        let mut r = Reader::payload(signed.strip_prefix(b"cf-space-review/v1\0")?);
+        let (signed, proof) = bytes.split_at_checked(bytes.len().checked_sub(PROOF_BYTES)?)?;
+        let (signature, key) = proof.split_at(SIGNATURE_BYTES);
+        let mut r = Reader::payload(signed.strip_prefix(b"cf-space-review/v2\0")?);
         let review = Gesture {
             space_id: r.fixed().ok()?,
             verb_id: reviewed_verb(r.u32().ok()?)?,
@@ -420,6 +422,7 @@ mod event {
         };
         (space_review_signing_bytes(&review) == signed).then(|| ReviewEvidence {
             review,
+            key: key.to_vec(),
             signature: signature.to_vec(),
         })
     }

@@ -1551,7 +1551,12 @@ async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart()
     let links = [(first, second, 1), (second, third, 2)].map(|(from, to, seed)| {
         from.succession_to(&to, principal(seed).0)
             .unwrap()
-            .sign(|bytes| key(seed).try_sign(bytes).unwrap())
+            .sign(|bytes| {
+                (
+                    key(seed).try_sign_bare(bytes).unwrap(),
+                    *key(seed).public_key(),
+                )
+            })
             .unwrap()
     });
     assert_eq!(links[0].claim.bundle_hash, Some(first.bundle_hash));

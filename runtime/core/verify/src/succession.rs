@@ -113,8 +113,14 @@ impl SuccessionChain<'_> {
             let claim = &statement.claim;
             let bytes = claim.signing_bytes().map_err(|_| Signature)?;
             signers.push(
-                VerifiedSigner::verify(crypto, claim.signer, &bytes, &statement.signature)
-                    .ok_or(Signature)?,
+                VerifiedSigner::verify(
+                    crypto,
+                    claim.signer,
+                    &statement.key,
+                    &bytes,
+                    &statement.signature,
+                )
+                .ok_or(Signature)?,
             );
         }
         Ok(signers)

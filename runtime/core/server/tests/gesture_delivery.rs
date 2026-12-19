@@ -1324,11 +1324,15 @@ async fn reviewed_commit(case: Reception) {
                 })
                 .to_string();
                 let signature = key(signer)
-                    .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+                    .try_sign_bare(format!("cf-gesture\n{payload}").as_bytes())
                     .unwrap()
                     .to_vec();
-                commonfabric_core_kernel::trusted::SignedGesture { payload, signature }
-                    .encode_evidence()
+                commonfabric_core_kernel::trusted::SignedGesture {
+                    payload,
+                    key: key(signer).public_key().to_vec(),
+                    signature,
+                }
+                .encode_evidence()
             };
             let sign = |a: &str, t: &str| sign_for(a, t, nonce, instance);
             let proof = sign(action, &template);

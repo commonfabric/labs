@@ -26,15 +26,18 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
 
 ### Principals
 
-- **IDENT-1.** A principal is the identifier of an ML-DSA-65 key. A
-  _self-describing signature_ by a principal is that 1,952-byte key
-  identifier followed by its 3,309-byte ML-DSA-65 signature, where the
-  hybrid identity specification (`docs/specs/hybrid-identity.md`) defines
-  the ML-DSA-65 identifier; on an
+- **IDENT-1.** A principal is the identifier of an ML-DSA-65 key, where
+  the hybrid identity specification (`docs/specs/hybrid-identity.md`)
+  defines the ML-DSA-65 identifier. A signature by a principal is the raw
+  3,309-byte ML-DSA-65 signature and nothing else. A statement that has to
+  supply its signer's 1,952-byte public key carries the key as a field of
+  its own. Where one byte string holds both, the signature comes first
+  and the key follows it, and no byte string holds a key followed by its
+  signature. On an
   authenticated session or in a space's batch log, a _key-indexed session
   signature_ pairs a `session_slot` ([CONN-26](17-connection-and-compatibility.md))
   or `signer_id` ([STORE-86](06-store-and-commit.md)) with the same raw
-  3,309-byte ML-DSA-65 signature verified against the bound ML-DSA-65 key
+  signature verified against the bound ML-DSA-65 key
   ([CLIENT-112](09-client-and-rendering.md), D52). Every signature is made
   under the empty ML-DSA context, where that specification signs in the
   context of the signer's identifier, and a signature made in that context
@@ -60,9 +63,9 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   engine or a client of it makes is an ML-DSA-65 key: a person's, a
   device's, a space's, a profile's, an agent's, and a deployment's.
   Statements that open an exchange or outlast one (a genesis, a
-  delegation, a revocation, and a server's description) carry
-  self-describing signatures by their principal's key. `open` carries the
-  same two parts, the signing key's public key and its signature, as
+  delegation, a revocation, and a server's description) carry their
+  signer's public key beside the signature, as IDENT-1 lays the two out.
+  `open` carries the signing key's public key and its signature as
   separate fields, and names by its identifier a key the connection has
   presented
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)).

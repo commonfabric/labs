@@ -8,7 +8,7 @@ use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
 use commonfabric_core_identity::{
     Authority, Covered, Delegation, DelegationId, Kind, LineageId, MlDsa65Did, PublicKey,
     ReadAuthority, ReadDelegation, Revocation, Role as Ceiling, Scope, SpaceId, Target,
-    verify_chain, verify_principal_signature, verify_signature,
+    verify_chain, verify_signature,
 };
 use commonfabric_core_kernel::{Atom, Label, is_more_restrictive_cnf};
 use commonfabric_core_protocol::cose;
@@ -110,7 +110,10 @@ pub struct Provenance {
 /// The reviewed payload comes from the host's resolution of the action.
 pub struct Gesture<'a> {
     pub payload: &'a [u8],
-    pub proof: &'a [u8],
+    /// The signer's public key. The signature does not cover it.
+    pub key: &'a [u8],
+    /// The signature alone.
+    pub signature: &'a [u8],
 }
 
 /// The resolved verb and its requirements, supplied by the host at each use.
@@ -636,10 +639,11 @@ impl Verified {
                 .links
                 .last()
                 .map_or(self.principal(), |link| &link.delegate);
-            if self.authority.acts_for
-                || verify_principal_signature(signer.as_str(), gesture.payload, gesture.proof)
-                    .is_err()
-            {
+            let verified = gesture.key.try_into().is_ok_and(|key| {
+                verify_signature(key, gesture.payload, gesture.signature)
+                    .is_ok_and(|key| key == *signer)
+            });
+            if self.authority.acts_for || !verified {
                 return Err(ReasonClass::Evidence);
             }
         } else if event.reviewed {

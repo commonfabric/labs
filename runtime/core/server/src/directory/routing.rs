@@ -6535,10 +6535,12 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             gesture_time_ms: time,
             surface: ReviewSurface::Terminal,
         };
+        let signer = SigningKey::from_seed(&[seed; 32]);
         let proof = ReviewEvidence {
             review,
-            signature: SigningKey::from_seed(&[seed; 32])
-                .try_sign(&space_review_signing_bytes(&review))
+            key: signer.public_key().to_vec(),
+            signature: signer
+                .try_sign_bare(&space_review_signing_bytes(&review))
                 .unwrap()
                 .to_vec(),
         };

@@ -496,6 +496,7 @@ fn confirmation(
     let (review, render) = rendered(peer, message)?;
     let proof = SignedGesture {
         payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
+        key: peer.verified.public_key.to_vec(),
         signature: peer.verified.reviewed_signature(message)?,
     };
     let evidence: trusted::Evidence = serde_json::from_str(&proof.payload).ok()?;
@@ -583,7 +584,13 @@ struct GestureCrypto<'a> {
 }
 
 impl trusted::SessionCrypto for GestureCrypto<'_> {
-    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
+    fn verify_principal(
+        &self,
+        key: &[u8; 32],
+        public_key: &[u8],
+        bytes: &[u8],
+        signature: &[u8],
+    ) -> bool {
         if let Some(proof) = self.verified
             && let Some(payload) = bytes.strip_prefix(b"cf-gesture\n")
         {
@@ -591,7 +598,7 @@ impl trusted::SessionCrypto for GestureCrypto<'_> {
                 && signature == proof.signature
                 && payload == proof.payload.as_bytes();
         }
-        ReviewCrypto.verify_principal(key, bytes, signature)
+        ReviewCrypto.verify_principal(key, public_key, bytes, signature)
     }
     fn decode(&self, payload: &str) -> Option<trusted::Evidence> {
         ReviewCrypto.decode(payload)
@@ -806,7 +813,13 @@ pub(super) struct SpaceProof<'a> {
 }
 
 impl trusted::SessionCrypto for SpaceProof<'_> {
-    fn verify_principal(&self, key: &[u8; 32], payload: &[u8], signature: &[u8]) -> bool {
+    fn verify_principal(
+        &self,
+        key: &[u8; 32],
+        _public_key: &[u8],
+        payload: &[u8],
+        signature: &[u8],
+    ) -> bool {
         *key == self.peer.session.session_signing_key
             && payload
                 == commonfabric_core_exec::space_instance::space_review_signing_bytes(&self.review)
@@ -941,6 +954,7 @@ impl SpaceProof<'_> {
     pub(super) fn evidence(&self) -> commonfabric_core_exec::space_instance::ReviewEvidence {
         commonfabric_core_exec::space_instance::ReviewEvidence {
             review: self.review,
+            key: self.peer.verified.public_key.to_vec(),
             signature: self.envelope.signature.clone(),
         }
     }

@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, fs, path::Path};
 
-use commonfabric_core_identity::{SigningKey, sign_as_principal_deterministic};
+use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::bundle::{SourceBundle, SourceManifest};
 use commonfabric_core_ir::plan::{
     ExecutablePlan, LineageId, PlanHash, Succession, SuccessionStatement, encode_executable,
@@ -689,7 +689,12 @@ fn succession_is_ordered_by_install_and_adds_no_cold_wake_reads() {
             bundle_hash: (versions[from].1 == versions[to].1).then_some(versions[from].1),
             signer: key.did().digest(),
         }
-        .sign(|bytes| sign_as_principal_deterministic(&key, bytes))
+        .sign(|bytes| {
+            (
+                key.try_sign_bare_deterministic(bytes).unwrap(),
+                *key.public_key(),
+            )
+        })
         .unwrap()
     };
     let links = [statement(0, 1), statement(1, 2)];
@@ -817,7 +822,12 @@ fn statements(versions: &[(ExecutablePlan, SourceBundleRecord); 4]) -> [Successi
             signer: key.did().digest(),
         }
         // The child and the recovery check must produce byte-identical proofs.
-        .sign(|bytes| sign_as_principal_deterministic(&key, bytes))
+        .sign(|bytes| {
+            (
+                key.try_sign_bare_deterministic(bytes).unwrap(),
+                *key.public_key(),
+            )
+        })
         .unwrap()
     })
 }

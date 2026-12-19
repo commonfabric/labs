@@ -14,6 +14,15 @@ use super::{
 
 type Hash = [u8; 32];
 
+/// Decodes a stored succession statement. One in the earlier version is
+/// refused, with a warning that says why.
+fn stored_succession(bytes: &[u8]) -> Result<SuccessionStatement> {
+    if SuccessionStatement::is_earlier_version(bytes) {
+        commonfabric_core_identity::warn_old_style("a stored succession statement");
+    }
+    Ok(SuccessionStatement::decode(bytes)?)
+}
+
 /// Canonical bytes supplied by a compiler, or a manifest from `SourceFiles::record`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceBundleRecord {
@@ -217,7 +226,7 @@ impl Store {
         let mut previous = None;
         self.visit_history(lineage, |plan, bundle, signed| {
             if let Some(bytes) = signed {
-                let statement = SuccessionStatement::decode(bytes)?;
+                let statement = stored_succession(bytes)?;
                 let claim = &statement.claim;
                 let Some((prior, prior_bundle)) = previous else {
                     return Err(Error::Format("Succession has no predecessor"));
@@ -490,10 +499,7 @@ pub(super) fn record_install(
     {
         if *old != bundle {
             if let Some(bytes) = signed
-                && SuccessionStatement::decode(bytes)?
-                    .claim
-                    .bundle_hash
-                    .is_some()
+                && stored_succession(bytes)?.claim.bundle_hash.is_some()
             {
                 return Err(Error::Format("Cannot replace a signed succession bundle"));
             }

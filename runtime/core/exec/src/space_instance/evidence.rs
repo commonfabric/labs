@@ -89,6 +89,7 @@ impl SpaceInstance {
         VerifiedSigner::verify(
             crypto,
             session.session_signing_key,
+            &evidence.key,
             &bytes,
             &evidence.signature,
         )

@@ -3,9 +3,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_exec::{label_test::Authenticate, members::Plans};
-use commonfabric_core_identity::{
-    MlDsa65Did, verify_hybrid_signature, verify_principal_signature, warn_old_style,
-};
+use commonfabric_core_identity::{MlDsa65Did, SIGNATURE_LEN, verify_signature};
 use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
 use commonfabric_core_store::binding::{Result, Store};
@@ -23,29 +21,20 @@ pub fn open(store: &Store, capacity: usize) -> Result<ReaderPlans> {
     ))
 }
 
-/// The purposes of the signed statements that the host keeps in storage.
-const STORED: [&[u8]; 3] = [
-    b"cf-succession\n",
-    b"cf-plan-endorsement\n",
-    b"cf-revoke-endorsement\n",
-];
-
 /// Native services for the portable gesture and succession checks.
 pub struct ReviewCrypto;
 
 impl SessionCrypto for ReviewCrypto {
-    fn verify_principal(&self, digest: &[u8; 32], payload: &[u8], proof: &[u8]) -> bool {
-        let signer = MlDsa65Did::from_digest(*digest);
-        let verified = ReviewedSurface(signer.clone()).verify(payload, proof);
-        // A succession statement or an endorsement is read from storage,
-        // where an earlier build may have signed it in the old style.
-        if !verified
-            && STORED.iter().any(|purpose| payload.starts_with(purpose))
-            && verify_hybrid_signature(signer.as_str(), payload, proof).is_ok()
-        {
-            warn_old_style("a stored succession statement or endorsement");
-        }
-        verified
+    fn verify_principal(
+        &self,
+        digest: &[u8; 32],
+        public_key: &[u8],
+        payload: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        public_key.try_into().is_ok_and(|key| {
+            verify_signature(key, payload, signature).is_ok_and(|signer| signer.digest() == *digest)
+        })
     }
 
     fn decode(&self, payload: &str) -> Option<Evidence> {
@@ -63,8 +52,14 @@ impl SessionCrypto for ReviewCrypto {
 pub struct ReviewedSurface(pub MlDsa65Did);
 
 impl Authenticate for ReviewedSurface {
+    /// `evidence` is the signature alone and then the signer's public key.
     fn verify(&self, message: &[u8], evidence: &[u8]) -> bool {
-        verify_principal_signature(self.0.as_str(), message, evidence).is_ok()
+        evidence
+            .split_at_checked(SIGNATURE_LEN)
+            .and_then(|(signature, key)| Some((signature, key.try_into().ok()?)))
+            .is_some_and(|(signature, key)| {
+                verify_signature(key, message, signature).is_ok_and(|signer| signer == self.0)
+            })
     }
 }
 
@@ -77,7 +72,11 @@ mod tests {
     fn verifies_only_the_reviewed_payload_and_pinned_signer() {
         let key = SigningKey::from_seed(&[7; 32]);
         let verifier = ReviewedSurface(key.did().clone());
-        let evidence = key.try_sign(b"reviewed").unwrap();
+        let evidence = [
+            &key.try_sign_bare(b"reviewed").unwrap()[..],
+            key.public_key(),
+        ]
+        .concat();
         assert!(verifier.verify(b"reviewed", &evidence));
         assert!(!verifier.verify(b"other", &evidence));
         assert!(!verifier.verify(b"reviewed", &[]));

@@ -94,7 +94,8 @@ export type SpaceReply =
 const kinds = { create: 26, created: 27, review: 28, nonce: 29 };
 const keyLength = 1952;
 const signatureLength = 3309;
-const proofLength = keyLength + signatureLength;
+// A signature and then the key that made it.
+const proofLength = signatureLength + keyLength;
 
 function field(write: (w: FrameWriter) => void): Bytes {
   const w = new FrameWriter("payload");
@@ -135,7 +136,7 @@ export function spaceReviewSigningBytes(review: {
   surface: "shell" | "terminal" | "native";
 }): Bytes {
   return field((w) => {
-    w.bytes(new TextEncoder().encode("cf-space-review/v1\0"));
+    w.bytes(new TextEncoder().encode("cf-space-review/v2\0"));
     writeHash(w, review.space);
     w.u32(verb(review.verbId));
     w.bytes(
@@ -162,12 +163,23 @@ export function spaceReviewSigningBytes(review: {
   });
 }
 
-/** Carries all signed bytes in the event evidence before the session proof. */
-export function spaceReviewEvidence(signed: Bytes, proof: Bytes): Bytes {
-  if (proof.length !== proofLength) throw new TypeError("Invalid proof");
+/**
+ * Carries all signed bytes in the event evidence, then the session key's
+ * signature, then that key.
+ */
+export function spaceReviewEvidence(
+  signed: Bytes,
+  signature: Bytes,
+  key: Bytes,
+): Bytes {
+  if (signature.length !== signatureLength) {
+    throw new TypeError("Invalid signature");
+  }
+  if (key.length !== keyLength) throw new TypeError("Invalid key");
   return field((w) => {
     w.bytes(signed);
-    w.bytes(proof);
+    w.bytes(signature);
+    w.bytes(key);
   });
 }
 
