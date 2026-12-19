@@ -4,13 +4,15 @@ import { afterEach, describe, it } from "@commonfabric/test-support/test";
 
 import {
   connect,
-  createGuestTestHost,
   type GuestOutcome,
   type GuestSource,
-  guestTestPrincipal,
-  guestTestRow,
   type GuestUpdate,
 } from "./mod.ts";
+import {
+  createGuestTestHost,
+  guestTestPrincipal,
+  guestTestRow,
+} from "./test-host.ts";
 
 /** Contract shared by the fixture and its guest. */
 type Board = {

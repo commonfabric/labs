@@ -5,6 +5,7 @@
 
 // deno-lint-ignore cf-package/no-self-import -- Use the public authoring module.
 import {
+  type AdmitsSender,
   type Default,
   handler,
   type MaxConfidentiality,
@@ -67,7 +68,7 @@ const removeSpace = handler<
 // Delivery only appends. Reading other offers would make the outcome
 // depend on what other senders have written.
 const deliverOffer = handler<
-  { targetSpace: string; invitationId: string; note: string },
+  AdmitsSender<{ targetSpace: string; invitationId: string; note: string }>,
   Pick<HomeState, "offers">
 >(({ targetSpace, invitationId, note }, s, { issuer }) => {
   s.offers.push({

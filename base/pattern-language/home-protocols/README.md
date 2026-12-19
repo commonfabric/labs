@@ -105,10 +105,10 @@ outcome lookup and leave retry. A subsequent grant and recording produce a
 different leave ID.
 
 The [Home fixture](main.tsx) declares `sender` for `deliverOffer` and `owner`
-for the other verbs in its `verbRoles` view. The fixture evaluates that
-declaration and exercises sender admission and commit checks directly.
-End-to-end offer delivery to an installed Home over a sender-only server
-connection remains unverified by this suite.
+for the other verbs in its `verbRoles` view. The native test verifies that only
+`deliverOffer` is in the compiled plan's sender handlers and exercises sender
+admission and commit checks directly. End-to-end offer delivery to an installed
+Home over a sender-only server connection remains unverified by this suite.
 
 The fixture evaluates the compiled summary at delivery before the first receiver
 subscription. The plan stores pending status at commit and computes the views on

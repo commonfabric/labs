@@ -216,7 +216,7 @@ fn local_operations_match_reference_vectors() {
             count += 1;
         }
     }
-    assert_eq!(count, 110);
+    assert_eq!(count, 112);
 }
 
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]

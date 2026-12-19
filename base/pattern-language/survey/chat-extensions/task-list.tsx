@@ -83,7 +83,13 @@ export const TaskList = pattern((state: PatternState<Input>) => {
         <button type="button" onClick={() => choose({ order: "note" })}>
           By note
         </button>
-        {rows.map((row) => <p>{row.summary} {row.details.due}</p>)}
+        {rows.map((row) => (
+          <p>
+            {row.summary} {row.details.due === undefined
+              ? ""
+              : new Date(row.details.due * 1000).toISOString().slice(0, 10)}
+          </p>
+        ))}
       </section>
     ),
   };

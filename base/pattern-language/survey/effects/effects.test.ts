@@ -27,7 +27,7 @@ describe("Model effects", () => {
       { type: "text", text: prompt[0] },
       { type: "image" },
     ], "later"], 0);
-    expect(digest).toBe("JImXITDGjrqJM6M3WqSHPtCPk3he6nT_O2W_mN3qK1o");
+    expect(digest).toBe("g6H6XQ3T_aBcyqNGvRG3hsx78UamkeQ2m9G-yw1jG9M");
     expect(title.demand("b", "team", prompt, 10)).toBe(digest);
     expect(title.read("a")).toEqual({ state: "pending" });
     expect(title.title("a")).toBe("Untitled Chat");
@@ -50,6 +50,19 @@ describe("Model effects", () => {
     title.demand("a", "team", prompt, 1000);
     expect(title.read("a")).toEqual({ state: "pending" });
     expect(sent).toHaveLength(3);
+  });
+
+  it("keeps a previous reader live while rejecting malformed titles in the next bucket", () => {
+    const { title, sent } = titles();
+    title.demand("a", "team", prompt, 1);
+    title.demand("b", "team", prompt, 1000);
+    sent[0].settle({ title: "First" });
+    sent[1].settle({ title: "More than three words" });
+    expect(title.title("a")).toBe("First");
+    expect(title.read("b")).toEqual({ state: "error", reason: "decode" });
+    title.demand("b", "team", prompt, 2000);
+    sent[2].settle({ title: "  " });
+    expect(title.read("b")).toEqual({ state: "error", reason: "decode" });
   });
 
   it("ignores superseded titles and falls back on malformed or refused output", () => {
@@ -95,7 +108,8 @@ describe("Model effects", () => {
     chat.receive(second, "failed again", null);
     expect(chat.summary).toBe("Quick Capture (4 messages)");
     expect(chat.messages[3].state).toBe("error");
-    chat.clear();
+    const { clear } = chat;
+    clear();
     expect(chat.summary).toBe(empty);
     expect(chat.messages).toEqual([]);
   });

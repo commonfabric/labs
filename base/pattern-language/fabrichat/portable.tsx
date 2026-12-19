@@ -12,13 +12,15 @@ import {
   type PatternState,
   type Principal,
   UI,
+  type Verb,
+  type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
 import { type Entry, Preview, ThreadEditor } from "./portable-rows.tsx";
 
 interface Reply {
   root: Entry;
   author: Principal;
-  text: AuthoredByCurrentUser<string>;
+  text: AuthoredByCurrentUser<WriteAuthorizedBy<string, typeof send>>;
 }
 
 interface Timeline {
@@ -26,7 +28,9 @@ interface Timeline {
   replies: Default<Reply[], []>;
 }
 
-const send = handler<{ root: Entry; text: string }, Timeline>(
+type Send = { root: Entry; text: string };
+
+const send: (state: Timeline) => Verb<Send> = handler<Send, Timeline>(
   ({ root, text }, s, { issuer }) => {
     const target = s.entries.find((row) => row === root);
     if (target !== undefined) {

@@ -130,6 +130,20 @@ location of a reviewed pattern reference. It supplies no general release for
 private words, offsets or control flow. Specify how the participant submits
 those values to a wider audience before testing shared publication.
 
+### Shared publication checks
+
+- [ ] For Quote, bind the selected range to the message and its text version.
+      Keep the search words private. Verify that an intervening edit requires a
+      new selection.
+- [ ] For Note, bind the selection and comment to the reviewed reader set.
+      Verify that changing the audience before commit leaves the comment
+      unpublished and the draft intact.
+- [ ] For OfferHelp, bind the reviewed offer text to the author and target
+      audience. Verify that a stale confirmation cannot publish a later draft.
+
+Each case needs an authorized publication path. Until then, keep the
+current-principal label and test refusal with multiple readers.
+
 ### Server checks
 
 - [x] Resolve trusted role inputs against each instance and policy position

@@ -478,6 +478,11 @@ operators("array", [array, "times two"], {
   map: () => array.map((n) => n * 2),
   "Array.from": () => Array.from(array, (n) => n * 2),
 });
+const emptyNumbers: number[] = [];
+operators("array", [emptyNumbers, "sum", 0], {
+  reduce: () => emptyNumbers.reduce((a, n) => a + n, 0),
+  reduceRight: () => emptyNumbers.reduceRight((a, n) => a + n, 0),
+});
 operators("array", [array, "sum", 0], {
   reduce: () => array.reduce((a, n) => a + n, 0),
   reduceRight: () => array.reduceRight((a, n) => a + n, 0),

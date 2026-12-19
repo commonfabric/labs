@@ -11,6 +11,11 @@ use commonfabric_core_store::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let (entries_in, rest) = args.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err("Expected groups of four arguments per member".into());
+    }
     let mut db = Store::open("space.db")?;
     db.prepare_instances()?;
     let root = decode_executable(&std::fs::read("instance.plan")?)?;
@@ -20,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let identity = db.space_identity()?;
     let mut entries = vec![];
     let mut ids = vec![];
-    for pair in std::env::args().skip(1).collect::<Vec<_>>().chunks_exact(4) {
+    for pair in entries_in {
         let plan = decode_executable(&std::fs::read(&pair[0])?)?;
         assert!(plan.interface.provides.contains_key(&interface));
         let hash = executable_hash(&plan)?;

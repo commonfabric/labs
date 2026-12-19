@@ -58,6 +58,12 @@ export function quickCapture(
   const pending = (request: string) =>
     rows.some((r) => r.request === request && r.state === "pending");
 
+  /** Stops the active turn and retires its preview. */
+  function stop() {
+    preview = "";
+    return dialog.stop();
+  }
+
   return {
     pieces,
     addMessage: (text: string) => dialog.addMessage(text, person),
@@ -98,15 +104,11 @@ export function quickCapture(
       return dialog.receive(request, response, reply, model);
     },
 
-    /** Stops the active turn and retires its preview. */
-    stop() {
-      preview = "";
-      return dialog.stop();
-    },
+    stop,
 
     /** Clears the transcript while keeping registered notes. */
     clear() {
-      this.stop();
+      stop();
       rows.length = 0;
     },
   };

@@ -14,10 +14,10 @@ import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { concatBytes } from "@noble/hashes/utils.js";
 import { varint } from "multiformats";
-import { base58btc } from "multiformats/bases/base58";
 
 import { encode } from "@commonfabric/text/utf8";
 import { DID_PEER_3_PREFIX, type DIDPeer } from "../did.ts";
+import { parseDid } from "../peer.ts";
 import { encodeBase58btc } from "./base58.ts";
 import { MLDSA65_PUBLIC_KEY_LENGTH } from "./mldsa65.ts";
 
@@ -50,13 +50,6 @@ export function varintBytes(code: number): Uint8Array {
 
 const PUB_TAG = varintBytes(MLDSA65_PUB_CODE);
 const MULTIHASH_TAG = Uint8Array.of(SHA2_256_CODE, DIGEST_LENGTH);
-
-/**
- * The shape of an ML-DSA-65 identifier: `did:peer:3`, then the base58btc
- * multibase encoding of a SHA-256 multihash, which always starts `zQm` and
- * runs to 47 characters.
- */
-const MLDSA65_DID_SHAPE = /^did:peer:3zQm[1-9A-HJ-NP-Za-km-z]{44}$/;
 
 /** Derives 32 bytes from `seed` with HKDF-SHA-256, an empty salt, and `info`. */
 function expand(
@@ -133,15 +126,5 @@ export function didOfMldsa65Key(publicKey: Uint8Array): DIDPeer {
  * round trip that follows refuses the spellings with no canonical decoding.
  */
 export function isMldsa65Did(value: unknown): value is DIDPeer {
-  if (typeof value !== "string" || !MLDSA65_DID_SHAPE.test(value)) {
-    return false;
-  }
-  try {
-    const bytes = base58btc.decode(value.slice(DID_PEER_3_PREFIX.length));
-    return bytes.length === MULTIHASH_TAG.length + DIGEST_LENGTH &&
-      MULTIHASH_TAG.every((byte, i) => byte === bytes[i]) &&
-      `${DID_PEER_3_PREFIX}${base58btc.encode(bytes)}` === value;
-  } catch {
-    return false;
-  }
+  return typeof value === "string" && parseDid(value) !== undefined;
 }

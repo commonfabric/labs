@@ -308,6 +308,40 @@ fn linked(store: &Store, p: &Program) -> InstalledPlan {
     InstalledPlan::install(&release_bytes(store, *hash).unwrap().unwrap(), *hash).unwrap()
 }
 
+#[test]
+fn one_choice_without_ballots_has_no_runner_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    let mut space = Space::new(&store);
+    for name in ["poll", "restricted-poll"] {
+        let program = Program::load(&mut store, name);
+        let poll = program.decl();
+        let choices = poll.relation("choices").unwrap();
+        let label = poll.field(choices, "name").unwrap();
+        let state = space
+            .create(
+                &poll,
+                vec![
+                    ("readers", space.roster(&["Ada"])),
+                    ("voters", space.roster(&["Ada"])),
+                    ("activity", number(42.)),
+                ],
+            )
+            .with_collection(
+                &poll,
+                choices,
+                vec![[(label, space.datum(text("Soup")))].into()],
+                &space.identity,
+                &space.labels,
+            )
+            .unwrap();
+        assert_eq!(
+            space.output(&poll, &state, "Ada", "summary").unwrap(),
+            text("Soup: 0")
+        );
+    }
+}
+
 fn planner_posts_one_poll_twice() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().join("space")).unwrap();

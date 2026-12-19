@@ -37,11 +37,11 @@ const quote = handler<void, Input>((_, state) => {
   const text = message.text;
   if (
     text === undefined || isUnavailable(text) || words === undefined ||
-    words === "" ||
+    words.trim() === "" ||
     range !== undefined
   ) return;
   const from = text.indexOf(words);
-  if (from < 0) return;
+  if (from < 0) throw new Error("Words not found in the message.");
   // RULING-PENDING(LABEL-95) The range keeps the label of its source.
   state.range = text.range(from, from + words.length, text.version);
   state.publish();

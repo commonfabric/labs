@@ -68,7 +68,7 @@ export const HomeRoot = pattern((s: PatternState<Home>, { viewer }) => {
   return {
     profile: { principal: viewer, name },
     [UI]: (
-      <section style="max-width:420px;margin:48px auto;padding:24px;font-family:system-ui;color:#203049;border:1px solid #dde5fa;border-radius:16px">
+      <section style="max-width:420px;margin:48px auto;padding:24px;border:1px solid currentColor;border-radius:16px">
         <h2>Your profile</h2>
         <p>
           {name === ""
@@ -84,7 +84,7 @@ export const HomeRoot = pattern((s: PatternState<Home>, { viewer }) => {
         />
         <button
           type="button"
-          style="margin-top:12px;padding:10px 16px;color:white;background-color:#315cc8;border:0;border-radius:12px;cursor:pointer"
+          style="margin-top:12px;padding:10px 16px;border-radius:12px;cursor:pointer"
           onClick={save(s)}
         >
           Save name
