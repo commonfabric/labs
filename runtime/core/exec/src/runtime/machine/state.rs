@@ -1,5 +1,7 @@
 //! Read-your-writes rows and kernel-checked staging.
 
+use std::rc::Rc;
+
 use commonfabric_core_ir::{
     identity::{Cause, Id, mint},
     plan::*,
@@ -10,8 +12,9 @@ use commonfabric_core_kernel::{
 };
 
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
-use crate::runtime::{
-    Change, Destination, Read, Reference, Row, RowKey, SnapshotReader, Staged, World,
+use crate::{
+    eval::EventOrigin,
+    runtime::{Change, Destination, Read, Reference, Row, RowKey, SnapshotReader, Staged, World},
 };
 
 impl Machine<'_, '_, '_> {
@@ -668,6 +671,7 @@ impl Machine<'_, '_, '_> {
         datum: &mut Datum,
         creating: bool,
         site: Option<&InstructionSite>,
+        staged: usize,
     ) -> Step<()> {
         let column = &self.plan.relations[&key.relation].fields[&field];
         let mut evidence = self.conditions(key, column.write_ceiling)?;
@@ -754,7 +758,19 @@ impl Machine<'_, '_, '_> {
                 crate::cfc::Cause::Policy.refused();
                 return Err(Failure::policy_unavailable());
             }
-            evidence.push(claim);
+            if kind == atom_kind::AUTHORED_BY && self.environment.origin == EventOrigin::Engine {
+                if let Some(label) = self.passed_on.get(&(staged, field)) {
+                    evidence.extend(
+                        Self::resolve(self.labels, label)?
+                            .integrity()
+                            .iter()
+                            .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                            .cloned(),
+                    );
+                }
+            } else {
+                evidence.push(claim);
+            }
         }
         // Only an intact reference carries the upload witness. Derived
         // strings and numbers pass through the ordinary integrity join.
@@ -768,6 +784,39 @@ impl Machine<'_, '_, '_> {
         }
         collect_files(&datum.value, &mut evidence);
         self.add_evidence(datum, evidence)
+    }
+
+    /// Records the source of an unchanged event input for both write
+    /// checks. A firing can pass on that input's authorship (LABEL-108).
+    fn remember_input(
+        &mut self,
+        frame: &Frame<'_>,
+        column: &FieldDef,
+        field: FieldId,
+        value: &Datum,
+    ) -> Step<()> {
+        if self.environment.origin == EventOrigin::Session
+            || !self.in_entry_block(frame)
+            || column
+                .floor
+                .is_none_or(|id| self.plan.policies[&id].authorship.is_none())
+        {
+            return Ok(());
+        }
+        let input = if let Operation::RowCreate {
+            record: ValueId(0), ..
+        } = frame.block.instructions[frame.next - 1].operation
+        {
+            // The event itself is the new row's record.
+            Self::event_field(frame, field, value)?
+        } else {
+            self.copied_input(frame, field, value)?.map(|(_, v)| v)
+        };
+        if let Some(input) = input {
+            self.passed_on
+                .insert((self.overlay.staged.len(), field), input.label);
+        }
+        Ok(())
     }
 
     fn add_evidence(&mut self, datum: &mut Datum, mut evidence: Vec<IntegrityAtom>) -> Step<()> {
@@ -1062,7 +1111,7 @@ impl Machine<'_, '_, '_> {
             .as_ref()
             .map(|label| self.overwrite_label(label, &attempted))
             .transpose()?;
-        for entry in &mut changes {
+        for (staged, entry) in changes.iter_mut().enumerate() {
             Self::join_into(self.labels, admission.as_ref(), &mut entry.label)?;
             self.charge(1)?;
             if let Change::Set(key, ..)
@@ -1102,7 +1151,7 @@ impl Machine<'_, '_, '_> {
             if let Change::Set(key, field, value) = &mut entry.change {
                 self.join_write(overwrite.as_ref(), value)?;
                 self.stamp_field(&entry.site, value)?;
-                self.attest(key, *field, value, false, Some(&entry.site))?;
+                self.attest(key, *field, value, false, Some(&entry.site), staged)?;
                 self.admit(&entry.destination, &value.label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
@@ -1123,7 +1172,7 @@ impl Machine<'_, '_, '_> {
                 for (field, value) in row.fields.iter_mut() {
                     self.join_write(self.branch.clone().as_ref(), value)?;
                     self.stamp_field(&entry.site, value)?;
-                    self.attest(key, *field, value, true, None)?;
+                    self.attest(key, *field, value, true, None, staged)?;
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -1147,10 +1196,9 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
-    // Follow only a direct event projection in the
-    // entry block, optionally through the literal supplied to RowCreate.
-    // The event leaf, its authenticated supplier and the SSA producer must
-    // all agree. Equal text and policy attestations cannot establish a copy.
+    // Marks text that the event's sender supplied and this write copies. The
+    // event leaf, its authenticated supplier and the SSA producer must all
+    // agree. Equal text and policy attestations cannot establish a copy.
     fn direct_author(
         &mut self,
         frame: &Frame<'_>,
@@ -1158,14 +1206,51 @@ impl Machine<'_, '_, '_> {
         value: &Datum,
         branched: bool,
     ) -> Step<Option<IntegrityAtom>> {
+        if self.environment.origin != EventOrigin::Session
+            || branched
+            || !matches!(*value.value, Value::Text(_))
+        {
+            return Ok(None);
+        }
         let Some(handler) = self.handler else {
             return Ok(None);
         };
-        if branched
-            || !matches!(*value.value, Value::Text(_))
-            || !frame.path.is_empty()
-            || self.plan.handlers[&handler].function != frame.function
+        let Some((source, input)) = self.copied_input(frame, field, value)? else {
+            return Ok(None);
+        };
+        if input.label != frame.slot(ValueId(0))?.datum.label
+            || !self.environment.plan.person_input(handler, source)
         {
+            return Ok(None);
+        }
+        let label = Self::resolve(self.labels, &input.label)?;
+        let [
+            IntegrityAtom::AuthoredBy {
+                sender,
+                message_id: None,
+            },
+        ] = label.integrity()
+        else {
+            return Ok(None);
+        };
+        Ok((sender.starts_with("did:")
+            && self
+                .environment
+                .session
+                .is_reader(&Text::from(sender.as_str())))
+        .then(|| crate::runtime::direct_event(sender.clone())))
+    }
+
+    /// Follows only a direct event projection in the entry block, optionally
+    /// through the literal supplied to `RowCreate`. Returns the event field
+    /// and its input when the write stores that same value.
+    fn copied_input(
+        &mut self,
+        frame: &Frame<'_>,
+        field: FieldId,
+        value: &Datum,
+    ) -> Step<Option<(FieldId, Datum)>> {
+        if !self.in_entry_block(frame) {
             return Ok(None);
         }
         let body = frame.block;
@@ -1205,35 +1290,27 @@ impl Machine<'_, '_, '_> {
         else {
             return Ok(None);
         };
-        let event = &frame.slot(ValueId(0))?.datum;
-        let Value::Record(args) = &*event.value else {
-            return Ok(None);
-        };
-        let Some(input) = args.get(&source.0) else {
-            return Ok(None);
-        };
-        if !std::rc::Rc::ptr_eq(&input.value, &value.value)
-            || input.label != event.label
-            || !self.environment.plan.person_input(handler, *source)
-        {
-            return Ok(None);
-        }
-        let label = Self::resolve(self.labels, &input.label)?;
-        let [
-            IntegrityAtom::AuthoredBy {
-                sender,
-                message_id: None,
-            },
-        ] = label.integrity()
-        else {
-            return Ok(None);
-        };
-        Ok((sender.starts_with("did:")
+        Ok(Self::event_field(frame, *source, value)?.map(|input| (*source, input)))
+    }
+
+    /// Tells whether `frame` runs the entry block of the event's own handler,
+    /// where the first slot is the event.
+    fn in_entry_block(&self, frame: &Frame<'_>) -> bool {
+        frame.path.is_empty()
             && self
-                .environment
-                .session
-                .is_reader(&Text::from(sender.as_str())))
-        .then(|| crate::runtime::direct_event(sender.clone())))
+                .handler
+                .is_some_and(|id| self.plan.handlers[&id].function == frame.function)
+    }
+
+    /// Returns the event's own field when `value` is the one it supplied.
+    fn event_field(frame: &Frame<'_>, source: FieldId, value: &Datum) -> Step<Option<Datum>> {
+        let Value::Record(fields) = &*frame.slot(ValueId(0))?.datum.value else {
+            return Ok(None);
+        };
+        Ok(fields
+            .get(&source.0)
+            .filter(|input| Rc::ptr_eq(&input.value, &value.value))
+            .cloned())
     }
 
     // Admission observes the whole batch. Preserve only the local copy
@@ -1388,11 +1465,19 @@ impl Machine<'_, '_, '_> {
         if *value.value == Value::Undefined && !field_info.ty.optional {
             return Err(Failure::invalid_value());
         }
+        self.remember_input(frame, field_info, field, &value)?;
         value.label = self.operation_label()?;
         if let Some(marker) = marker {
             self.add_evidence(&mut value, vec![marker])?;
         }
-        self.attest(key, field, &mut value, false, None)?;
+        self.attest(
+            key,
+            field,
+            &mut value,
+            false,
+            None,
+            self.overlay.staged.len(),
+        )?;
         let text = self.text_write(
             (key.clone(), field),
             &value,
@@ -1473,11 +1558,19 @@ impl Machine<'_, '_, '_> {
             }
             Self::storable(&value)?;
             let marker = self.direct_author(frame, *field, &value, branched)?;
+            self.remember_input(frame, definition, *field, &value)?;
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
             if let Some(marker) = marker {
                 self.add_evidence(&mut value, vec![marker])?;
             }
-            self.attest(&key, *field, &mut value, true, None)?;
+            self.attest(
+                &key,
+                *field,
+                &mut value,
+                true,
+                None,
+                self.overlay.staged.len(),
+            )?;
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {

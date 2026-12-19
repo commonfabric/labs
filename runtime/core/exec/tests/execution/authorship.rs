@@ -4,6 +4,7 @@ use super::*;
 use commonfabric_core_exec::{
     Reference,
     cfc::{Cause, diagnose},
+    eval::EventOrigin,
     runtime::{Change, apply_rows},
 };
 use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
@@ -275,30 +276,22 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
                 }
                 let variant = verify_plan(&variant).unwrap();
                 let (result, cause) = diagnose(|| {
-                    Evaluator::new(
-                        &variant,
-                        &image,
-                        &viewer,
-                        &identity,
-                        &Default::default(),
-                        &authority,
-                    )
-                    .handler(handler, args.clone(), 1, &mut labels, 65536)
+                    let bindings = Default::default();
+                    let mut evaluator =
+                        Evaluator::new(&variant, &image, &viewer, &identity, &bindings, &authority);
+                    evaluator.origin = EventOrigin::Session;
+                    evaluator.handler(handler, args.clone(), 1, &mut labels, 65536)
                 });
                 assert_eq!(result, Err(Refusal::Refused));
                 assert_eq!(cause, Some(expected));
             }
         }
         let (result, why) = diagnose(|| {
-            Evaluator::new(
-                &verified,
-                &world,
-                &viewer,
-                &identity,
-                &Default::default(),
-                &authority,
-            )
-            .handler(handler, args, 1, &mut labels, 65536)
+            let bindings = Default::default();
+            let mut evaluator =
+                Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+            evaluator.origin = EventOrigin::Session;
+            evaluator.handler(handler, args, 1, &mut labels, 65536)
         });
         if !allowed {
             assert_eq!(result, Err(Refusal::Refused));
@@ -331,4 +324,143 @@ fn reviewed_writers_stamp_each_change_and_owner_erasure_without_impersonation() 
         }
         data = world;
     }
+}
+
+fn author(name: &str) -> IntegrityAtom {
+    IntegrityAtom::AuthoredBy {
+        sender: name.into(),
+        message_id: None,
+    }
+}
+
+/// Creates a row as `requester` and then replaces its text. Both events carry
+/// text that already has `authors`. Returns the integrity each write stored.
+fn create_and_edit(
+    plan: &ExecutablePlan,
+    origin: EventOrigin,
+    authors: &[IntegrityAtom],
+) -> Result<[Vec<IntegrityAtom>; 2], Refusal> {
+    let verified = verify_plan(plan).unwrap();
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let mut labels = LabelDictionary::new();
+    let policy = BrowserPolicy {
+        bindings: [(POLICY, 0)].into(),
+        floors: [(
+            POLICY,
+            vec![IntegrityPattern::AuthoredBy {
+                sender: Some("requester".into()),
+                message_id: None,
+            }],
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let mut world = materialize(&policy, plan, [], &mut labels, &Default::default()).unwrap();
+    if plan.policies[&POLICY].integrity == IntegrityExpr::None {
+        for destination in world.destinations.values_mut() {
+            destination.integrity = None;
+        }
+    }
+    let viewer = session(&labels, "requester", 0);
+    let label = labels
+        .intern(Label {
+            integrity: authors.to_vec(),
+            ..Default::default()
+        })
+        .unwrap();
+    let trigger = labels.public();
+    let mut target: Option<RowKey> = None;
+    let mut stored = [vec![], vec![]];
+    for (step, handler) in [POST, EDIT].into_iter().enumerate() {
+        let text = Datum::new(Value::Text("text".into()), label.clone());
+        let mut args = vec![Datum::new(
+            Value::Record([(KEY.0, text)].into()),
+            labels.public(),
+        )];
+        if let Some(key) = &target {
+            args.push(Datum::new(
+                Value::Reference(Reference::Row(key.clone())),
+                labels.public(),
+            ));
+        }
+        let (bindings, authority) = (Default::default(), Default::default());
+        let mut evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        evaluator.origin = origin;
+        evaluator.trigger = Some(&trigger);
+        let edits = evaluator.handler(handler, args, 1, &mut labels, 65536)?;
+        if let Change::Create(key, _) = &edits[0].change {
+            target = Some(key.clone());
+        }
+        apply_rows(&mut world, &edits, &[]);
+        let text = &world.rows[target.as_ref().unwrap()].fields[&KEY];
+        stored[step] = labels.resolve(&text.label).unwrap().integrity().to_vec();
+    }
+    Ok(stored)
+}
+
+/// Declares authorship without requiring it, as `AuthoredByCurrentUser` with
+/// one writer does.
+fn attested_plan() -> ExecutablePlan {
+    let mut plan = authored_plan(&[POST, EDIT]);
+    plan.policies.get_mut(&POLICY).unwrap().integrity = IntegrityExpr::None;
+    plan
+}
+
+#[test]
+fn only_a_sessions_own_event_adds_its_principals_authorship() {
+    let plan = attested_plan();
+    assert_eq!(
+        create_and_edit(&plan, EventOrigin::Session, &[]).unwrap(),
+        [vec![author("requester")], vec![author("requester")]]
+    );
+    assert_eq!(
+        create_and_edit(&plan, EventOrigin::Engine, &[]).unwrap(),
+        [vec![], vec![]]
+    );
+}
+
+#[test]
+fn an_event_no_session_sent_passes_on_the_authorship_of_unchanged_text() {
+    let plan = attested_plan();
+    for name in ["requester", "other"] {
+        let authors = [author(name)];
+        assert_eq!(
+            create_and_edit(&plan, EventOrigin::Engine, &authors).unwrap(),
+            [authors.to_vec(), authors.to_vec()],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_event_no_session_sent_cannot_meet_a_required_authorship_it_lacks() {
+    let plan = authored_plan(&[POST, EDIT]);
+    for authors in [vec![], vec![author("other")]] {
+        assert_eq!(
+            create_and_edit(&plan, EventOrigin::Engine, &authors),
+            Err(Refusal::Refused)
+        );
+    }
+    create_and_edit(&plan, EventOrigin::Engine, &[author("requester")]).unwrap();
+}
+
+#[test]
+fn an_equal_literal_does_not_copy_event_authorship() {
+    let mut plan = attested_plan();
+    let edit = plan.handlers[&EDIT].function.0 as usize;
+    let string = plan.functions[edit].body.instructions[0].result.unwrap();
+    let constant = plan_constant(
+        &mut plan,
+        string,
+        Literal::String {
+            value: "text".into(),
+        },
+    );
+    plan.functions[edit].body.instructions[0].operation = Operation::Constant { constant };
+    let authors = [author("other")];
+    assert_eq!(
+        create_and_edit(&plan, EventOrigin::Engine, &authors).unwrap(),
+        [authors.to_vec(), vec![]]
+    );
 }

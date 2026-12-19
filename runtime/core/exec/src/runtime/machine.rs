@@ -272,6 +272,9 @@ struct Machine<'p, 'e, 'k> {
     operands: Option<TimedLabel>,
     overlay: super::Overlay,
     represented_rows: super::RowTable<String>,
+    // A staged field keeps the label of its verified event input across
+    // admission. Two writes may share a value but have different authors.
+    passed_on: PlanTable<(usize, FieldId), TimedLabel>,
     handler: Option<HandlerId>,
     handler_inputs: Option<Vec<TimedLabel>>,
     ingress: u64,
@@ -369,6 +372,7 @@ pub(crate) fn execute(
         handler,
         handler_inputs: None,
         represented_rows: Default::default(),
+        passed_on: PlanTable::new(),
         ingress,
         ordinals: PlanTable::new(),
         occurrence_ordinal: 0,

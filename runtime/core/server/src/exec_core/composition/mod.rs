@@ -5,7 +5,7 @@ use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     Datum, Reference, Row as LiveRow, RowKey, VerifiedPlan, World,
     cfc::Session,
-    eval::{EvalCounters, QueryOutput},
+    eval::{EvalCounters, EventOrigin, QueryOutput},
     runtime::{Destination, Run, WritePolicy, collaborative::TextState},
 };
 use commonfabric_core_kernel::{LabelDictionary, MemoPosition};
@@ -437,6 +437,7 @@ impl State {
         Frame::prepare(plan, &mut world, labels)?;
         Ok(Frame {
             read_only: false,
+            origin: EventOrigin::default(),
             world,
             hidden,
             session,
@@ -533,6 +534,8 @@ impl State {
 /// An instance-local snapshot used by the space writer before publishing a transaction.
 pub struct Frame {
     read_only: bool,
+    /// Who sent the event that `run()` executes, as in `Evaluator`.
+    pub origin: EventOrigin,
     pub world: World,
     pub session: Session,
     arguments: BTreeMap<InputId, Datum>,
@@ -606,6 +609,7 @@ impl Frame {
     ) -> Self {
         Self {
             read_only: false,
+            origin: EventOrigin::default(),
             world,
             session,
             arguments: Default::default(),
@@ -642,7 +646,7 @@ impl Frame {
         }
         let bindings = Default::default();
         let authority = Default::default();
-        let eval = Evaluator::new(
+        let mut eval = Evaluator::new(
             &decl.plan,
             &self.world,
             &self.session,
@@ -650,6 +654,7 @@ impl Frame {
             &bindings,
             &authority,
         );
+        eval.origin = self.origin;
         let mut args = vec![event];
         for &input in def.state.values() {
             args.push(if let Some(v) = self.arguments.get(&input) {

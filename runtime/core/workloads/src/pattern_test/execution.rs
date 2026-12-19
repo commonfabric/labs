@@ -5,7 +5,7 @@ use commonfabric_core_exec::{
     Refusal,
     cfc::{Session, resolve_readers},
     client::views,
-    eval::{OutputRow, QueryBindings},
+    eval::{EventOrigin, OutputRow, QueryBindings},
     runtime::{
         Change, Destination, WritePolicy, apply_rows,
         collaborative::{Address, TextWrite, durable},
@@ -93,47 +93,44 @@ pub(super) struct Snapshot {
     pub(super) policy: client::BrowserPolicy,
 }
 
-impl Snapshot {
-    fn project_references(
-        &self,
-        plan: &commonfabric_core_exec::VerifiedPlan,
-        source: &Pattern,
-        names: &Map<String, Shape>,
-        items: &[Datum],
-        labels: &mut LabelDictionary,
-    ) -> Result<Json> {
-        items
-            .iter()
-            .map(|item| self.project_reference(plan, source, names, item, labels))
-            .collect::<Result<_>>()
-            .map(Json::Array)
-    }
+/// Each hop uses the clearances of the actor reading the export.
+struct RowProjection<'a> {
+    snapshot: &'a Snapshot,
+    plan: &'a commonfabric_core_exec::VerifiedPlan<'a>,
+    source: &'a Pattern,
+    labels: &'a mut LabelDictionary,
+    path: Vec<RowKey>,
+}
 
-    /// Resolves a delivered row reference under the same session
-    /// and display clearances as the query that returned it.
-    fn project_reference(
-        &self,
-        plan: &commonfabric_core_exec::VerifiedPlan,
-        source: &Pattern,
+impl RowProjection<'_> {
+    fn resolve(
+        &mut self,
+        key: &RowKey,
+        row_type: TypeId,
         names: &Map<String, Shape>,
-        item: &Datum,
-        labels: &mut LabelDictionary,
     ) -> Result<Json> {
+        // Only ancestors count. Siblings can name the same row independently.
+        if self.path.contains(key) || self.path.len() >= 32 {
+            return Err("cyclic or too deeply nested row reference".into());
+        }
+        let plan = self.plan;
+        let relation = plan
+            .relations
+            .get(&key.relation)
+            .filter(|r| r.row_type == row_type)
+            .ok_or("invalid row reference")?;
         let bindings = Default::default();
         let authority = Default::default();
         let evaluator = Evaluator::new(
             plan,
-            &self.world,
-            &self.session,
-            &self.identity,
+            &self.snapshot.world,
+            &self.snapshot.session,
+            &self.snapshot.identity,
             &bindings,
             &authority,
         );
-        let Value::Reference(commonfabric_core_exec::Reference::Row(key)) = &*item.value else {
-            return Err("expected a row reference".into());
-        };
-        let relation = &plan.relations[&key.relation];
-        let ids = source
+        let ids = self
+            .source
             .names
             .get(&ScopeName::Field(key.relation.0))
             .ok_or("missing row names")?;
@@ -147,14 +144,26 @@ impl Snapshot {
                 })
             })
             .collect::<Result<PlanKeys<_>>>()?;
-        let row = views::pack_reference(&evaluator, &self.display, key, labels, &selected)
-            .map_err(debug)?;
+        let row = views::pack_reference(
+            &evaluator,
+            &self.snapshot.display,
+            key,
+            self.labels,
+            &selected,
+        )
+        .map_err(debug)?;
         let mut values = PlanTable::new();
         for (&id, field) in &row.fields {
             let ty = &relation.fields[&FieldId(id)].ty;
-            values.insert(id, field.restore(plan, ty, labels).map_err(debug)?);
+            values.insert(id, field.restore(plan, ty, self.labels).map_err(debug)?);
         }
-        value::project_columns(plan, relation.row_type, names, ids, &values)
+        self.path.push(key.clone());
+        let result =
+            value::project_columns(plan, row_type, names, ids, &values, &mut |k, ty, fields| {
+                self.resolve(k, ty, fields)
+            });
+        self.path.pop();
+        result
     }
 }
 
@@ -828,7 +837,16 @@ impl Runner<'_> {
             .values()
             .map(|c| (text(&c.name.current), c.field.0))
             .collect();
+        let mut rows = RowProjection {
+            snapshot: &snap,
+            plan: &plan,
+            source,
+            labels: &mut self.labels,
+            path: vec![],
+        };
         let mut project = |row: &OutputRow| {
+            let mut resolve =
+                |key: &RowKey, ty, names: &Map<String, Shape>| rows.resolve(key, ty, names);
             if !whole_item && let Shape::Record(names) = item {
                 return value::project_columns(
                     &plan,
@@ -836,41 +854,13 @@ impl Runner<'_> {
                     names,
                     &ids,
                     row.fields().map_err(debug)?,
+                    &mut resolve,
                 );
             }
             let column = column.ok_or("missing output field")?;
             let ty = column.ty.ty;
             let datum = row.field(column.field).map_err(debug)?;
-            if let Shape::Record(names) = item
-                && let TypeDef::Reference {
-                    kind: RefKind::RowRef { .. },
-                } = plan.types[ty.0 as usize]
-            {
-                return snap.project_reference(&plan, source, names, datum, &mut self.labels);
-            }
-            if let Shape::Optional(inner_shape) = item
-                && let Shape::Record(names) = inner_shape.as_ref()
-                && let TypeDef::Optional { value } = plan.types[ty.0 as usize]
-                && let TypeDef::Reference {
-                    kind: RefKind::RowRef { .. },
-                } = plan.types[value.0 as usize]
-                && let Value::Some(inner) = &*datum.value
-            {
-                return snap.project_reference(&plan, source, names, inner, &mut self.labels);
-            }
-            if let (Shape::Array(inner), Value::Array(items), TypeDef::Array { element }) =
-                (item, &*datum.value, &plan.types[ty.0 as usize])
-                && let Shape::Record(names) = inner.as_ref()
-                && matches!(
-                    plan.types[element.0 as usize],
-                    TypeDef::Reference {
-                        kind: RefKind::RowRef { .. }
-                    }
-                )
-            {
-                return snap.project_references(&plan, source, names, items, &mut self.labels);
-            }
-            value::project(&plan, ty, datum, item)
+            value::project_with(&plan, ty, datum, item, &mut resolve)
         };
         if many {
             return Ok(Json::Array(
@@ -1328,7 +1318,7 @@ impl Runner<'_> {
             };
         let bindings = Default::default();
         let authority = Default::default();
-        let eval = Evaluator::new(
+        let mut eval = Evaluator::new(
             &plan,
             &snap.world,
             &snap.session,
@@ -1336,6 +1326,7 @@ impl Runner<'_> {
             &bindings,
             &authority,
         );
+        eval.origin = EventOrigin::Session;
         let mut args = vec![arg];
         for &input in definition.state.values() {
             args.push(eval.input(input, &mut self.labels).map_err(debug)?);
@@ -2459,7 +2450,6 @@ export const add = test("private priority", t => {
 
 #[test]
 fn direct_row_exports_require_the_viewers_resolved_fields() {
-    use commonfabric_core_exec::Reference;
     use commonfabric_core_ir::identity::Id;
     use commonfabric_core_server::exec_core::composition::State;
 
@@ -2541,15 +2531,17 @@ export const notes = test("personal notes", t => {
             .keys()
             .find(|key| key.relation == relation)
             .unwrap();
-        let items = [Datum::new(
-            Value::Reference(Reference::Row(key.clone())),
-            labels.public(),
-        )];
-        assert_eq!(
-            snap.project_references(&decl.plan, instance.source, &names, &items, labels)
-                .unwrap(),
-            expected
-        );
+        let mut project = |snapshot: &Snapshot| {
+            RowProjection {
+                snapshot,
+                plan: &decl.plan,
+                source: instance.source,
+                labels,
+                path: vec![],
+            }
+            .resolve(key, decl.plan.relations[&relation].row_type, &names)
+        };
+        assert_eq!(project(&snap).unwrap(), expected[0]);
         for name in ["note", "draft", "tag"] {
             let ids = &instance.source.names[&ScopeName::Field(relation.0)];
             let address = FieldUse {
@@ -2557,12 +2549,65 @@ export const notes = test("personal notes", t => {
                 field: FieldId(ids[name]),
             };
             assert!(snap.world.scoped_fields.remove(&address));
-            assert_eq!(
-                snap.project_references(&decl.plan, instance.source, &names, &items, labels)
-                    .unwrap_err(),
-                "Refused"
-            );
+            assert_eq!(project(&snap).unwrap_err(), "Refused");
             snap.world.scoped_fields.insert(address);
         }
     }
+}
+
+#[test]
+fn stored_check_ins_project_nested_habits_for_each_reader() {
+    let plan = compile_scenario(
+        r#"import { Confidential, handler, pattern, PatternState, Principal, UserRole } from "@commonfabric/pattern-language";
+interface Habit { title: string; note: Confidential<string, readonly [UserRole<"reader">]> }
+interface CheckIn {
+  habit: Habit;
+  previous?: Habit;
+  related: Habit[];
+  detail: { kind: "selected"; chosen: Habit } | { kind: "none" };
+}
+type State = { reader: Principal; habits: Habit[]; checkIns: CheckIn[] };
+const add = handler<{}, State>((_, s) => {
+  s.habits.push({ title: "Walk", note: "private" });
+});
+const check = handler<{}, State>((_, s) => {
+  const habit = s.habits.at(0);
+  if (habit !== undefined) {
+    s.checkIns.push({
+      habit, previous: habit, related: [habit],
+      detail: { kind: "selected", chosen: habit }
+    });
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), check: check(s), checkIns: s.checkIns
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Habits from "./main.tsx";
+export const check = test("read stored check-ins", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const app = Habits({ reader: ada, habits: [], checkIns: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sends(app.check, {}),
+    ada.sees(app.checkIns, [
+      {
+        habit: { title: "Walk", note: "private" },
+        previous: { title: "Walk", note: "private" },
+        related: [{ title: "Walk", note: "private" }],
+        detail: { kind: "selected", chosen: { title: "Walk", note: "private" } }
+      },
+    ]),
+    ben.sees(app.checkIns, [])
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let (private_read, allowed) = test.steps.split_last().unwrap();
+    for step in allowed {
+        runner.step(&step.action).unwrap();
+    }
+    assert_eq!(runner.step(&private_read.action).unwrap_err(), "Refused");
 }

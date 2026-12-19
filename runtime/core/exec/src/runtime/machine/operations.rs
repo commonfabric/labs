@@ -372,15 +372,10 @@ impl Machine<'_, '_, '_> {
         use Operation::*;
         let (left, right) = self.pair(frame, left, right)?;
         if matches!(op, BlobEq { .. }) {
-            let (Value::Blob(a), Value::Blob(b)) = (&*left.value, &*right.value) else {
+            let (Value::Blob(_), Value::Blob(_)) = (&*left.value, &*right.value) else {
                 return Err(Failure::invalid_value());
             };
-            return Ok(Value::Bool(
-                a.space == b.space
-                    && a.hash == b.hash
-                    && a.media_type == b.media_type
-                    && a.size == b.size,
-            ));
+            return Ok(Value::Bool(left.value.same_key(&right.value)));
         }
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
             return Ok(Value::Bool(left.value == right.value));

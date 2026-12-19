@@ -101,6 +101,7 @@ pub(super) enum ScalarKey {
     Time(i64),
     Date(i64),
     Enum(u32),
+    Union(u32, Box<Self>),
     Bytes(Bytes),
     Opaque(Bytes),
     Row(RowKey),
@@ -126,6 +127,9 @@ impl ScalarKey {
             Value::Time(v) => Self::Time(*v),
             Value::Date(v) => Self::Date(*v),
             Value::Enum(v) => Self::Enum(*v),
+            Value::Union { tag, payload } => {
+                Self::Union(*tag, Box::new(Self::new(&payload.value)?))
+            }
             Value::Bytes(v) => Self::Bytes(v.clone()),
             Value::Opaque(v) => Self::Opaque(v.clone()),
             Value::Reference(Reference::Row(v)) => Self::Row(v.clone()),
@@ -335,10 +339,20 @@ pub enum Value {
 }
 
 impl Value {
-    /// Optionals and unions share a key with their scalar payload.
+    /// Charges for the scalar payload and the tag of each enclosing union.
+    pub(super) fn key_allocation_bytes(&self) -> usize {
+        match self.key_payload() {
+            Self::Union { payload, .. } => {
+                VALUE_ACCOUNTED_BYTES.saturating_add(payload.value.key_allocation_bytes())
+            }
+            value => value.allocation_bytes(),
+        }
+    }
+
+    /// A present optional shares its key with its payload.
     pub(super) fn key_payload(&self) -> &Self {
         let mut value = self;
-        while let Self::Some(inner) | Self::Union { payload: inner, .. } = value {
+        while let Self::Some(inner) = value {
             value = &inner.value;
         }
         value
@@ -364,8 +378,33 @@ impl Value {
                         .zip(b)
                         .all(|((k, x), (l, y))| k == l && x.value.same_key(&y.value))
             }
-            (Self::Array(a), Self::Array(b)) => {
+            (Self::Array(a), Self::Array(b)) | (Self::Set(a), Self::Set(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.value.same_key(&y.value))
+            }
+            (Self::Map(a), Self::Map(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|((k, x), (l, y))| {
+                        k.value.same_key(&l.value) && x.value.same_key(&y.value)
+                    })
+            }
+            (Self::Union { tag: a, payload: x }, Self::Union { tag: b, payload: y }) => {
+                a == b && x.value.same_key(&y.value)
+            }
+            (
+                Self::Vector {
+                    origin: a,
+                    components: x,
+                },
+                Self::Vector {
+                    origin: b,
+                    components: y,
+                },
+            ) => {
+                a == b
+                    && x.len() == y.len()
+                    && x.iter()
+                        .zip(y)
+                        .all(|(u, v)| f32::from_bits(u.bits()) == f32::from_bits(v.bits()))
             }
             (left, right) => left == right,
         }

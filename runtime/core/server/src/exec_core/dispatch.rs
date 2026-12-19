@@ -7,7 +7,7 @@ use super::*;
 use commonfabric_core_exec::{
     Reference, VerifiedPlan,
     across::transfer,
-    eval::EventAllocations,
+    eval::{EventAllocations, EventOrigin},
     members::Member,
     runtime::{
         Run, Staged,
@@ -662,6 +662,9 @@ impl Transaction<'_, '_> {
                 &bindings,
                 &authority,
             );
+            if self.request.rule.is_none() {
+                evaluator.origin = EventOrigin::Session;
+            }
             evaluator.allocations = Some(self.allocations);
             let handler_def = &definition.handlers[&handler];
             let mut args = vec![argument];
