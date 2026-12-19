@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::runtime::{
-    Reference,
+    PositionBinding, Reference, TextBinding,
     collaborative::{Address, TextWrite},
     numeric,
 };
@@ -23,6 +23,30 @@ fn offset(arg: &Datum) -> Step<u32> {
 }
 
 impl Machine<'_, '_, '_> {
+    /// Retains the latest binding for this allocation until the run ends or the edit is consumed.
+    pub(super) fn bind_text(&mut self, value: &Rc<Value>, source: Address, write: TextWrite) {
+        self.overlay.text_values.insert(
+            Rc::as_ptr(value),
+            TextBinding {
+                _value: value.clone(),
+                source,
+                write,
+            },
+        );
+    }
+
+    /// Keeps a position on an exact copy rebuilt to strip nested evidence.
+    pub(super) fn copy_position(&mut self, original: &Rc<Value>, copy: &Rc<Value>) {
+        if let Some(TextBinding {
+            source,
+            write: write @ TextWrite::Position { .. },
+            ..
+        }) = self.overlay.text_values.get(&Rc::as_ptr(original))
+        {
+            self.bind_text(copy, source.clone(), write.clone());
+        }
+    }
+
     pub(super) fn text_operation(&mut self, op: LibraryOpId, args: &[Datum]) -> Step<Option<Slot>> {
         let (link, rest) = args.split_first().ok_or_else(Failure::invalid_plan)?;
         let Reference::Field { row, field, .. } = Self::reference(link)? else {
@@ -179,10 +203,19 @@ impl Machine<'_, '_, '_> {
             )
         };
         let result = self.result(value, false)?;
-        self.overlay
-            .text_values
-            .push((result.datum.value.clone(), address, write));
+        self.bind_text(&result.datum.value, address, write);
         Ok(Some(result))
+    }
+
+    pub(super) fn position_binding(&self, holder: &Address) -> Option<(&Address, Option<u64>)> {
+        let key = (holder.0.relation, holder.0.id, holder.1);
+        if let Some(staged) = self.overlay.staged_positions.get(&key) {
+            let binding = staged.as_ref()?;
+            return Some((&binding.source, Some(binding.version)));
+        }
+        let world = self.environment.world;
+        let source = world.positions.get(holder)?;
+        Some((source, world.text.get(source).map(|state| state.version())))
     }
 
     pub(super) fn text_write(
@@ -199,34 +232,35 @@ impl Machine<'_, '_, '_> {
         };
         // An edit is consumed by its write. Reassigning the same string
         // later still replaces the whole field, even with shared storage.
-        if let Some(index) = self
-            .overlay
-            .text_values
-            .iter()
-            .rposition(|(result, source, write)| {
-                Rc::ptr_eq(&value.value, result)
-                    && match write {
-                        TextWrite::Edit(_) => stored && source == &address,
-                        TextWrite::Position { .. } => !stored,
-                        _ => false,
-                    }
-            })
+        if let std::collections::hash_map::Entry::Occupied(entry) =
+            self.overlay.text_values.entry(Rc::as_ptr(&value.value))
         {
-            return Ok(Some(if stored {
-                self.overlay.text_values.remove(index).2
-            } else {
-                self.overlay.text_values[index].2.clone()
-            }));
+            let binding = entry.get();
+            match &binding.write {
+                TextWrite::Edit(_) if stored && binding.source == address => {
+                    return Ok(Some(entry.remove().write));
+                }
+                TextWrite::Position { source, version } if !stored => {
+                    self.overlay.staged_positions.insert(
+                        (address.0.relation, address.0.id, address.1),
+                        Some(PositionBinding {
+                            source: source.clone(),
+                            version: *version,
+                        }),
+                    );
+                    return Ok(Some(binding.write.clone()));
+                }
+                _ => {}
+            }
         }
         if !stored {
-            let bound = self.environment.world.positions.contains_key(&address)
-                || !self.overlay.text_values.is_empty()
-                    && self.overlay.staged.iter().any(|entry| {
-                        matches!((&entry.change,&entry.text),
-                        (super::super::Change::Set(r,f,_),Some(TextWrite::Position{..}))
-                            if r == &address.0 && *f == address.1)
-                    });
-            return Ok(bound.then_some(TextWrite::Clear));
+            if self.position_binding(&address).is_none() {
+                return Ok(None);
+            }
+            self.overlay
+                .staged_positions
+                .insert((address.0.relation, address.0.id, address.1), None);
+            return Ok(Some(TextWrite::Clear));
         }
         let Some(Value::Text(old)) = previous.map(|d| &*d.value) else {
             return Err(Failure::invalid_value());

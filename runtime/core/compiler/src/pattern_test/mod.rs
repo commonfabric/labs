@@ -190,6 +190,7 @@ pub fn compile_test_file(path: impl AsRef<Path>) -> std::result::Result<TestPlan
 pub(crate) struct Interface {
     inputs: Map<String, Shape>,
     outputs: Map<String, Shape>,
+    rows: Map<usize, Shape>,
     exports: Vec<String>,
     types: Vec<String>,
 }
@@ -201,14 +202,19 @@ impl Interface {
         selected: &str,
         graph: &Graph,
     ) -> Result<()> {
+        let mut shapes = Shapes {
+            pattern: &graph.request.entry,
+            indices: Map::new(),
+            rows: &mut self.rows,
+        };
         self.inputs = state
             .iter()
             .map(|(name, f)| {
                 // A test supplies the initial value. The host constructs
                 // the writable reference to its stored column.
                 let ty = match &f.ty {
-                    Ty::Writable(value) => shape(value),
-                    other => shape(other),
+                    Ty::Writable(value) => shapes.lower(value),
+                    other => shapes.lower(other),
                 };
                 let optional = f.default
                     || f.attributes
@@ -226,7 +232,7 @@ impl Interface {
             .collect();
         self.outputs = output
             .iter()
-            .map(|(k, f)| (k.clone(), shape(&f.ty)))
+            .map(|(k, f)| (k.clone(), shapes.lower(&f.ty)))
             .collect();
         let file = &graph.request.entry;
         for (name, origin) in &graph.exports[file].names {
@@ -251,27 +257,54 @@ impl Interface {
     }
 }
 
-fn shape(t: &Ty) -> Shape {
-    let boxed = |t: &Ty| Box::new(shape(t));
-    match t {
-        Ty::String => Shape::String,
-        Ty::Literal(t) => Shape::Literal(String::from_utf16_lossy(&t.to_utf16())),
-        Ty::Number | Ty::Numeric(_) => Shape::Number,
-        Ty::Bool | Ty::Boolean(_) => Shape::Bool,
-        Ty::Int => Shape::Int,
-        Ty::Undefined | Ty::Void => Shape::Undefined,
-        Ty::Principal => Shape::Principal,
-        Ty::Blob => Shape::Blob,
-        Ty::Instance(_) => Shape::Instance,
-        Ty::Verb(e) => Shape::Verb(boxed(e)),
-        Ty::Optional(t) => Shape::Optional(boxed(t)),
-        Ty::Array(e, _) => Shape::Array(boxed(e)),
-        Ty::Record(fs) | Ty::Row(_, fs) => {
-            Shape::Record(fs.iter().map(|(k, f)| (k.clone(), shape(&f.ty))).collect())
+struct Shapes<'a> {
+    pattern: &'a str,
+    indices: Map<crate::types::Key, usize>,
+    rows: &'a mut Map<usize, Shape>,
+}
+
+impl Shapes<'_> {
+    fn lower(&mut self, t: &Ty) -> Shape {
+        let mut boxed = |t: &Ty| Box::new(self.lower(t));
+        match t {
+            Ty::String => Shape::String,
+            Ty::Literal(t) => Shape::Literal(String::from_utf16_lossy(&t.to_utf16())),
+            Ty::Number | Ty::Numeric(_) => Shape::Number,
+            Ty::Bool | Ty::Boolean(_) => Shape::Bool,
+            Ty::Int => Shape::Int,
+            Ty::Undefined | Ty::Void => Shape::Undefined,
+            Ty::Principal => Shape::Principal,
+            Ty::Blob => Shape::Blob,
+            Ty::Instance(_) => Shape::Instance,
+            Ty::Verb(e) => Shape::Verb(boxed(e)),
+            Ty::Optional(t) => Shape::Optional(boxed(t)),
+            Ty::Array(e, _) => Shape::Array(boxed(e)),
+            Ty::Record(fs) | Ty::Row(_, fs) => {
+                let record = Shape::Record(
+                    fs.iter()
+                        .map(|(k, f)| (k.clone(), self.lower(&f.ty)))
+                        .collect(),
+                );
+                // A recursive occurrence registers its nominal key before the
+                // enclosing interface finishes lowering.
+                if let Ty::Row(key, _) = t
+                    && let Some(&index) = self.indices.get(key)
+                {
+                    self.rows.entry(index).or_insert_with(|| record.clone());
+                }
+                record
+            }
+            Ty::Ref(key) => {
+                let next = self.indices.len();
+                Shape::RowRef {
+                    pattern: self.pattern.into(),
+                    index: *self.indices.entry(key.clone()).or_insert(next),
+                }
+            }
+            Ty::Function(args, r, _) if args.len() == 1 => Shape::Query(boxed(&args[0]), boxed(r)),
+            Ty::Union(ts) => Shape::Union(ts.iter().map(|t| self.lower(t)).collect()),
+            _ => Shape::Opaque,
         }
-        Ty::Function(args, r, _) if args.len() == 1 => Shape::Query(boxed(&args[0]), boxed(r)),
-        Ty::Union(ts) => Shape::Union(ts.iter().map(shape).collect()),
-        _ => Shape::Opaque,
     }
 }
 
@@ -428,6 +461,7 @@ impl Module<'_> {
                     plans,
                     inputs: Shape::Record(interface.inputs),
                     outputs: interface.outputs,
+                    rows: interface.rows,
                 },
             );
             path

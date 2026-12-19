@@ -7,6 +7,7 @@ mod observe;
 mod value;
 mod world;
 
+pub use commonfabric_core_ir::plan::EventOrigin;
 pub use library::LibraryOp;
 pub use observe::{Projected, Visible, VisibleRun};
 pub use value::{Datum, Reference, RowKey, Value};
@@ -19,6 +20,7 @@ use commonfabric_core_kernel::{Clearance, LabelDictionary, TimedLabel};
 
 /// Authenticated inputs and the execution profile used for one run.
 pub struct Environment<'a> {
+    pub origin: EventOrigin,
     pub world: &'a World,
     pub clearance: &'a Clearance,
     pub reader: Option<&'a dyn SnapshotReader>,

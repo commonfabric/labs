@@ -2553,7 +2553,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             window: Default::default(),
         };
         assert_eq!(verified.person_input(handler, FieldId(0)), !exported);
-        for channel in ["person", "connector", "model", "forwarded"] {
+        for channel in ["person", "engine", "connector", "model", "forwarded"] {
             let mut world = client::materialize(
                 &policy,
                 &plan,
@@ -2562,10 +2562,13 @@ export const Links=pattern((s:PatternState<State>)=>({
                 &Default::default(),
             )
             .unwrap();
-            let eval = Evaluator::new(
+            let mut eval = Evaluator::new(
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
-            let source = if matches!(channel, "person" | "forwarded") {
+            if channel == "person" {
+                eval.origin = commonfabric_core_exec::eval::EventOrigin::Session;
+            }
+            let source = if matches!(channel, "person" | "engine" | "forwarded") {
                 event::authored(PrincipalId([1; 32]))
             } else if channel == "model" {
                 Label {

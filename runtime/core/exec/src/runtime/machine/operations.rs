@@ -141,7 +141,7 @@ impl Machine<'_, '_, '_> {
                 Some(item) => self.select_field(item),
             },
             Value::Reference(Reference::Row(key)) => self
-                .read_field(key, field, &source)
+                .project_field(frame, key, field, &source)
                 .map(Slot::immutable)
                 .map(Some),
             _ => Err(Failure::invalid_value()),
@@ -310,7 +310,12 @@ impl Machine<'_, '_, '_> {
                 return self.select(payload.clone());
             }
             LabelMeets { requirement, .. } => {
-                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
+                let label = if frame.unconditional() {
+                    value.label
+                } else {
+                    self.labels.without_authorship(&value.label)?
+                };
+                Value::Bool(self.meets_requirement(*requirement, &label)?)
             }
             BlobType { .. } | BlobSize { .. } => {
                 let Value::Blob(file) = &*value.value else {
@@ -372,15 +377,10 @@ impl Machine<'_, '_, '_> {
         use Operation::*;
         let (left, right) = self.pair(frame, left, right)?;
         if matches!(op, BlobEq { .. }) {
-            let (Value::Blob(a), Value::Blob(b)) = (&*left.value, &*right.value) else {
+            let (Value::Blob(_), Value::Blob(_)) = (&*left.value, &*right.value) else {
                 return Err(Failure::invalid_value());
             };
-            return Ok(Value::Bool(
-                a.space == b.space
-                    && a.hash == b.hash
-                    && a.media_type == b.media_type
-                    && a.size == b.size,
-            ));
+            return Ok(Value::Bool(left.value.same_key(&right.value)));
         }
         if matches!(op, BoolEq { .. } | EnumEq { .. }) {
             return Ok(Value::Bool(left.value == right.value));
@@ -790,7 +790,9 @@ impl Machine<'_, '_, '_> {
                 let Reference::Field { row, field, .. } = Self::reference(&link)? else {
                     return Err(Failure::invalid_value());
                 };
-                return Ok(Some(Slot::immutable(self.read_field(row, *field, &link)?)));
+                return Ok(Some(Slot::immutable(
+                    self.project_field(frame, row, *field, &link)?,
+                )));
             }
             RowCreate {
                 relation,
@@ -1029,7 +1031,10 @@ impl Machine<'_, '_, '_> {
                 return self.transfer(source).map(Some);
             }
             LocalSet { local, value } => {
-                let slot = self.transfer(frame.slot(*value)?.clone())?;
+                let mut slot = self.transfer(frame.slot(*value)?.clone())?;
+                if !frame.unconditional() {
+                    slot.datum = self.without_authorship(slot.datum)?;
+                }
                 frame.locals.borrow_mut()[local.0 as usize] = Some(slot);
                 return Ok(None);
             }
@@ -1149,7 +1154,8 @@ impl Machine<'_, '_, '_> {
                 self.charge(datum.value.allocation_bytes() as u64)?;
                 self.allocate_value(&datum.value)?;
                 let datum = self.with_branch(datum)?;
-                let copy = Datum::new((*datum.value).clone(), datum.label);
+                let mut copy = Datum::new((*datum.value).clone(), datum.label);
+                copy.selected = datum.selected;
                 let mutable = matches!(
                     &*copy.value,
                     Value::Array(_) | Value::Map(_) | Value::Set(_)

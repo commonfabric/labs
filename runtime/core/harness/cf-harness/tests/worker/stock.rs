@@ -185,7 +185,9 @@ async fn scoped(
         None,
     )
     .await
-    .unwrap()
+    .unwrap_or_else(|error| {
+        panic!("connecting signer {signer} for issuer {issuer} failed with {error:?}")
+    })
 }
 
 async fn call(client: &mut Client, addr: Address, args: Json, n: u8) -> Json {
@@ -311,6 +313,18 @@ enum Scenario {
     Private,
     Unbounded,
     PerUser,
+    Fired,
+    PassedOn,
+}
+
+#[tokio::test]
+async fn a_rule_gives_another_persons_text_no_command() {
+    run_stock(Scenario::Fired).await;
+}
+
+#[tokio::test]
+async fn a_rule_passes_on_the_requesters_own_command() {
+    run_stock(Scenario::PassedOn).await;
 }
 
 #[tokio::test]
@@ -494,14 +508,43 @@ export const Work=pattern((s:PatternState<State>)=>{
                 "",
             )
             .replace("run,follow", "run"),
+        // Every reader's own firing copies the message to a task, so the
+        // requester's copy of another person's message is the second one.
+        Scenario::Fired | Scenario::PassedOn => source
+            .replace(
+                "interface State { ",
+                if scenario == Scenario::Fired {
+                    "interface State { messages:Default<{body:string}[],[]>; "
+                } else {
+                    "interface State { messages:Default<{body:AuthoredByCurrentUser<string>}[],[]>; "
+                },
+            )
+            .replace(
+                "const set=handler",
+                "const post=handler<{text:string},State>(({text},s)=>{s.messages.push({body:text});});\nconst set=handler",
+            )
+            .replace(
+                " const task=s.tasks.at(0);",
+                if scenario == Scenario::Fired {
+                    " const addTask=add(s);\n const message=s.messages.at(0);\n const copied=once<PerUser<boolean>>(addTask,message!==undefined?{text:message.body}:undefined);\n const task=s.tasks.at(1);"
+                } else {
+                    " const addTask=add(s);\n const message=s.messages.at(0);\n const copied=once<PerUser<boolean>>(addTask,message!==undefined?{text:message.body}:undefined);\n const task=s.tasks.at(0);"
+                },
+            )
+            .replace("add:add(s)", "add:addTask,post:post(s),copied"),
         _ => source.to_owned(),
     };
     let (plan, lineage) = install_work(dir, &source);
     let instance = install_queue(dir);
     home(dir);
-    // The other writer's delegation must authenticate before the queue
-    // can reject the claim under its own policy.
-    installed::create(dir, 4, &key(4), &plan);
+    // The other writer's delegation must pass the local revocation check
+    // before the harness can refuse its claim on the request.
+    installed::create(
+        dir,
+        4,
+        &key(4),
+        &commonfabric_core_server::directory::system::HOME_ROOT.plan,
+    );
     let readers: &[u8] = if scenario == Scenario::PrivateKey {
         &[1]
     } else {
@@ -620,6 +663,14 @@ export const Work=pattern((s:PatternState<State>)=>{
         let added = call(&mut other, view("add"), json!({"text":"first"}), 20).await;
         assert_eq!(added["status"], "committed", "{added}");
     }
+    if matches!(scenario, Scenario::Fired | Scenario::PassedOn) {
+        let author = if scenario == Scenario::Fired { 4 } else { 1 };
+        let mut sender = connect(dir, addr, author, author, &[]).await;
+        let posted = call(&mut sender, view("post"), json!({"text":"first"}), 20).await;
+        assert_eq!(posted["status"], "committed", "{posted}");
+        // The first read is the act that fires the rule for the requester.
+        owner.read(&view("copied"), Read::default()).await.unwrap();
+    }
     let accepted = call(&mut owner, view("set"), json!({"text":"first"}), 30).await;
     assert_eq!(accepted["status"], "committed", "{accepted}");
     let pending = owner.read(&run, Read::default()).await.unwrap();
@@ -659,7 +710,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert_eq!(
         parts[1].1.integrity.iter().any(
             |a| matches!(a,IntegrityAtom::AuthoredBy{sender,..} if sender==key(author).did().as_str())
-        ),scenario!=Scenario::Composed,
+        ),!matches!(scenario, Scenario::Composed | Scenario::Fired),
         "{parts:?}"
     );
     assert!(
@@ -740,7 +791,11 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     let change = matches!(
         scenario,
-        Scenario::Direct | Scenario::OtherAuthor | Scenario::Composed
+        Scenario::Direct
+            | Scenario::OtherAuthor
+            | Scenario::Composed
+            | Scenario::Fired
+            | Scenario::PassedOn
     );
     if change {
         steps.insert(0, calls("send", json!({"text":"acted"})));
@@ -894,7 +949,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
                 assert_eq!(
                     saved.to_string().contains("acted"),
-                    scenario == Scenario::Direct,
+                    matches!(scenario, Scenario::Direct | Scenario::PassedOn),
                     "{saved}"
                 );
             }
@@ -980,7 +1035,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     .map(|p| (e.principal, p.delegate))
             })
             .collect::<Vec<_>>();
-        if scenario == Scenario::Direct {
+        if matches!(scenario, Scenario::Direct | Scenario::PassedOn) {
             assert_eq!(
                 delegated,
                 [(installed::id(1), PrincipalId(installed::id(2)))]
@@ -1041,9 +1096,15 @@ export const Work=pattern((s:PatternState<State>)=>{
 });"#,
     );
     installed::writer(dir, 10, 4);
+    installed::writer(dir, 10, 5);
+    installed::writer(dir, 10, 6);
     for issuer in [5, 6] {
-        installed::create(dir, issuer, &key(issuer), &plan);
-        installed::writer(dir, 10, issuer);
+        installed::create(
+            dir,
+            issuer,
+            &key(issuer),
+            &commonfabric_core_server::directory::system::HOME_ROOT.plan,
+        );
     }
     let (addr, stop, task) = installed::serve(dir).await;
     let mut ana = connect(dir, addr, 1, 1, &[]).await;
