@@ -790,8 +790,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn strip_authorship(&mut self, value: &mut Datum) -> Step<()> {
-        value.label = self.labels.without_authorship(&value.label)?;
-        value.mark_selected();
+        value.strip_authorship(self.labels)?;
         Ok(())
     }
 
