@@ -378,14 +378,15 @@ impl Indexes {
 /// copy per distinct key, shared by all positions in its bucket.
 #[cfg(not(target_arch = "wasm32"))]
 fn key_bytes(key: &Key, distinct: bool) -> usize {
-    let bytes: usize = key
-        .iter()
-        .map(|part| match part {
+    fn payload_bytes(part: &ScalarKey) -> usize {
+        match part {
+            ScalarKey::Union(_, inner) => size_of::<ScalarKey>() + payload_bytes(inner),
             ScalarKey::Text(t) | ScalarKey::Principal(t) => t.index_key().len(),
             ScalarKey::Bytes(b) | ScalarKey::Opaque(b) => b.0.len(),
             _ => 0,
-        })
-        .sum();
+        }
+    }
+    let bytes: usize = key.iter().map(payload_bytes).sum();
     bytes * (1 + usize::from(distinct))
 }
 

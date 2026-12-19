@@ -237,6 +237,25 @@ fn record<'a>(
     ))
 }
 
+/// One allowance covers every column, array element and repeated row in a read.
+pub(super) struct Budget(usize);
+
+impl Budget {
+    pub(super) fn new() -> Self {
+        Self(65_536)
+    }
+
+    fn charge(&mut self) -> Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(1)
+            .ok_or("projection node limit exceeded")?;
+        Ok(())
+    }
+}
+
+type ResolveRow<'a> = dyn FnMut(&RowKey, TypeId, &Shape, &mut Budget) -> Result<Json> + 'a;
+
 /// Projects named columns in the source shape using the view or relation IDs.
 pub(super) fn project_columns(
     plan: &ExecutablePlan,
@@ -244,7 +263,10 @@ pub(super) fn project_columns(
     names: &Map<String, Shape>,
     ids: &Map<String, u32>,
     values: &PlanTable<u32, Datum>,
+    budget: &mut Budget,
+    resolve: &mut ResolveRow<'_>,
 ) -> Result<Json> {
+    budget.charge()?;
     let TypeDef::Row { fields } = &plan.types[row_type.0 as usize] else {
         return Err("missing view row".into());
     };
@@ -262,7 +284,10 @@ pub(super) fn project_columns(
         let field = fields.get(&FieldId(*id)).ok_or("unknown column")?;
         match values.get(id) {
             Some(v) if !matches!(*v.value, Value::Undefined) => {
-                record.insert(name.clone(), project(plan, field.ty, v, shape)?);
+                record.insert(
+                    name.clone(),
+                    project_with(plan, field.ty, v, shape, budget, resolve)?,
+                );
             }
             _ if field.optional || matches!(shape, Shape::Optional(_)) => {}
             _ => return Err(format!("missing required field `{name}`")),
@@ -272,8 +297,23 @@ pub(super) fn project_columns(
 }
 
 pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shape) -> Result<Json> {
+    project_with(plan, ty, v, shape, &mut Budget::new(), &mut |_, _, _, _| {
+        Err("expected a control property".into())
+    })
+}
+
+/// Walks the full export shape with the actor's row resolver at every depth.
+pub(super) fn project_with(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    v: &Datum,
+    shape: &Shape,
+    budget: &mut Budget,
+    resolve: &mut ResolveRow<'_>,
+) -> Result<Json> {
+    budget.charge()?;
     if let Shape::Optional(t) = shape {
-        return project(plan, ty, v, t);
+        return project_with(plan, ty, v, t, budget, resolve);
     }
     let def = &plan.types[ty.0 as usize];
     Ok(match &*v.value {
@@ -283,7 +323,7 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
                 TypeDef::Optional { value } => *value,
                 _ => ty,
             };
-            project(plan, inner, v, shape)?
+            project_with(plan, inner, v, shape, budget, resolve)?
         }
         Value::Blob(file) => json!({
             "space": file.space,
@@ -302,18 +342,25 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
             let (TypeDef::Union { cases }, Shape::Union(variants)) = (def, shape) else {
                 return Err("expected a union export".into());
             };
-            project(
+            project_with(
                 plan,
                 *cases.get(tag).ok_or("unknown union case")?,
                 payload,
-                if matches!(*payload.value, Value::Record(_)) {
-                    variants
-                        .get(*tag as usize)
-                        .ok_or("missing union case shape")?
-                } else {
-                    shape
-                },
+                variants
+                    .get(*tag as usize)
+                    .ok_or("missing union case shape")?,
+                budget,
+                resolve,
             )?
+        }
+        Value::Reference(commonfabric_core_exec::Reference::Row(key)) => {
+            let TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            } = def
+            else {
+                return Err("expected a row export".into());
+            };
+            resolve(key, *row_type, shape, budget)?
         }
         Value::Reference(commonfabric_core_exec::Reference::Handle(id))
             if matches!(shape, Shape::Instance) =>
@@ -329,7 +376,7 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
             };
             Json::Array(
                 xs.iter()
-                    .map(|v| project(plan, *element, v, t))
+                    .map(|v| project_with(plan, *element, v, t, budget, resolve))
                     .collect::<Result<_>>()?,
             )
         }
@@ -347,7 +394,10 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
                 }
                 let (id, field) = slots.next().ok_or("missing record export slot")?;
                 if let Some(v) = vs.get(id) {
-                    record.insert(name.clone(), project(plan, field.ty, v, shape)?);
+                    record.insert(
+                        name.clone(),
+                        project_with(plan, field.ty, v, shape, budget, resolve)?,
+                    );
                 }
             }
             if slots.next().is_some() {

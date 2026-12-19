@@ -216,6 +216,7 @@ fn exercise(fixture: &serde_json::Value) {
             ),
         ]);
         let env = reference::Environment {
+            origin: Default::default(),
             world: &world,
             clearance: &clearance,
             reader: None,

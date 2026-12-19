@@ -589,18 +589,6 @@ pub(crate) fn check_roles(
     Ok(())
 }
 
-/// Selects the write policy whose integrity requirement accompanies the ceiling.
-pub(crate) fn field_write_policy(
-    policies: &ir::RelationPolicies,
-    field: &ir::FieldDef,
-) -> Option<ir::PolicyId> {
-    field
-        .write_ceiling
-        .or(policies.write_ceiling)
-        .or(field.floor)
-        .or(policies.declared_floor)
-}
-
 /// Resolves static declarations locally and dynamic declarations from the
 /// authenticated bindings at this position. Missing evidence fails closed.
 /// Start with a fresh world or refresh the same declarations and bindings
@@ -698,7 +686,7 @@ pub fn resolve(
             world
                 .field_labels
                 .insert((relation, field), declared.clone());
-            let mut destination = write(field_write_policy(p, definition))?;
+            let mut destination = write(definition.write_policy(p))?;
             if definition.write_ceiling.is_none() && p.write_ceiling.is_none() {
                 destination.ceiling = declared;
             }

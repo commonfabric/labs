@@ -882,6 +882,29 @@ async fn t_share_13_forwarded_verbs_require_the_actors_ownership() {
     app.shutdown().await;
 }
 
+#[tokio::test]
+async fn forwarded_verbs_keep_the_actor_without_signing_generated_text() {
+    let source = MEMBERS
+        .replace("<div>{item}<button", "<div><button")
+        .replace("type InstanceRef", "principalOf, type AuthoredByCurrentUser, type WriteAuthorizedBy, type InstanceRef")
+        .replace("Gallery = pattern((s: PatternState<Pin>)", "Gallery = pattern((s: PatternState<{}>)")
+        .replace("interface Pin {", r#"interface Pin {
+          text: AuthoredByCurrentUser<WriteAuthorizedBy<Default<string, "">, typeof toggle>>;
+        "#)
+        .replace("s.pinned = !s.pinned;", r#"s.text = "generated";"#)
+        .replace(r#"<strong>{s.pinned ? "Pinned" : "Note"}</strong>"#,
+            r#"<div><strong>{principalOf(s.text, "authored-by") === undefined ? s.text : "signed"}</strong>
+              <button type="button" onClick={toggle(s)}>Generate</button></div>"#);
+    let mut app = Harness::members(compile(&source), &[1, 2], None).await;
+    let provider = app.watch_provider("Note", 2).await;
+    for (actor, button, expected) in [(1, "Note", "generated"), (provider, "Generate", "signed")] {
+        let result = app.fire(actor, click(button)).await;
+        assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(provider).one("strong").text, expected);
+    }
+    app.shutdown().await;
+}
+
 async fn mounted_members() -> Harness {
     let app = Harness::members(compile(MEMBERS), &[1, 2], None).await;
     assert_eq!(app.view(1).one("nav").text, "NoteNotePollPoll");

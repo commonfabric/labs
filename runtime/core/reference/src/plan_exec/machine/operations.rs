@@ -389,7 +389,8 @@ impl Machine<'_, '_, '_> {
                         None => self.result(Value::Undefined, false).map(Some),
                     };
                 }
-                return Ok(Some(Slot::immutable(self.read_field(
+                return Ok(Some(Slot::immutable(self.project_field(
+                    frame,
                     Self::row_key(&link)?,
                     *field,
                     &link,
@@ -404,7 +405,9 @@ impl Machine<'_, '_, '_> {
                 let Reference::Field { row, field, .. } = Self::reference(&link)? else {
                     return Err(RunFault::InvalidValue.into());
                 };
-                return Ok(Some(Slot::immutable(self.read_field(row, *field, &link)?)));
+                return Ok(Some(Slot::immutable(
+                    self.project_field(frame, row, *field, &link)?,
+                )));
             }
             RowCreate {
                 relation,
@@ -602,7 +605,12 @@ impl Machine<'_, '_, '_> {
             }
             LabelMeets { value, requirement } => {
                 let value = self.arg(frame, *value)?;
-                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
+                let label = if frame.unconditional() {
+                    value.label
+                } else {
+                    self.labels.without_authorship(&value.label)?
+                };
+                Value::Bool(self.meets_requirement(*requirement, &label)?)
             }
             BlobType { value } | BlobSize { value } => {
                 let input = self.arg(frame, *value)?;
@@ -733,6 +741,9 @@ impl Machine<'_, '_, '_> {
                 let mut slot = frame.slot(*value)?;
                 let datum = self.datum(&slot)?;
                 slot.datum.label = self.with_branch(datum)?.label;
+                if !frame.unconditional() {
+                    slot.datum = self.without_authorship(slot.datum)?;
+                }
                 let mut locals = frame.locals.borrow_mut();
                 *locals
                     .get_mut(local.0 as usize)
@@ -840,7 +851,8 @@ impl Machine<'_, '_, '_> {
                 self.charge(datum.value.allocation_bytes() as u64)?;
                 self.allocate_value(&datum.value)?;
                 let datum = self.with_branch(datum)?;
-                let copy = Datum::new((*datum.value).clone(), datum.label);
+                let mut copy = Datum::new((*datum.value).clone(), datum.label);
+                copy.selected = datum.selected;
                 let mutable = matches!(
                     &*copy.value,
                     Value::Array(_) | Value::Map(_) | Value::Set(_)
