@@ -26,6 +26,12 @@ describe("budget", () => {
       .toThrow("Inconsistent client bundle sizes");
   });
 
+  it("enforces the 150 ms startup limit even when size checks warn", () => {
+    checkBudget({ ...sample, startMs: 150 }, false);
+    expect(() => checkBudget({ ...sample, startMs: 150.1 }, false))
+      .toThrow("WASM startup");
+  });
+
   it("rejects inconsistent compressed and decoded totals", () => {
     for (const field of ["total", "decodedTotal"] as const) {
       expect(() => checkBudget({ ...sample, [field]: sample[field] - 1 }, true))

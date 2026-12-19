@@ -6,7 +6,7 @@ export const ceilings = {
   decodedJs: 750_000,
   wasm: 250_000,
   total: 470_000,
-  startMs: 250,
+  startMs: 150,
 };
 
 /** Asset sizes, actual network totals and time through worker takeover. */

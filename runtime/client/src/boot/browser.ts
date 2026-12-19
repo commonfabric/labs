@@ -25,11 +25,29 @@ const events = new PendingEventsStore(
   config.viewers[config.viewer],
   tab,
 );
-const readable = await events.load().then(() => true, (error) => {
+const pending = events.load().then(() => true, (error) => {
   console.error("Cannot read unconfirmed actions", error);
   return false;
 });
 const first = await adoptFirst(root, config);
+// Start the core after validating the screen. IndexedDB and component
+// setup can finish while the worker compiles the module.
+const started = performance.now();
+const workerUrl = config.workerUrl ?? URL.createObjectURL(
+  new Blob([document.getElementById("worker")!.textContent!], {
+    type: "text/javascript",
+  }),
+);
+const worker = openWorkerCore(
+  config.wasmUrl
+    ? new URL(config.wasmUrl, location.href)
+    : Uint8Array.fromBase64(document.getElementById("core")!.textContent!),
+  new URL(workerUrl, location.href),
+  () => {
+    performance.measure("row-worker", { start: started });
+  },
+);
+const readable = await pending;
 root.replaceChildren();
 registerComponents();
 selectViewer(root, config.viewers, config.viewer);
@@ -119,21 +137,6 @@ function replay() {
   }
 }
 
-const started = performance.now();
-const workerUrl = config.workerUrl ?? URL.createObjectURL(
-  new Blob([document.getElementById("worker")!.textContent!], {
-    type: "text/javascript",
-  }),
-);
-const worker = openWorkerCore(
-  config.wasmUrl
-    ? new URL(config.wasmUrl, location.href)
-    : Uint8Array.fromBase64(document.getElementById("core")!.textContent!),
-  new URL(workerUrl, location.href),
-  () => {
-    performance.measure("row-worker", { start: started });
-  },
-);
 let listener: RowTransportListener;
 let socket: WebSocket | undefined;
 let ready = false;

@@ -8,8 +8,8 @@ bytes (250,000 for WebAssembly and 220,000 for JavaScript). The two scripts
 together must fit in 220,000 gzip bytes and 750,000 decoded bytes. Passing
 `--strict-wasm` to `integration/screen.ts` makes a miss on the WebAssembly
 target or the combined total fatal; without it, both warn while the JavaScript
-limits and startup time remain fatal. The sample reports decoded totals and
-network transfer separately.
+limits and the 150 ms WASM startup limit remain fatal. The sample reports
+decoded totals and network transfer separately.
 
 ## Standalone development build
 
