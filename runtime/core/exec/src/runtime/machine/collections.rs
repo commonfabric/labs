@@ -81,6 +81,11 @@ impl Machine<'_, '_, '_> {
         items.iter().map(|item| self.child(parent, item)).collect()
     }
 
+    fn array_input(&mut self, frame: &Frame<'_>, selected: bool, id: ValueId) -> Step<Datum> {
+        let value = self.arg(frame, id)?;
+        self.inherit_selection(selected || !frame.unconditional(), value)
+    }
+
     fn mutate(&mut self, slot: &Slot, mut value: Value) -> Step<()> {
         let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
         self.allocate_value(&value)?;
@@ -176,7 +181,7 @@ impl Machine<'_, '_, '_> {
         {
             self.observe_scan(slot, &cell.borrow())?;
             self.charge(1)?;
-            let value = self.arg(frame, value)?;
+            let value = self.array_input(frame, slot.datum.selected, value)?;
             let mut local = cell.borrow_mut();
             let key = |item: &Datum| {
                 if item.query_cursor().is_some() {
@@ -271,8 +276,7 @@ impl Machine<'_, '_, '_> {
                         None => return Err(RunFault::Range.into()),
                     },
                     ArrayPush { value, .. } => {
-                        let value = self.arg(frame, *value)?;
-                        let value = self.inherit_selection(datum.selected, value)?;
+                        let value = self.array_input(frame, datum.selected, *value)?;
                         let length = items.len() + 1;
                         drop(datum);
                         let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
@@ -294,14 +298,11 @@ impl Machine<'_, '_, '_> {
                         let position = self
                             .array_position(frame, *position, items.len())?
                             .ok_or(RunFault::Range)?;
-                        let value = self.arg(frame, *value)?;
+                        let value = self.array_input(frame, datum.selected, *value)?;
                         let mut items = items.clone();
-                        items[position] = value.clone();
+                        items[position] = value;
                         self.replace_array(slot, items)?;
-                        if value.selected || datum.selected {
-                            return self.select(&datum, &value);
-                        }
-                        (*value.value).clone()
+                        return Ok(Some(slot.clone()));
                     }
                     ArraySlice { start, end, .. } => {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
@@ -336,7 +337,10 @@ impl Machine<'_, '_, '_> {
                         let delete =
                             (index(&delete.value)?.trunc() as usize).min(items.len() - start);
                         self.elements(items.len() - delete + insert.len())?;
-                        let insert = self.args(frame, insert)?;
+                        let insert = insert
+                            .iter()
+                            .map(|&id| self.array_input(frame, datum.selected, id))
+                            .collect::<Step<Vec<_>>>()?;
                         let end = start + delete;
                         let mut updated = Vec::with_capacity(items.len() - delete + insert.len());
                         updated.extend_from_slice(&items[..start]);
@@ -356,7 +360,7 @@ impl Machine<'_, '_, '_> {
                         value, start, end, ..
                     } => {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
-                        let value = self.arg(frame, *value)?;
+                        let value = self.array_input(frame, datum.selected, *value)?;
                         let mut items = items.clone();
                         items[limits].fill(value);
                         self.replace_array(slot, items)?;
@@ -462,7 +466,7 @@ impl Machine<'_, '_, '_> {
                 let slot = self.result(Value::Map(Vec::new()), true)?;
                 for pair in entries {
                     let (key, value) = self.pair(frame, pair.key, pair.value)?;
-                    self.put(&slot, key, Some(value))?;
+                    self.put(frame, &slot, key, Some(value))?;
                 }
                 return Ok(Some(slot));
             }
@@ -470,7 +474,7 @@ impl Machine<'_, '_, '_> {
                 self.elements(values.len())?;
                 let slot = self.result(Value::Set(Vec::new()), true)?;
                 for item in self.args(frame, values)? {
-                    self.put(&slot, item, None)?;
+                    self.put(frame, &slot, item, None)?;
                 }
                 return Ok(Some(slot));
             }
@@ -505,7 +509,7 @@ impl Machine<'_, '_, '_> {
                 MapSet { value, .. } => Some(self.arg(frame, *value)?),
                 _ => None,
             };
-            self.put(slot, probe.ok_or_else(Failure::invalid_plan)?, value)?;
+            self.put(frame, slot, probe.ok_or_else(Failure::invalid_plan)?, value)?;
             return Ok(Some(slot.clone()));
         }
         let data = current.value.as_ref();
@@ -574,7 +578,13 @@ impl Machine<'_, '_, '_> {
         self.immutable_result(result)
     }
 
-    fn put(&mut self, slot: &Slot, key: Datum, value: Option<Datum>) -> Step<()> {
+    fn put(
+        &mut self,
+        frame: &Frame<'_>,
+        slot: &Slot,
+        key: Datum,
+        value: Option<Datum>,
+    ) -> Step<()> {
         let current = self.datum(slot)?;
         let len = match current.value.as_ref() {
             Value::Map(entries) => entries.len(),
@@ -585,9 +595,10 @@ impl Machine<'_, '_, '_> {
         if value.is_none() && index.is_some() {
             return Ok(());
         }
-        let key = self.inherit_selection(current.selected, key)?;
+        let selected = current.selected || !frame.unconditional();
+        let key = self.inherit_selection(selected, key)?;
         let value = value
-            .map(|v| self.inherit_selection(current.selected, v))
+            .map(|v| self.inherit_selection(selected, v))
             .transpose()?;
         drop(current);
         let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;

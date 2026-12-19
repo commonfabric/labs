@@ -436,24 +436,46 @@ impl<'p> Machine<'p, '_, '_> {
     /// Resolves aliases and deferred selections together before data leaves
     /// the run. The depth limit also bounds cycles through local collections.
     fn freeze(&mut self, value: Datum, depth: usize) -> Step<Datum> {
-        let value = if value.has_aliases() {
-            let current = self.datum(&Slot::selected(value))?;
+        self.freeze_inner(value, depth, &mut BTreeMap::new())
+    }
+
+    fn freeze_inner(
+        &mut self,
+        mut value: Datum,
+        depth: usize,
+        memo: &mut BTreeMap<(*const Value, bool), Rc<Value>>,
+    ) -> Step<Datum> {
+        let key = if value.has_aliases() {
+            value = self.datum(&Slot::selected(value))?;
             self.branch_on()?;
             self.charge(1)?;
-            current
+            None
         } else if value.pending_selection {
-            value
+            Some((Rc::as_ptr(&value.value), value.selected))
         } else {
             return Ok(value);
         };
         if depth >= MAX_DEPTH {
             return Err(RunFault::ResourceLimit.into());
         }
+        // Immutable children keep their shape. Each occurrence retains its
+        // own label and query cursor, even when the payload is shared.
+        if let Some(key) = key
+            && let Some(snapshot) = memo.get(&key)
+        {
+            value.value = snapshot.clone();
+            value.pending_selection = false;
+            return Ok(value);
+        }
         let selected = value.selected;
-        self.map_children(value, |vm, child| {
+        let snapshot = self.map_children(value, |vm, child| {
             let child = vm.inherit_selection(selected, child)?;
-            vm.freeze(child, depth + 1)
-        })
+            vm.freeze_inner(child, depth + 1, memo)
+        })?;
+        if let Some(key) = key {
+            memo.insert(key, snapshot.value.clone());
+        }
+        Ok(snapshot)
     }
 
     /// Selection belongs to this path. Other aliases still see the same data.
