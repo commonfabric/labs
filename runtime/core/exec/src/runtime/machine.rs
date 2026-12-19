@@ -175,6 +175,7 @@ struct Frame<'a> {
     path: Vec<u32>,
     slots: Vec<Slot>,
     next: usize,
+    control_dependent: bool,
 }
 
 impl<'a> Frame<'a> {
@@ -195,6 +196,7 @@ impl<'a> Frame<'a> {
             path,
             slots: arguments,
             next: 0,
+            control_dependent: false,
         })
     }
 
@@ -713,10 +715,12 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(Some(slot))
     }
 
+    /// A lookup selects the entire value, including fields projected later.
     fn select(&mut self, value: Datum) -> Step<Option<Slot>> {
         let mut slot = Slot::selected(value);
         self.datum(&slot)?;
         slot.datum.label = self.operation_label()?;
+        slot.datum = self.without_authorship(slot.datum)?;
         Ok(Some(slot))
     }
 
@@ -1067,6 +1071,9 @@ impl<'p> Machine<'p, '_, '_> {
     /// result. A mutable slot holds a handle until its contents are read.
     fn publish(&mut self, frame: &mut Frame<'_>, output: Option<Slot>) -> Step<()> {
         let instruction = &frame.block.instructions[frame.next - 1];
+        if instruction.operation.merges_values() && self.in_unconditional_entry(frame) {
+            frame.control_dependent = instruction.operation.may_exit_function();
+        }
         if instruction.result.is_some() {
             let mut slot = match output {
                 Some(slot) => slot,

@@ -117,7 +117,7 @@ impl Machine<'_, '_, '_> {
         field: FieldId,
         link: &Datum,
     ) -> Step<Datum> {
-        if self.in_entry_block(frame) {
+        if self.in_unconditional_entry(frame) {
             self.provenance
                 .read(key.relation, key.id, field, frame.slots.len());
         }
@@ -365,8 +365,11 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    fn in_entry_block(&self, frame: &Frame<'_>) -> bool {
+    /// Only the handler's entry block before a possible early exit can
+    /// establish an unconditional copy from the event.
+    pub(super) fn in_unconditional_entry(&self, frame: &Frame<'_>) -> bool {
         frame.path.is_empty()
+            && !frame.control_dependent
             && self
                 .handler
                 .is_some_and(|id| self.plan.handlers[&id].function == frame.function)
@@ -404,16 +407,19 @@ impl Machine<'_, '_, '_> {
     ) -> Step<bool> {
         let relevant =
             !matches!(*value.value, Value::Undefined) && self.can_supply_author(value)?;
-        let copied =
-            if relevant && !selected_destination && !value.selected && self.in_entry_block(frame) {
-                let pc = frame.next - 1;
-                self.charge(pc as u64)?;
-                frame
-                    .block
-                    .copies_field(pc, field, frame.slots.len(), &self.provenance)
-            } else {
-                false
-            };
+        let copied = if relevant
+            && !selected_destination
+            && !value.selected
+            && self.in_unconditional_entry(frame)
+        {
+            let pc = frame.next - 1;
+            self.charge(pc as u64)?;
+            frame
+                .block
+                .copies_field(pc, field, frame.slots.len(), &self.provenance)
+        } else {
+            false
+        };
         self.provenance.write(key.relation, key.id, field, copied);
         if relevant && !copied {
             *value = self.without_authorship(value.clone())?;

@@ -49,6 +49,7 @@ impl Machine<'_, '_, '_> {
                         self.operand(label)?;
                         let mut slot = self
                             .result(Value::Reference(crate::Reference::Row(key.clone())), false)?;
+                        slot.datum = self.without_authorship(slot.datum)?;
                         slot.scan_item = true;
                         Ok(Some(slot))
                     }

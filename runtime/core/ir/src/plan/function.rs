@@ -116,6 +116,41 @@ impl Operation {
             Self::If { .. } | Self::Switch { .. } | Self::Loop { .. } | Self::Block { .. }
         )
     }
+
+    /// Reports whether reaching the next instruction depends on avoiding a
+    /// function exit. A yield or a local branch stays inside the function.
+    pub fn may_exit_function(&self) -> bool {
+        let mut pending = Vec::new();
+        self.push_blocks(&mut pending);
+        while let Some(block) = pending.pop() {
+            if matches!(
+                block.exit,
+                Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
+            ) {
+                return true;
+            }
+            for instruction in &block.instructions {
+                instruction.operation.push_blocks(&mut pending);
+            }
+        }
+        false
+    }
+
+    fn push_blocks<'a>(&'a self, pending: &mut Vec<&'a Block>) {
+        match self {
+            Self::Block { arm } => pending.push(&arm.body),
+            Self::If { yes, no, .. } => pending.extend([&yes.body, &no.body]),
+            Self::Loop { body, .. } => pending.push(body),
+            Self::Switch { arms, default, .. } => {
+                pending.extend(
+                    arms.values()
+                        .chain(default.iter().map(Box::as_ref))
+                        .map(|a| &a.body),
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Block {
@@ -225,20 +260,10 @@ impl Block {
         let mut pending = vec![self];
         while let Some(block) = pending.pop() {
             for instruction in &block.instructions {
-                match &instruction.operation {
-                    op if test(op) => return true,
-                    Operation::Block { arm } => pending.push(&arm.body),
-                    Operation::If { yes, no, .. } => pending.extend([&yes.body, &no.body]),
-                    Operation::Loop { body, .. } => pending.push(body),
-                    Operation::Switch { arms, default, .. } => {
-                        pending.extend(
-                            arms.values()
-                                .chain(default.iter().map(Box::as_ref))
-                                .map(|a| &a.body),
-                        );
-                    }
-                    _ => {}
+                if test(&instruction.operation) {
+                    return true;
                 }
+                instruction.operation.push_blocks(&mut pending);
             }
         }
         false

@@ -696,6 +696,8 @@ enum Source {
     SelectedRow,
     SelectedDestination,
     ConditionalWrite,
+    AfterReturnGuard,
+    AfterFallthrough,
     Forward(Projection),
     MixedOverwrite,
 }
@@ -703,6 +705,8 @@ enum Source {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Projection {
     Direct,
+    ArrayGet,
+    GuardedField,
     LoopRecord,
     SelectedRow,
     SelectedRecord,
@@ -714,7 +718,11 @@ impl Source {
     fn field_references(self) -> bool {
         matches!(
             self,
-            Self::Forward(Projection::SelectedField | Projection::SelectedFieldDestination)
+            Self::Forward(
+                Projection::SelectedField
+                    | Projection::SelectedFieldDestination
+                    | Projection::GuardedField
+            )
         )
     }
 }
@@ -787,6 +795,7 @@ const TMP: FieldId = FieldId(2);
 const FLAG: FieldId = FieldId(0);
 const A: FieldId = FieldId(1);
 const B: FieldId = FieldId(2);
+const INDEX: FieldId = FieldId(3);
 
 fn intermediate_plan(source: Source) -> ExecutablePlan {
     let mut plan = attested_plan();
@@ -801,6 +810,7 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
                 (FLAG, field(boolean)),
                 (A, field(nested)),
                 (B, field(nested)),
+                (INDEX, field(INT)),
             ]
             .into(),
         },
@@ -949,6 +959,27 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
             },
         )
     };
+    let branch = |instructions, otherwise| {
+        let arm = |instructions, exit| {
+            Box::new(Arm {
+                arguments: vec![ValueId(1), ValueId(0)],
+                body: Block {
+                    parameters: vec![reference, event],
+                    result: None,
+                    instructions,
+                    exit,
+                },
+            })
+        };
+        instruction(
+            None,
+            Operation::If {
+                condition: ValueId(parameters.len() as u32),
+                yes: arm(instructions, Exit::Yield { value: None }),
+                no: arm(vec![], otherwise),
+            },
+        )
+    };
     let mut instructions = match source {
         Source::SelectedDestination => vec![
             get(boolean, 0, FLAG),
@@ -962,40 +993,99 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
             text(8),
             set(1, KEY, 9),
         ],
-        Source::ConditionalWrite => {
-            let arm = |instructions| {
-                Box::new(Arm {
-                    arguments: vec![ValueId(1), ValueId(0)],
-                    body: Block {
-                        parameters: vec![reference, event],
-                        result: None,
-                        instructions,
-                        exit: Exit::Yield { value: None },
-                    },
-                })
-            };
-            vec![
-                get(boolean, 0, FLAG),
-                instruction(
-                    None,
-                    Operation::If {
-                        condition: ValueId(3),
-                        yes: arm(vec![get(nested, 1, A), set(0, TMP, 2)]),
-                        no: arm(vec![]),
-                    },
-                ),
-                get(nested, 1, TMP),
-                text(4),
-                set(1, KEY, 5),
-            ]
-        }
+        Source::ConditionalWrite => vec![
+            get(boolean, 0, FLAG),
+            branch(
+                vec![get(nested, 1, A), set(0, TMP, 2)],
+                Exit::Yield { value: None },
+            ),
+            get(nested, 1, TMP),
+            text(4),
+            set(1, KEY, 5),
+        ],
+        Source::AfterFallthrough => vec![
+            get(boolean, 0, FLAG),
+            branch(
+                vec![get(nested, 1, B), set(0, TMP, 2)],
+                Exit::Yield { value: None },
+            ),
+            get(nested, 0, A),
+            text(4),
+            set(1, KEY, 5),
+        ],
+        Source::AfterReturnGuard => vec![
+            get(boolean, 0, FLAG),
+            branch(vec![], Exit::Return { value: None }),
+            get(nested, 0, A),
+            set(1, TMP, 4),
+            get(nested, 1, TMP),
+            text(5),
+            set(1, KEY, 6),
+        ],
         Source::Forward(projection) => {
             let message = message_type(&mut plan);
             plan.interface
                 .requires
                 .insert(INTERFACE, receive_contract(message));
-            let mut body = vec![get(boolean, 0, FLAG), get(nested, 0, A), get(nested, 0, B)];
+            let first = match projection {
+                Projection::ArrayGet => get(INT, 0, INDEX),
+                _ => get(boolean, 0, FLAG),
+            };
+            let mut body = vec![first, get(nested, 0, A), get(nested, 0, B)];
             match projection {
+                Projection::ArrayGet => {
+                    let array = plan_type(&mut plan, TypeDef::Array { element: nested });
+                    body.extend([
+                        instruction(
+                            Some(array),
+                            Operation::ArrayNew {
+                                elements: vec![ValueId(5), ValueId(6)],
+                            },
+                        ),
+                        instruction(
+                            Some(nested),
+                            Operation::ArrayGet {
+                                array: ValueId(7),
+                                index: ValueId(4),
+                                out_of_range: OutOfRange::Fault,
+                            },
+                        ),
+                    ]);
+                }
+                Projection::GuardedField => body.extend([
+                    instruction(
+                        None,
+                        Operation::Loop {
+                            initial: vec![
+                                ValueId(0),
+                                ValueId(1),
+                                ValueId(2),
+                                ValueId(3),
+                                ValueId(4),
+                            ],
+                            body: Box::new(Block {
+                                parameters: parameters.iter().copied().chain([boolean]).collect(),
+                                result: None,
+                                instructions: vec![branch(vec![], Exit::Return { value: None })],
+                                exit: Exit::Yield { value: None },
+                            }),
+                        },
+                    ),
+                    instruction(
+                        None,
+                        Operation::FieldSet {
+                            reference: ValueId(1),
+                            value: ValueId(5),
+                        },
+                    ),
+                    instruction(
+                        Some(nested),
+                        Operation::FieldGet {
+                            reference: ValueId(1),
+                        },
+                    ),
+                    instruction(Some(nested), Operation::Copy { value: ValueId(7) }),
+                ]),
                 Projection::LoopRecord => {
                     body.extend([set(1, TMP, 5), get(nested, 1, TMP), loop_result(nested, 7)])
                 }
@@ -1198,8 +1288,15 @@ fn check_intermediate(source: Source) {
     let mut world = materialize(&policy, &plan, [], &mut labels, &Default::default()).unwrap();
     let public = labels.public();
     let mut args = Vec::new();
-    let flag = matches!(source, Source::ConditionalWrite | Source::Forward(_));
+    let flag = matches!(
+        source,
+        Source::ConditionalWrite
+            | Source::AfterReturnGuard
+            | Source::AfterFallthrough
+            | Source::Forward(_)
+    );
     let mut fields = BTreeMap::from([(FLAG.0, Datum::new(Value::Bool(flag), public.clone()))]);
+    fields.insert(INDEX.0, Datum::new(Value::Int(0), public.clone()));
     for (id, name) in [(A, "alice"), (B, "second")] {
         let mut integrity = vec![author(name)];
         if matches!(source, Source::MixedOverwrite) {
@@ -1414,9 +1511,9 @@ fn check_intermediate(source: Source) {
         return;
     }
     let (text, expected) = match source {
-        Source::ConditionalWrite => ("alice", vec![]),
+        Source::ConditionalWrite | Source::AfterReturnGuard => ("alice", vec![]),
         Source::MixedOverwrite => ("replacement", vec![]),
-        Source::Record => ("alice", vec![author("alice")]),
+        Source::Record | Source::AfterFallthrough => ("alice", vec![author("alice")]),
         _ => ("second", vec![]),
     };
     let Change::Set(_, KEY, out) = &edits.last().unwrap().change else {
@@ -1424,6 +1521,11 @@ fn check_intermediate(source: Source) {
     };
     assert_eq!(*out.value, Value::Text(text.into()));
     assert_eq!(labels.resolve(&out.label).unwrap().integrity(), expected);
+    let expected = if matches!(source, Source::AfterFallthrough) {
+        vec![]
+    } else {
+        expected
+    };
     for edit in &edits[..edits.len() - 1] {
         let Change::Set(_, TMP, tmp) = &edit.change else {
             panic!("expected intermediate record")
@@ -1446,6 +1548,212 @@ fn a_selected_destination_drops_nested_authorship_on_both_writes() {
 #[test]
 fn a_conditional_write_drops_nested_authorship() {
     check_intermediate(Source::ConditionalWrite);
+}
+
+#[test]
+fn an_early_return_controls_subsequent_row_writes() {
+    check_intermediate(Source::AfterReturnGuard);
+}
+
+#[test]
+fn a_fallthrough_branch_preserves_an_unrelated_copy() {
+    check_intermediate(Source::AfterFallthrough);
+}
+
+#[test]
+fn a_return_inside_a_loop_controls_subsequent_field_writes() {
+    check_intermediate(Source::Forward(Projection::GuardedField));
+}
+
+#[test]
+fn an_array_lookup_drops_nested_authorship_before_projection() {
+    check_intermediate(Source::Forward(Projection::ArrayGet));
+}
+
+#[test]
+fn indexed_row_projections_drop_authorship_across_the_scan_size_boundary() {
+    let mut plan = scan_plan(false);
+    let signature = plan_type(
+        &mut plan,
+        TypeDef::Signature {
+            parameters: vec![ROW],
+            result: ROW,
+        },
+    );
+    let function = &mut plan.functions[1];
+    function.signature = signature;
+    function.body.instructions.extend([
+        instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(0),
+                field: KEY,
+            },
+        ),
+        instruction(
+            Some(REF),
+            Operation::ArrayGet {
+                array: ValueId(1),
+                index: ValueId(2),
+                out_of_range: OutOfRange::Fault,
+            },
+        ),
+        instruction(
+            Some(INT),
+            Operation::RowGet {
+                row: ValueId(3),
+                field: KEY,
+            },
+        ),
+        instruction(
+            Some(ROW),
+            Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: KEY.0,
+                    value: ValueId(4),
+                }],
+            },
+        ),
+    ]);
+    function.body.exit = Exit::Return {
+        value: Some(ValueId(5)),
+    };
+    function.effects.reads.fields.insert(FieldUse {
+        relation: REL,
+        field: KEY,
+    });
+    let handler = plan.handlers.get_mut(&HANDLER).unwrap();
+    handler.effects = function.effects.clone();
+    handler.result = ROW;
+    let verb = plan.interface.verbs.get_mut(&VerbId(0)).unwrap();
+    verb.effects = function.effects.clone();
+    verb.result = ROW;
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let mut world = world(&labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let first = insert_ordered(
+        &mut world,
+        REL,
+        &identity,
+        &labels,
+        0,
+        [(KEY, Value::Int(42))],
+    );
+    world
+        .rows
+        .get_mut(&first)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .label = labels
+        .intern(Label {
+            integrity: vec![author("alice")],
+            ..Default::default()
+        })
+        .unwrap();
+    for i in 1..=4096 {
+        insert_ordered(
+            &mut world,
+            REL,
+            &identity,
+            &labels,
+            i,
+            [(KEY, Value::Int(0))],
+        );
+        if i < 4095 {
+            continue;
+        }
+        let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+        let index = Datum::new(Value::Int(0), labels.public());
+        let event = Datum::new(Value::Record([(KEY.0, index)].into()), labels.public());
+        let result = evaluator
+            .trace_handler(HANDLER, vec![event], 0, &mut labels, 1_000_000)
+            .unwrap()
+            .result
+            .unwrap();
+        let Value::Record(fields) = &*result.value else {
+            panic!("expected the projected field")
+        };
+        assert_eq!(*fields[&KEY.0].value, Value::Int(42));
+        assert!(
+            labels
+                .resolve(&fields[&KEY.0].label)
+                .unwrap()
+                .integrity()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn a_map_lookup_drops_nested_authorship_before_projection() {
+    // Inspect the lookup itself since a branch to unwrap it also selects a value.
+    let mut plan = fixture();
+    let string = plan_type(&mut plan, TypeDef::String);
+    let record = record_type(&mut plan, &[string]);
+    let map = plan_type(
+        &mut plan,
+        TypeDef::Map {
+            key: INT,
+            value: record,
+        },
+    );
+    let optional = plan_type(&mut plan, TypeDef::Optional { value: record });
+    let mut body = PureBody::new(vec![INT, record]);
+    let key = ValueId(0);
+    let map = body.add(
+        map,
+        Operation::MapNew {
+            entries: vec![MapEntry {
+                key,
+                value: ValueId(1),
+            }],
+        },
+    );
+    let lookup = body.add(optional, Operation::MapGet { map, key });
+    let function = body.finish(&mut plan, optional, lookup);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let world = world(&labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let label = labels
+        .intern(Label {
+            integrity: vec![author("alice")],
+            ..Default::default()
+        })
+        .unwrap();
+    let text = Datum::new(Value::Text("alice".into()), label);
+    let args = vec![
+        Datum::new(Value::Int(0), labels.public()),
+        Datum::new(Value::Record([(KEY.0, text)].into()), labels.public()),
+    ];
+    let expected = oracle_run(&evaluator, function, &args, &mut labels)
+        .result
+        .unwrap();
+    let result = evaluator
+        .function(function, args, &mut labels, 1_000_000)
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(oracle_value(&result), expected);
+    let Value::Record(fields) = &*result.value else {
+        panic!("expected a map entry")
+    };
+    assert_eq!(*fields[&KEY.0].value, Value::Text("alice".into()));
+    assert!(
+        labels
+            .resolve(&fields[&KEY.0].label)
+            .unwrap()
+            .integrity()
+            .is_empty()
+    );
 }
 
 #[test]
