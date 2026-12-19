@@ -46,6 +46,18 @@ describe("CFText", () => {
     expect(slots[0].hasAttribute("name")).toBe(false);
   });
 
+  it("renders no text of its own around the slot", async () => {
+    // A host styled `white-space: pre-wrap` draws such text as blank lines.
+
+    const element = await mount(new CFText());
+    const text = [...element.shadowRoot!.childNodes]
+      .filter((node) => node.nodeType === Node.TEXT_NODE)
+      .map((node) => node.textContent)
+      .join("");
+
+    expect(text).toBe("");
+  });
+
   it("reflects its properties as the attributes its styles select on", async () => {
     const element = await mount(
       Object.assign(new CFText(), {

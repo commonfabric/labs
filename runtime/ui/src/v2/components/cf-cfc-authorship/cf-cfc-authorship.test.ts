@@ -263,6 +263,92 @@ describe("CFCFCAuthorship", () => {
     expect(badgeOf(element).image).toBe("data:image/png;base64,AAAA");
   });
 
+  describe("compact", () => {
+    /** What `element`'s compact badge shows, and what it says it is. */
+    const compactBadgeOf = (element: CFCFCAuthorship) => {
+      const badge = element.shadowRoot!.querySelector(".badge")!;
+      return {
+        compact: badge.classList.contains("compact"),
+        mark: badge.querySelector(".mark")?.textContent?.trim() ?? null,
+        title: badge.getAttribute("title"),
+        text: badge.querySelector(".label")!.textContent!.replace(/\s+/g, " ")
+          .trim(),
+        avatar: badge.querySelector(".avatar") !== null,
+      };
+    };
+
+    it("declares a reflected `compact` attribute, off by default", () => {
+      const property = CFCFCAuthorship.properties.compact;
+
+      expect(new CFCFCAuthorship().compact).toBe(false);
+      expect(property.reflect).toBe(true);
+    });
+
+    it("renders a check for a verified author, with the verdict and author in its title and text", async () => {
+      const element = await mountAuthorship({
+        compact: true,
+        author: { id: "alice", name: "Alice Nguyen" },
+        value: {
+          getCfcLabel: () => Promise.resolve(authoredByLabel("alice")),
+        },
+      });
+      await settle();
+      await element.updateComplete;
+
+      expect(compactBadgeOf(element)).toEqual({
+        compact: true,
+        mark: "✓",
+        title: "Verified author: Alice Nguyen",
+        text: "Verified author Alice Nguyen",
+        avatar: false,
+      });
+    });
+
+    it("renders `!` for a label naming another author", async () => {
+      const element = await mountAuthorship({
+        compact: true,
+        author: "alice",
+        value: { getCfcLabel: () => Promise.resolve(authoredByLabel("bob")) },
+      });
+      await settle();
+      await element.updateComplete;
+
+      expect(compactBadgeOf(element)).toMatchObject({
+        mark: "!",
+        title: "Unverified author: alice",
+      });
+    });
+
+    it("renders an empty mark while the value's resolved cell has not loaded", async () => {
+      const element = await mountAuthorship({
+        compact: true,
+        author: "alice",
+        authorName: "Alice?",
+        value: {
+          getCfcLabel: () => Promise.resolve(undefined),
+          resolveAsCell: () => Promise.resolve(unloadedCell()),
+        },
+      });
+      await settle();
+      await element.updateComplete;
+
+      expect(compactBadgeOf(element)).toMatchObject({
+        mark: "",
+        title: "Checking author: Alice?",
+      });
+    });
+
+    it("renders no title on the full badge", async () => {
+      const element = await mountAuthorship({ author: "alice" });
+
+      expect(compactBadgeOf(element)).toMatchObject({
+        compact: false,
+        mark: null,
+        title: null,
+      });
+    });
+  });
+
   it("observes again when its kind or untrusted name changes", async () => {
     const element = await mountAuthorship({
       author: "alice",
