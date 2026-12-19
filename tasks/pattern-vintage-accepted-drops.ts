@@ -1,5 +1,6 @@
 import { mainNamesPattern } from "@commonfabric/runner";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
+import type { RequiredPatternOverride } from "./pattern-compat-accepted-breaks.ts";
 
 /**
  * State a pattern stopped holding on purpose, and therefore no longer owes a
@@ -75,7 +76,23 @@ export interface AcceptedStateDrop {
    * when either gate runs (`pattern-break-registry-guards.ts`).
    */
   record: string;
+
+  /**
+   * The ruling that lets this entry name a required pattern, as on an
+   * `AcceptedContractBreak`. Absent on every other entry.
+   */
+  requiredPatternOverride?: RequiredPatternOverride;
 }
+
+/**
+ * Why the `mentionable` alternative may leave the summary index's stored
+ * search tool: shared by the summary index and the default app that embeds it.
+ */
+const SEARCH_TOOL_SCHEMA_REASON =
+  "The `MentionablePiece.mentionable` object alternative is removed, and the " +
+  "summary index's stored `search` tool carries the pattern's schemas " +
+  "inline, so their `mentionable` `anyOf` has no counterpart after the " +
+  "update. It is a schema, not data: the index's entries are unchanged.";
 
 export const ACCEPTED_STATE_DROPS: readonly AcceptedStateDrop[] = [
   {
@@ -217,6 +234,48 @@ export const ACCEPTED_STATE_DROPS: readonly AcceptedStateDrop[] = [
       "The card's published viewer-name identity is removed, and a name-keyed " +
       "vintage's capture user derives as not-joined under profile comparison.",
     record: "docs/history/lunch-poll-identity-break.md",
+  },
+  {
+    // The summary index stores its `search` tool with the pattern definition
+    // inline, schemas included. Those schemas declared `mentionable` as the
+    // array or an object; the object alternative is gone, so the stored
+    // `anyOf` has no counterpart in the schema an update writes. The index's
+    // entries are unchanged, and the tool is rebuilt from the current
+    // pattern.
+    pattern: "system/summary-index/summary-index.tsx",
+    paths: [
+      "search.pattern.argumentSchema.$defs.MentionablePiece.properties.mentionable.anyOf",
+      "search.pattern.argumentSchema.$defs.SummarizablePiece.properties.mentionable.anyOf",
+      "search.pattern.resultSchema.$defs.MentionablePiece.properties.mentionable.anyOf",
+      "search.pattern.resultSchema.$defs.SummarizablePiece.properties.mentionable.anyOf",
+    ],
+    capturedThrough: "2026-07-30T21-32-46.548Z",
+    reason: SEARCH_TOOL_SCHEMA_REASON,
+    record: "docs/history/system-patterns-subset-types-break.md",
+  },
+  {
+    // The same stored search tool, reached through the space root that embeds
+    // the summary index.
+    pattern: "system/default-app/default-app.tsx",
+    // Listed whole: the stored pattern definition of the search tool, which an
+    // update writes again from the summary index's current source. Beyond the
+    // `anyOf` above, that rewrite gives the module a new identity and stores
+    // its node schemas as content-addressed references rather than inline.
+    // All of it is code and schema; the tool's data, `search.extraParams`, is
+    // still compared.
+    paths: ["summaryIndex.search.pattern"],
+    capturedThrough: "2026-07-30T21-32-46.548Z",
+    reason: SEARCH_TOOL_SCHEMA_REASON,
+    record: "docs/history/system-patterns-subset-types-break.md",
+    requiredPatternOverride: {
+      rulingBy: "Berni",
+      on: "2026-12-07",
+      reason:
+        "Accepted the drop of the `mentionable` object alternative from the " +
+        "search tool stored in the default app's summary index: the stored " +
+        "tool is a pattern definition, not data, and nothing a space holds " +
+        "is lost.",
+    },
   },
 ];
 
