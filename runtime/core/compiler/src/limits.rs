@@ -157,6 +157,7 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
     let mut last = None;
 
     let mut stack = Vec::new();
+    let mut guest_chains = Vec::<(usize, bool)>::new();
     let mut quoted = None;
     let mut chain = 0;
     let mut angles = 0usize;
@@ -174,6 +175,10 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
             } else if q == b'`' && b == b'$' && next == Some(b'{') {
                 quoted = None;
                 stack.push(b'$');
+                if guest {
+                    guest_chains.push((chain, false));
+                    chain = 0;
+                }
                 last = Some(b'{');
                 if stack.len() + jsx.len() > max {
                     return Some(i);
@@ -198,6 +203,47 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
             }
         }
         if b.is_ascii_whitespace() {
+            if guest
+                && matches!(b, b'\n' | b'\r')
+                && matches!(stack.last(), None | Some(b'{'))
+                && !matches!(
+                    last,
+                    None | Some(
+                        b'+' | b'-'
+                            | b'*'
+                            | b'/'
+                            | b'%'
+                            | b'&'
+                            | b'|'
+                            | b'^'
+                            | b'='
+                            | b'?'
+                            | b':'
+                            | b'<'
+                            | b'>'
+                            | b'.'
+                            | b'!'
+                            | b'~'
+                            | b','
+                    )
+                )
+            {
+                let mut look = i + 1;
+                while bytes.get(look).is_some_and(u8::is_ascii_whitespace) {
+                    look += 1;
+                }
+                let next_continues = match bytes.get(look).copied() {
+                    Some(b'+' | b'-') => bytes.get(look + 1) != bytes.get(look),
+                    Some(
+                        b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'=' | b'?' | b':' | b'<' | b'>'
+                        | b'.' | b'(' | b'[' | b'`',
+                    ) => true,
+                    _ => false,
+                };
+                if !next_continues {
+                    chain = 0;
+                }
+            }
             i += 1;
             continue;
         }
@@ -270,7 +316,31 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
             b'\'' | b'"' | b'`' => quoted = Some(b),
             b'(' | b'[' | b'{' => {
                 stack.push(b);
-                if guest && b == b'{' {
+                if guest {
+                    let is_block = b == b'{'
+                        && !matches!(
+                            last,
+                            Some(
+                                b'+' | b'-'
+                                    | b'*'
+                                    | b'/'
+                                    | b'%'
+                                    | b'&'
+                                    | b'|'
+                                    | b'^'
+                                    | b'='
+                                    | b'?'
+                                    | b':'
+                                    | b'<'
+                                    | b'>'
+                                    | b'!'
+                                    | b'~'
+                                    | b'('
+                                    | b'['
+                                    | b','
+                            )
+                        );
+                    guest_chains.push((chain, is_block));
                     chain = 0;
                 }
             }
@@ -278,8 +348,12 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
                 if stack.pop() == Some(b'$') {
                     quoted = Some(b'`');
                 }
-                if guest && b == b'}' {
-                    chain = 0;
+                if guest && let Some((outer_chain, is_block)) = guest_chains.pop() {
+                    chain = if b == b'}' && is_block {
+                        0
+                    } else {
+                        outer_chain
+                    };
                 }
             }
             b'<' if tsx && next == Some(b'/') => {
@@ -299,7 +373,8 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
             {
                 jsx.push((stack.len(), true));
             }
-            b'<' if !guest => angles += 1,
+            b'<' if guest => chain += 1,
+            b'<' => angles += 1,
             b'>' if jsx.last() == Some(&(stack.len(), true)) => {
                 if last == Some(b'/') || closing {
                     closing = false;
@@ -313,8 +388,21 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
                 jsx.pop();
                 chain = 0;
             }
-            b'>' if !guest => angles = angles.saturating_sub(1),
+            b'>' if guest => chain += 1,
+            b'>' => angles = angles.saturating_sub(1),
             b';' | b',' => chain = 0,
+            b'+' | b'-' if guest && next == Some(b) => {
+                // `++` and `--` cannot continue a binary expression across a newline.
+                chain += 1;
+                prefix = 0;
+                last = Some(b'a');
+                if chain > MAX_DEPTH * 2 {
+                    return Some(i);
+                }
+                i += 2;
+                continue;
+            }
+            b'/' | b'%' | b'^' if guest => chain += 1,
             b'!' | b'~' | b'+' | b'-' | b'.' | b'?' | b'=' | b'*' | b'&' | b'|' => chain += 1,
             _ => {}
         }

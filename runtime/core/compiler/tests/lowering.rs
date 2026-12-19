@@ -6033,6 +6033,12 @@ fn guest_script_must_be_a_classic_browser_script() {
             "function broken( {",
             "valid classic JavaScript",
         ),
+        (
+            "html comment opener",
+            "const marker = \"<!--\";",
+            "HTML comment openers",
+        ),
+        ("nul byte", "const bad = \"\0\";", "NUL bytes"),
     ] {
         let mut req = guest_request();
         req.modules.insert("guest.js".into(), script.into());
@@ -6065,21 +6071,59 @@ fn guest_script_must_be_a_classic_browser_script() {
         );
     }
 
-    // Deeply nested guest scripts and exhausted work budgets respect PLAN-94 (D16).
-    {
-        let mut req = guest_request();
-        req.modules.insert(
-            "guest.js".into(),
+    // Deeply nested guest scripts, operator chains, and exhausted work budgets respect PLAN-94 (D16).
+    for (case, script) in [
+        (
+            "deep parens",
             format!("{}1{}", "(".repeat(200), ")".repeat(200)),
-        );
+        ),
+        (
+            "chained comparisons",
+            format!("let x = 0{};", "<1".repeat(300)),
+        ),
+        (
+            "chained greater-than comparisons",
+            format!("let x = 0{};", ">1".repeat(300)),
+        ),
+        (
+            "chained divisions",
+            format!("let x = 1{};", "/2".repeat(300)),
+        ),
+        (
+            "chained remainders",
+            format!("let x = 1{};", "%2".repeat(300)),
+        ),
+        (
+            "chained bitwise xor",
+            format!("let x = 1{};", "^2".repeat(300)),
+        ),
+        (
+            "chained object additions",
+            format!("let x = a{};", "+{}".repeat(300)),
+        ),
+        (
+            "chained template additions",
+            format!("let x = a{};", "+`${1}`".repeat(300)),
+        ),
+        (
+            "multiline trailing operator chain",
+            format!("let x = 0{};", " +\n1".repeat(300)),
+        ),
+        (
+            "multiline leading operator chain",
+            format!("let x = 0{};", "\n+ 1".repeat(300)),
+        ),
+    ] {
+        let mut req = guest_request();
+        req.modules.insert("guest.js".into(), script);
         let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
-            panic!("expected deeply nested guest script to be rejected");
+            panic!("expected {case} to be rejected");
         };
         assert!(
             errors
                 .iter()
                 .any(|e| e.file == "guest.js" && e.rule == "D16"),
-            "unexpected diagnostics {errors:?}"
+            "{case}: unexpected diagnostics {errors:?}"
         );
     }
     {
@@ -6095,7 +6139,41 @@ fn guest_script_must_be_a_classic_browser_script() {
             "unexpected diagnostics {errors:?}"
         );
     }
+    {
+        // Work budget exhaustion during the module/TS probe propagates D16 rather than falling back.
+        let probe_script = format!("const a: number = 1;\n{}", "var x = 1;\n".repeat(400));
+        let mut sufficient = guest_request();
+        sufficient
+            .modules
+            .insert("guest.js".into(), probe_script.clone());
+        let CompileResponse::Rejected(plan_errors) = compile_in_process(&sufficient) else {
+            panic!("expected TS guest script with default budget to be rejected");
+        };
+        assert!(
+            plan_errors.iter().any(|e| e.file == "guest.js"
+                && e.rule == "PLAN-104"
+                && e.message.contains("classic browser script")),
+            "unexpected diagnostics with sufficient budget: {plan_errors:?}"
+        );
 
+        let mut req = guest_request();
+        req.limits.work_budget = 10_000;
+        req.modules.insert("guest.js".into(), probe_script);
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("expected work-budget exhaustion during module probe to be rejected");
+        };
+        assert!(
+            errors.iter().any(|e| e.file == "guest.js"
+                && e.rule == "D16"
+                && e.message.contains("work budget")),
+            "unexpected diagnostics {errors:?}"
+        );
+    }
+
+    let asi_statements = "globalThis.answer = 1\n".repeat(160);
+    let asi_in_block = format!("function init() {{\n{asi_statements}}}\ninit()\n");
+    let asi_postfix_inc = format!("let x = 0\n{}", "x++\n".repeat(160));
+    let asi_prefix_inc = format!("let x = 0\n{}", "++x\n".repeat(160));
     for (_case, script) in [
         (
             "bundled classic iife",
@@ -6109,6 +6187,16 @@ fn guest_script_must_be_a_classic_browser_script() {
             "legal duplicate var and dynamic import syntax",
             "var x = 1; var x = 2; function load(p) { return import(p); }",
         ),
+        ("semicolon-free ASI statements", asi_statements.as_str()),
+        (
+            "semicolon-free ASI statements inside block",
+            asi_in_block.as_str(),
+        ),
+        (
+            "semicolon-free postfix increments",
+            asi_postfix_inc.as_str(),
+        ),
+        ("semicolon-free prefix increments", asi_prefix_inc.as_str()),
         (
             "real guest-counter bundle",
             include_str!("../../../../patterns/examples/guest-counter/guest.js"),

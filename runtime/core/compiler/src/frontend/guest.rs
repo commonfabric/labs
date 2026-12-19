@@ -183,6 +183,15 @@ impl Declaration {
             bundle::source_bytes(&self.script, text).map_err(|_| error("invalid file bytes"))?;
         let source =
             str::from_utf8(&bytes).map_err(|_| error("guest document and script must be UTF-8"))?;
+        if let Some(offset) = source.find('\0').or_else(|| source.find("<!--")) {
+            return Err(Diagnostic::at(
+                &self.script,
+                source,
+                offset,
+                "PLAN-104",
+                "guest script cannot contain NUL bytes or HTML comment openers (`<!--`)",
+            ));
+        }
         crate::limits::check_guest_nesting(&self.script, source, limits)?;
 
         let options = ParseOptions {
@@ -204,10 +213,8 @@ impl Declaration {
             SemanticBuilder::new().with_check_syntax_error(true),
         );
         let module_error = "guest script runs as a classic browser script, not an ES module or TypeScript file; bundle guest.ts into guest.js with `deno bundle --platform browser --minify` (or `--format iife`)";
-        let parses_as = |ty, budget: &mut Budget| {
-            if budget.charge(&self.script, source.len()).is_err() {
-                return false;
-            }
+        let parses_as = |ty, budget: &mut Budget| -> Result<bool, Diagnostic> {
+            budget.charge(&self.script, source.len())?;
             let alt_arena = Allocator::default();
             let alt = Parser::new(&alt_arena, source, ty)
                 .with_options(options)
@@ -223,28 +230,23 @@ impl Declaration {
                 SemanticBuilder::new().with_check_syntax_error(true),
             );
             if !alt_parse_ok {
-                return false;
+                return Ok(false);
             }
             let alt_sem = alt_builder.build(&alt.program);
-            if budget
-                .charge(&self.script, alt_sem.semantic.nodes().len())
-                .is_err()
-            {
-                return false;
-            }
+            budget.charge(&self.script, alt_sem.semantic.nodes().len())?;
             #[cfg(feature = "oxc-0-158")]
             {
-                alt_sem.diagnostics.is_empty()
+                Ok(alt_sem.diagnostics.is_empty())
             }
             #[cfg(not(feature = "oxc-0-158"))]
             {
-                alt_sem.errors.is_empty()
+                Ok(alt_sem.errors.is_empty())
             }
         };
         if let Some(err) = parse_errors.first() {
             let offset = diagnostic_offset!(err);
             let message =
-                if parses_as(SourceType::mjs(), budget) || parses_as(SourceType::ts(), budget) {
+                if parses_as(SourceType::mjs(), budget)? || parses_as(SourceType::ts(), budget)? {
                     module_error.to_string()
                 } else {
                     format!("guest script must be valid classic JavaScript: {err}")
@@ -280,7 +282,7 @@ impl Declaration {
         let sem_errors = semantic.errors;
         if let Some(err) = sem_errors.first() {
             let offset = diagnostic_offset!(err);
-            let message = if parses_as(SourceType::mjs(), budget) {
+            let message = if parses_as(SourceType::mjs(), budget)? {
                 module_error.to_string()
             } else {
                 format!("guest script must be valid classic JavaScript: {err}")

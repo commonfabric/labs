@@ -186,9 +186,11 @@ an async IIFE (no top-level `export` or top-level `await`), then bundle it into
 deno bundle --platform browser --minify guest.ts -o guest.js
 ```
 
-Pass `--format iife` if your guest source uses module exports. The compiler
-rejects a guest `script` containing unbundled `import`/`export` statements,
-top-level `await`, or TypeScript syntax.
+Pass `--format iife` when bundling a guest source that has module exports,
+because the default ESM output keeps `export` statements that the compiler
+rejects. The compiler rejects a guest `script` containing unbundled
+`import`/`export` statements, top-level `await`, TypeScript syntax, or unsafe
+inline-script markers (`<!--` or NUL bytes).
 
 To let a guest act on a stored row, use the row type on both sides of the
 contract. The [guest list](../../../patterns/examples/guest-list/) declares
