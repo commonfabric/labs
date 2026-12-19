@@ -33,6 +33,7 @@ import {
   encodeRevocation,
   parseDid,
   PRINCIPAL_SIGNATURE_LENGTH,
+  PUBLIC_KEY_LENGTH,
   revokes,
   SigningKey,
   verifyChain,
@@ -204,7 +205,8 @@ function statement(
     case undefined:
       return data;
     case "tampered":
-      data[data.length - 1] ^= 1;
+      // The last byte of the signature, which the key follows.
+      data[data.length - PUBLIC_KEY_LENGTH - 1] ^= 1;
       return data;
     case "trailing":
       return Uint8Array.fromHex(original + "00");

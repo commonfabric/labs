@@ -167,11 +167,7 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
             continue;
         }
         let server = dir.following.runtime().key.did();
-        verify_statement(&signed, None, server, 0).inspect_err(|_| {
-            if commonfabric_core_identity::releases::signed_old_style(&signed) {
-                commonfabric_core_identity::warn_old_style("a stored upgrade record");
-            }
-        })?;
+        verify_statement(&signed, None, server, 0)?;
         let input = std::fs::read(path(dir, f, u.release_digest))?;
         let mut rest = input.as_slice();
         let (replacement, edge) = pairing(live, f, u.number, u.new_plan, &mut rest)?.unzip();
