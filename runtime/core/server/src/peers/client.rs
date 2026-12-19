@@ -50,6 +50,9 @@ impl Writer {
 struct Link {
     key: Arc<SigningKey>,
     remote: MlDsa65Did,
+    /// The remote server's public key, which its hello frame carried. Every
+    /// later statement the remote server signs is verified with it.
+    remote_key: commonfabric_core_identity::PublicKey,
     writer: Mutex<Writer>,
     waiters: Mutex<Option<Waiters>>,
     viewer_proofs: Mutex<BTreeSet<Key>>,
@@ -154,11 +157,13 @@ impl Peer {
         stream
             .set_write_timeout(Some(timeout))
             .map_err(disconnected)?;
-        let (traffic, mut receive) = wire::authenticate(&mut stream, &key, &remote, shared_secret)?;
+        let (traffic, mut receive, remote_key) =
+            wire::authenticate(&mut stream, &key, &remote, shared_secret)?;
         stream.set_read_timeout(None).map_err(disconnected)?;
         let peer = Self(Arc::new(Link {
             key,
             remote,
+            remote_key,
             writer: Mutex::new(Writer {
                 stream: stream.try_clone().map_err(disconnected)?,
                 traffic,
@@ -234,6 +239,10 @@ impl Peer {
         &self.0.key
     }
 
+    pub(super) fn remote_key(&self) -> &commonfabric_core_identity::PublicKey {
+        &self.0.remote_key
+    }
+
     // Only the signature check is stable. The connection fixes source and
     // consumer, and the digest covers viewer, statement fields and signature.
     // Access::authorize and Stage::execute still check live policy on every use.
@@ -243,7 +252,7 @@ impl Peer {
         if proofs.lock().map_err(disconnected)?.contains(&digest) {
             return Ok(());
         }
-        query.verify()?;
+        query.verify(self.remote_key())?;
         let mut verified = proofs.lock().map_err(disconnected)?;
         if verified.len() >= 256 {
             verified.clear();
@@ -415,7 +424,7 @@ impl Peer {
             resource: q.resource,
             grant: q.stage.viewer_clearance,
         };
-        let verified = verify_lease(self.remote(), lease, sig, header)?;
+        let verified = verify_lease(self.remote_key(), lease, sig, header)?;
         Ok(RemoteMirror {
             topology,
             paths,
@@ -468,7 +477,7 @@ impl Peer {
         let data = self
             .send(Kind::Repair, pack(&[&gap.encode()?])?)?
             .wait_peer()?;
-        let (id, delta, topology, _) = verify_delta(self.remote(), &data)?;
+        let (id, delta, topology, _) = verify_delta(self.remote_key(), &data)?;
         if id != gap.lease {
             return Err(PeerError::Refusal);
         }

@@ -74,13 +74,16 @@ pub struct FenceConfirmation {
     pub space_position: u64,
     pub request_digest: [u8; 32],
     pub valid_until_ms: u64,
+    /// The authority's public key. The signature does not cover it.
+    pub key: Vec<u8>,
+    /// The signature alone.
     pub signature: Vec<u8>,
 }
 
 impl FenceConfirmation {
     pub(super) fn payload(&self, did: &str) -> Vec<u8> {
         let mut bytes = statement(
-            b"cf-row-fence/confirm/v1\0",
+            b"cf-row-fence/confirm/v2\0",
             did,
             self.space_id,
             self.generation,
@@ -142,6 +145,7 @@ impl<I: FenceIdentity> AuthorityResponder<I> {
             space_position,
             request_digest: request.request_digest(),
             valid_until_ms,
+            key: I::public_key(signer_key),
             signature: Vec::new(),
         };
         confirmation.signature = I::sign(signer_key, &confirmation.payload(I::did(signer_key)))

@@ -65,12 +65,18 @@ impl std::error::Error for FenceError {}
 pub trait FenceIdentity {
     type Key;
     fn did(key: &Self::Key) -> &str;
+    /// Returns the public key that `did` is derived from.
+    fn public_key(key: &Self::Key) -> Vec<u8>;
+    /// Returns the signature alone.
     fn sign(key: &Self::Key, payload: &[u8]) -> Option<Vec<u8>>;
-    fn verify(did: &str, payload: &[u8], signature: &[u8]) -> bool;
+    /// Verifies `signature` with `key`, which has to be the key `did` is
+    /// derived from.
+    fn verify(did: &str, key: &[u8], payload: &[u8], signature: &[u8]) -> bool;
 }
 
 /// Binds the native host's ML-DSA-65 implementation (IDENT-1). Deterministic
-/// proofs allow a durable outcome to be returned byte for byte after restart.
+/// signatures allow a durable outcome to be returned byte for byte after
+/// restart.
 #[macro_export]
 macro_rules! fence_mldsa65 {
     ($name:ident) => {
@@ -82,13 +88,21 @@ macro_rules! fence_mldsa65 {
                 key.did().as_str()
             }
 
-            fn sign(key: &Self::Key, payload: &[u8]) -> Option<Vec<u8>> {
-                key.try_sign_deterministic(payload).ok().map(|p| p.to_vec())
+            fn public_key(key: &Self::Key) -> Vec<u8> {
+                key.public_key().to_vec()
             }
 
-            fn verify(did: &str, payload: &[u8], signature: &[u8]) -> bool {
-                ::commonfabric_core_identity::verify_principal_signature(did, payload, signature)
-                    .is_ok()
+            fn sign(key: &Self::Key, payload: &[u8]) -> Option<Vec<u8>> {
+                key.try_sign_bare_deterministic(payload)
+                    .ok()
+                    .map(|signature| signature.to_vec())
+            }
+
+            fn verify(did: &str, key: &[u8], payload: &[u8], signature: &[u8]) -> bool {
+                key.try_into().is_ok_and(|key| {
+                    ::commonfabric_core_identity::verify_signature(key, payload, signature)
+                        .is_ok_and(|signer| signer.as_str() == did)
+                })
             }
         }
     };

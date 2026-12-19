@@ -78,7 +78,7 @@ impl<I: FenceIdentity> FenceCoordinator<I> {
             let did = authority_dids
                 .get(&proof.space_id)
                 .ok_or(FenceError::UnknownAuthority)?;
-            if !I::verify(did, &proof.payload(did), &proof.signature) {
+            if !I::verify(did, &proof.key, &proof.payload(did), &proof.signature) {
                 return Err(FenceError::InvalidSignature);
             }
             if proof.generation != request.expected_generation {
