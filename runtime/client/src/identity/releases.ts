@@ -9,6 +9,12 @@ import {
   MAX_FRAME_BYTES,
 } from "../protocol/binary.ts";
 import {
+  coseRecord,
+  coseRecordLength,
+  coseToBeSigned,
+  readCoseRecord,
+} from "../protocol/cose.ts";
+import {
   decodeDelegation,
   type Delegation,
   encodeDelegation,
@@ -344,7 +350,7 @@ export function statementBytes(s: Statement) {
     w.u64(s.position);
   }
   const bytes = w.finish();
-  check(bytes.length + SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH <= MAX_FRAME_BYTES);
+  check(coseRecordLength(bytes.length) <= MAX_FRAME_BYTES);
   return bytes;
 }
 
@@ -356,21 +362,29 @@ export function signStatement(
   return {
     statement,
     key: key.publicKey,
-    signature: key.sign(statementBytes(statement)),
+    signature: key.sign(coseToBeSigned(statementBytes(statement))),
   };
 }
 
-/** Appends the signature and then the signer's key to the canonical payload. */
+/**
+ * Writes the `COSE_Sign1` that carries the canonical payload, and then the
+ * signer's key.
+ */
 export function encodeStatement(s: SignedStatement) {
   check(
     s.signature.length === SIGNATURE_LENGTH &&
       s.key.length === PUBLIC_KEY_LENGTH,
   );
-  const w = new FrameWriter("payload");
-  w.bytes(statementBytes(s.statement));
-  w.bytes(s.signature);
-  w.bytes(s.key);
-  return w.finish();
+  return coseRecord(statementBytes(s.statement), s.signature, s.key);
+}
+
+/** Returns the parts of a record, which `encodeStatement()` wrote. */
+function open(bytes: Bytes) {
+  try {
+    return readCoseRecord(bytes);
+  } catch {
+    throw new TypeError("Invalid release statement");
+  }
 }
 
 /** Reads a publication body at its envelope's kind. */
@@ -422,7 +436,8 @@ function readAction(r: FrameReader, kind: typeof kinds[number]): ReleaseAction {
 
 /** Reads one canonical envelope, rejecting malformed and trailing bytes. */
 export function decodeStatement(bytes: Bytes): SignedStatement {
-  const r = new FrameReader(bytes, "payload");
+  const { payload, signature, key } = open(bytes);
+  const r = new FrameReader(payload, "payload");
   check(equal(r.bytes(domain.length), domain));
   const kind = kinds[r.u8()];
   const did = () => decoder.decode(r.bytes(57));
@@ -455,11 +470,7 @@ export function decodeStatement(bytes: Bytes): SignedStatement {
       chain: r.list(() => decodeDelegation(r.blob()), 4),
       action: readAction(r, kind),
     };
-  const result = {
-    statement,
-    signature: r.bytes(SIGNATURE_LENGTH),
-    key: r.rest(),
-  };
+  const result = { statement, signature, key };
   check(equal(encodeStatement(result), bytes));
   return result;
 }
@@ -481,7 +492,7 @@ export function verifyStatement(
   recordedAtMs: bigint,
 ) {
   const s = signed.statement;
-  const payload = statementBytes(s);
+  const payload = coseToBeSigned(statementBytes(s));
   check(
     s.number > 0n && recordedAtMs >= 0n &&
       recordedAtMs <= 0xffff_ffff_ffff_ffffn,

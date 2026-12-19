@@ -10,6 +10,7 @@ import {
 import { interaction } from "@commonfabric/client";
 import {
   type Bytes,
+  coseToBeSigned,
   decodeResolution,
   encodeMessage,
   encodeResolution,
@@ -636,7 +637,7 @@ describe("Row shell browser", () => {
     expect(
       verifySignature(
         signer,
-        new TextEncoder().encode("cf-gesture\n" + payload),
+        coseToBeSigned(new TextEncoder().encode("cf-gesture\n" + payload)),
         signature,
       ),
     ).toBe(decodeDelegation(records[0]).delegate);

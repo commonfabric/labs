@@ -191,7 +191,9 @@ reads them only after it has sent `welcome`.
   signature verifies with.
   A connection presents each public key once. The first `open` that a key
   signs on a connection carries the key, and a later `open` it signs there
-  carries the key's identifier in the same field. A delegation in the
+  carries the key's thumbprint
+  ([IDENT-1](22-identity-and-delegation.md#principals)) in the same field.
+  A delegation in the
   chain, and a `reads-for` delegation, is sent without its issuer's key
   ([IDENT-5](22-identity-and-delegation.md#a-delegation)). In one more
   field, `open` carries the keys of the issuers it names that the
@@ -288,7 +290,7 @@ struct Open {
     understands: Vec<Feature>,
     requires: Vec<Feature>,
     client_nonce: [u8; 16],
-    signing_key: SigningKey, // the public key, or its identifier once presented
+    signing_key: SigningKey, // the public key, or its thumbprint once presented
     signature: [u8; 3321], // a COSE_Sign1 whose signature that key made
     chain: Vec<Delegation>, // each without its issuer's key
     keys: Vec<[u8; 1952]>, // of the issuers named, where not yet presented
@@ -336,7 +338,7 @@ struct Welcome {
 - **CONN-24.** A connection carries one session or several. After a
   `welcome`, a client sends `further`, the server sends a `challenge` with a
   new nonce, and the client sends `open` with the chain of the session it
-  adds, naming by its identifier each key the connection has presented
+  adds, naming and not sending again each key the connection has presented
   (CONN-8). A `welcome` carries a number for its session, and every later
   message of either side states the number of the session it belongs to. A
   message with no number belongs to the connection's first session, and a

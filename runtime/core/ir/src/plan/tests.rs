@@ -1603,12 +1603,11 @@ fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
         expected.extend([5; 32]);
         let statement = succession(bundle)
             .sign(|message| {
-                assert_eq!(message, expected);
+                assert_eq!(message, commonfabric_core_cose::to_be_signed(&expected));
                 ([6; 3_309], [7; 1_952])
             })
             .unwrap();
-        expected.extend([6; 3_309]);
-        expected.extend([7; 1_952]);
+        let expected = commonfabric_core_cose::record(&expected, &[6; 3_309], &[7; 1_952]);
         assert_eq!(statement.encode().unwrap(), expected);
         assert_eq!(SuccessionStatement::decode(&expected).unwrap(), statement);
     }
@@ -1630,7 +1629,8 @@ fn t_life_15_succession_rejects_noncanonical_frames() {
         Err(CodecError::TrailingBytes)
     );
     frame.pop();
-    frame[b"cf-succession-v2\n".len() + 96] = 2;
+    // The payload follows eight bytes of `COSE_Sign1` and a two-byte head.
+    frame[10 + b"cf-succession-v2\n".len() + 96] = 2;
     assert_eq!(
         SuccessionStatement::decode(&frame),
         Err(CodecError::UnknownTag(codec::detail(2)))

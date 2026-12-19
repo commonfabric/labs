@@ -2,6 +2,7 @@
 //! The native host supplies the same ML-DSA-65 SessionCrypto as trusted
 //! review. Every decision reloads the root and its revocation together.
 
+use commonfabric_core_identity::cose;
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_kernel::{
     succession::{PlanStatement, SuccessionLink, SuccessionSettings, plan_matches_statement},
@@ -18,8 +19,8 @@ pub use commonfabric_core_ir::plan::SuccessionStatement as SignedSuccessionState
 type Digest = [u8; 32];
 const ROOT: &[u8] = b"cf-plan-endorsement-v2\n";
 const REVOKE: &[u8] = b"cf-revoke-endorsement-v2\n";
-/// The purpose of the earlier version of an endorsement, whose record held
-/// the key ahead of the signature.
+/// The purpose of the earlier version of an endorsement, whose record opened
+/// with it and held no `COSE_Sign1`.
 const EARLIER_ROOT: &[u8] = b"cf-plan-endorsement\n";
 const LINK: &[u8] = b"cf-succession-evidence\n";
 
@@ -105,14 +106,21 @@ impl UpgradeSpace<'_> {
         root: &PlanEndorsement,
         (signature, signer): &(SuccessionSignature, SuccessionKey),
     ) -> Result<()> {
-        let mut bytes = root.signing_bytes();
-        if !self.holds(root) || !crypto.verify_principal(&root.issuer, signer, &bytes, signature) {
+        let payload = root.signing_bytes();
+        if !self.holds(root)
+            || !crypto.verify_principal(
+                &root.issuer,
+                signer,
+                &cose::to_be_signed(&payload),
+                signature,
+            )
+        {
             return Err(Error::InvalidSignature);
         }
-        let id = content_hash(&bytes);
-        bytes.extend(signature);
-        bytes.extend(signer);
-        self.persist(key(root.lineage, ROOT, id), bytes)
+        self.persist(
+            key(root.lineage, ROOT, content_hash(&payload)),
+            cose::record(&payload, signature, signer),
+        )
     }
 
     /// Only the original issuer can end the statement, including before delivery.
@@ -122,15 +130,20 @@ impl UpgradeSpace<'_> {
         root: &PlanEndorsement,
         (signature, signer): &(SuccessionSignature, SuccessionKey),
     ) -> Result<()> {
-        let mut bytes = root.revocation_bytes();
-        if !self.holds(root) || !crypto.verify_principal(&root.issuer, signer, &bytes, signature) {
+        let payload = root.revocation_bytes();
+        if !self.holds(root)
+            || !crypto.verify_principal(
+                &root.issuer,
+                signer,
+                &cose::to_be_signed(&payload),
+                signature,
+            )
+        {
             return Err(Error::InvalidSignature);
         }
-        bytes.extend(signature);
-        bytes.extend(signer);
         self.persist(
             key(root.lineage, REVOKE, content_hash(&root.signing_bytes())),
-            bytes,
+            cose::record(&payload, signature, signer),
         )
     }
 
@@ -285,14 +298,12 @@ fn verify_record(
     payload: &[u8],
     signed: &[u8],
 ) -> Result<()> {
-    // The payload, then the signature alone, then the signer's key.
-    let (signature, signer) = signed
-        .strip_prefix(payload)
-        .and_then(|bytes| bytes.split_at_checked(size_of::<SuccessionSignature>()))
-        .filter(|(_, signer)| signer.len() == size_of::<SuccessionKey>())
+    // A `COSE_Sign1` that carries the payload, then the signer's key.
+    let (_, signature, signer) = cose::read_record(signed)
+        .filter(|(carried, ..)| *carried == payload)
         .ok_or(Error::InvalidSignature)?;
     crypto
-        .verify_principal(issuer, signer, payload, signature)
+        .verify_principal(issuer, signer, &cose::to_be_signed(payload), signature)
         .then_some(())
         .ok_or(Error::InvalidSignature)
 }
@@ -304,7 +315,7 @@ fn verify_link(
     statement: &SignedSuccessionStatement,
 ) -> Result<SuccessionLink> {
     let claim = &statement.claim;
-    let bytes = claim.signing_bytes().map_err(binding::Error::from)?;
+    let bytes = claim.to_be_signed().map_err(binding::Error::from)?;
     let signer = VerifiedSigner::verify(
         crypto,
         claim.signer,

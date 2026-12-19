@@ -6,6 +6,7 @@ import vectors from "../../../core/abi/vectors/open.json" with {
 };
 import {
   decodeDetachedDelegation,
+  keyThumbprint,
   SigningKey,
   verifyChain,
   verifySignature,
@@ -101,9 +102,12 @@ describe("session", () => {
         .toThrow(TypeError);
     });
 
-    it("returns the identifier's text as the signing key of an `open` that names a key by its identifier", () => {
+    it("returns the thumbprint as the signing key of an `open` that names a key by its thumbprint", () => {
+      const key = new SigningKey(Uint8Array.fromHex(vectors.seed));
+
       expect(decodeOpen(vectors.unknownKey).signingKey)
-        .toEqual(utf8.encode(vectors.signer));
+        .toEqual(keyThumbprint(key.publicKey));
+      expect(keyThumbprint(key.publicKey).toHex()).toBe(vectors.thumbprint);
     });
   });
 

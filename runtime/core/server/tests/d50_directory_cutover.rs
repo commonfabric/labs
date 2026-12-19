@@ -837,7 +837,7 @@ async fn a_reviewed_role_grant_changes_the_open_peers_view() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    let mut proof = space_review_signing_bytes(&Review {
+    let payload = space_review_signing_bytes(&Review {
         space_id: space,
         verb_id: grant.id(),
         args_digest: commonfabric_core_ir::bundle::content_hash(&args),
@@ -845,9 +845,11 @@ async fn a_reviewed_role_grant_changes_the_open_peers_view() {
         gesture_time_ms: time,
         surface: ReviewSurface::Terminal,
     });
-    let signature = socket::key(1).try_sign(&proof).unwrap();
-    proof.extend(signature);
-    proof.extend(socket::key(1).public_key());
+    let signature = socket::key(1)
+        .try_sign(&commonfabric_core_identity::cose::to_be_signed(&payload))
+        .unwrap();
+    let proof =
+        commonfabric_core_identity::cose::record(&payload, &signature, socket::key(1).public_key());
     let message = ClientMessage::Event(EventMessage {
         space: space.to_vec(),
         instance: instance.as_bytes().to_vec(),

@@ -146,13 +146,16 @@ pub struct Verified {
     policy: Option<Policy>,
 }
 
-/// The public keys one connection has presented, by the identifier of each
-/// (CONN-8). A later `open` on the connection names one of them by its
-/// identifier and does not send it again. The server's own key goes the
-/// other way once, in the connection's first `welcome` (CONN-9).
+/// The public keys one connection has presented (CONN-8). A later `open` on
+/// the connection names its signing key by thumbprint and does not send it
+/// again, and a delegation names its issuer by identifier. The server's own
+/// key goes the other way once, in the connection's first `welcome`
+/// (CONN-9).
 #[derive(Clone, Default)]
 pub struct Keys {
     presented: std::collections::BTreeMap<MlDsa65Did, PublicKey>,
+    /// The identifier of each presented key, by the key's thumbprint.
+    thumbprints: std::collections::BTreeMap<[u8; 32], MlDsa65Did>,
     welcomed: bool,
 }
 
@@ -161,8 +164,10 @@ impl Keys {
     const LIMIT: usize = 64;
 
     fn present(&mut self, key: PublicKey) -> Result<(), Refused> {
-        self.presented
-            .insert(commonfabric_core_identity::did_from_public_key(&key), key);
+        let id = commonfabric_core_identity::did_from_public_key(&key);
+        self.thumbprints
+            .insert(commonfabric_core_identity::key_thumbprint(&key), id.clone());
+        self.presented.insert(id, key);
         if self.presented.len() > Self::LIMIT {
             return Err(Refused::Authentication);
         }
@@ -171,6 +176,10 @@ impl Keys {
 
     fn get(&self, id: &MlDsa65Did) -> Option<PublicKey> {
         self.presented.get(id).copied()
+    }
+
+    fn by_thumbprint(&self, thumbprint: &[u8]) -> Option<PublicKey> {
+        self.get(self.thumbprints.get(thumbprint)?)
     }
 
     /// Returns whether the connection has yet to receive a `welcome`, and
@@ -228,13 +237,7 @@ pub(super) fn verify_session(
     let mut presented = keys.clone();
     let public_key: PublicKey = match open.signing_key.as_slice().try_into() {
         Ok(key) => key,
-        Err(_) => {
-            let id = str::from_utf8(&open.signing_key)
-                .ok()
-                .and_then(|text| text.parse().ok())
-                .ok_or(invalid)?;
-            presented.get(&id).ok_or(invalid)?
-        }
+        Err(_) => presented.by_thumbprint(&open.signing_key).ok_or(invalid)?,
     };
     let signature = cose::read_sign1(&open.signature).ok_or(invalid)?;
     let signer = verify_signature(&public_key, &cose::to_be_signed(challenge), signature)

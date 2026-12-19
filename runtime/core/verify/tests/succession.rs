@@ -205,7 +205,7 @@ fn t_life_15_checks_signed_lineage_and_bundle_against_both_source_records() {
 fn t_label_32_rejects_forgery_tampering_and_a_signature_in_the_gesture_domain() {
     let valid = link(P0, P1, 1);
     let mut forged = valid.clone();
-    (forged.signature, forged.key) = sign(2, &valid.claim.signing_bytes().unwrap());
+    (forged.signature, forged.key) = sign(2, &valid.claim.to_be_signed().unwrap());
     let mut tampered = valid.clone();
     tampered.signature[0] ^= 1;
     let mut stripped = valid.clone();
@@ -214,11 +214,13 @@ fn t_label_32_rejects_forgery_tampering_and_a_signature_in_the_gesture_domain() 
     let bytes = valid.claim.signing_bytes().unwrap();
     (gesture.signature, gesture.key) = sign(
         1,
-        &[
-            b"cf-gesture\n".as_slice(),
-            bytes.strip_prefix(b"cf-succession-v2\n").unwrap(),
-        ]
-        .concat(),
+        &commonfabric_core_identity::cose::to_be_signed(
+            &[
+                b"cf-gesture\n".as_slice(),
+                bytes.strip_prefix(b"cf-succession-v2\n").unwrap(),
+            ]
+            .concat(),
+        ),
     );
     for bad in [forged, tampered, stripped, gesture] {
         let chain = SuccessionChain {
@@ -354,10 +356,7 @@ impl Transaction for Review<'_> {
 
 fn review(trust: PlanTrust<'_>, current: PlanSource, reviewed: PlanSource) -> Result<(), Refusal> {
     let payload = hex(&reviewed.plan_hash.0);
-    let (signature, key) = sign(
-        4,
-        &[b"cf-gesture\n".as_slice(), payload.as_bytes()].concat(),
-    );
+    let (signature, key) = sign(4, &SignedGesture::to_be_signed(&payload));
     let (signature, key) = (signature.to_vec(), key.to_vec());
     let mut tx = Review {
         current,

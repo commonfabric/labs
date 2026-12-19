@@ -75,7 +75,7 @@ async fn challenge(
     let signer = &credentials.signer;
     assert!(
         open.signing_key == signer.public_key()
-            || open.signing_key == signer.did().as_str().as_bytes()
+            || open.signing_key == commonfabric_core_identity::key_thumbprint(signer.public_key())
     );
     let statement = cose::to_be_signed(&open_bytes(&nonce, &identity, "localhost"));
     commonfabric_core_identity::verify_signature(

@@ -65,16 +65,13 @@ pub const PUBLIC_KEY_BYTES: usize = 1952;
 /// Size of an ML-DSA-65 signature in FIPS 204 `sigEncode` form.
 pub const SIGNATURE_BYTES: usize = 3309;
 
-/// Size of an ML-DSA-65 signature and the public key that follows it, where
-/// one byte string holds both.
-pub const PROOF_BYTES: usize = PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
-
 /// Most keys one `open` presents beside its signing key: one for each of
 /// the four links a chain may hold and one for a read grant.
 pub const MAX_OPEN_KEYS: usize = 5;
 
-/// Size of the text of a key's identifier.
-const IDENTIFIER_BYTES: usize = 57;
+/// Size of a key's thumbprint (RFC 9679), which names a key the connection
+/// has presented.
+pub const THUMBPRINT_BYTES: usize = 32;
 pub type Nonce = [u8; 16];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,7 +100,8 @@ pub struct Open {
     pub client_nonce: Nonce,
     /// The signer's public key, [`PUBLIC_KEY_BYTES`] long, from which the
     /// server derives the signer's identifier. Where the connection has
-    /// presented that key before, this is the identifier's text.
+    /// presented that key before, this is the key's thumbprint,
+    /// [`THUMBPRINT_BYTES`] long.
     pub signing_key: Vec<u8>,
     /// A `COSE_Sign1` that [`crate::cose::sign1`] wrote, whose signature
     /// that key made.
@@ -239,11 +237,10 @@ impl<'a> Fields<'a> {
         }
         Ok(bytes.to_vec())
     }
-    /// A public key, or the identifier of a key the connection holds.
+    /// A public key, or the thumbprint of a key the connection holds.
     fn signing_key(&self, tag: u8) -> Result<Vec<u8>> {
         let bytes = self.get(tag)?;
-        let identifier = bytes.len() == IDENTIFIER_BYTES && bytes.is_ascii();
-        if bytes.len() != PUBLIC_KEY_BYTES && !identifier {
+        if bytes.len() != PUBLIC_KEY_BYTES && bytes.len() != THUMBPRINT_BYTES {
             return Err(Error::Encoding);
         }
         Ok(bytes.to_vec())

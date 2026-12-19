@@ -171,8 +171,16 @@ fn review(s: &mut SpaceInstance, actor: PrincipalId, verb: SpaceVerb<'_>) -> Rev
     ReviewEvidence {
         review,
         key: vec![],
-        signature: content_hash(&[actor.0.to_vec(), space_review_signing_bytes(&review)].concat())
-            .to_vec(),
+        signature: content_hash(
+            &[
+                actor.0.to_vec(),
+                commonfabric_core_identity::cose::to_be_signed(&space_review_signing_bytes(
+                    &review,
+                )),
+            ]
+            .concat(),
+        )
+        .to_vec(),
     }
 }
 

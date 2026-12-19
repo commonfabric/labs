@@ -10,6 +10,7 @@ import {
   type Session,
 } from "./binary.ts";
 import { queryFields, readQueryFields } from "./codec.ts";
+import { coseRecord } from "./cose.ts";
 import { readValue, type ResultValue, writeValue } from "./outcome.ts";
 import { writeHash } from "./source.ts";
 
@@ -94,7 +95,7 @@ export type SpaceReply =
 const kinds = { create: 26, created: 27, review: 28, nonce: 29 };
 const keyLength = 1952;
 const signatureLength = 3309;
-// A signature and then the key that made it.
+// Evidence holds at least a signature and the key that made it.
 const proofLength = signatureLength + keyLength;
 
 function field(write: (w: FrameWriter) => void): Bytes {
@@ -164,8 +165,10 @@ export function spaceReviewSigningBytes(review: {
 }
 
 /**
- * Carries all signed bytes in the event evidence, then the session key's
- * signature, then that key.
+ * Writes the event evidence: a `COSE_Sign1` that carries all signed bytes,
+ * and then the session key's public key.
+ *
+ * @throws {TypeError} If `signature` or `key` has the wrong length.
  */
 export function spaceReviewEvidence(
   signed: Bytes,
@@ -176,11 +179,7 @@ export function spaceReviewEvidence(
     throw new TypeError("Invalid signature");
   }
   if (key.length !== keyLength) throw new TypeError("Invalid key");
-  return field((w) => {
-    w.bytes(signed);
-    w.bytes(signature);
-    w.bytes(key);
-  });
+  return coseRecord(signed, signature, key);
 }
 
 /** Writes required tags in ascending order. */

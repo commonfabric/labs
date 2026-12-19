@@ -754,7 +754,7 @@ impl Opening {
             }
         }
         let signing_key = if presented.contains(key.did()) {
-            key.did().as_str().as_bytes().to_vec()
+            commonfabric_core_identity::key_thumbprint(key.public_key()).to_vec()
         } else {
             key.public_key().to_vec()
         };

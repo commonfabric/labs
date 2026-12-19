@@ -34,7 +34,7 @@ export type Open = Session & {
   clientNonce: Bytes;
   /**
    * The signer's raw ML-DSA-65 public key, 1,952 bytes. Where the connection
-   * has presented that key before, this is the text of its identifier.
+   * has presented that key before, this is the key's 32-byte thumbprint.
    */
   signingKey: Bytes;
   /** A `COSE_Sign1` that `coseSign1()` wrote, whose signature that key made. */
@@ -130,7 +130,8 @@ const tags = {
 };
 const keyBytes = 1952;
 const signatureBytes = 3309;
-const didBytes = 57;
+/** Size of a key's thumbprint (RFC 9679). */
+const thumbprintBytes = 32;
 /** One key for each link of a chain and one for a read grant. */
 const maxOpenKeys = 5;
 const encoder = new TextEncoder();
@@ -329,8 +330,7 @@ export function decodeControl(bytes: Bytes): Control {
   };
   const signingKey = (tag: number) => {
     const key = field(tag);
-    if (key.length === didBytes) did(tag);
-    else field(tag, keyBytes);
+    if (key.length !== thumbprintBytes) field(tag, keyBytes);
     return key;
   };
   const keys = (tag: number) => {

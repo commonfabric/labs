@@ -27,6 +27,7 @@ import {
   outcomeTarget,
 } from "./codec.ts";
 import { decodeTextEdit, encodeTextEdit } from "./collaborative.ts";
+import { readCoseRecord } from "./cose.ts";
 import {
   decodeMaterialMessage,
   decodeMaterialResponse,
@@ -243,10 +244,10 @@ describe("codec", () => {
         new Uint8Array(3309).fill(1),
         new Uint8Array(1952).fill(2),
       );
-      expect(evidence.slice(0, signed.length)).toEqual(signed);
-      expect(evidence.length).toBe(signed.length + 3309 + 1952);
-      expect(evidence.at(signed.length)).toBe(1);
-      expect(evidence.at(-1)).toBe(2);
+      const record = readCoseRecord(evidence);
+      expect(record.payload).toEqual(signed);
+      expect(record.signature).toEqual(new Uint8Array(3309).fill(1));
+      expect(record.key).toEqual(new Uint8Array(1952).fill(2));
       expect(() =>
         spaceReviewEvidence(
           signed,

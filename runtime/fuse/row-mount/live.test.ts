@@ -72,10 +72,14 @@ describe("row mount connections", () => {
       return response;
     });
     try {
-      // A supplied link ends with its issuer's key, which `open` carries
-      // apart from the link.
+      // A supplied link ends with the byte string of its issuer's key,
+      // which `open` carries apart from the link.
       const links = [1, 2].map((fill) =>
-        new Uint8Array(4 + SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH).fill(fill)
+        Uint8Array.of(
+          ...new Uint8Array(4 + SIGNATURE_LENGTH).fill(fill),
+          ...Uint8Array.fromHex("5907a0"),
+          ...new Uint8Array(PUBLIC_KEY_LENGTH).fill(fill),
+        )
       );
       const chain = links.map((link) => link.toHex());
       await expect(
@@ -85,7 +89,7 @@ describe("row mount connections", () => {
       ).rejects.toThrow("authentication");
       expect(opens).toHaveLength(1);
       expect(opens[0].chain.map((link) => link.toHex())).toEqual(
-        links.map((link) => link.subarray(0, -PUBLIC_KEY_LENGTH).toHex()),
+        links.map((link) => link.subarray(0, -PUBLIC_KEY_LENGTH - 3).toHex()),
       );
       expect(opens[0].keys?.map((key) => key.toHex())).toEqual(
         links.map((link) => link.subarray(-PUBLIC_KEY_LENGTH).toHex()),

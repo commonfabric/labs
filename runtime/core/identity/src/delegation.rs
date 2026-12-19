@@ -172,7 +172,7 @@ impl<K: wire::WireKind> SignedDelegation<K> {
             issuer_key: Box::new(*key.public_key()),
             signature: vec![],
         };
-        link.signature = key.try_sign(&link.signing_bytes()?)?.to_vec();
+        link.signature = key.try_sign(&link.to_be_signed()?)?.to_vec();
         Ok(link)
     }
 
@@ -185,7 +185,7 @@ impl<K: wire::WireKind> SignedDelegation<K> {
         if did_from_public_key(&self.issuer_key) != self.issuer {
             return Err(IdentityError::KeyMismatch);
         }
-        verify_signature(&self.issuer_key, &self.signing_bytes()?, &self.signature)?;
+        verify_signature(&self.issuer_key, &self.to_be_signed()?, &self.signature)?;
         Ok(())
     }
 }
@@ -232,7 +232,7 @@ impl Revocation {
             key: Box::new(*key.public_key()),
             signature: vec![],
         };
-        statement.signature = key.try_sign(&statement.signing_bytes())?.to_vec();
+        statement.signature = key.try_sign(&statement.to_be_signed())?.to_vec();
         Ok(statement)
     }
 
@@ -248,7 +248,7 @@ impl Revocation {
         if did_from_public_key(&self.key) != *signer {
             return Err(IdentityError::KeyMismatch);
         }
-        verify_signature(&self.key, &self.signing_bytes(), &self.signature)?;
+        verify_signature(&self.key, &self.to_be_signed(), &self.signature)?;
         Ok(())
     }
 

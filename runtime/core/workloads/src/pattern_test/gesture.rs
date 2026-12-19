@@ -112,7 +112,7 @@ impl Review {
             "gesture_time": r.issued_at,
         })
         .to_string();
-        let bytes = [b"cf-gesture\n".as_slice(), payload.as_bytes()].concat();
+        let bytes = SignedGesture::to_be_signed(&payload);
         let signature = actor
             .key
             .try_sign_deterministic(&bytes)
@@ -255,7 +255,7 @@ mod tests {
             let payload = data.to_string();
             let signature = actor
                 .key
-                .try_sign_deterministic(&[b"cf-gesture\n".as_slice(), payload.as_bytes()].concat())
+                .try_sign_deterministic(&SignedGesture::to_be_signed(&payload))
                 .unwrap()
                 .to_vec();
             let altered = SignedGesture {

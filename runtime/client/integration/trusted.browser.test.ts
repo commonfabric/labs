@@ -6,6 +6,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { decodeSigned } from "../src/trusted/interaction.ts";
 import { SigningKey } from "../src/identity/mod.ts";
+import { coseToBeSigned } from "../src/protocol/cose.ts";
 import {
   type GuestEvent,
   type Review,
@@ -404,7 +405,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
           payload,
           key: forger.publicKey,
           signature: forger.sign(
-            new TextEncoder().encode("cf-gesture\n" + payload),
+            coseToBeSigned(new TextEncoder().encode("cf-gesture\n" + payload)),
           ),
         };
         expect(await verify()).toBe("Missing");

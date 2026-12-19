@@ -562,7 +562,10 @@ mod native {
     }
 
     fn sign(root: &PlanEndorsement, key: &SigningKey) -> (SuccessionSignature, PublicKey) {
-        signed(key, &root.signing_bytes())
+        signed(
+            key,
+            &commonfabric_core_identity::cose::to_be_signed(&root.signing_bytes()),
+        )
     }
 
     fn trust(f: &Fixture, path: &Path) {
@@ -711,7 +714,16 @@ mod native {
                 .unwrap();
             assert!(
                 space
-                    .revoke_endorsement(&Host, &root, &signed(&other, &root.revocation_bytes()))
+                    .revoke_endorsement(
+                        &Host,
+                        &root,
+                        &signed(
+                            &other,
+                            &commonfabric_core_identity::cose::to_be_signed(
+                                &root.revocation_bytes()
+                            )
+                        )
+                    )
                     .is_err()
             );
             chain(&space);
@@ -727,7 +739,14 @@ mod native {
             let mut store = Store::open(path).unwrap();
             let mut space = UpgradeSpace::open(&mut store, SPACE, lineage).unwrap();
             space
-                .revoke_endorsement(&Host, &root, &signed(&issuer, &root.revocation_bytes()))
+                .revoke_endorsement(
+                    &Host,
+                    &root,
+                    &signed(
+                        &issuer,
+                        &commonfabric_core_identity::cose::to_be_signed(&root.revocation_bytes()),
+                    ),
+                )
                 .unwrap();
             revoked(&space);
             space.endorse(&Host, &root, &sign(&root, &issuer)).unwrap();

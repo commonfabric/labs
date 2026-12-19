@@ -11,7 +11,6 @@ import vectors from "../../../core/identity/tests/vectors/releases.json" with {
 import {
   decodeStatement,
   encodeStatement,
-  PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
   SigningKey,
   signStatement,
@@ -19,9 +18,18 @@ import {
   statementDigest,
   verifyStatement,
 } from "./mod.ts";
+import {
+  coseSign1WithLength,
+  coseToBeSigned,
+  readCoseRecord,
+} from "../protocol/cose.ts";
 
-// A stored statement ends with its signature and then the signer's key.
-const SIGNED_LENGTH = SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH;
+/** Returns where the payload of a statement starts and ends in its bytes. */
+function payloadSpan(record: Uint8Array<ArrayBuffer>) {
+  const { payload } = readCoseRecord(record);
+  const end = coseSign1WithLength(payload.length) - 3 - SIGNATURE_LENGTH;
+  return { start: end - payload.length, end };
+}
 
 const records = new Map(Object.entries(vectors.records));
 const domainLength = "cf-row/follow-v2\0".length;
@@ -39,10 +47,10 @@ describe("releases", () => {
     expect(vectors.cases.length).toBe(52);
     for (const [id, record] of records) {
       const bytes = fixture(id);
-      const payload = bytes.subarray(0, -SIGNED_LENGTH);
+      const { payload, signature, key } = readCoseRecord(bytes);
       const signer = new SigningKey(new Uint8Array(32).fill(record.seed));
-      expect(signer.sign(payload, true).toHex() + signer.publicKey.toHex())
-        .toBe(bytes.subarray(payload.length).toHex());
+      expect(signer.sign(coseToBeSigned(payload), true)).toEqual(signature);
+      expect(signer.publicKey).toEqual(key);
       expect(sha256(bytes).toHex()).toBe(record.digest);
       if (id === "duplicate pair" || id === "unordered") {
         expect(() => decodeStatement(bytes)).toThrow();
@@ -104,14 +112,17 @@ describe("releases", () => {
   for (const c of vectors.cases) {
     it((c.ok ? "accepts " : "rejects ") + c.name, () => {
       let bytes = fixture(c.id);
+      const { start, end } = payloadSpan(bytes);
       switch (c.change) {
         case "":
           break;
         case "signature":
-          bytes[bytes.length - SIGNED_LENGTH] ^= 1;
+          // The first byte of the signature, after the head of its byte
+          // string.
+          bytes[end + 3] ^= 1;
           break;
         case "payload":
-          bytes[bytes.length - SIGNED_LENGTH - 1] ^= 1;
+          bytes[end - 1] ^= 1;
           break;
         case "truncated":
           bytes = bytes.slice(0, -1);
@@ -120,10 +131,10 @@ describe("releases", () => {
           bytes = Uint8Array.fromHex(bytes.toHex() + "00");
           break;
         case "tag":
-          bytes[domainLength] = 255;
+          bytes[start + domainLength] = 255;
           break;
         case "flag":
-          bytes[domainLength + 1 + 114 + 32 + 8] = 2;
+          bytes[start + domainLength + 1 + 114 + 32 + 8] = 2;
           break;
         default:
           throw new Error("Unknown mutation");

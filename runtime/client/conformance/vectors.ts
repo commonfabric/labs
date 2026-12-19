@@ -43,6 +43,10 @@ import {
 } from "../src/identity/mod.ts";
 import {
   type Bytes,
+  COSE_KEY_ITEM_LENGTH,
+  coseRecord,
+  coseSign1WithLength,
+  coseToBeSigned,
   decodeClientMessage,
   decodeControl,
   decodeDescription,
@@ -57,6 +61,7 @@ import {
   encodeOutcomeQuery,
   encodeResolution,
   encodeSettled,
+  readCoseRecord,
 } from "../src/protocol/mod.ts";
 
 /** Shared inputs for clients that supply their own decoders. */
@@ -205,8 +210,9 @@ function statement(
     case undefined:
       return data;
     case "tampered":
-      // The last byte of the signature, which the key follows.
-      data[data.length - PUBLIC_KEY_LENGTH - 1] ^= 1;
+      // The last byte of the signature, which the key's byte string
+      // follows.
+      data[data.length - COSE_KEY_ITEM_LENGTH - 1] ^= 1;
       return data;
     case "trailing":
       return Uint8Array.fromHex(original + "00");
@@ -217,12 +223,20 @@ function statement(
       const legacy = change.startsWith("legacy");
       const proof = proofs[legacy ? change.slice(6) : change];
       if (!proof) throw new Error("Unknown proof fixture");
-      return Uint8Array.fromHex(
-        legacy
-          ? proof
-          : original.slice(0, -2 * (SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH)) +
-            proof,
-      );
+      const other = Uint8Array.fromHex(proof);
+      if (legacy) return other;
+      const { payload } = readCoseRecord(data);
+      if (other.length === SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH) {
+        // Another signature and key take the record's places.
+        return coseRecord(
+          payload,
+          other.subarray(0, SIGNATURE_LENGTH),
+          other.subarray(SIGNATURE_LENGTH),
+        );
+      }
+      // A proof of another form follows the payload as it is.
+      const end = coseSign1WithLength(payload.length) - 3 - SIGNATURE_LENGTH;
+      return Uint8Array.of(...data.subarray(0, end), ...other);
     }
   }
 }
@@ -289,7 +303,10 @@ function checkDelegations() {
       new Uint8Array(32).fill(delegations.keys.indexOf(link.issuer) + 1),
     );
     assertEquals(link.issuerKey, key.publicKey);
-    assertEquals(key.sign(delegationBytes(link), true), link.signature);
+    assertEquals(
+      key.sign(coseToBeSigned(delegationBytes(link)), true),
+      link.signature,
+    );
   }
   for (const hex of Object.values(delegations.records)) {
     assertEquals(

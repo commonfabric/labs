@@ -32,23 +32,43 @@ fn t_ident_13_review_takes_the_empty_context_and_refuses_transition_statements()
     assert_eq!(space_digest(key.did().as_str()), Some(key.did().digest()));
     let cases = &corpus["signatures"];
     let payload = hex::decode(cases[0]["payload"].as_str().unwrap()).unwrap();
+    use commonfabric_core_identity::cose;
+    // A review's evidence is a `COSE_Sign1` over the payload and then the
+    // key, where the two have their lengths.
+    let evidence = |signature: &[u8], held: &[u8]| match (signature.try_into(), held.try_into()) {
+        (Ok(signature), Ok(held)) => cose::evidence(signature, held),
+        _ => [signature, held].concat(),
+    };
     // Of the specification's proofs over this payload, the one made under
-    // the empty ML-DSA context is the only one a review accepts.
+    // the empty ML-DSA context is the only one that verifies. A review
+    // accepts none of them, because each covers the payload itself and a
+    // review's signature covers the `Sig_structure`.
     for index in [0, 6, 7, 11, 15] {
         assert_eq!(cases[index]["payload"], cases[0]["payload"]);
         // A vector holds a key and then a signature, where one holds both.
         let proof = hex::decode(cases[index]["signature"].as_str().unwrap()).unwrap();
         let (held, signature) = proof.split_at(proof.len().min(1952));
-        assert_eq!(
-            surface.verify(&payload, &[signature, held].concat()),
-            index == 15
-        );
+        assert!(!surface.verify(&payload, &evidence(signature, held)));
+        assert!(!surface.verify(&payload, &[signature, held].concat()));
         assert_eq!(
             VerifiedSigner::verify(&ReviewCrypto, key.did().digest(), held, &payload, signature)
                 .is_some(),
             index == 15
         );
     }
+    let signed = cose::to_be_signed(&payload);
+    assert!(surface.verify(
+        &payload,
+        &evidence(&key.try_sign(&signed).unwrap(), key.public_key())
+    ));
+    // The same statement signed in the context of the signer's identifier.
+    assert!(!surface.verify(
+        &payload,
+        &evidence(
+            &key.try_sign_hybrid(&signed).unwrap()[1952..],
+            key.public_key()
+        )
+    ));
     for kind in ["bindingStatements", "replacementStatements"] {
         let statement = &corpus[kind][0];
         let bytes = hex::decode(statement["bytes"].as_str().unwrap()).unwrap();
@@ -72,7 +92,7 @@ fn t_ident_13_succession_signer_requires_its_own_key_and_signature() {
         bundle_hash: None,
         signer,
     };
-    let bytes = claim.signing_bytes().unwrap();
+    let bytes = claim.to_be_signed().unwrap();
     let signature = key.try_sign(&bytes).unwrap();
     let verify = |public: &[u8], signature: &[u8]| {
         VerifiedSigner::verify(&ReviewCrypto, signer, public, &bytes, signature)

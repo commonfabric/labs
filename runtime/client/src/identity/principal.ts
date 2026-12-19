@@ -10,6 +10,9 @@ import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 import { sha256 } from "@commonfabric/content-hash";
 
 import { didFromDigest, parseDid } from "@commonfabric/identity/peer";
+
+import { coseKey } from "../protocol/cose.ts";
+
 export { didFromDigest, parseDid };
 
 const utf8 = new TextEncoder();
@@ -91,6 +94,19 @@ export function didFromPublicKey(publicKey: Uint8Array) {
   return didFromDigest(
     sha256(utf8.encode(didPeer2(publicKey).slice(peer2.length))),
   );
+}
+
+/**
+ * Returns the thumbprint of `publicKey` (RFC 9679): the SHA-256 digest of its
+ * `COSE_Key` with the required members alone. It names a key where a message
+ * refers to one without carrying it. A principal's identifier is a different
+ * digest of the same key, which `didFromPublicKey()` returns.
+ *
+ * @throws {RangeError} If `publicKey` is not as long as an ML-DSA-65 public
+ *   key.
+ */
+export function keyThumbprint(publicKey: Uint8Array) {
+  return new Uint8Array(sha256(coseKey(publicKey)));
 }
 
 function isStatement(payload: Uint8Array) {

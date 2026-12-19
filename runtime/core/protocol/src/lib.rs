@@ -4,7 +4,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub use commonfabric_core_store::schema::admin;
 pub mod argument;
-pub mod cose;
+pub use commonfabric_core_cose as cose;
 pub mod interaction;
 pub mod payload;
 pub mod wire;

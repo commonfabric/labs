@@ -6540,7 +6540,9 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
             review,
             key: signer.public_key().to_vec(),
             signature: signer
-                .try_sign(&space_review_signing_bytes(&review))
+                .try_sign(&commonfabric_core_identity::cose::to_be_signed(
+                    &space_review_signing_bytes(&review),
+                ))
                 .unwrap()
                 .to_vec(),
         };

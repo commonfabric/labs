@@ -19,12 +19,16 @@ describe("encodeSignedGestureEvidence()", () => {
       key,
       signature,
     });
-    const expected = new Uint8Array(13 + 3309 + 1952);
-    expected.set(
-      [2, 0, 0, 0, 8, 123, 34, 195, 169, 34, 58, 49, 125],
+    // A `COSE_Sign1` that carries the purpose and the payload, and then the
+    // key.
+    const expected = Uint8Array.of(
+      ...Uint8Array.fromHex("d28444a1013830a053"),
+      ...new TextEncoder().encode('cf-gesture\n{"é":1}'),
+      ...Uint8Array.fromHex("590ced"),
+      ...signature,
+      ...Uint8Array.fromHex("5907a0"),
+      ...key,
     );
-    expected.set(signature, 13);
-    expected.set(key, 13 + 3309);
     expect(evidence).toEqual(expected);
   });
 

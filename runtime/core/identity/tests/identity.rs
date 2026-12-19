@@ -235,3 +235,27 @@ fn host_randomness_is_used_and_failure_never_falls_back_to_deterministic() {
         Err(IdentityError::RandomnessUnavailable)
     );
 }
+
+#[test]
+fn a_key_thumbprint_is_the_digest_of_the_cose_key_that_the_shared_vector_names() {
+    use sha2::{Digest, Sha256};
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../abi/vectors/open.json")).unwrap();
+    let seed: [u8; 32] = hex::decode(vectors["seed"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let key = SigningKey::from_seed(&seed);
+    let thumbprint = commonfabric_core_identity::key_thumbprint(key.public_key());
+    assert_eq!(hex::encode(thumbprint), vectors["thumbprint"]);
+    // The key type `AKP`, the algorithm ML-DSA-65 and the public key, in the
+    // order the deterministic encoding gives them.
+    let cose_key = [
+        &hex::decode("a30107033830205907a0").unwrap()[..],
+        key.public_key(),
+    ]
+    .concat();
+    assert_eq!(thumbprint[..], Sha256::digest(cose_key)[..]);
+    // The principal's identifier is a different digest of the same key.
+    assert_ne!(thumbprint, key.did().digest());
+}

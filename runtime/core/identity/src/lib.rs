@@ -28,6 +28,7 @@ use sha2::Sha256;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+pub use commonfabric_core_cose as cose;
 pub use did::{
     DID_LEN, MlDsa65Did, PrincipalDigest, did_from_public_key, did_peer2, parse_mldsa65_did,
 };
@@ -380,6 +381,14 @@ pub fn verify_indexed(
     }
     verify_signature(key, payload, signature)?;
     Ok(())
+}
+
+/// Returns the thumbprint of `key` (RFC 9679): the SHA-256 digest of its
+/// `COSE_Key` with the required members alone. It names a key where a message
+/// refers to one without carrying it. A principal's identifier is a different
+/// digest of the same key, which [`did_from_public_key`] returns.
+pub fn key_thumbprint(key: &PublicKey) -> [u8; 32] {
+    sha256(&cose::cose_key(key))
 }
 
 /// Verifies a raw signature with a key that travels apart from it, and

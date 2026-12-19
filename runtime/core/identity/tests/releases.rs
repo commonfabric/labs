@@ -1,7 +1,7 @@
 //! T-FOLLOW-1 checks the row client's exact envelopes, signatures and verdicts.
 
 use commonfabric_core_identity::{
-    PRINCIPAL_SIGNATURE_LEN, PUBLIC_KEY_LEN, SigningKey,
+    PUBLIC_KEY_LEN, SigningKey, cose,
     releases::{Action, SignedStatement, Statement, verify_statement},
 };
 use serde::Deserialize;
@@ -56,7 +56,7 @@ fn a_statement_is_refused_beside_another_key_or_under_the_did_context() {
         let key = SigningKey::from_seed(&[record.seed; 32]);
         let mut contextual = signed.clone();
         contextual.signature = key
-            .try_sign_hybrid_deterministic(&signed.statement.signing_bytes().unwrap())
+            .try_sign_hybrid_deterministic(&signed.statement.to_be_signed().unwrap())
             .unwrap()[PUBLIC_KEY_LEN..]
             .to_vec();
         assert!(
@@ -73,15 +73,15 @@ fn t_follow_1_shared_statements() {
     let mut records = BTreeMap::new();
     for (id, record) in corpus.records {
         let bytes = hex::decode(record.bytes).unwrap();
-        let (payload, proof) = bytes.split_at(bytes.len() - PRINCIPAL_SIGNATURE_LEN);
+        let (payload, signature, signer) = cose::read_record(&bytes).unwrap();
         let key = SigningKey::from_seed(&[record.seed; 32]);
         assert_eq!(
-            [
-                &key.try_sign_deterministic(payload).unwrap()[..],
+            (signature, signer),
+            (
+                &key.try_sign_deterministic(&cose::to_be_signed(payload))
+                    .unwrap(),
                 key.public_key()
-            ]
-            .concat(),
-            proof,
+            ),
             "{id}"
         );
         assert_eq!(hex::encode(Sha256::digest(&bytes)), record.digest);
@@ -127,17 +127,21 @@ fn t_follow_1_shared_statements() {
     assert_eq!(u.position, u64::MAX);
     for c in corpus.cases {
         let mut bytes = records[&c.id].clone();
-        let end = bytes.len() - PRINCIPAL_SIGNATURE_LEN;
+        // The payload sits between the head of its byte string and the
+        // head of the signature's.
+        let (payload, ..) = cose::read_record(&bytes).unwrap();
+        let end = cose::sign1_with_len(payload.len()) - 3 - cose::SIGNATURE_BYTES;
+        let start = end - payload.len();
         match c.change.as_str() {
             "" => {}
-            "signature" => bytes[end] ^= 1,
+            "signature" => bytes[end + 3] ^= 1,
             "payload" => bytes[end - 1] ^= 1,
             "truncated" => {
                 bytes.pop();
             }
             "trailing" => bytes.push(0),
-            "tag" => bytes[b"cf-row/follow-v2\0".len()] = 255,
-            "flag" => bytes[b"cf-row/follow-v2\0".len() + 1 + 114 + 32 + 8] = 2,
+            "tag" => bytes[start + b"cf-row/follow-v2\0".len()] = 255,
+            "flag" => bytes[start + b"cf-row/follow-v2\0".len() + 1 + 114 + 32 + 8] = 2,
             _ => panic!("unknown mutation"),
         }
         let prior = (!c.previous.is_empty())

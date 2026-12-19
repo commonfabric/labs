@@ -6,6 +6,7 @@ import {
   type Delegation,
   encodeDetachedDelegation,
   encodeScope,
+  keyThumbprint,
   proveOpen,
   proveRenewal,
   type Scope,
@@ -134,7 +135,7 @@ class Opening {
       clientKind: "row",
       clientNonce: this.nonce,
       signingKey: presented.has(this.key.did)
-        ? new TextEncoder().encode(this.key.did)
+        ? keyThumbprint(publicKey)
         : publicKey,
       signature: proof,
       ...interactionFeatures(

@@ -242,7 +242,7 @@ fn t_conn_14_a_connection_presents_each_key_once() {
     let link = issue(1, 2, Kind::Represents, Scope::ALL, 10, Some(120010));
     let first = open(2, std::slice::from_ref(&link), None, b"nonce");
     let mut further = first.clone();
-    further.signing_key = did(2).as_str().as_bytes().to_vec();
+    further.signing_key = commonfabric_core_identity::key_thumbprint(key(2).public_key()).to_vec();
     further.keys.clear();
     let verify = |m: &Open, keys: &mut Keys| {
         verify_further_open(&key(99), m, keys, b"nonce", Some(&policy), 10)

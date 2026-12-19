@@ -4358,7 +4358,7 @@ async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
     let payload=json!({"plan_hash":plan,"template_hash":template,"action_node":"confirm","instance":instance,"owning_row":instance,"positions":{"space":1},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(challenge.nonce),"gesture_time":now()}).to_string();
     let proof = |signer| {
         let signature = key(signer)
-            .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+            .try_sign(&commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload))
             .unwrap()
             .to_vec();
         commonfabric_core_kernel::trusted::SignedGesture {

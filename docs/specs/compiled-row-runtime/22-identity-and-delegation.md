@@ -31,9 +31,26 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   defines the ML-DSA-65 identifier. A signature by a principal is the raw
   3,309-byte ML-DSA-65 signature and nothing else. A statement that has to
   supply its signer's 1,952-byte public key carries the key as a field of
-  its own. Where one byte string holds both, the signature comes first
-  and the key follows it, and no byte string holds a key followed by its
-  signature. On an
+  its own. A record that stands alone holds its signed statement in a
+  `COSE_Sign1` of RFC 9052, in the single encoding
+  [CONN-8](17-connection-and-compatibility.md#opening-a-session) gives
+  one: tagged, with the algorithm alone in its protected header and an
+  empty unprotected header. A delegation, a revocation, a release
+  statement, an upgrade record, a succession statement, an endorsement of
+  a plan and its revocation, the evidence of a reviewed space verb, and the
+  evidence of a gesture each carry their statement as the payload. The
+  evidence of a reviewed installation leaves the payload out, as `open`
+  does. The signature covers the `Sig_structure` of the header and the
+  payload with no external data. The signer's key is never inside the
+  `COSE_Sign1`. Where the record supplies it, the key follows as a byte
+  string of its own, and no byte string holds a key followed by its
+  signature. A reader accepts each length in its shortest form and in no
+  other, so a signed statement has one sequence of bytes and one digest.
+  Where a message refers to a key that it does not carry, it names the key
+  by its _thumbprint_ (RFC 9679): the SHA-256 digest of the key's
+  `COSE_Key` with the key type, the algorithm and the public key alone, as
+  RFC 9964 lays them out. A principal's identifier is a different digest of
+  the same key and names the principal everywhere else. On an
   authenticated session or in a space's batch log, a _key-indexed session
   signature_ pairs a `session_slot` ([CONN-26](17-connection-and-compatibility.md))
   or `signer_id` ([STORE-86](06-store-and-commit.md)) with the same raw
@@ -46,8 +63,9 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   ([TOOL-34](27-tool-providers.md)), which this engine makes and never
   verifies. Where the engine reads a stored release statement, upgrade
   record, succession statement, endorsement or forwarded revocation in an
-  earlier version of its format, which was signed that way, it refuses the
-  record and logs a warning that says so. The signed
+  earlier version of its format, which was signed that way, or a replay
+  record that names its signer by a digest of the key's bytes, it refuses
+  the record and logs a warning that says so. The signed
   bytes do not name the signer for the signature's
   sake: the signer is the key the signature verifies with, and its
   identifier is derived from that key. One identity library
@@ -70,7 +88,7 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   delegation, a revocation, and a server's description) carry their
   signer's public key beside the signature, as IDENT-1 lays the two out.
   `open` carries the signing key's public key and its signature as
-  separate fields, and names by its identifier a key the connection has
+  separate fields, and names by its thumbprint a key the connection has
   presented
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)).
   Session events, installing `save` messages, batch seals, and gesture
@@ -113,12 +131,14 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Signature | By the issuer's key (IDENT-1), alone |
   | Issuer's key | The public key that the issuer's identifier is derived from. The signature does not cover it |
 
-  The signature covers the purpose `cf-row/delegation-v2` and every part
-  ahead of the signature. A verifier derives an identifier from the
+  The statement is the purpose `cf-row/delegation-v2` and every part
+  ahead of the signature. A delegation is a `COSE_Sign1` that carries the
+  statement (IDENT-1), and the signature covers its `Sig_structure`. A
+  verifier derives an identifier from the
   issuer's key and refuses the delegation where that identifier differs
   from the issuer, then verifies the signature with that key.
 
-  A delegation is stored, recorded, and passed on with its signature and
+  A delegation is stored, recorded, and passed on as that `COSE_Sign1` and
   then its issuer's key. In `open`, on a connection that has the key, it is
   sent without the key
   ([CONN-8](17-connection-and-compatibility.md#opening-a-session)). A

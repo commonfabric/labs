@@ -121,7 +121,7 @@ async fn t_read_9_and_t_effect_18() {
         })
         .to_string();
         let signature = key(1)
-            .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+            .try_sign(&commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload))
             .unwrap()
             .to_vec();
         m.evidence = Some(

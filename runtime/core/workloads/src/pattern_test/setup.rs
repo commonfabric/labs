@@ -72,7 +72,9 @@ impl Actor {
             gesture_time_ms: START,
             surface: ReviewSurface::Terminal,
         };
-        let bytes = space::space_review_signing_bytes(&review);
+        let bytes = commonfabric_core_identity::cose::to_be_signed(
+            &space::space_review_signing_bytes(&review),
+        );
         let signature = self
             .key
             .try_sign_deterministic(&bytes)

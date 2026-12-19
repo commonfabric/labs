@@ -110,11 +110,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "commonfabric-core-cose"
+version = "0.0.0"
+
+[[package]]
 name = "commonfabric-core-identity"
 version = "0.0.0"
 dependencies = [
  "bip39",
  "bs58",
+ "commonfabric-core-cose",
  "fips204",
  "getrandom",
  "hkdf",
@@ -129,6 +134,7 @@ dependencies = [
 name = "commonfabric-core-ir"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-cose",
  "commonfabric-core-oplib",
  "hmac",
  "sha2",
@@ -138,6 +144,7 @@ dependencies = [
 name = "commonfabric-core-kernel"
 version = "0.0.0"
 dependencies = [
+ "commonfabric-core-cose",
  "hex",
  "http",
  "serde",

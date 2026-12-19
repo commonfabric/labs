@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     MAX_DELEGATION_CHAIN_LEN,
-    delegation::wire::{MAX_BYTES, MAX_ITEMS, Reader, signed},
+    delegation::wire::{MAX_BYTES, MAX_ITEMS, Reader, fits, key, open, signed},
 };
 
 const DOMAIN: &[u8] = b"cf-row/follow-v2\0";
@@ -46,7 +46,14 @@ fn pairs(out: &mut Vec<u8>, items: &[(u32, u32)]) -> Result<()> {
 }
 
 impl Statement {
-    /// Returns exactly the domain and fields covered by the signature.
+    /// Returns what the signature covers: the `Sig_structure` of the
+    /// `COSE_Sign1` whose payload is [`Self::signing_bytes`].
+    pub fn to_be_signed(&self) -> Result<Vec<u8>> {
+        Ok(crate::cose::to_be_signed(&self.signing_bytes()?))
+    }
+
+    /// Returns the domain and the fields, which are the payload of the
+    /// statement's `COSE_Sign1`.
     pub fn signing_bytes(&self) -> Result<Vec<u8>> {
         let (tag, authority, space, lineage, number) = match self {
             Self::Publication(p) => (
@@ -140,7 +147,7 @@ impl Statement {
                 out.extend(u.position.to_le_bytes());
             }
         }
-        if out.len() + crate::SIGNATURE_LEN + crate::PUBLIC_KEY_LEN > MAX_BYTES {
+        if !fits(out.len()) {
             return Err(Invalid);
         }
         Ok(out)
@@ -218,7 +225,7 @@ fn read_action(r: &mut Reader<'_>, tag: u8) -> Result<Action> {
 
 impl SignedStatement {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        signed(self.statement.signing_bytes()?, &self.signature, &self.key).map_err(|_| Invalid)
+        signed(&self.statement.signing_bytes()?, &self.signature, &self.key).map_err(|_| Invalid)
     }
 
     /// Rejects noncanonical fields and trailing bytes before verification.
@@ -227,7 +234,8 @@ impl SignedStatement {
     }
 
     fn read(bytes: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(bytes, DOMAIN)?;
+        let (payload, signature, rest) = open(bytes)?;
+        let mut r = Reader::new(payload, DOMAIN)?;
         let tag = r.byte()?;
         let authority = r.did()?;
         let space = r.did()?;
@@ -268,10 +276,10 @@ impl SignedStatement {
                 action: read_action(&mut r, tag)?,
             })
         };
-        let (signature, key) = r.signed()?;
+        r.end()?;
         let result = Self {
             statement,
-            key,
+            key: key(rest)?,
             signature,
         };
         if result.encode()? != bytes {

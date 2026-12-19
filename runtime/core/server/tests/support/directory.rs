@@ -319,7 +319,7 @@ fn evidence_on(
     args: &[u8],
     nonce: [u8; 32],
 ) -> Vec<u8> {
-    let mut bytes = space_review_signing_bytes(&core::Review {
+    let payload = space_review_signing_bytes(&core::Review {
         space_id: space,
         verb_id: verb,
         args_digest: content_hash(args),
@@ -327,10 +327,10 @@ fn evidence_on(
         gesture_time_ms: now() as i64,
         surface,
     });
-    let signature = key(signer).try_sign(&bytes).unwrap();
-    bytes.extend(signature);
-    bytes.extend(key(signer).public_key());
-    bytes
+    let signature = key(signer)
+        .try_sign(&commonfabric_core_identity::cose::to_be_signed(&payload))
+        .unwrap();
+    commonfabric_core_identity::cose::record(&payload, &signature, key(signer).public_key())
 }
 
 fn event(

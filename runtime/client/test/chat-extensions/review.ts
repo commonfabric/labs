@@ -9,6 +9,7 @@ import type { Page } from "playwright-core";
 import { sha256 } from "@commonfabric/content-hash";
 
 import { parseDid, verifySignature } from "../../src/identity/mod.ts";
+import { coseToBeSigned } from "../../src/protocol/cose.ts";
 import { ReviewBook } from "../../src/trusted/mod.ts";
 
 /** Checks the approved bytes, native cancel and substitution of either value. */
@@ -61,7 +62,7 @@ export async function reviewControl(page: Page, did: string, plan: string) {
     expect(
       verifySignature(
         result.key,
-        encoder.encode("cf-gesture\n" + result.payload),
+        coseToBeSigned(encoder.encode("cf-gesture\n" + result.payload)),
         result.signature,
       ),
     ).toBe(did);

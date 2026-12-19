@@ -90,7 +90,7 @@ impl SpaceInstance {
             crypto,
             session.session_signing_key,
             &evidence.key,
-            &bytes,
+            &commonfabric_core_identity::cose::to_be_signed(&bytes),
             &evidence.signature,
         )
         .ok_or_else(invalid)?;

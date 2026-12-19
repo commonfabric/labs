@@ -142,7 +142,7 @@ fn t_space_12_native_grant_signing_bytes() {
         admin::{
             PrincipalId, Review, Role, SpaceVerb, Subject, Surface, space_review_signing_bytes,
         },
-        space::{PROOF_BYTES, decode_evidence},
+        space::decode_evidence,
     };
 
     let grant = SpaceVerb::Grant(Subject::Principal(PrincipalId([2; 32])), Role::Reader);
@@ -156,9 +156,11 @@ fn t_space_12_native_grant_signing_bytes() {
     };
     let mut bytes = space_review_signing_bytes(&review);
     assert_eq!(hex::encode(&bytes), corpus()["spaces"]["nativeGrant"]);
-    let surface = bytes.len() - 1;
-    bytes.extend([0; PROOF_BYTES]);
-    assert_eq!(decode_evidence(&bytes).unwrap().review, review);
-    bytes[surface] = 4;
-    assert!(decode_evidence(&bytes).is_none());
+    let evidence =
+        |bytes: &[u8]| commonfabric_core_identity::cose::record(bytes, &[0; 3309], &[0; 1952]);
+    assert_eq!(decode_evidence(&evidence(&bytes)).unwrap().review, review);
+    *bytes.last_mut().unwrap() = 4;
+    assert!(decode_evidence(&evidence(&bytes)).is_none());
+    // The statement and the proof with no `COSE_Sign1` around them.
+    assert!(decode_evidence(&[&bytes[..], &[0; 3309 + 1952]].concat()).is_none());
 }

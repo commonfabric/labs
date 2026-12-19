@@ -1738,8 +1738,11 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         retry_key: None,
         plan_hash: executable_hash(&plan).unwrap().0,
         arguments: vec![],
-        // The signature and then the signer's key.
-        evidence: Some([&signer.try_sign(&reviewed)?[..], signer.public_key()].concat()),
+        // A `COSE_Sign1` over the reviewed row, and then the signer's key.
+        evidence: Some(commonfabric_core_identity::cose::evidence(
+            &signer.try_sign(&commonfabric_core_identity::cose::to_be_signed(&reviewed))?,
+            signer.public_key(),
+        )),
         admitted_at_ms: 0,
         random_seed: [0; 32],
     };
@@ -1757,11 +1760,9 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         let (signature, key) = event
             .evidence
             .as_deref()
-            .and_then(|evidence| {
-                evidence.split_at_checked(commonfabric_core_identity::SIGNATURE_LEN)
-            })
+            .and_then(commonfabric_core_identity::cose::read_evidence)
             .ok_or(RefusalReason::Fault)?;
-        let key = key.try_into().map_err(|_| RefusalReason::Fault)?;
+        let payload = commonfabric_core_identity::cose::to_be_signed(&payload);
         commonfabric_core_identity::verify_signature(key, &payload, signature)
             .ok()
             .filter(|signer| signer.digest() == event.principal)

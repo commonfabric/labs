@@ -17,7 +17,7 @@ pub fn record(
         crypto,
         claim.signer,
         &statement.key,
-        &claim.signing_bytes()?,
+        &claim.to_be_signed()?,
         &statement.signature,
     )
     .ok_or(binding::Error::Format("Invalid succession signature"))?;

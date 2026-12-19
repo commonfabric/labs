@@ -698,8 +698,13 @@ mod tests {
         );
         assert_ne!(session.acting.principal, session.signing_key);
         let payload = b"cf-gesture\nreview";
-        let evidence =
-            |key: &SigningKey| [&key.try_sign(payload).unwrap()[..], key.public_key()].concat();
+        let evidence = |key: &SigningKey| {
+            commonfabric_core_identity::cose::evidence(
+                &key.try_sign(&commonfabric_core_identity::cose::to_be_signed(payload))
+                    .unwrap(),
+                key.public_key(),
+            )
+        };
         assert!(session.verify(payload, &evidence(&device)));
         assert!(!session.verify(payload, &evidence(&person)));
         let vectors: serde_json::Value = serde_json::from_str(include_str!(

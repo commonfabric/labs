@@ -9,6 +9,15 @@ import {
   MAX_FRAME_BYTES,
 } from "../protocol/binary.ts";
 import {
+  COSE_KEY_ITEM_LENGTH,
+  coseRecord,
+  coseRecordLength,
+  coseSign1With,
+  coseToBeSigned,
+  readCoseKeyItem,
+  readCoseSign1With,
+} from "../protocol/cose.ts";
+import {
   parseDid,
   PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
@@ -130,6 +139,28 @@ function reader(bytes: Bytes, domain: Bytes) {
   const r = new FrameReader(bytes, "payload");
   requireValid(domain.every((b) => b === r.u8()));
   return r;
+}
+
+/**
+ * Returns the payload and the signature of a record's `COSE_Sign1`, and the
+ * bytes after it, which hold the key where the record carries one.
+ */
+function open(bytes: Bytes) {
+  try {
+    return readCoseSign1With(bytes);
+  } catch {
+    throw new TypeError("Invalid delegation or revocation");
+  }
+}
+
+/** Returns the key that ends a record. */
+function endingKey(rest: Bytes) {
+  requireValid(rest.length === COSE_KEY_ITEM_LENGTH);
+  try {
+    return readCoseKeyItem(rest);
+  } catch {
+    throw new TypeError("Invalid delegation or revocation");
+  }
 }
 
 /** Compares raw lineage bytes first and UTF-8 export names second. */
@@ -279,35 +310,36 @@ export function delegationBytes(link: Unsigned) {
   w.bool(link.expires !== undefined);
   if (link.expires !== undefined) w.u64(link.expires);
   const bytes = w.finish();
-  requireValid(
-    bytes.length + SIGNATURE_LENGTH + PUBLIC_KEY_LENGTH <= MAX_FRAME_BYTES,
-  );
+  requireValid(coseRecordLength(bytes.length) <= MAX_FRAME_BYTES);
   return bytes;
 }
 
-/** Appends the signature, alone, and then the key that made it. */
-function signed(bytes: Bytes, signature: Bytes, key: Bytes) {
-  const w = new FrameWriter("payload");
-  w.bytes(bytes);
-  w.bytes(fixed(signature, SIGNATURE_LENGTH));
-  w.bytes(fixed(key, PUBLIC_KEY_LENGTH));
-  return w.finish();
+/**
+ * Writes the `COSE_Sign1` that carries `payload`, and then the key that
+ * signed it.
+ */
+function signed(payload: Bytes, signature: Bytes, key: Bytes) {
+  return coseRecord(
+    payload,
+    fixed(signature, SIGNATURE_LENGTH),
+    fixed(key, PUBLIC_KEY_LENGTH),
+  );
 }
 
-/** Appends the fixed-width signature and then the issuer's key. */
+/** Writes the `COSE_Sign1` and then the issuer's key. */
 export function encodeDelegation(link: Delegation) {
   return signed(delegationBytes(link), link.signature, link.issuerKey);
 }
 
 /**
- * Encodes for a reader that already holds the issuer's key: the signed bytes
- * and then the signature, with no key after it.
+ * Encodes for a reader that already holds the issuer's key: the
+ * `COSE_Sign1` alone, with no key after it.
  */
 export function encodeDetachedDelegation(link: Delegation) {
-  const w = new FrameWriter("payload");
-  w.bytes(delegationBytes(link));
-  w.bytes(fixed(link.signature, SIGNATURE_LENGTH));
-  return w.finish();
+  return coseSign1With(
+    delegationBytes(link),
+    fixed(link.signature, SIGNATURE_LENGTH),
+  );
 }
 
 /** Reads one complete signed statement without granting authority. */
@@ -332,11 +364,12 @@ function readDelegation(
   bytes: Bytes,
   keyOf?: (issuer: string) => Bytes | undefined,
 ): Delegation {
-  const r = reader(bytes, delegationDomain);
+  const { payload, signature, rest } = open(bytes);
+  const r = reader(payload, delegationDomain);
   const id = r.bytes(16);
   const issuer = did(decoder.decode(r.bytes(57)));
   const held = keyOf?.(issuer);
-  requireValid(!keyOf || held !== undefined);
+  requireValid(!keyOf || (held !== undefined && rest.length === 0));
   const link: Delegation = {
     id,
     issuer,
@@ -345,8 +378,8 @@ function readDelegation(
     scope: decodeScope(r.blob()),
     notBefore: r.u64(),
     expires: r.bool() ? r.u64() : undefined,
-    signature: r.bytes(SIGNATURE_LENGTH),
-    issuerKey: fixed(held ?? r.bytes(PUBLIC_KEY_LENGTH), PUBLIC_KEY_LENGTH),
+    signature,
+    issuerKey: fixed(held ?? endingKey(rest), PUBLIC_KEY_LENGTH),
   };
   requireValid(r.rest().length === 0);
   validateDelegation(link);
@@ -358,9 +391,12 @@ function readDelegation(
  * without reading its fields.
  */
 export function detachDelegation(bytes: Bytes) {
-  const at = bytes.length - PUBLIC_KEY_LENGTH;
+  const at = bytes.length - COSE_KEY_ITEM_LENGTH;
   requireValid(at >= SIGNATURE_LENGTH);
-  return { statement: bytes.slice(0, at), issuerKey: bytes.slice(at) };
+  return {
+    statement: bytes.slice(0, at),
+    issuerKey: endingKey(bytes.subarray(at)).slice(),
+  };
 }
 
 /**
@@ -379,7 +415,7 @@ export function issueDelegation(
   return {
     ...link,
     issuerKey: key.publicKey,
-    signature: key.sign(delegationBytes(link)),
+    signature: key.sign(coseToBeSigned(delegationBytes(link))),
   };
 }
 
@@ -420,7 +456,11 @@ export function verifyDelegation(link: Delegation, time: bigint) {
     (link.expires === undefined || time < link.expires) &&
     // The key travels apart from the signed bytes, so it has to be the one
     // the issuer's identifier is derived from.
-    verifySignature(link.issuerKey, delegationBytes(link), link.signature) ===
+    verifySignature(
+        link.issuerKey,
+        coseToBeSigned(delegationBytes(link)),
+        link.signature,
+      ) ===
       link.issuer;
 }
 
@@ -466,11 +506,11 @@ export function signRevocation(
     issuer,
     target,
     key: key.publicKey,
-    signature: key.sign(revocationBytes({ issuer, target })),
+    signature: key.sign(coseToBeSigned(revocationBytes({ issuer, target }))),
   };
 }
 
-/** Appends the revoker's signature and then its key. */
+/** Writes the `COSE_Sign1` and then the revoker's key. */
 export function encodeRevocation(statement: Revocation) {
   return signed(
     revocationBytes(statement),
@@ -481,13 +521,16 @@ export function encodeRevocation(statement: Revocation) {
 
 /** Reads one revocation without applying it. */
 export function decodeRevocation(bytes: Bytes): Revocation {
-  const r = reader(bytes, revocationDomain);
-  return {
+  const { payload, signature, rest } = open(bytes);
+  const r = reader(payload, revocationDomain);
+  const record = {
     issuer: did(decoder.decode(r.bytes(57))),
     target: r.bool() ? did(decoder.decode(r.bytes(57))) : r.bytes(16),
-    signature: r.bytes(SIGNATURE_LENGTH),
-    key: fixed(r.rest(), PUBLIC_KEY_LENGTH),
+    signature,
+    key: endingKey(rest),
   };
+  requireValid(r.rest().length === 0);
+  return record;
 }
 
 /** Matches an already admitted home-space record against a link. */
@@ -621,6 +664,10 @@ export function verifyRevocation(
   const signer = chain.at(-1)?.delegate ?? record.issuer;
   const authority = verifyChain(chain, signer, undefined, time, revoked);
   return !authority.actsFor && authority.principal === record.issuer &&
-    verifySignature(record.key, revocationBytes(record), record.signature) ===
+    verifySignature(
+        record.key,
+        coseToBeSigned(revocationBytes(record)),
+        record.signature,
+      ) ===
       signer;
 }

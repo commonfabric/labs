@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Label, can_write, join_labels};
 
+use commonfabric_core_cose as cose;
+
 pub mod interaction;
 
 // RULING-PENDING(LABEL-97).
@@ -33,49 +35,48 @@ pub struct SignedGesture {
 }
 
 impl SignedGesture {
-    const SIGNATURE_BYTES: usize = 3309;
-    const KEY_BYTES: usize = 1952;
-    // The signature and then the key end the binary form.
-    const PROOF_BYTES: usize = Self::SIGNATURE_BYTES + Self::KEY_BYTES;
-    const TAG: u8 = 2;
-    const HEADER_BYTES: usize = 5;
+    /// The purpose that opens the signed statement, ahead of the payload.
+    const PURPOSE: &[u8] = b"cf-gesture\n";
     // Bound allocation by the row protocol's frame limit.
     const MAX_BYTES: usize = 16 * 1024 * 1024 + 64;
 
-    /// Encodes the tag, big-endian UTF-8 byte count, exact signed payload,
-    /// fixed-width signature and fixed-width key. Invalid or oversized inputs
-    /// yield no frame.
+    fn statement(&self) -> Vec<u8> {
+        [Self::PURPOSE, self.payload.as_bytes()].concat()
+    }
+
+    /// Returns what the signature of a gesture with `payload` covers: the
+    /// `Sig_structure` of the `COSE_Sign1` whose payload is the purpose and
+    /// then `payload`.
+    pub fn to_be_signed(payload: &str) -> Vec<u8> {
+        cose::to_be_signed(&[Self::PURPOSE, payload.as_bytes()].concat())
+    }
+
+    /// Encodes the `COSE_Sign1` that carries the purpose and the exact
+    /// payload, and then the key. Invalid or oversized inputs yield no frame.
     pub fn encode_evidence(&self) -> Vec<u8> {
-        if self.signature.len() != Self::SIGNATURE_BYTES
-            || self.key.len() != Self::KEY_BYTES
-            || self.payload.is_empty()
-            || self.payload.len() > Self::MAX_BYTES - Self::HEADER_BYTES - Self::PROOF_BYTES
+        let (Ok(signature), Ok(key)) = (
+            self.signature.as_slice().try_into(),
+            self.key.as_slice().try_into(),
+        ) else {
+            return Vec::new();
+        };
+        if self.payload.is_empty()
+            || self.payload.len() > Self::MAX_BYTES
+            || cose::record_len(Self::PURPOSE.len() + self.payload.len()) > Self::MAX_BYTES
         {
             return Vec::new();
         }
-        let mut bytes =
-            Vec::with_capacity(Self::HEADER_BYTES + self.payload.len() + Self::PROOF_BYTES);
-        bytes.push(Self::TAG);
-        bytes.extend_from_slice(&(self.payload.len() as u32).to_be_bytes());
-        bytes.extend_from_slice(self.payload.as_bytes());
-        bytes.extend_from_slice(&self.signature);
-        bytes.extend_from_slice(&self.key);
-        bytes
+        cose::record(&self.statement(), signature, key)
     }
 
     /// Returns the payload, the signature and the key.
     fn binary_parts(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
-        if bytes.len() > Self::MAX_BYTES || bytes.first() != Some(&Self::TAG) {
+        if bytes.len() > Self::MAX_BYTES {
             return None;
         }
-        let (header, body) = bytes.split_at_checked(Self::HEADER_BYTES)?;
-        let len = u32::from_be_bytes(header[1..].try_into().ok()?) as usize;
-        let (payload, proof) = body.split_at_checked(len)?;
-        if payload.is_empty() || proof.len() != Self::PROOF_BYTES {
-            return None;
-        }
-        let (signature, key) = proof.split_at(Self::SIGNATURE_BYTES);
-        Some((payload, signature, key))
+        let (statement, signature, key) = cose::read_record(bytes)?;
+        let payload = statement.strip_prefix(Self::PURPOSE)?;
+        (!payload.is_empty()).then_some((payload, &signature[..], &key[..]))
     }
 
     /// Borrows the binary payload for challenge lookup. A caller must verify
@@ -94,8 +95,8 @@ impl SignedGesture {
         if bytes.first() == Some(&b'{') && bytes.len() <= Self::MAX_BYTES {
             let signed: Self = serde_json::from_slice(bytes).ok()?;
             return (!signed.payload.is_empty()
-                && signed.signature.len() == Self::SIGNATURE_BYTES
-                && signed.key.len() == Self::KEY_BYTES)
+                && signed.signature.len() == cose::SIGNATURE_BYTES
+                && signed.key.len() == cose::KEY_BYTES)
                 .then_some(signed);
         }
         let (payload, signature, key) = Self::binary_parts(bytes)?;
@@ -250,8 +251,12 @@ pub fn commit(
     request: Request<'_>,
 ) -> Result<(), Refusal> {
     let signed = request.gesture.ok_or(Refusal::Missing)?;
-    let bytes = [b"cf-gesture\n".as_slice(), signed.payload.as_bytes()].concat();
-    if !crypto.verify_principal(request.key, &signed.key, &bytes, &signed.signature) {
+    if !crypto.verify_principal(
+        request.key,
+        &signed.key,
+        &SignedGesture::to_be_signed(&signed.payload),
+        &signed.signature,
+    ) {
         return Err(Refusal::Signature);
     }
     let e = crypto.decode(&signed.payload).ok_or(Refusal::Missing)?;
@@ -409,9 +414,17 @@ mod tests {
         .unwrap();
         assert!(json.len() > 18_000);
         assert!(binary.len() < 6_000);
-        assert_eq!(&binary[..13], b"\x02\0\0\0\x08{\"\xc3\xa9\":1}");
-        assert_eq!(binary[13..13 + 3309], gesture.signature);
-        assert_eq!(binary[13 + 3309..], gesture.key);
+        // A `COSE_Sign1` that carries the purpose and the payload, and then
+        // the key.
+        assert_eq!(
+            binary[..9],
+            [0xd2, 0x84, 0x44, 0xa1, 0x01, 0x38, 0x30, 0xa0, 0x53]
+        );
+        assert_eq!(&binary[9..28], b"cf-gesture\n{\"\xc3\xa9\":1}");
+        assert_eq!(binary[28..31], [0x59, 0x0c, 0xed]);
+        assert_eq!(binary[31..31 + 3309], gesture.signature);
+        assert_eq!(binary[31 + 3309..][..3], [0x59, 0x07, 0xa0]);
+        assert_eq!(binary[34 + 3309..], gesture.key);
         assert!(matches!(
             SignedGesture::evidence_payload(&binary),
             Some(std::borrow::Cow::Borrowed(_))
@@ -439,14 +452,17 @@ mod tests {
         for end in 0..bytes.len() {
             assert!(SignedGesture::decode_evidence(&bytes[..end]).is_none());
         }
-        for (index, value) in [(0, 1), (4, 1), (4, 3), (5, 0xff)] {
+        // The tag, the unprotected header, the head of the payload, and the
+        // purpose.
+        for (index, value) in [(0, 0xd1), (7, 0xa1), (8, 0x42), (9, b'x')] {
             let mut wrong = bytes.clone();
             wrong[index] = value;
             assert!(SignedGesture::decode_evidence(&wrong).is_none());
         }
         bytes.push(0);
         assert!(SignedGesture::decode_evidence(&bytes).is_none());
-        bytes[1..5].copy_from_slice(&u32::MAX.to_be_bytes());
+        bytes.pop();
+        bytes[8] = 0x5a;
         assert!(SignedGesture::decode_evidence(&bytes).is_none());
         assert!(
             SignedGesture::decode_evidence(br#"{"payload":"{}","key":[],"signature":[]}"#)
@@ -456,10 +472,13 @@ mod tests {
 
     #[test]
     fn rejects_oversized_gestures_even_when_the_declared_length_matches() {
-        let mut bytes = vec![0; SignedGesture::MAX_BYTES + 1];
-        let len = (bytes.len() - 5 - 5261) as u32;
-        bytes[0] = 2;
-        bytes[1..5].copy_from_slice(&len.to_be_bytes());
+        let payload = vec![b' '; SignedGesture::MAX_BYTES];
+        let bytes = cose::record(
+            &[SignedGesture::PURPOSE, &payload].concat(),
+            &[0; 3309],
+            &[0; 1952],
+        );
+        assert!(bytes.len() > SignedGesture::MAX_BYTES);
         assert!(SignedGesture::decode_evidence(&bytes).is_none());
         assert!(SignedGesture::evidence_payload(&bytes).is_none());
     }

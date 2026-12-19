@@ -1130,16 +1130,23 @@ impl Wire for Component {
     }
 }
 
-// RULING-PENDING(LABEL-97). The wire frame is the signed payload followed
-// by the ML-DSA-65 signature and then the signer's key. The prefix separates
-// it from gestures.
+// RULING-PENDING(LABEL-97). The wire frame is a `COSE_Sign1` that carries the
+// payload, and then the signer's key. The prefix separates the payload from
+// gestures.
 const SUCCESSION_DOMAIN: &[u8] = b"cf-succession-v2\n";
-// The purpose of the earlier version, whose frame held the key ahead of
-// the signature.
+// The purpose of the earlier version, whose frame opened with it and held no
+// `COSE_Sign1`.
 const EARLIER_SUCCESSION_DOMAIN: &[u8] = b"cf-succession\n";
 
 impl super::Succession {
-    /// Returns the domain-separated payload for principal signing and verification.
+    /// Returns what a principal signs and a verifier checks: the
+    /// `Sig_structure` of the `COSE_Sign1` whose payload is
+    /// [`Self::signing_bytes`].
+    pub fn to_be_signed(&self) -> Result<Vec<u8>> {
+        Ok(commonfabric_core_cose::to_be_signed(&self.signing_bytes()?))
+    }
+
+    /// Returns the domain-separated payload of the statement's `COSE_Sign1`.
     pub fn signing_bytes(&self) -> Result<Vec<u8>> {
         let mut writer = Writer {
             bytes: SUCCESSION_DOMAIN.to_vec(),
@@ -1154,7 +1161,7 @@ impl super::Succession {
         self,
         sign: impl FnOnce(&[u8]) -> (super::SuccessionSignature, super::SuccessionKey),
     ) -> Result<super::SuccessionStatement> {
-        let (signature, key) = sign(&self.signing_bytes()?);
+        let (signature, key) = sign(&self.to_be_signed()?);
         Ok(super::SuccessionStatement {
             claim: self,
             signature,
@@ -1167,10 +1174,11 @@ impl super::Succession {
 impl super::SuccessionStatement {
     /// Encodes a single statement for storage or transport.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut bytes = self.claim.signing_bytes()?;
-        bytes.extend_from_slice(&self.signature);
-        bytes.extend_from_slice(&self.key);
-        Ok(bytes)
+        Ok(commonfabric_core_cose::record(
+            &self.claim.signing_bytes()?,
+            &self.signature,
+            &self.key,
+        ))
     }
 
     /// Whether `bytes` open as the earlier version of a statement does.
@@ -1182,13 +1190,23 @@ impl super::SuccessionStatement {
 
     /// Reads exactly one canonical statement, leaving authentication to the kernel.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = bytes
+        let (payload, signature, rest) =
+            commonfabric_core_cose::read_sign1_with(bytes).ok_or(CodecError::InvalidMagic)?;
+        if rest.len() > commonfabric_core_cose::KEY_ITEM_BYTES {
+            return Err(CodecError::TrailingBytes);
+        }
+        let key = commonfabric_core_cose::read_key(rest).ok_or(CodecError::UnexpectedEnd)?;
+        let body = payload
             .strip_prefix(SUCCESSION_DOMAIN)
             .ok_or(CodecError::InvalidMagic)?;
         let mut reader = Reader::new(body);
-        let statement = reader.decode::<Self>()?;
+        let claim = reader.decode::<super::Succession>()?;
         reader.finish()?;
-        Ok(statement)
+        Ok(Self {
+            claim,
+            signature: *signature,
+            key: *key,
+        })
     }
 }
 

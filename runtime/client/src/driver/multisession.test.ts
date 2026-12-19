@@ -6,6 +6,7 @@ import {
   encodeDetachedDelegation,
   fullScope,
   issueDelegation,
+  keyThumbprint,
   openStatement,
   parseDid,
   SigningKey,
@@ -105,7 +106,9 @@ describe("RowDriver", () => {
           const open = decodeControl(await read());
           if (open.kind !== "open") throw new Error("Expected open");
           expect(open.signingKey).toEqual(
-            presented.has(key.did) ? utf8(key.did) : key.publicKey,
+            presented.has(key.did)
+              ? keyThumbprint(key.publicKey)
+              : key.publicKey,
           );
           expect(verifySignature(
             key.publicKey,

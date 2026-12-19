@@ -11,6 +11,7 @@ measure = []
 wasm-js = ["dep:getrandom"]
 
 [dependencies]
+commonfabric-core-cose = { path = "../cose" }
 bip39 = { version = "2", default-features = false, features = ["std", "unicode-normalization", "zeroize"] }
 bs58 = "0.5"
 fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }

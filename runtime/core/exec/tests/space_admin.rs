@@ -130,7 +130,7 @@ fn signed(review: Review, actor: PrincipalId) -> ReviewEvidence {
         key: vec![],
         signature: signature(
             &session(actor).session_signing_key,
-            &space_review_signing_bytes(&review),
+            &commonfabric_core_identity::cose::to_be_signed(&space_review_signing_bytes(&review)),
         ),
     }
 }

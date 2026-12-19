@@ -1324,7 +1324,9 @@ async fn reviewed_commit(case: Reception) {
                 })
                 .to_string();
                 let signature = key(signer)
-                    .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+                    .try_sign(
+                        &commonfabric_core_kernel::trusted::SignedGesture::to_be_signed(&payload),
+                    )
                     .unwrap()
                     .to_vec();
                 commonfabric_core_kernel::trusted::SignedGesture {

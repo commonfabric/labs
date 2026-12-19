@@ -3,7 +3,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_exec::{label_test::Authenticate, members::Plans};
-use commonfabric_core_identity::{MlDsa65Did, SIGNATURE_LEN, verify_signature};
+use commonfabric_core_identity::{MlDsa65Did, cose, verify_signature};
 use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
 use commonfabric_core_store::binding::{Result, Store};
@@ -52,14 +52,13 @@ impl SessionCrypto for ReviewCrypto {
 pub struct ReviewedSurface(pub MlDsa65Did);
 
 impl Authenticate for ReviewedSurface {
-    /// `evidence` is the signature alone and then the signer's public key.
+    /// `evidence` is a `COSE_Sign1` over `message`, which it does not carry,
+    /// and then the signer's public key.
     fn verify(&self, message: &[u8], evidence: &[u8]) -> bool {
-        evidence
-            .split_at_checked(SIGNATURE_LEN)
-            .and_then(|(signature, key)| Some((signature, key.try_into().ok()?)))
-            .is_some_and(|(signature, key)| {
-                verify_signature(key, message, signature).is_ok_and(|signer| signer == self.0)
-            })
+        cose::read_evidence(evidence).is_some_and(|(signature, key)| {
+            verify_signature(key, &cose::to_be_signed(message), signature)
+                .is_ok_and(|signer| signer == self.0)
+        })
     }
 }
 
@@ -72,7 +71,15 @@ mod tests {
     fn verifies_only_the_reviewed_payload_and_pinned_signer() {
         let key = SigningKey::from_seed(&[7; 32]);
         let verifier = ReviewedSurface(key.did().clone());
-        let evidence = [&key.try_sign(b"reviewed").unwrap()[..], key.public_key()].concat();
+        let evidence = cose::evidence(
+            &key.try_sign(&cose::to_be_signed(b"reviewed")).unwrap(),
+            key.public_key(),
+        );
+        // The signature and the key with no `COSE_Sign1` around them.
+        assert!(!verifier.verify(
+            b"reviewed",
+            &[&key.try_sign(b"reviewed").unwrap()[..], key.public_key()].concat()
+        ));
         assert!(verifier.verify(b"reviewed", &evidence));
         assert!(!verifier.verify(b"other", &evidence));
         assert!(!verifier.verify(b"reviewed", &[]));

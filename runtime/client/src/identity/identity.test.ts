@@ -11,6 +11,7 @@ import {
   deriveXi,
   didFromDigest,
   didPeer2,
+  keyThumbprint,
   parseDid,
   PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
@@ -109,4 +110,26 @@ describe("T-IDENT-13 compiled row identity", () => {
       }
     });
   }
+});
+
+describe("keyThumbprint()", () => {
+  const key = new SigningKey(new Uint8Array(32).fill(1));
+
+  it("returns the SHA-256 digest of the key's `COSE_Key`", async () => {
+    const coseKey = Uint8Array.of(
+      ...Uint8Array.fromHex("a30107033830205907a0"),
+      ...key.publicKey,
+    );
+    const digest = await crypto.subtle.digest("SHA-256", coseKey);
+
+    expect(keyThumbprint(key.publicKey)).toEqual(new Uint8Array(digest));
+  });
+
+  it("returns a digest other than the one in the key's identifier", () => {
+    expect(keyThumbprint(key.publicKey)).not.toEqual(parseDid(key.did));
+  });
+
+  it("throws given a key of another length", () => {
+    expect(() => keyThumbprint(new Uint8Array(32))).toThrow(RangeError);
+  });
 });

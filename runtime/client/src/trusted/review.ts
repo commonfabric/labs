@@ -9,6 +9,11 @@ import {
   SigningKey,
 } from "../identity/mod.ts";
 import { type Bytes, MAX_FRAME_BYTES } from "../protocol/binary.ts";
+import {
+  coseRecord,
+  coseRecordLength,
+  coseToBeSigned,
+} from "../protocol/cose.ts";
 
 /** A server-issued challenge with the exact disclosure tree for this row. */
 export interface Review {
@@ -39,29 +44,35 @@ export interface SignedGesture {
   readonly signature: Uint8Array;
 }
 
+/** The purpose that opens the signed statement, ahead of the payload. */
+const gesturePurpose = "cf-gesture\n";
+
 /**
- * Frames the exact signed UTF-8 bytes, the signature and then the signer's
- * public key for the kernel. Throws a `RangeError` for lengths outside the
- * gesture envelope.
+ * Returns what the signature of a gesture with `payload` covers: the
+ * `Sig_structure` of the `COSE_Sign1` whose payload is the purpose and then
+ * `payload`.
+ */
+export function gestureToBeSigned(payload: string): Bytes {
+  return coseToBeSigned(new TextEncoder().encode(gesturePurpose + payload));
+}
+
+/**
+ * Writes the evidence for the kernel: a `COSE_Sign1` that carries the purpose
+ * and the exact UTF-8 payload, and then the signer's public key.
+ *
+ * @throws {RangeError} For lengths outside the gesture envelope.
  */
 export function encodeSignedGestureEvidence(gesture: SignedGesture): Bytes {
-  const header = 5;
-  const payload = new TextEncoder().encode(gesture.payload);
+  const statement = new TextEncoder().encode(gesturePurpose + gesture.payload);
   const { key, signature } = gesture;
-  const length = header + payload.length + signature.length + key.length;
   if (
-    !payload.length || signature.length !== SIGNATURE_LENGTH ||
-    key.length !== PUBLIC_KEY_LENGTH || length > MAX_FRAME_BYTES
+    !gesture.payload.length || signature.length !== SIGNATURE_LENGTH ||
+    key.length !== PUBLIC_KEY_LENGTH ||
+    coseRecordLength(statement.length) > MAX_FRAME_BYTES
   ) {
     throw new RangeError("Invalid signed gesture length");
   }
-  const bytes = new Uint8Array(length);
-  bytes[0] = 2;
-  new DataView(bytes.buffer).setUint32(1, payload.length, false);
-  bytes.set(payload, header);
-  bytes.set(signature, header + payload.length);
-  bytes.set(key, header + payload.length + signature.length);
-  return bytes;
+  return coseRecord(statement, signature, key);
 }
 
 /** Hashes the ordered, displayed string pairs. */
@@ -171,9 +182,7 @@ export function confirmAction(
           payload,
           key: key.publicKey,
           get signature() {
-            return signature ??= key.sign(
-              new TextEncoder().encode("cf-gesture\n" + payload),
-            );
+            return signature ??= key.sign(gestureToBeSigned(payload));
           },
         };
       }),

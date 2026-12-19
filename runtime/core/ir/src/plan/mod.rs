@@ -1217,9 +1217,9 @@ pub type SuccessionSignature = [u8; 3_309];
 pub type SuccessionKey = [u8; 1_952];
 
 record! {
-    /// RULING-PENDING(LABEL-97). The signature covers the canonical claim
-    /// including its domain, and the signer's key follows it. Decoding
-    /// alone establishes no trust.
+    /// RULING-PENDING(LABEL-97). The signature covers the `Sig_structure` of
+    /// the canonical claim including its domain, and the signer's key
+    /// follows the `COSE_Sign1`. Decoding alone establishes no trust.
     SuccessionStatement {
         claim: Succession,
         signature: SuccessionSignature,

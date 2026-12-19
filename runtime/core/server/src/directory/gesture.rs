@@ -592,11 +592,9 @@ impl trusted::SessionCrypto for GestureCrypto<'_> {
         signature: &[u8],
     ) -> bool {
         if let Some(proof) = self.verified
-            && let Some(payload) = bytes.strip_prefix(b"cf-gesture\n")
+            && bytes == SignedGesture::to_be_signed(&proof.payload)
         {
-            return *key == self.principal
-                && signature == proof.signature
-                && payload == proof.payload.as_bytes();
+            return *key == self.principal && signature == proof.signature;
         }
         ReviewCrypto.verify_principal(key, public_key, bytes, signature)
     }
@@ -822,7 +820,11 @@ impl trusted::SessionCrypto for SpaceProof<'_> {
     ) -> bool {
         *key == self.peer.session.session_signing_key
             && payload
-                == commonfabric_core_exec::space_instance::space_review_signing_bytes(&self.review)
+                == commonfabric_core_identity::cose::to_be_signed(
+                    &commonfabric_core_exec::space_instance::space_review_signing_bytes(
+                        &self.review,
+                    ),
+                )
             && signature == self.envelope.signature
             && self
                 .envelope

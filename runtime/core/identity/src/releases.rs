@@ -128,7 +128,7 @@ impl Statement {
     /// Signs the envelope with a session key or the server key.
     #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
     pub fn sign(self, key: &crate::SigningKey) -> Result<SignedStatement> {
-        let signature = key.try_sign(&self.signing_bytes()?)?.to_vec();
+        let signature = key.try_sign(&self.to_be_signed()?)?.to_vec();
         Ok(SignedStatement {
             statement: self,
             key: Box::new(*key.public_key()),
@@ -152,7 +152,7 @@ pub fn verify_statement(
     expected: &MlDsa65Did,
     recorded_at_ms: u64,
 ) -> Result<()> {
-    let bytes = signed.statement.signing_bytes()?;
+    let bytes = signed.statement.to_be_signed()?;
     let signer = match &signed.statement {
         Statement::Upgrade(u) => {
             if previous.is_some() || &u.server != expected || u.number == 0 {

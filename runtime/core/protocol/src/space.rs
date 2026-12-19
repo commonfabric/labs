@@ -16,7 +16,7 @@ pub const CREATED: u8 = 27;
 pub const REVIEW: u8 = 28;
 pub const NONCE: u8 = 29;
 
-pub use crate::session::{PROOF_BYTES, PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
+pub use crate::session::{PUBLIC_KEY_BYTES, SIGNATURE_BYTES};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Genesis {
@@ -400,11 +400,10 @@ mod event {
         })
     }
 
-    /// Evidence carries the exact signed domain and all six fields, then the
-    /// signature alone, then the signer's key.
+    /// Evidence is a `COSE_Sign1` that carries the exact signed domain and
+    /// all six fields, and then the signer's key.
     pub fn decode_evidence(bytes: &[u8]) -> Option<ReviewEvidence> {
-        let (signed, proof) = bytes.split_at_checked(bytes.len().checked_sub(PROOF_BYTES)?)?;
-        let (signature, key) = proof.split_at(SIGNATURE_BYTES);
+        let (signed, signature, key) = crate::cose::read_record(bytes)?;
         let mut r = Reader::payload(signed.strip_prefix(b"cf-space-review/v2\0")?);
         let review = Gesture {
             space_id: r.fixed().ok()?,
