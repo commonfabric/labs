@@ -270,8 +270,9 @@ export async function measure(
 ) {
   await openScreen(workload, async (page) => {
     const entry = await page.workers()[0].evaluate(() => {
-      const [mark] = performance.getEntriesByName("row-first-entry", "mark");
-      return performance.timeOrigin + mark.startTime;
+      const marks = performance.getEntriesByName("row-first-entry", "mark");
+      if (marks.length !== 1) throw new Error("Expected one first core entry");
+      return performance.timeOrigin + marks[0].startTime;
     });
     const sample = await page.evaluate(networkSample, entry);
     console.log(workload, JSON.stringify(sample));

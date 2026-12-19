@@ -69,12 +69,12 @@ async function run(core: CoreBridge, call: WorkerCall): Promise<void> {
 }
 
 function execute(core: CoreBridge, call: WorkerCall) {
+  if (!entered) {
+    performance.mark("row-first-entry");
+    entered = true;
+  }
   switch (call.entry) {
     case "deliver":
-      if (!entered) {
-        performance.mark("row-first-entry");
-        entered = true;
-      }
       return core.deliver(call.bytes);
     case "submit":
       return core.submit(call.bytes, call.nowMs, call.mode);
