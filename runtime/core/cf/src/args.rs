@@ -254,8 +254,85 @@ pub struct Dev {
     pub home_entry: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Channel {
+    Beta,
+    Stable,
+}
+
+#[derive(Args)]
+pub struct IndexArgs {
+    /// Pattern index base URL
+    #[arg(long, env = "CF_INDEX_URL", default_value = crate::index::DEFAULT_INDEX, value_hint = clap::ValueHint::Url)]
+    pub index: String,
+    /// Provenance log, defaulting to ~/.cf/index/provenance.json
+    #[arg(long, env = "CF_INDEX_PROVENANCE")]
+    pub provenance: Option<PathBuf>,
+    #[command(subcommand)]
+    pub command: IndexCommand,
+}
+
+#[derive(Subcommand)]
+pub enum IndexCommand {
+    /// Print the signing key's DID and open the index's Google enroll page for it
+    Enroll {
+        /// Print the enroll URL without opening a browser
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Search shared patterns
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: u32,
+    },
+    /// Print a shared version's source and record it as a parent of a bundle directory
+    Read {
+        /// A pseudonym, PSEUDONYM@NUMBER or a link
+        reference: String,
+        /// Bundle directory the version feeds into, defaulting to the current one
+        #[arg(long)]
+        into: Option<PathBuf>,
+    },
+    /// Copy a shared version into a new directory, without its lineage, and record it as a parent
+    Take {
+        /// A pseudonym, PSEUDONYM@NUMBER or a link
+        reference: String,
+        dir: PathBuf,
+    },
+    /// Share one bundle with the index, naming the versions it came from
+    Share {
+        entry: PathBuf,
+        /// The lock a save wrote, which names the lineage
+        #[arg(long)]
+        lock: PathBuf,
+        /// Bundle root, defaulting to the entry directory
+        #[arg(long)]
+        root: Option<PathBuf>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: String,
+        /// Hashtag (repeatable)
+        #[arg(long)]
+        tag: Vec<String>,
+        #[arg(long)]
+        channel: Option<Channel>,
+        /// A further parent as PSEUDONYM@NUMBER (repeatable)
+        #[arg(long)]
+        parent: Vec<String>,
+        /// Share for a brand, as an index admin
+        #[arg(long)]
+        brand: Option<String>,
+    },
+    /// List the versions recorded as parents of a bundle directory
+    Parents { dir: Option<PathBuf> },
+}
+
 #[derive(Subcommand)]
 pub enum Command {
+    /// Share, find and take patterns through the pattern index
+    Index(IndexArgs),
     /// Start a loopback server and set up the developer's home
     Dev(Dev),
     /// Write a private deployment seed, configuration and creation policy
