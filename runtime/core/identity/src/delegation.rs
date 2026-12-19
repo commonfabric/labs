@@ -7,7 +7,7 @@ pub(crate) mod wire;
 use crate::SigningKey;
 use crate::{
     IdentityError, MAX_DELEGATION_CHAIN_LEN, MlDsa65Did, PublicKey, did_from_public_key,
-    verify_principal_signature, verify_signature,
+    verify_signature,
 };
 
 type Result<T> = std::result::Result<T, IdentityError>;
@@ -201,6 +201,10 @@ pub enum Target {
 pub struct Revocation {
     pub issuer: MlDsa65Did,
     pub target: Target,
+    /// The signer's public key: the issuer's, or that of the delegate that
+    /// signs for it. The signature does not cover it.
+    pub key: Box<PublicKey>,
+    /// The signature alone.
     pub signature: Vec<u8>,
 }
 
@@ -225,9 +229,10 @@ impl Revocation {
         let mut statement = Self {
             issuer,
             target,
+            key: Box::new(*key.public_key()),
             signature: vec![],
         };
-        statement.signature = key.try_sign(&statement.signing_bytes())?.to_vec();
+        statement.signature = key.try_sign_bare(&statement.signing_bytes())?.to_vec();
         Ok(statement)
     }
 
@@ -240,17 +245,11 @@ impl Revocation {
     ) -> Result<()> {
         let signer = chain.last().map_or(&self.issuer, |link| &link.delegate);
         Self::check_signer(&self.issuer, signer, chain, time, revoked)?;
-        verify_principal_signature(signer.as_str(), &self.signing_bytes(), &self.signature)?;
+        if did_from_public_key(&self.key) != *signer {
+            return Err(IdentityError::KeyMismatch);
+        }
+        verify_signature(&self.key, &self.signing_bytes(), &self.signature)?;
         Ok(())
-    }
-
-    /// Reports whether this revocation's signature is an old-style one that
-    /// verifies: one an earlier build made in the ML-DSA context of the
-    /// signer's DID. [`Revocation::verify`] refuses such a revocation.
-    pub fn signed_old_style(&self, chain: &[Delegation]) -> bool {
-        let signer = chain.last().map_or(&self.issuer, |link| &link.delegate);
-        crate::verify_hybrid_signature(signer.as_str(), &self.signing_bytes(), &self.signature)
-            .is_ok()
     }
 
     fn check_signer(

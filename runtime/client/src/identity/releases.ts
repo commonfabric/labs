@@ -17,13 +17,15 @@ import {
 import {
   parseDid,
   PRINCIPAL_SIGNATURE_LENGTH,
+  PUBLIC_KEY_LENGTH,
+  SIGNATURE_LENGTH,
   type SigningKey,
-  verifyPrincipalSignature,
+  verifySignature,
 } from "./principal.ts";
 
 const utf8 = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const domain = utf8.encode("cf-row/follow\0");
+const domain = utf8.encode("cf-row/follow-v2\0");
 const kinds = [
   "release",
   "retract",
@@ -186,12 +188,15 @@ export interface UpgradeRecord extends Head {
 /** Publication or server statement before signing. */
 export type Statement = PublicationStatement | UpgradeRecord;
 
-/** Statement and fixed-width principal proof. */
+/** Statement, its signature, and the key that made the signature. */
 export interface SignedStatement {
-  /** Fields covered by the proof. */
+  /** Fields covered by the signature. */
   statement: Statement;
 
-  /** ML-DSA-65 public key and signature. */
+  /** The signer's ML-DSA-65 public key. The signature does not cover it. */
+  key: Bytes;
+
+  /** The ML-DSA-65 signature alone. */
   signature: Bytes;
 }
 
@@ -349,15 +354,23 @@ export function signStatement(
   statement: Statement,
   key: SigningKey,
 ): SignedStatement {
-  return { statement, signature: key.sign(statementBytes(statement)) };
+  return {
+    statement,
+    key: key.publicKey,
+    signature: key.signBare(statementBytes(statement)),
+  };
 }
 
-/** Appends the fixed-size proof to the canonical payload. */
+/** Appends the signature and then the signer's key to the canonical payload. */
 export function encodeStatement(s: SignedStatement) {
-  check(s.signature.length === PRINCIPAL_SIGNATURE_LENGTH);
+  check(
+    s.signature.length === SIGNATURE_LENGTH &&
+      s.key.length === PUBLIC_KEY_LENGTH,
+  );
   const w = new FrameWriter("payload");
   w.bytes(statementBytes(s.statement));
   w.bytes(s.signature);
+  w.bytes(s.key);
   return w.finish();
 }
 
@@ -443,12 +456,16 @@ export function decodeStatement(bytes: Bytes): SignedStatement {
       chain: r.list(() => decodeDelegation(r.blob()), 4),
       action: readAction(r, kind),
     };
-  const result = { statement, signature: r.rest() };
+  const result = {
+    statement,
+    signature: r.bytes(SIGNATURE_LENGTH),
+    key: r.rest(),
+  };
   check(equal(encodeStatement(result), bytes));
   return result;
 }
 
-/** Hashes the complete envelope, including its proof. */
+/** Hashes the complete envelope, including its signature and key. */
 export function statementDigest(s: SignedStatement): Bytes {
   return sha256(encodeStatement(s)).slice();
 }
@@ -509,6 +526,6 @@ export function verifyStatement(
     );
     check(!authority.actsFor && authority.issuer === expected);
   } else check(!previous && s.server === expected);
-  check(verifyPrincipalSignature(signer, payload, signed.signature));
+  check(verifySignature(signed.key, payload, signed.signature) === signer);
   return true;
 }

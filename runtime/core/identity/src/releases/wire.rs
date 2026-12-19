@@ -1,13 +1,13 @@
 //! Little-endian FOLLOW envelopes share the delegation codec's bounded
-//! fields, ASCII DIDs and fixed-width principal signature suffix.
+//! fields, ASCII DIDs and fixed-width signature and key suffix.
 
 use super::*;
 use crate::{
-    MAX_DELEGATION_CHAIN_LEN, PRINCIPAL_SIGNATURE_LEN,
+    MAX_DELEGATION_CHAIN_LEN,
     delegation::wire::{MAX_BYTES, MAX_ITEMS, Reader, signed},
 };
 
-const DOMAIN: &[u8] = b"cf-row/follow\0";
+const DOMAIN: &[u8] = b"cf-row/follow-v2\0";
 
 fn count(out: &mut Vec<u8>, n: usize) -> Result<()> {
     if n > MAX_ITEMS {
@@ -140,7 +140,7 @@ impl Statement {
                 out.extend(u.position.to_le_bytes());
             }
         }
-        if out.len() + PRINCIPAL_SIGNATURE_LEN > MAX_BYTES {
+        if out.len() + crate::PRINCIPAL_SIGNATURE_LEN > MAX_BYTES {
             return Err(Invalid);
         }
         Ok(out)
@@ -218,7 +218,7 @@ fn read_action(r: &mut Reader<'_>, tag: u8) -> Result<Action> {
 
 impl SignedStatement {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        signed(self.statement.signing_bytes()?, &self.signature).map_err(|_| Invalid)
+        signed(self.statement.signing_bytes()?, &self.signature, &self.key).map_err(|_| Invalid)
     }
 
     /// Rejects noncanonical fields and trailing bytes before verification.
@@ -268,9 +268,11 @@ impl SignedStatement {
                 action: read_action(&mut r, tag)?,
             })
         };
+        let (signature, key) = r.signed()?;
         let result = Self {
             statement,
-            signature: r.proof()?,
+            key,
+            signature,
         };
         if result.encode()? != bytes {
             return Err(Invalid);

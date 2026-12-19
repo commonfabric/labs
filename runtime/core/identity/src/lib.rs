@@ -358,8 +358,9 @@ pub fn verify_hybrid_signature(
     verify_proof(did, payload, signature_bytes, did.as_bytes())
 }
 
-/// Reports why a stored record was refused, where the reason is that an
-/// earlier build signed it in the old style. The record stays refused.
+/// Reports why a record was refused, where the reason is that an earlier
+/// build wrote it: in an earlier version, signed in the ML-DSA context of
+/// its signer's identifier. The record stays refused.
 pub fn warn_old_style(record: &str) {
     eprintln!(
         "Refused {record}: an earlier build signed it in the ML-DSA context of its signer's identifier"

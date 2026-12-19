@@ -14,16 +14,15 @@ import {
   PUBLIC_KEY_LENGTH,
   SIGNATURE_LENGTH,
   SigningKey,
-  verifyPrincipalSignature,
   verifySignature,
 } from "./principal.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 /** The purpose of the signed bytes of a delegation. */
-const delegationDomain = encoder.encode("cf-row/delegation\0");
+const delegationDomain = encoder.encode("cf-row/delegation-v2\0");
 const scopeDomain = encoder.encode("cf-row/scope\0");
-const revocationDomain = encoder.encode("cf-row/revocation\0");
+const revocationDomain = encoder.encode("cf-row/revocation-v2\0");
 const kinds = ["represents", "acts-for", "reads-for"] as const;
 const roles = ["sender", "reader", "writer", "owner"] as const;
 
@@ -103,7 +102,13 @@ export interface Revocation {
   /** One delegation ID or the DID of a delegate. */
   target: Bytes | string;
 
-  /** Proof by the issuer. */
+  /**
+   * The signer's public key: the issuer's, or that of the delegate that signs
+   * for it. The signature does not cover it.
+   */
+  key: Bytes;
+
+  /** The signature alone. */
   signature: Bytes;
 }
 
@@ -279,25 +284,23 @@ export function delegationBytes(link: Unsigned) {
   return bytes;
 }
 
-function signed(bytes: Bytes, proof: Bytes) {
+/** Appends the signature, alone, and then the key that made it. */
+function signed(bytes: Bytes, signature: Bytes, key: Bytes) {
   const w = new FrameWriter("payload");
   w.bytes(bytes);
-  w.bytes(fixed(proof, PRINCIPAL_SIGNATURE_LENGTH));
+  w.bytes(fixed(signature, SIGNATURE_LENGTH));
+  w.bytes(fixed(key, PUBLIC_KEY_LENGTH));
   return w.finish();
 }
 
-/** Appends the issuer's key and then the fixed-width signature. */
+/** Appends the fixed-width signature and then the issuer's key. */
 export function encodeDelegation(link: Delegation) {
-  const w = new FrameWriter("payload");
-  w.bytes(delegationBytes(link));
-  w.bytes(fixed(link.issuerKey, PUBLIC_KEY_LENGTH));
-  w.bytes(fixed(link.signature, SIGNATURE_LENGTH));
-  return w.finish();
+  return signed(delegationBytes(link), link.signature, link.issuerKey);
 }
 
 /**
  * Encodes for a reader that already holds the issuer's key: the signed bytes
- * and then the signature, with no key between them.
+ * and then the signature, with no key after it.
  */
 export function encodeDetachedDelegation(link: Delegation) {
   const w = new FrameWriter("payload");
@@ -341,9 +344,10 @@ function readDelegation(
     scope: decodeScope(r.blob()),
     notBefore: r.u64(),
     expires: r.bool() ? r.u64() : undefined,
+    signature: r.bytes(SIGNATURE_LENGTH),
     issuerKey: fixed(held ?? r.bytes(PUBLIC_KEY_LENGTH), PUBLIC_KEY_LENGTH),
-    signature: fixed(r.rest(), SIGNATURE_LENGTH),
   };
+  requireValid(r.rest().length === 0);
   validateDelegation(link);
   return link;
 }
@@ -353,15 +357,9 @@ function readDelegation(
  * without reading its fields.
  */
 export function detachDelegation(bytes: Bytes) {
-  const at = bytes.length - PRINCIPAL_SIGNATURE_LENGTH;
-  requireValid(at >= 0);
-  const w = new FrameWriter("payload");
-  w.bytes(bytes.subarray(0, at));
-  w.bytes(bytes.subarray(at + PUBLIC_KEY_LENGTH));
-  return {
-    statement: w.finish(),
-    issuerKey: bytes.slice(at, at + PUBLIC_KEY_LENGTH),
-  };
+  const at = bytes.length - PUBLIC_KEY_LENGTH;
+  requireValid(at >= SIGNATURE_LENGTH);
+  return { statement: bytes.slice(0, at), issuerKey: bytes.slice(at) };
 }
 
 /**
@@ -432,10 +430,12 @@ export function verifyControl(link: Delegation, profile: string, time: bigint) {
 }
 
 /** Returns the canonical revocation payload for signing. */
-export function revocationBytes(statement: Omit<Revocation, "signature">) {
+export function revocationBytes(
+  statement: Omit<Revocation, "key" | "signature">,
+) {
   requireValid(
     Object.keys(statement).every((k) =>
-      ["issuer", "target", "signature"].includes(k)
+      ["issuer", "target", "key", "signature"].includes(k)
     ),
   );
   const w = new FrameWriter("payload");
@@ -464,13 +464,18 @@ export function signRevocation(
   return {
     issuer,
     target,
-    signature: key.sign(revocationBytes({ issuer, target })),
+    key: key.publicKey,
+    signature: key.signBare(revocationBytes({ issuer, target })),
   };
 }
 
-/** Appends the revoker's proof. */
+/** Appends the revoker's signature and then its key. */
 export function encodeRevocation(statement: Revocation) {
-  return signed(revocationBytes(statement), statement.signature);
+  return signed(
+    revocationBytes(statement),
+    statement.signature,
+    statement.key,
+  );
 }
 
 /** Reads one revocation without applying it. */
@@ -479,7 +484,8 @@ export function decodeRevocation(bytes: Bytes): Revocation {
   return {
     issuer: did(decoder.decode(r.bytes(57))),
     target: r.bool() ? did(decoder.decode(r.bytes(57))) : r.bytes(16),
-    signature: fixed(r.rest(), PRINCIPAL_SIGNATURE_LENGTH),
+    signature: r.bytes(SIGNATURE_LENGTH),
+    key: fixed(r.rest(), PUBLIC_KEY_LENGTH),
   };
 }
 
@@ -614,9 +620,6 @@ export function verifyRevocation(
   const signer = chain.at(-1)?.delegate ?? record.issuer;
   const authority = verifyChain(chain, signer, undefined, time, revoked);
   return !authority.actsFor && authority.principal === record.issuer &&
-    verifyPrincipalSignature(
-      signer,
-      revocationBytes(record),
-      record.signature,
-    );
+    verifySignature(record.key, revocationBytes(record), record.signature) ===
+      signer;
 }

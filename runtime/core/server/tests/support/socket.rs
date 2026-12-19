@@ -102,15 +102,19 @@ pub(super) struct Detached {
 /// Splits encoded delegations and an encoded read grant for an `open`.
 #[allow(dead_code)]
 pub(super) fn detach(chain: &[Vec<u8>], grant: Option<&[u8]>) -> Detached {
+    // A stored delegation ends with its signature and then its issuer's key.
     const KEY: usize = 1952;
     const SIGNATURE: usize = 3309;
     let mut keys = std::collections::BTreeSet::new();
     let mut split = |bytes: &[u8]| {
-        let Some(at) = bytes.len().checked_sub(KEY + SIGNATURE) else {
+        let Some(at) = bytes.len().checked_sub(KEY) else {
             return bytes.to_vec();
         };
-        keys.insert(bytes[at..at + KEY].to_vec());
-        [&bytes[..at], &bytes[at + KEY..]].concat()
+        if at < SIGNATURE {
+            return bytes.to_vec();
+        }
+        keys.insert(bytes[at..].to_vec());
+        bytes[..at].to_vec()
     };
     let chain = chain.iter().map(|link| split(link)).collect();
     let grant = grant.map(&mut split);

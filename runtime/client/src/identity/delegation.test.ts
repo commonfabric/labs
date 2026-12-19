@@ -22,6 +22,7 @@ import {
   fullScope,
   issueDelegation,
   PRINCIPAL_SIGNATURE_LENGTH,
+  PUBLIC_KEY_LENGTH,
   revokes,
   type Role,
   scopeWithin,
@@ -52,7 +53,8 @@ function bytes(table: Record<string, string>, name: string, change?: string) {
     case undefined:
       return data;
     case "tampered":
-      data[data.length - 1] ^= 1;
+      // The last byte of the signature, which the key follows.
+      data[data.length - PUBLIC_KEY_LENGTH - 1] ^= 1;
       return data;
     case "trailing":
       return Uint8Array.fromHex(original + "00");
@@ -202,7 +204,7 @@ describe("delegation", () => {
     expect(read.readsForPrincipal).toBe(key.did);
 
     const wire = encodeDelegation(grant);
-    const kind = "cf-row/delegation\0".length + grant.id.length +
+    const kind = "cf-row/delegation-v2\0".length + grant.id.length +
       grant.issuer.length + grant.delegate.length;
     expect(wire[kind]).toBe(2);
     wire[kind] = 3;

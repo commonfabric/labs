@@ -103,18 +103,22 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Kind | `represents`, `acts-for`, or `reads-for` (IDENT-24) |
   | Scope | What the delegation covers (IDENT-6) |
   | Not before, expires | The times between which it holds |
-  | Issuer's key | The public key that the issuer's identifier is derived from. The signature does not cover it |
   | Signature | By the issuer's key (IDENT-1), alone |
+  | Issuer's key | The public key that the issuer's identifier is derived from. The signature does not cover it |
 
-  The signature covers the purpose `cf-row/delegation` and every part ahead
-  of the issuer's key. A verifier derives an identifier from the issuer's
-  key and refuses the delegation where that identifier differs from the
-  issuer, then verifies the signature with that key.
+  The signature covers the purpose `cf-row/delegation-v2` and every part
+  ahead of the signature. A verifier derives an identifier from the
+  issuer's key and refuses the delegation where that identifier differs
+  from the issuer, then verifies the signature with that key.
 
-  A delegation is stored, recorded, and passed on with its issuer's key
-  directly ahead of the signature. In `open`, on a connection that has the
-  key, it is sent without the key
-  ([CONN-8](17-connection-and-compatibility.md#opening-a-session)).
+  A delegation is stored, recorded, and passed on with its signature and
+  then its issuer's key. In `open`, on a connection that has the key, it is
+  sent without the key
+  ([CONN-8](17-connection-and-compatibility.md#opening-a-session)). A
+  revocation (IDENT-18) and a release statement
+  ([Lifecycle and migration](13-lifecycle-and-migration.md)) end the same
+  way, with the signature alone and then the signer's key, under the
+  purposes `cf-row/revocation-v2` and `cf-row/follow-v2`.
 
 - **IDENT-6.** A scope has these parts, and each bounds what the
   delegation conveys:

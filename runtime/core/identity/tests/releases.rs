@@ -1,8 +1,8 @@
 //! T-FOLLOW-1 checks the row client's exact envelopes, signatures and verdicts.
 
 use commonfabric_core_identity::{
-    PRINCIPAL_SIGNATURE_LEN, SigningKey,
-    releases::{Action, SignedStatement, Statement, signed_old_style, verify_statement},
+    PRINCIPAL_SIGNATURE_LEN, PUBLIC_KEY_LEN, SigningKey,
+    releases::{Action, SignedStatement, Statement, verify_statement},
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -32,38 +32,37 @@ struct Case {
     ok: bool,
 }
 
-/// A stored statement that an earlier build signed in the ML-DSA context of
-/// its signer's DID is refused, and a reader can tell that this is why.
+/// A statement whose key is not its signer's, and one whose signature was
+/// made in the ML-DSA context of the signer's DID, are each refused.
 #[test]
-fn an_old_style_statement_is_refused_and_recognized() {
+fn a_statement_is_refused_beside_another_key_or_under_the_did_context() {
     let corpus: Corpus = serde_json::from_str(include_str!("vectors/releases.json")).unwrap();
     for id in ["first", "upgrade"] {
         let record = &corpus.records[id];
-        let mut signed = SignedStatement::decode(&hex::decode(&record.bytes).unwrap()).unwrap();
+        let signed = SignedStatement::decode(&hex::decode(&record.bytes).unwrap()).unwrap();
         let expected = match &signed.statement {
             Statement::Upgrade(u) => u.server.clone(),
             Statement::Publication(p) => p.publisher.clone(),
         };
         verify_statement(&signed, None, &expected, 10).unwrap();
-        assert!(!signed_old_style(&signed), "{id}");
+
+        let mut other = signed.clone();
+        *other.key = *SigningKey::from_seed(&[40; 32]).public_key();
+        assert!(
+            verify_statement(&other, None, &expected, 10).is_err(),
+            "{id}"
+        );
 
         let key = SigningKey::from_seed(&[record.seed; 32]);
-        signed.signature = key
+        let mut contextual = signed.clone();
+        contextual.signature = key
             .try_sign_hybrid_deterministic(&signed.statement.signing_bytes().unwrap())
-            .unwrap()
+            .unwrap()[PUBLIC_KEY_LEN..]
             .to_vec();
         assert!(
-            verify_statement(&signed, None, &expected, 10).is_err(),
+            verify_statement(&contextual, None, &expected, 10).is_err(),
             "{id}"
         );
-        assert!(signed_old_style(&signed), "{id}");
-
-        *signed.signature.last_mut().unwrap() ^= 1;
-        assert!(
-            verify_statement(&signed, None, &expected, 10).is_err(),
-            "{id}"
-        );
-        assert!(!signed_old_style(&signed), "{id}");
     }
 }
 
@@ -77,7 +76,11 @@ fn t_follow_1_shared_statements() {
         let (payload, proof) = bytes.split_at(bytes.len() - PRINCIPAL_SIGNATURE_LEN);
         let key = SigningKey::from_seed(&[record.seed; 32]);
         assert_eq!(
-            key.try_sign_deterministic(payload).unwrap().as_slice(),
+            [
+                &key.try_sign_bare_deterministic(payload).unwrap()[..],
+                key.public_key()
+            ]
+            .concat(),
             proof,
             "{id}"
         );
@@ -127,14 +130,14 @@ fn t_follow_1_shared_statements() {
         let end = bytes.len() - PRINCIPAL_SIGNATURE_LEN;
         match c.change.as_str() {
             "" => {}
-            "signature" => *bytes.last_mut().unwrap() ^= 1,
+            "signature" => bytes[end] ^= 1,
             "payload" => bytes[end - 1] ^= 1,
             "truncated" => {
                 bytes.pop();
             }
             "trailing" => bytes.push(0),
-            "tag" => bytes[b"cf-row/follow\0".len()] = 255,
-            "flag" => bytes[b"cf-row/follow\0".len() + 1 + 114 + 32 + 8] = 2,
+            "tag" => bytes[b"cf-row/follow-v2\0".len()] = 255,
+            "flag" => bytes[b"cf-row/follow-v2\0".len() + 1 + 114 + 32 + 8] = 2,
             _ => panic!("unknown mutation"),
         }
         let prior = (!c.previous.is_empty())

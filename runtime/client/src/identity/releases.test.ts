@@ -20,7 +20,7 @@ import {
 } from "./mod.ts";
 
 const records = new Map(Object.entries(vectors.records));
-const domainLength = "cf-row/follow\0".length;
+const domainLength = "cf-row/follow-v2\0".length;
 
 /** Returns a private copy so mutations cannot affect later cases. */
 function fixture(name: string) {
@@ -37,9 +37,8 @@ describe("releases", () => {
       const bytes = fixture(id);
       const payload = bytes.subarray(0, -PRINCIPAL_SIGNATURE_LENGTH);
       const signer = new SigningKey(new Uint8Array(32).fill(record.seed));
-      expect(signer.sign(payload, true).toHex()).toBe(
-        bytes.subarray(payload.length).toHex(),
-      );
+      expect(signer.signBare(payload, true).toHex() + signer.publicKey.toHex())
+        .toBe(bytes.subarray(payload.length).toHex());
       expect(sha256(bytes).toHex()).toBe(record.digest);
       if (id === "duplicate pair" || id === "unordered") {
         expect(() => decodeStatement(bytes)).toThrow();
@@ -105,7 +104,7 @@ describe("releases", () => {
         case "":
           break;
         case "signature":
-          bytes[bytes.length - 1] ^= 1;
+          bytes[bytes.length - PRINCIPAL_SIGNATURE_LENGTH] ^= 1;
           break;
         case "payload":
           bytes[bytes.length - PRINCIPAL_SIGNATURE_LENGTH - 1] ^= 1;

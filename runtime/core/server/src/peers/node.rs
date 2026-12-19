@@ -485,12 +485,7 @@ impl Request {
                 let [generation, proof] = fields(data)?;
                 let record =
                     commonfabric_core_identity::Revocation::decode(proof).map_err(invalid)?;
-                record.verify(&[], 0, |_| true).map_err(|error| {
-                    if record.signed_old_style(&[]) {
-                        commonfabric_core_identity::warn_old_style("a forwarded revocation");
-                    }
-                    invalid(error)
-                })?;
+                record.verify(&[], 0, |_| true).map_err(invalid)?;
                 Self::Record(number(generation)?, record)
             }
             Kind::Spend => Self::Spend(wire::parse_spend(data)?),
