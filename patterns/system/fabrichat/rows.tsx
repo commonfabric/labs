@@ -5,17 +5,14 @@
 
 import {
   type AuthoredByCurrentUser,
-  type BlobRef,
   type Default,
   handler,
   type InstanceRef,
-  isUnavailable,
   pattern,
   type PatternState,
   type PerSession,
   type PerUser,
   type Principal,
-  principalOf,
   type RequiresOwner,
   type TrustedActionWrite,
   UI,
@@ -27,6 +24,13 @@ import {
 import type { Entry } from "../fabrifile/main.tsx";
 import { isSingleEmoji } from "./logic.ts";
 import type { Attachment } from "./pieces.tsx";
+import {
+  displayName,
+  type ProfileView,
+  viewDisplayName,
+} from "./profile-view.ts";
+
+export { displayName, type ProfileView, viewDisplayName };
 
 /** Stamps the issuer and restricts a field to the declared handlers. */
 type Reviewed<T, Writer> = AuthoredByCurrentUser<TrustedActionWrite<T, Writer>>;
@@ -88,41 +92,6 @@ interface Reaction {
 interface SharedFile extends Entry {}
 
 export interface PendingFile extends Entry {}
-
-/** What a public profile space exports (`patterns/system/profile`). */
-export interface ProfileView {
-  profile?: {
-    principal: Principal;
-    displayName: string;
-    picture?: BlobRef;
-  };
-}
-
-/** Returns a verified name for `actor` from a wished Profile space inside handlers. */
-export function displayName(
-  profile: InstanceRef<ProfileView> | undefined,
-  actor: Principal,
-) {
-  if (profile === undefined) return "";
-  const record = profile.profile;
-  return record !== undefined &&
-      principalOf(record.principal, "represents-principal") === actor
-    ? record.displayName.trim()
-    : "";
-}
-
-/** Returns a verified name for `actor` in views, guarding unavailable profile spaces. */
-export function viewDisplayName(
-  profile: InstanceRef<ProfileView> | undefined,
-  actor: Principal,
-) {
-  if (profile === undefined || isUnavailable(profile.profile)) return "";
-  const record = profile.profile;
-  return record !== undefined &&
-      principalOf(record.principal, "represents-principal") === actor
-    ? record.displayName.trim()
-    : "";
-}
 
 /** Live display name for a room member, falling back to the joined snapshot. */
 export function memberName(member: Member): string {

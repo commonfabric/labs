@@ -24,7 +24,11 @@ import {
 } from "@commonfabric/pattern-language";
 
 import type { EditorSlot, LiveRoom } from "./adapter.tsx";
-import { displayName, type ProfileView, viewDisplayName } from "./rows.tsx";
+import {
+  displayName,
+  type ProfileView,
+  viewDisplayName,
+} from "./profile-view.ts";
 import {
   beginStart,
   type Conversation,
