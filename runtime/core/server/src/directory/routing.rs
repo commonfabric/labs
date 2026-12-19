@@ -5171,6 +5171,345 @@ export const Host = pattern((s: PatternState<HostState>) => ({
 }));
 "#;
 
+    const ROW_EMBEDDED_PROVIDER: &str = r#"
+import {handler,pattern,type Default,type PatternState} from "@commonfabric/pattern-language";
+interface ProviderState { status: Default<string,"ready">; latest: Default<string,""> }
+const add = handler<{ label: string },ProviderState>(({ label }, s) => { s.latest = label; });
+export const Provider = pattern((s: PatternState<ProviderState>) => ({
+    suggestionsStatus: s.status,
+    suggestions: s.latest === "" ? [] : [{ label: s.latest }],
+    add: add(s),
+}));
+"#;
+
+    const ROW_EMBEDDED_CONSUMER: &str = r#"
+import {handler,isUnavailable,pattern,UI,type Default,type InstanceRef,type PatternState,type PerUser} from "@commonfabric/pattern-language";
+interface ResourceProvider {
+    suggestionsStatus: string;
+    suggestions: { label: string }[];
+}
+interface ConsumerState {
+    sources: PerUser<Default<{ provider: InstanceRef<ResourceProvider> }[], []>>;
+}
+const connect = handler<{ provider: InstanceRef<ResourceProvider> },ConsumerState>(({ provider }, s) => {
+    s.sources.push({ provider });
+});
+function readView(s: PatternState<ConsumerState>) {
+    const p = s.sources.at(0)?.provider;
+    if (p === undefined || isUnavailable(p.suggestionsStatus) || isUnavailable(p.suggestions)) {
+        return { status: "unavailable", labels: "" };
+    }
+    return { status: p.suggestionsStatus, labels: p.suggestions.map((item) => item.label).join(", ") };
+}
+export const Consumer = pattern((s: PatternState<ConsumerState>) => {
+    const view = readView(s);
+    return {
+        connect: connect(s),
+        [UI]: (
+            <section>
+                <p>{view.status}</p>
+                <div>{view.labels}</div>
+            </section>
+        ),
+    };
+});
+"#;
+
+    #[test]
+    fn row_embedded_instance_exports_project_live_in_browser_panes() -> HostResult<()> {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_driver_lease, driver, mut driver_output) = connect(&host);
+        let (_browser_lease, mut browser, mut output) = connect(&host);
+        let (_other_lease, mut other, mut other_output) =
+            connect_as(&host, AuthorityCase::Direct, 4);
+        Arc::get_mut(&mut browser).unwrap().engine = true;
+        Arc::get_mut(&mut other).unwrap().engine = true;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &driver)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        grant_role(live, &driver, 2, &other, Role::Writer)?;
+        let install =
+            |live: &mut Live, source: &str, event_id: u8| -> HostResult<(SpaceId, [u8; 32])> {
+                let request = CompileRequest {
+                    entry: "main.tsx".into(),
+                    modules: [("main.tsx".into(), source.into())].into(),
+                    lock: None,
+                    edits: Default::default(),
+                    lock_mode: LockMode::Init,
+                    limits: Default::default(),
+                };
+                let CompileResponse::Analyzed {
+                    executable: Some(compiled),
+                    ..
+                } = compile_in_process(&request)
+                else {
+                    panic!("failed to compile test pattern");
+                };
+                let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
+                let hash = compiled.plan_hash;
+                let lineage = plan.header.lineage;
+                live.save_system(driver.session, lineage, request, compiled)?;
+                let instance = *live
+                    .core
+                    .instantiate_event(
+                        driver.session,
+                        lineage,
+                        &Default::default(),
+                        false,
+                        crate::lifecycle::now() as i64,
+                        Some((&[event_id; 32], live.position + 1)),
+                    )
+                    .unwrap()
+                    .instance_id
+                    .as_bytes();
+                live.position += 1;
+                driver.ids.lock().unwrap().sent(id, instance);
+                for label in crate::exec_core::principal_labels(driver.session.principal) {
+                    live.core.admin_class(label).unwrap();
+                }
+                Ok((instance, hash))
+            };
+        let (provider, _) = install(live, ROW_EMBEDDED_PROVIDER, 33)?;
+        let (consumer, consumer_hash) = install(live, ROW_EMBEDDED_CONSUMER, 34)?;
+        assert_ne!(provider, consumer);
+        let provider_plan = live.instance_plan(&driver, provider, None).unwrap();
+        let consumer_plan = live.instance_plan(&driver, consumer, None).unwrap();
+        let view = crate::http::root_view(&consumer_plan.plan).unwrap().0;
+        let bytes_have_text = |payload: &[u8], needle: &str| {
+            let utf16: Vec<u8> = needle.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            payload
+                .windows(utf16.len())
+                .any(|window| window == utf16.as_slice())
+        };
+        let first_has_text = |first: &crate::protocol::FirstMessage, needle: &str| {
+            bytes_have_text(&first.rows, needle)
+                || first
+                    .changes
+                    .as_deref()
+                    .is_some_and(|changes| bytes_have_text(changes, needle))
+        };
+        // 1. Both principals mount `[UI]` while PerUser `sources` is empty and see "unavailable".
+        let subscribe_first = |turn: &mut Turn,
+                               peer: &Arc<Peer>,
+                               queue: &mut DeliveryQueue,
+                               sub_id: u32|
+         -> HostResult<crate::protocol::FirstMessage> {
+            shared.serve(
+                &mut turn.slot,
+                peer,
+                Request::View(
+                    ClientMessage::Subscribe(SubscribeMessage {
+                        sub_id,
+                        request_id: sub_id,
+                        space: id.to_vec(),
+                        instance: consumer.to_vec(),
+                        view,
+                        parameters: vec![],
+                        window: ViewWindow {
+                            cursor: vec![],
+                            count: 10,
+                        },
+                        held_plan_hashes: vec![],
+                        positions: None,
+                        include_changes: false,
+                    }),
+                    Default::default(),
+                ),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                &mut false,
+            )?;
+            let first = queue.try_recv()?.0;
+            let ServerMessage::First(first) = ServerMessage::decode(&first)? else {
+                panic!("expected ServerMessage::First");
+            };
+            Ok(first)
+        };
+        let initial = subscribe_first(&mut turn, &browser, &mut output, 1)?;
+        assert!(
+            first_has_text(&initial, "unavailable") && !first_has_text(&initial, "ready"),
+            "expected initial empty PerUser mount to render 'unavailable'"
+        );
+        let other_initial = subscribe_first(&mut turn, &other, &mut other_output, 1)?;
+        assert!(
+            first_has_text(&other_initial, "unavailable")
+                && !first_has_text(&other_initial, "ready"),
+            "expected second principal's empty PerUser mount to render 'unavailable'"
+        );
+        // 2. Directory client connects the provider into the PerUser row collection.
+        let connect_verb = *consumer_plan
+            .plan
+            .interface
+            .verbs
+            .iter()
+            .find(|(_, v)| v.name.current.index_key() == b"connect")
+            .unwrap()
+            .0;
+        use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+        let connect_args = encode_arguments(&[(0, Argument::Handle(provider))].into()).unwrap();
+        shared.serve(
+            &mut turn.slot,
+            &driver,
+            Request::View(
+                ClientMessage::Event(crate::protocol::EventMessage {
+                    space: id.to_vec(),
+                    instance: consumer.to_vec(),
+                    handler: connect_verb.0,
+                    plan: Some(consumer_hash),
+                    arguments: connect_args,
+                    ..setter_message(50, "")
+                }),
+                Default::default(),
+            ),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            &mut false,
+        )?;
+        let mut saw_commit = false;
+        while let Ok(packet) = driver_output.try_recv() {
+            let (frame, _) = FrameMessage::decode_batch(&packet.0)?;
+            for outcome in &frame.outcomes {
+                assert!(
+                    matches!(outcome.kind, Outcome::Committed { .. }),
+                    "connect failed: {:?}",
+                    outcome.kind
+                );
+                saw_commit = true;
+            }
+        }
+        assert!(saw_commit, "missing connect commit");
+        let mut saw_ready = false;
+        while let Ok(packet) = output.try_recv() {
+            assert!(
+                !matches!(
+                    crate::protocol::ServerMessage::decode(&packet.0),
+                    Ok(crate::protocol::ServerMessage::Refusal(_))
+                ),
+                "unexpected subscription refusal"
+            );
+            let (frame, _) = FrameMessage::decode_batch(&packet.0)?;
+            if frame
+                .deltas
+                .iter()
+                .any(|d| d.sub_id == 1 && bytes_have_text(&d.delta, "ready"))
+            {
+                saw_ready = true;
+            }
+        }
+        assert!(
+            saw_ready,
+            "expected projected 'ready' status after connecting provider"
+        );
+        // 3. Mutate the provider and verify the browser pane receives the update live.
+        let add_verb = *provider_plan
+            .plan
+            .interface
+            .verbs
+            .iter()
+            .find(|(_, v)| v.name.current.index_key() == b"add")
+            .unwrap()
+            .0;
+        let add_args =
+            encode_arguments(&[(0, Argument::Text("Fresh idea".into()))].into()).unwrap();
+        shared.serve(
+            &mut turn.slot,
+            &driver,
+            Request::View(
+                ClientMessage::Event(crate::protocol::EventMessage {
+                    space: id.to_vec(),
+                    instance: provider.to_vec(),
+                    handler: add_verb.0,
+                    plan: Some(provider_plan.hash.0),
+                    arguments: add_args,
+                    ..setter_message(51, "")
+                }),
+                Default::default(),
+            ),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            &mut false,
+        )?;
+        let mut saw_add_commit = false;
+        while let Ok(packet) = driver_output.try_recv() {
+            let (frame, _) = FrameMessage::decode_batch(&packet.0)?;
+            for outcome in &frame.outcomes {
+                assert!(
+                    matches!(outcome.kind, Outcome::Committed { .. }),
+                    "add failed: {:?}",
+                    outcome.kind
+                );
+                saw_add_commit = true;
+            }
+        }
+        assert!(saw_add_commit, "missing provider add commit");
+        let mut saw_fresh_idea = false;
+        while let Ok(packet) = output.try_recv() {
+            assert!(
+                !matches!(
+                    crate::protocol::ServerMessage::decode(&packet.0),
+                    Ok(crate::protocol::ServerMessage::Refusal(_))
+                ),
+                "unexpected subscription refusal"
+            );
+            let (frame, _) = FrameMessage::decode_batch(&packet.0)?;
+            if frame
+                .deltas
+                .iter()
+                .any(|d| d.sub_id == 1 && bytes_have_text(&d.delta, "Fresh idea"))
+            {
+                saw_fresh_idea = true;
+            }
+        }
+        assert!(
+            saw_fresh_idea,
+            "expected projected 'Fresh idea' when connected row-embedded provider changed"
+        );
+        // 4. Another principal's PerUser collection stays empty (isolated from driver's sources).
+        while let Ok(packet) = other_output.try_recv() {
+            let (frame, _) = FrameMessage::decode_batch(&packet.0)?;
+            assert!(
+                frame
+                    .deltas
+                    .iter()
+                    .all(|d| !bytes_have_text(&d.delta, "ready")
+                        && !bytes_have_text(&d.delta, "Fresh idea")),
+                "other principal must not see driver's PerUser connected provider"
+            );
+        }
+        let other_fresh = subscribe_first(&mut turn, &other, &mut other_output, 2)?;
+        assert!(
+            first_has_text(&other_fresh, "unavailable")
+                && !first_has_text(&other_fresh, "ready")
+                && !first_has_text(&other_fresh, "Fresh idea"),
+            "expected other principal's fresh subscribe to remain 'unavailable'"
+        );
+        // 5. A reconnected browser session for the same principal receives the projected data.
+        let (_reconnect_lease, mut reconnect, mut reconnect_output) = connect(&host);
+        Arc::get_mut(&mut reconnect).unwrap().engine = true;
+        let fresh = subscribe_first(&mut turn, &reconnect, &mut reconnect_output, 1)?;
+        assert!(
+            first_has_text(&fresh, "ready") && first_has_text(&fresh, "Fresh idea"),
+            "expected reconnected browser session to receive projected 'ready' and 'Fresh idea'"
+        );
+        Ok(())
+    }
+
     #[test]
     fn directory_delivered_member_view_grants_fetch_source_while_subscribed() -> HostResult<()> {
         use commonfabric_core_abi::source::{SourceMessage, SourceResult};

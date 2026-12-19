@@ -22,7 +22,6 @@ import { action, element } from "./controls.ts";
 import {
   HistoryScrubberController,
   mountHistoryScrubber,
-  projectedHistoryView,
 } from "./history-scrubber.ts";
 import {
   acceptRowOffer,
@@ -40,9 +39,14 @@ import {
   rootTitle,
 } from "./membership.ts";
 import { shellStyles, spaceNavigation } from "./navigation.ts";
+import {
+  type Mount,
+  mountWithHistory,
+  previewExport,
+  projectionFor,
+} from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
 import { resumeSpaceAct } from "./space-act.ts";
-import { projectedRows } from "./projected-rows.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
 
@@ -324,11 +328,7 @@ export async function displayPanels(
   device: DeviceIdentity,
   session: RowSession,
   connect: Connect,
-  mount?: (
-    root: HTMLElement,
-    sub: ViewSubscription,
-    showTitle: (value: string | undefined) => void,
-  ) => Promise<void>,
+  mount?: Mount,
   identitiesControl?: IdentityControls,
   mountInline?: MountInline,
 ) {
@@ -360,12 +360,12 @@ export async function displayPanels(
       instance,
     );
   const connecting = connect(did);
-  const { nav, menu, list, title, identities } = spaceNavigation(
+  const { nav, menu, list, title, identities, historyLink } = spaceNavigation(
     state.panel,
     did === principal,
     url(root(principal)),
     create,
-    (panel) => url(root(did), panel),
+    (panel) => url(panel === "history" ? state.address : root(did), panel),
   );
   if (identitiesControl) {
     identities.append(element("h2", "Acting as"));
@@ -409,13 +409,13 @@ export async function displayPanels(
 
   const connection = await connecting;
   const { driver } = connection;
-  let liveRootTitle = false;
+  let liveRootTitle: string | undefined;
   let currentLink: HTMLAnchorElement | undefined;
 
   function labelSpace(link: HTMLAnchorElement, value?: string) {
     // A menu read can finish after the root starts publishing titles.
-    const label = liveRootTitle && link === currentLink
-      ? title.textContent
+    const label = liveRootTitle !== undefined && link === currentLink
+      ? liveRootTitle
       : value;
     link.textContent = label?.trim() || "Space · " + link.title.slice(-6);
   }
@@ -506,7 +506,9 @@ export async function displayPanels(
         const saved = space.name.trim();
         if (!saved && space.did === did) currentLink = destination;
         labelSpace(destination, saved);
-        if (!saved && !(liveRootTitle && destination === currentLink)) {
+        if (
+          !saved && (liveRootTitle === undefined || destination !== currentLink)
+        ) {
           titles.observe(destination);
         }
         if (space.did === did) {
@@ -606,20 +608,48 @@ export async function displayPanels(
     }
     const designation = result.target;
     const ui = interfaceView(result, description);
-    if (!state.panel && ui && mount) {
-      liveRootTitle = address === root(did) &&
-        description.exports.some((e) => e.kind === "title");
-      if (liveRootTitle && currentLink) titles.unobserve(currentLink);
-      await mount(app, ui, (value) => {
-        title.textContent = value || "";
-        if (liveRootTitle && currentLink) labelSpace(currentLink);
-      });
-      if (mountInline) {
-        return watchInlineSpaces(app, did, principal, connect, mountInline);
-      }
-      return;
-    }
     const history = state.panel === "history";
+    if ((!state.panel || history) && ui && mount) {
+      app.classList.remove("row-panel");
+      if (
+        address === root(did) &&
+        description.exports.some((e) => e.kind === "title")
+      ) {
+        liveRootTitle = "";
+        if (currentLink) titles.unobserve(currentLink);
+      }
+      const showTitle = (value: string | undefined, preview = false) => {
+        title.textContent = value || "";
+        if (!preview && liveRootTitle !== undefined) {
+          liveRootTitle = value ?? "";
+          if (currentLink) labelSpace(currentLink);
+        }
+      };
+      const unmountHistory = await mountWithHistory(
+        app,
+        driver,
+        address,
+        ui,
+        mount,
+        showTitle,
+        historyLink,
+        state,
+      );
+      if (!history && mountInline) {
+        const stopInline = watchInlineSpaces(
+          app,
+          did,
+          principal,
+          connect,
+          mountInline,
+        );
+        return async () => {
+          await stopInline();
+          await unmountHistory?.();
+        };
+      }
+      return unmountHistory;
+    }
     const requested = designation.kind === "export"
       ? description.exports.find((e) =>
         e.id === designation.export && e.kind === designation.what
@@ -632,12 +662,7 @@ export async function displayPanels(
         !view || view.parameters.length ||
         (view.kind !== "view" && view.kind !== "output")
       ) {
-        view = description.exports.find((e) =>
-          e.kind === "view" && !e.parameters.length
-        ) ??
-          description.exports.find((e) =>
-            e.kind === "output" && !e.parameters.length
-          );
+        view = previewExport(description);
       }
     } else if (designation.kind !== "export") {
       view = description.exports.find((e) => e.kind === "view");
@@ -655,21 +680,15 @@ export async function displayPanels(
       return;
     }
     const output = history && view.kind === "output" && view !== requested;
-    const rows = output ? element("div") : app;
-    if (output) {
-      rows.className = "history-output";
-      app.append(element("h2", view.name), rows);
-    }
-    const projection = projectedHistoryView(driver, {
-      instance,
-      view: view.id,
-      subId: 1,
-    }, projectedRows(rows, output));
+    const projection = projectionFor(app, driver, instance, view, output);
     if (history) {
       const toolbar = element("header");
       app.before(toolbar);
       const controller = new HistoryScrubberController(driver, projection);
-      return await mountHistoryScrubber(toolbar, controller);
+      return await mountHistoryScrubber(toolbar, controller, () => {
+        location.assign(url(state.address));
+        return Promise.resolve();
+      });
     }
     await projection.show(undefined, async (handler, args, binding) => {
       const event = driver.event(handler, args, undefined, binding);

@@ -112,6 +112,8 @@ async function browserRuntime(
     string,
     NonNullable<Awaited<ReturnType<typeof mountPattern>>>
   >();
+  let branch: bigint | undefined;
+  let activeSettled: (() => Promise<void>) | undefined;
   let unmount: (() => Promise<void>) | undefined;
   function release() {
     // An untouched preview needs its discard sent before the socket closes.
@@ -119,12 +121,16 @@ async function browserRuntime(
     unmount = undefined;
     panel?.().catch(report);
     inlinePatterns.clear();
+    closePattern()?.catch(report);
+  }
+  function closePattern() {
     const active = pattern;
     pattern = undefined;
     if (active) {
       const api = page.commonfabric;
-      if (api?.viewSettled) delete api.viewSettled;
-      active.close().catch(report);
+      if (api && api.viewSettled === activeSettled) delete api.viewSettled;
+      activeSettled = undefined;
+      return active.close();
     }
   }
   let stopped = false;
@@ -420,7 +426,11 @@ async function browserRuntime(
           device,
           session,
           connect,
-          async (root, sub, showTitle) => {
+          async (root, sub, showTitle, history) => {
+            if (branch !== sub.branch) {
+              session.releaseBaseline(sub.space, sub.subId);
+              branch = sub.branch;
+            }
             const active = await mountPattern(
               root,
               sub,
@@ -430,7 +440,8 @@ async function browserRuntime(
               session,
               end,
               report,
-              current.embed || self !== top || !sub.instance
+              current.embed || self !== top || !sub.instance ||
+                sub.branch !== undefined
                 ? undefined
                 : async (input, planHash) => {
                   try {
@@ -447,7 +458,11 @@ async function browserRuntime(
                     report(error);
                   }
                 },
-              viewCallbacks(showTitle),
+              {
+                onSubmit: history.preserve,
+                onCommit: history.changed,
+                ...viewCallbacks(showTitle),
+              },
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();
@@ -455,6 +470,7 @@ async function browserRuntime(
             }
             if (!active) return;
             pattern = active;
+            activeSettled = whenAllSettled;
             page.commonfabric = {
               ...page.commonfabric,
               viewSettled: whenAllSettled,
@@ -464,6 +480,12 @@ async function browserRuntime(
                 primary.socket.close();
               }
             }, { once: true });
+            return {
+              whenSettled: active.whenSettled,
+              async close() {
+                if (pattern === active) await closePattern();
+              },
+            };
           },
           current.embed || self !== top ? undefined : {
             async listPersonas() {

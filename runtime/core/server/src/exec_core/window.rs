@@ -524,9 +524,10 @@ impl DeliveryKind {
         {
             return Self::Indexed;
         }
-        // Member views without collaborative editors resolve dynamic UI
-        // provider bindings in a live directory window, including providers
-        // created after the queue installed its plans. Roots with collaborative
+        // Member views and row-embedded instance export reads without
+        // collaborative editors resolve dynamic provider bindings in a live
+        // directory window, including providers created after the queue
+        // installed its plans and cross-space handles. Roots with collaborative
         // editors stay on the queue session so editor streams stay attached
         // while member views resolve through `mounts::Windows`.
         let member_view = plan.interface.requires.values().any(|contract| {
@@ -537,7 +538,7 @@ impl DeliveryKind {
         }) && plan.templates.values().any(|template| {
             !commonfabric_core_exec::client::projected::sites(&template.root).is_empty()
         });
-        if member_view && plan.interface.text_editors.is_empty() {
+        if (member_view || plan.reads_member_exports()) && plan.interface.text_editors.is_empty() {
             Self::Directory
         } else {
             Self::Session
