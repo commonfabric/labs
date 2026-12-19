@@ -368,19 +368,100 @@ async function publishedRoot(
   return release;
 }
 
+/** Finds the latest active release for `lineage` in `source` when no instance exists there. */
+async function latestPublishedRoot(
+  driver: DeviceConnection["driver"],
+  source: string,
+  lineage: string,
+): Promise<{ planHash: string; release: NonNullable<Room["release"]> }> {
+  const instance = await driver.spaceInstance();
+  const api = await driver.describe(instance);
+  const args = new FrameWriter("payload");
+  args.u32(1);
+  writeValue(args, bytes(lineage));
+  let previous: SignedStatement | undefined;
+  let planHash: string | undefined;
+  let release: Room["release"];
+  let number = 0n;
+  for await (
+    const row of reviewRows(driver, api, instance, 16, args.finish())
+  ) {
+    const value = row.fields.get(1)?.value;
+    const recorded = row.fields.get(2)?.value;
+    if (value?.kind !== "bytes" || recorded?.kind !== "int") {
+      throw new Error("Invalid publication");
+    }
+    const signed = decodeStatement(value.value);
+    const s = signed.statement;
+    if (
+      !("action" in s) || s.sourceSpace !== source ||
+      s.lineage.toHex() !== lineage
+    ) {
+      throw new Error("Unexpected publication");
+    }
+    verifyStatement(signed, previous, s.publisher, recorded.value);
+    previous = signed;
+    if (s.action.kind === "release") {
+      number = s.number;
+      planHash = s.action.plan.toHex();
+      const position = new FrameWriter("payload");
+      position.u64(number);
+      release = {
+        publisher: spaceDigest(s.publisher),
+        number: position.finish().toHex(),
+      };
+    } else if (
+      s.action.kind === "deprecate" ||
+      (s.action.kind === "retract" && s.action.target === number)
+    ) {
+      planHash = undefined;
+      release = undefined;
+    } else if (s.action.kind === "hand-over" && release) {
+      release.publisher = spaceDigest(s.action.successor);
+    }
+  }
+  if (!planHash || !release) {
+    throw new Error("Published system pattern release unavailable.");
+  }
+  return { planHash, release };
+}
+
 async function roomProposal(
   connect: Connect,
   principal: string,
   origin: Origin,
   input: Readonly<Record<string, unknown>>,
+  deploymentIdentity?: string,
 ): Promise<Room> {
   if (typeof input.root !== "string") throw new Error("Choose a root pattern");
-  const source = input.root;
   const { grants, inputs } = roomArguments(
     principal,
     input.subjects,
     input.bindings,
   );
+  if (/^[0-9a-f]{64}$/.test(input.root)) {
+    if (!deploymentIdentity) {
+      throw new Error("Deployment identity required for system lineage root.");
+    }
+    const { driver } = await connect(deploymentIdentity);
+    const { planHash, release } = await latestPublishedRoot(
+      driver,
+      deploymentIdentity,
+      input.root,
+    );
+    return {
+      act: "create",
+      origin,
+      source: `cf://${location.host}/${deploymentIdentity}/~space`,
+      planHash,
+      lineage: input.root,
+      release,
+      subjects: grants,
+      bindings: inputs,
+      genesis: newSpace(principal, input.root),
+    };
+  }
+  const source = input.root;
   const { driver, api: { lineage, planHash } } = await resolve(connect, source);
   const release = await publishedRoot(
     driver,
@@ -825,13 +906,14 @@ export async function proposeSpaceAct(
   instance: string,
   planHash: string,
   input: Readonly<Record<string, unknown>>,
+  deploymentIdentity?: string,
 ) {
   if (self !== top || typeof input.verb !== "string") return;
   const origin = { address, instance, planHash, verb: input.verb };
   const runId = crypto.getRandomValues(new Uint8Array(32)).toHex();
   const principal = device.principal;
   const proposal = input.act === "create"
-    ? await roomProposal(connect, principal, origin, input)
+    ? await roomProposal(connect, principal, origin, input, deploymentIdentity)
     : await changeProposal(device, connect, origin, input);
   if (!proposal) return;
   await callback(connect, proposal);

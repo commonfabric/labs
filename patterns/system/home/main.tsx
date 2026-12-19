@@ -3,7 +3,12 @@
 
 /** A private, single-owner Home over compiled rows. */
 
-import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+import {
+  isUnavailable,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
 
 import { InboxNotice, NoteCard, SpaceDetails, TaskCard } from "./cards.tsx";
 import {
@@ -11,15 +16,13 @@ import {
   acknowledgeSpaceAct,
   addFavorite,
   addJournalEntry,
+  addProfile,
   addSpace,
   adoptSpace,
   announceAgent,
   changeMembership,
   chooseProfile,
   createPiece,
-  createProfile,
-  editChatName,
-  editProfileName,
   editQuery,
   editSpaceLabel,
   editTag,
@@ -34,14 +37,15 @@ import {
   matches,
   openSpace,
   pin,
-  publishChatProfile,
+  type ProfileEntry,
+  recordPersona,
   recordSpace,
   registerSharedSpace,
   removeFavorite,
   removeMembership,
+  removePersona,
   removeSharedSpace,
   removeSpace,
-  renameProfile,
   renameSpace,
   retitleSharedSpace,
   selectTab,
@@ -49,7 +53,7 @@ import {
   setUrl,
   startSpaceAct,
   toggleTask,
-  withdrawChatProfile,
+  updatePersonaReadsFor,
 } from "./model.ts";
 import {
   blockSender,
@@ -59,6 +63,16 @@ import {
   pruneOffers,
   unblockSender,
 } from "./inbox.ts";
+
+/** Reads the profile space's live display name, falling back while unnamed or unavailable. */
+function profileLabel(entry: ProfileEntry): string {
+  if (isUnavailable(entry.target.profile)) return "Unnamed profile";
+  const record = entry.target.profile;
+  if (record === undefined || record.displayName.trim() === "") {
+    return "Unnamed profile";
+  }
+  return record.displayName;
+}
 
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
 export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
@@ -74,10 +88,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const archive = changeMembership(state);
   const status = filterMembership(state);
   const kind = filterKind(state);
-  const publish = publishChatProfile(state);
-  const withdraw = withdrawChatProfile(state);
-  const newProfile = createProfile(state);
-  const rename = renameProfile(state);
+  const registerProfile = addProfile(state);
   const selectProfile = chooseProfile(state);
   const retire = setRetired(state);
   const record = addJournalEntry(state);
@@ -100,24 +111,36 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const activeOffers = state.offers.filter((row) =>
     viewer === state.owner && listed.has(row)
   );
-  const first = viewer !== state.owner || state.defaultProfile !== ""
-    ? undefined
-    : state.profiles.find((row) => !row.retired);
-  const profileName = state.defaultProfile !== ""
+  const chosen = state.defaultProfile !== undefined &&
+      !state.defaultProfile.retired &&
+      state.profiles.includes(state.defaultProfile)
     ? state.defaultProfile
-    : first === undefined
-    ? ""
-    : first.name;
-  const shared = viewer === state.owner ? state.chatProfiles.at(0) : undefined;
+    : state.profiles.find((row) => !row.retired);
   return {
-    chatProfile: shared === undefined
-      ? undefined
-      : { principal: shared.principal, name: shared.name },
-    publishChatProfile: publish,
-    withdrawChatProfile: withdraw,
-    profile: viewer === state.owner && profileName !== ""
-      ? { principal: viewer, name: profileName }
-      : undefined,
+    profile: viewer === state.owner ? chosen?.target : undefined,
+    profiles: state.profiles.filter(() => viewer === state.owner).map((
+      row,
+    ) => ({
+      target: row.target,
+      address: row.address,
+      retired: row.retired,
+      isDefault: row === chosen,
+    })),
+    addProfile: registerProfile,
+    chooseProfile: selectProfile,
+    setRetired: retire,
+    personas: state.personas.filter(() => viewer === state.owner).map((
+      row,
+    ) => ({
+      principal: row.principal,
+      control: row.control,
+      readsFor: row.readsFor,
+      profileAddress: row.profileAddress,
+      label: row.label,
+    })),
+    recordPersona: recordPersona(state),
+    updatePersonaReadsFor: updatePersonaReadsFor(state),
+    removePersona: removePersona(state),
     spaces: state.spaces.filter((row) =>
       viewer === state.owner && row.membershipId !== ""
     ).map((row) => ({
@@ -494,45 +517,13 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
               <cf-tab-panel value="profile">
                 {state.tab === "profile" && (
                   <section id="profile-picker" style="padding:20px 24px">
-                    <h2 style="font-size:19px;margin:0 0 16px">Profile</h2>
-                    <section style="border:1px solid #c8e6dd;border-radius:12px;padding:16px;margin-bottom:20px">
-                      <h3 style="font-size:15px;margin:0">FabriChat</h3>
-                      <p style="font-size:13px;color:#455c57">
-                        People in your chats can see this name alongside your
-                        address. Earlier messages keep the name you used.
-                      </p>
-                      {shared !== undefined && (
-                        <div>
-                          <strong>Chat display name · {shared.name}</strong>
-                          <button
-                            type="button"
-                            style="cursor:pointer;font-family:inherit;font-size:13px;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                            onClick={withdraw}
-                          >
-                            Stop sharing in new messages
-                          </button>
-                        </div>
-                      )}
-                      <cf-input
-                        aria-label="Chat display name"
-                        placeholder="Name for chats"
-                        value={state.chatName}
-                        oncf-input={editChatName(state)}
-                      />
-                      <button
-                        type="button"
-                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#fff;background-color:#16594f;border:1px solid #16594f;border-radius:8px;padding:7px 12px;margin:4px"
-                        onClick={() =>
-                          publish({ name: state.chatName })}
-                      >
-                        Share name in chats
-                      </button>
-                    </section>
+                    <h2 style="font-size:19px;margin:0 0 16px">Profiles</h2>
                     <div id="home-profile-summary">
-                      <h3 style="font-size:15px">Private profiles</h3>
                       {state.profiles.length === 0 && <p>No profiles yet.</p>}
-                      {state.profiles.map(
-                        (profile) => (
+                      {state.profiles.map((entry) => {
+                        const label = profileLabel(entry);
+                        const active = entry === chosen;
+                        return (
                           <cf-hstack
                             wrap
                             align="center"
@@ -540,36 +531,22 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                             style="margin-bottom:12px"
                           >
                             <cf-avatar style="background-color:#dff4ea;color:#1b6051;font-weight:700">
-                              {profile.name.slice(0, 1)}
+                              {label.slice(0, 1)}
                             </cf-avatar>
-                            <strong style="flex-grow:1">
-                              {profile.name}
-                            </strong>
-                            {!profile.retired &&
-                              state.profileName.trim() !== "" && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  rename({
-                                    profile,
-                                    name: state.profileName,
-                                  })}
-                              >
-                                Rename {profile.name}
-                              </button>
-                            )}
-                            {profile.retired
+                            <strong style="flex-grow:1">{label}</strong>
+                            <a href={entry.target}>Open space</a>
+                            {entry.retired
                               ? (
                                 <button
                                   type="button"
                                   style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
                                   onClick={() =>
-                                    retire({ profile, retired: false })}
+                                    retire({ profile: entry, retired: false })}
                                 >
                                   Restore
                                 </button>
                               )
-                              : profile.name === state.defaultProfile
+                              : active
                               ? (
                                 <span style="font-size:12px;background-color:#e3f5ed;padding:4px 8px;border-radius:8px">
                                   default
@@ -581,7 +558,8 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                                     type="button"
                                     style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
                                     data-ui-action="SetDefaultProfile"
-                                    onClick={() => selectProfile({ profile })}
+                                    onClick={() =>
+                                      selectProfile({ profile: entry })}
                                   >
                                     Set default
                                   </button>
@@ -589,36 +567,60 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                                     type="button"
                                     style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
                                     onClick={() =>
-                                      retire({ profile, retired: true })}
+                                      retire({ profile: entry, retired: true })}
                                   >
                                     Retire
                                   </button>
                                 </div>
                               )}
                           </cf-hstack>
-                        ),
+                        );
+                      })}
+                      {chosen !== undefined && (
+                        <section style="border:1px solid #c8e6dd;border-radius:12px;padding:16px;margin:16px 0">
+                          <h3 style="font-size:15px;margin:0 0 12px">
+                            Default profile
+                          </h3>
+                          <div
+                            className="cf-inline-space"
+                            aria-label={chosen.address}
+                          />
+                        </section>
                       )}
-                      <cf-input
-                        id="wish-profile-picker-name-input"
-                        aria-label="Profile name"
-                        placeholder="Your name..."
-                        value={state.profileName}
-                        oncf-input={editProfileName(state)}
-                        oncf-submit={() =>
-                          newProfile({ name: state.profileName })}
-                      />
-                      <button
-                        type="button"
-                        data-ui-action="CreateProfile"
-                        style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                        onClick={() => newProfile({ name: state.profileName })}
-                      >
-                        Create profile
-                      </button>
-                      <p style="font-size:12px;color:#666">
-                        Local profiles only. These names do not establish
-                        identity.
-                      </p>
+                      {state.profileRoot !== "" && (
+                        <div style="border-top:1px solid #dae6e4;padding-top:16px;margin-top:16px">
+                          <h3 style="font-size:15px;margin:0 0 8px">
+                            New profile space
+                          </h3>
+                          <p style="font-size:13px;color:#455c57;margin:0 0 8px">
+                            Each profile lives in its own public space with a
+                            name, picture, and verified handles.
+                          </p>
+                          <cf-space-act
+                            act="create"
+                            root={state.profileRoot}
+                            subjects={[{ role: "reader", subject: "everyone" }]}
+                            verb="addProfile"
+                          />
+                        </div>
+                      )}
+                      {state.personas.length > 0 && (
+                        <div style="border-top:1px solid #dae6e4;padding-top:16px;margin-top:16px">
+                          <h3 style="font-size:15px;margin:0 0 8px">
+                            Personas
+                          </h3>
+                          {state.personas.map((persona) => (
+                            <p style="margin:6px 0">
+                              <strong>
+                                {persona.label === ""
+                                  ? "Persona"
+                                  : persona.label}
+                              </strong>{" "}
+                              <cf-principal value={persona.principal} />
+                            </p>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </section>
                 )}

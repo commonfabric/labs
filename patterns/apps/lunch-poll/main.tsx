@@ -5,16 +5,20 @@
 
 import {
   type AuthoredByCurrentUser,
+  type BlobRef,
   type Confidential,
   type CurrentPrincipal,
   type Default,
   handler,
+  type InstanceRef,
+  isUnavailable,
   pattern,
   type PatternState,
   type PerSession,
   type PerSpace,
   type PerUser,
   type Principal,
+  principalOf,
   type RepresentsCurrentUser,
   UI,
   type Verb,
@@ -31,10 +35,9 @@ type Private<T> = Confidential<
   }]
 >;
 
-/** Public name from the viewer's Home. */
-interface SelectedProfile {
-  principal: Principal;
-  name: string;
+/** What a public profile space exports (`patterns/system/profile`). */
+interface ProfileView {
+  profile?: { principal: Principal; displayName: string; picture?: BlobRef };
 }
 
 /** The issuer identifies the ballot even after a profile change. */
@@ -67,7 +70,7 @@ interface Visit {
 
 interface Poll {
   question: Default<string, "Where should we eat?">;
-  profile?: Wish<SelectedProfile, "home", "profile">;
+  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
   host?: PerSpace<Participant>;
   people: PerSpace<WriteAuthorizedBy<Default<Participant[], []>, typeof join>>;
   options: PerSpace<Default<Option[], []>>;
@@ -81,14 +84,17 @@ interface Poll {
 type Ballot = Pick<Poll, "people" | "options" | "votes">;
 type Administration = Pick<Poll, "host">;
 
-/** Resolves the bound profile for this principal. */
-function selectedProfile(
+/** Resolves the verified display name from the bound Profile space. */
+function selectedProfileName(
   profile: Poll["profile"],
   principal: Principal,
-): SelectedProfile | undefined {
-  return profile !== undefined && profile.principal === principal
-    ? profile
-    : undefined;
+): string {
+  if (profile === undefined || isUnavailable(profile.profile)) return "";
+  const record = profile.profile;
+  return record !== undefined && record.principal === principal &&
+      principalOf(record.principal, "represents-principal") === principal
+    ? record.displayName
+    : "";
 }
 
 /** Only the principal recorded as host can change the poll. */
@@ -351,8 +357,7 @@ const confirmReset = handler<void, Pick<Poll, "confirmReset">>((_, state) => {
 export const LunchPoll = pattern(
   (state: PatternState<Poll>, { viewer, utcDay }) => {
     const { question, people, options, votes, host, profile, visits } = state;
-    const own = selectedProfile(profile, viewer);
-    const name = own === undefined ? "" : own.name;
+    const name = selectedProfileName(profile, viewer);
     const joined = people.some((person) => person.principal === viewer);
     const isHost = host?.principal === viewer;
     const today = votes.filter((vote) => vote.mark.day === utcDay);

@@ -23,6 +23,7 @@ import {
 import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import {
   decodeServerMessage,
+  FrameWriter,
   type ResultValue,
   spaceArguments,
   spaceVerbs,
@@ -342,6 +343,7 @@ export async function install(
   rows: SeedRow[],
   count: number,
   home?: Awaited<ReturnType<typeof compile>>,
+  profile?: Awaited<ReturnType<typeof compile>>,
 ) {
   const source = join(base, "parked"), data = join(base, "sample");
   await Deno.mkdir(source, { recursive: true });
@@ -355,7 +357,8 @@ export async function install(
   const signers = { identity, keys };
   const creators: Record<string, number> = { [viewers[0]]: 1 };
   if (home) {
-    for (const did of viewers) creators[did] = (creators[did] ?? 0) + 1;
+    const extra = profile ? 2 : 1;
+    for (const did of viewers) creators[did] = (creators[did] ?? 0) + extra;
   }
   const creation = join(source, "creation.json");
   await Deno.writeTextFile(creation, JSON.stringify({ creators }));
@@ -420,6 +423,7 @@ export async function install(
 
   let space = "";
   const homes: string[] = [];
+  const profileSpaces: { space: string; instance: string }[] = [];
   await host(source, "create", async (url) => {
     const created = await createSpace(
       url,
@@ -442,6 +446,44 @@ export async function install(
             key,
           )).space,
         );
+        if (profile) {
+          const p = await createSpace(
+            url,
+            identity,
+            key,
+            profile.lock.lineage,
+          );
+          profileSpaces.push(p);
+          const driver = await RowDriver.connectDirectory(
+            url,
+            key,
+            identity,
+            p.space,
+          );
+          try {
+            const args = spaceArguments(
+              new Map<number, ResultValue>([
+                [1, { kind: "bytes", value: new Uint8Array() }],
+                [2, { kind: "enum", value: 1 }],
+              ]),
+            );
+            const granted = await driver.invokeReviewed(
+              {
+                space: p.space,
+                handler: spaceVerbs.grant,
+                arguments: args,
+                createdAtMs: Date.now(),
+                dispose() {},
+              },
+              random().toHex(),
+            );
+            if (granted.kind !== "committed") {
+              throw new Error("Failed to grant everyone read on profile");
+            }
+          } finally {
+            await driver.close();
+          }
+        }
       }
     }
   });
@@ -468,42 +510,110 @@ export async function install(
       }], viewer);
       await run(build.fixture, [], undefined, [...args, seed, false]);
     }
-    await host(source, "profiles", async (url) => {
-      for (const [user, id] of homes.entries()) {
-        const { socket, sub } = await openSession(url + "/spaces/" + id, user, {
-          hash: home.hash,
-        }, signers);
-        try {
-          const result = receive(socket);
-          socket.send(
-            await signSocketInvocation(socket, {
-              kind: "event",
-              instance: sub.instance!,
-              space: id,
-              planHash: home.hash,
-              handler: home.lock.handlers.active["model.ts#publishChatProfile"],
-              arguments: spaceArguments(
-                new Map([[0, { kind: "text", value: "Member " + (user + 1) }]]),
-              ),
-              clientEventId: random().toHex(),
-              createdAtMs: Date.now(),
-              sessionValues: new Uint8Array(),
-              dependencies: [],
-            }),
-          );
-          const reply = decodeServerMessage(await result);
-          if (
-            reply.kind !== "frame" || reply.outcomes[0]?.kind !== "committed"
-          ) {
-            throw new Error(
-              "Failed to publish chat profile " + Deno.inspect(reply),
-            );
-          }
-        } finally {
-          socket.close();
-        }
+    if (profile) {
+      for (const [user, p] of profileSpaces.entries()) {
+        const viewer = viewers[user];
+        const path = spaceDatabase(source, p.space);
+        const args = [path, profile.plans, [], [viewer]];
+        await run(build.fixture, ["--import"], undefined, [
+          ...args,
+          null,
+          false,
+        ]);
+        const seed = profile.bootstrap([], viewer);
+        await run(build.fixture, [], undefined, [...args, seed, false]);
       }
-    });
+      await host(source, "profiles", async (url) => {
+        for (const [user, id] of homes.entries()) {
+          const p = profileSpaces[user];
+          let profileEntity = "";
+          {
+            const { socket, sub } = await openSession(
+              url + "/spaces/" + p.space,
+              user,
+              { hash: profile.hash },
+              signers,
+            );
+            try {
+              profileEntity = sub.instance!;
+              const result = receive(socket);
+              socket.send(
+                await signSocketInvocation(socket, {
+                  kind: "event",
+                  instance: profileEntity,
+                  space: p.space,
+                  planHash: profile.hash,
+                  handler: profile.lock.handlers.active["main.tsx#rename"],
+                  arguments: spaceArguments(
+                    new Map([[0, {
+                      kind: "text",
+                      value: "Member " + (user + 1),
+                    }]]),
+                  ),
+                  clientEventId: random().toHex(),
+                  createdAtMs: Date.now(),
+                  sessionValues: new Uint8Array(),
+                  dependencies: [],
+                }),
+              );
+              const reply = decodeServerMessage(await result);
+              if (
+                reply.kind !== "frame" ||
+                reply.outcomes[0]?.kind !== "committed"
+              ) {
+                throw new Error(
+                  "Failed to name profile " + Deno.inspect(reply),
+                );
+              }
+            } finally {
+              socket.close();
+            }
+          }
+          const { socket, sub } = await openSession(
+            url + "/spaces/" + id,
+            user,
+            { hash: home.hash },
+            signers,
+          );
+          try {
+            const w = new FrameWriter("payload");
+            w.u32(2);
+            w.u32(0);
+            w.u8(4);
+            w.text(`cf://${listen}/${p.space}/~root`);
+            w.u32(2);
+            w.u8(29);
+            w.bytes(Uint8Array.fromHex(p.space));
+            w.bytes(Uint8Array.fromHex(profileEntity));
+            const result = receive(socket);
+            socket.send(
+              await signSocketInvocation(socket, {
+                kind: "event",
+                instance: sub.instance!,
+                space: id,
+                planHash: home.hash,
+                handler: home.lock.handlers.active["model.ts#addProfile"],
+                arguments: w.finish(),
+                clientEventId: random().toHex(),
+                createdAtMs: Date.now(),
+                sessionValues: new Uint8Array(),
+                dependencies: [],
+              }),
+            );
+            const reply = decodeServerMessage(await result);
+            if (
+              reply.kind !== "frame" || reply.outcomes[0]?.kind !== "committed"
+            ) {
+              throw new Error(
+                "Failed to register profile " + Deno.inspect(reply),
+              );
+            }
+          } finally {
+            socket.close();
+          }
+        }
+      });
+    }
   }
   const inputs = home ? [] : JSON.parse(await load(null));
   if (inputs !== null) {

@@ -4,6 +4,7 @@ import {
   connectDevice,
   type Deployment,
   type DeviceConnection,
+  mintPersona,
   mountPattern,
   type PatternAssets,
   type RecordStatement,
@@ -134,9 +135,46 @@ async function browserRuntime(
     );
     localStorage.removeItem(statementKey);
   }
-  const device = await login.authenticate(server, async (_verb, bytes) => {
+  const rootDevice = await login.authenticate(server, async (_verb, bytes) => {
     await statements.write(statementKey, bytes);
   });
+  const personaKey = "cf.row.persona." + server.identity;
+  const connectRoot = (did: string) =>
+    connectDevice(server, rootDevice, did, end);
+  let device = rootDevice;
+  const requestedPersona = sessionStorage.getItem(personaKey);
+  if (requestedPersona && requestedPersona !== rootDevice.principal) {
+    const conn = await connectRoot(rootDevice.principal);
+    try {
+      const rootHome = await directoryFor(
+        () => Promise.resolve(conn),
+        rootDevice.principal,
+      );
+      const saved = (await rootHome.personas()).find((p) =>
+        p.principal === requestedPersona
+      );
+      if (saved) {
+        try {
+          device = rootDevice.asPersona({
+            principal: saved.principal,
+            control: Uint8Array.fromBase64(saved.control),
+            readsFor: saved.readsFor
+              ? Uint8Array.fromBase64(saved.readsFor)
+              : undefined,
+          });
+        } catch {
+          // If reads-for expired, clear the selection and fall back cleanly.
+          sessionStorage.removeItem(personaKey);
+        }
+      } else {
+        sessionStorage.removeItem(personaKey);
+      }
+    } catch {
+      sessionStorage.removeItem(personaKey);
+    } finally {
+      conn.socket.close();
+    }
+  }
   const principal = device.principal;
   if (route === "personal") {
     history.replaceState(
@@ -228,22 +266,36 @@ async function browserRuntime(
     connections.set(did, pending);
     return pending;
   }
-  async function record(verb: Parameters<RecordStatement>[0], bytes: Bytes) {
-    const { driver } = await connect(principal);
-    const instance = await driver.spaceInstance();
-    const api = await driver.describe(instance);
-    const method = api.exports.find((e) =>
-      e.kind === "verb" && e.name === verb
-    );
-    if (!method) throw new Error("Deployment cannot record delegations");
-    committed(
-      await driver.call(
-        method.id,
-        spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
-        { instance },
-      ),
-    );
+  async function recordFor(
+    target: typeof rootDevice,
+    verb: Parameters<RecordStatement>[0],
+    bytes: Bytes,
+  ) {
+    const conn = target === device
+      ? await connect(target.principal)
+      : await connectRoot(target.principal);
+    const owned = target !== device;
+    try {
+      const { driver } = conn;
+      const instance = await driver.spaceInstance();
+      const api = await driver.describe(instance);
+      const method = api.exports.find((e) =>
+        e.kind === "verb" && e.name === verb
+      );
+      if (!method) throw new Error("Deployment cannot record delegations");
+      committed(
+        await driver.call(
+          method.id,
+          spaceArguments(new Map([[1, { kind: "bytes", value: bytes }]])),
+          { instance },
+        ),
+      );
+    } finally {
+      if (owned) conn.socket.close();
+    }
   }
+  const record: RecordStatement = (verb, bytes) =>
+    recordFor(rootDevice, verb, bytes);
   const origin = document.querySelector<HTMLMetaElement>(
     "meta[name=embedding-origin]",
   )?.content;
@@ -306,6 +358,37 @@ async function browserRuntime(
             pending = true;
           }
         }
+        const inlinePatterns = new Set<
+          NonNullable<Awaited<ReturnType<typeof mountPattern>>>
+        >();
+        const whenAllSettled = async () => {
+          await pattern?.whenSettled();
+          await Promise.all([...inlinePatterns].map((p) => p.whenSettled()));
+        };
+        const viewCallbacks = (heading?: HTMLElement) => ({
+          onTitleChange(value: string | undefined) {
+            if (!heading) return;
+            heading.textContent = value || "";
+            title = value;
+            document.title = value || current.address;
+          },
+          onOpenAddress(address: string, newTab: boolean) {
+            const authority = new URL(address).host;
+            const base = authority === location.host
+              ? new URL(location.href)
+              : new URL("https://" + authority);
+            const url = rowLocation(base, {
+              address,
+              embed: current.embed,
+            });
+            if (newTab) {
+              globalThis.open(url, "_blank", "noopener,noreferrer");
+            } else location.assign(url);
+          },
+          onOpenExternalUrl(url: string) {
+            openExternalUrl(url, globalThis);
+          },
+        });
         unmount = await displayPanels(
           current,
           device,
@@ -332,34 +415,13 @@ async function browserRuntime(
                       sub.instance!,
                       planHash,
                       input,
+                      server.identity,
                     );
                   } catch (error) {
                     report(error);
                   }
                 },
-              {
-                onTitleChange(value) {
-                  heading.textContent = value || "";
-                  title = value;
-                  document.title = value || current.address;
-                },
-                onOpenAddress(address, newTab) {
-                  const authority = new URL(address).host;
-                  const base = authority === location.host
-                    ? new URL(location.href)
-                    : new URL("https://" + authority);
-                  const url = rowLocation(base, {
-                    address,
-                    embed: current.embed,
-                  });
-                  if (newTab) {
-                    globalThis.open(url, "_blank", "noopener,noreferrer");
-                  } else location.assign(url);
-                },
-                onOpenExternalUrl(url) {
-                  openExternalUrl(url, globalThis);
-                },
-              },
+              viewCallbacks(heading),
             );
             if (stopped || ending || !root.isConnected) {
               await active?.close();
@@ -369,13 +431,120 @@ async function browserRuntime(
             pattern = active;
             page.commonfabric = {
               ...page.commonfabric,
-              viewSettled: active.whenSettled,
+              viewSettled: whenAllSettled,
             };
             active.socket.addEventListener("close", () => {
               if (pattern === active && !stopped && !ending) {
                 primary.socket.close();
               }
             }, { once: true });
+          },
+          current.embed || self !== top ? undefined : {
+            async listPersonas() {
+              const conn = rootDevice === device
+                ? await connect(rootDevice.principal)
+                : await connectRoot(rootDevice.principal);
+              const owned = rootDevice !== device;
+              try {
+                const rootHome = await directoryFor(
+                  () => Promise.resolve(conn),
+                  rootDevice.principal,
+                );
+                return await rootHome.personas();
+              } finally {
+                if (owned) conn.socket.close();
+              }
+            },
+            switchIdentity(nextPrincipal?: string) {
+              if (nextPrincipal && nextPrincipal !== rootDevice.principal) {
+                sessionStorage.setItem(personaKey, nextPrincipal);
+              } else {
+                sessionStorage.removeItem(personaKey);
+              }
+              const targetSpace = nextPrincipal ?? rootDevice.principal;
+              if (localSpace(current.address) === principal) {
+                location.assign(
+                  rowLocation(new URL(location.href), {
+                    address: `cf://${location.host}/${targetSpace}/~root`,
+                    embed: false,
+                  }).href,
+                );
+              } else {
+                location.reload();
+              }
+              return Promise.resolve();
+            },
+            async createPersona() {
+              const label = globalThis.prompt("Persona label") ?? "";
+              const created = await mintPersona(
+                server,
+                rootDevice,
+                promptRoot,
+                record,
+                label,
+              );
+              const conn = rootDevice === device
+                ? await connect(rootDevice.principal)
+                : await connectRoot(rootDevice.principal);
+              const owned = rootDevice !== device;
+              try {
+                const rootHome = await directoryFor(
+                  () => Promise.resolve(conn),
+                  rootDevice.principal,
+                );
+                await rootHome.recordPersona(created);
+              } finally {
+                if (owned) conn.socket.close();
+              }
+              sessionStorage.setItem(personaKey, created.principal);
+              location.assign(
+                rowLocation(new URL(location.href), {
+                  address: created.profileAddress ||
+                    `cf://${location.host}/${created.principal}/~root`,
+                  embed: false,
+                }).href,
+              );
+            },
+          },
+          async (root, sub, address) => {
+            const active = await mountPattern(
+              root,
+              sub,
+              assets ?? resources(await verifiedBuild(server, "startup")),
+              server,
+              device,
+              session,
+              end,
+              report,
+              current.embed || self !== top || !sub.instance
+                ? undefined
+                : async (input, planHash) => {
+                  try {
+                    await proposeSpaceAct(
+                      device,
+                      connect,
+                      address,
+                      sub.instance!,
+                      planHash,
+                      input,
+                      server.identity,
+                    );
+                  } catch (error) {
+                    report(error);
+                  }
+                },
+              viewCallbacks(),
+            );
+            if (stopped || ending || !root.isConnected) {
+              await active?.close();
+              return undefined;
+            }
+            if (!active) return undefined;
+            inlinePatterns.add(active);
+            return async () => {
+              inlinePatterns.delete(active);
+              await active.close();
+            };
           },
         );
         if (pending) {

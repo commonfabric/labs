@@ -512,7 +512,18 @@ export async function directorySocket(base: string, identity: string) {
   ) {
     throw new Error("Invalid Home lineage");
   }
-  return { socket: new WebSocket(socket, "cf-row-v1"), homeRoot };
+  const profileRoot: unknown = description.system_patterns?.profile_root;
+  if (
+    profileRoot !== undefined &&
+    (typeof profileRoot !== "string" || !/^[0-9a-f]{64}$/.test(profileRoot))
+  ) {
+    throw new Error("Invalid Profile lineage");
+  }
+  return {
+    socket: new WebSocket(socket, "cf-row-v1"),
+    homeRoot,
+    profileRoot,
+  };
 }
 
 /** Opens the session endpoint from a verified deployment description. */

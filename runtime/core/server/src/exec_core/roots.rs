@@ -3,7 +3,7 @@
 use super::*;
 use commonfabric_core_exec::{Datum, Refusal, VerifiedPlan, World, wish};
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_store::instances::Instance;
+use commonfabric_core_store::instances::{ExternalInstance, Instance};
 
 use crate::lifecycle::chain::Verified;
 use std::sync::RwLock;
@@ -70,6 +70,26 @@ impl Homes {
 
     pub fn remove(&self, id: [u8; 32]) {
         self.snapshots.write().expect("home snapshots").remove(&id);
+    }
+
+    /// Resolves an external instance handle carried through a Home wish (DATA-95).
+    pub(crate) fn external(
+        &self,
+        actor: PrincipalId,
+        auth: Option<&Verified>,
+        handle: Id,
+    ) -> Option<ExternalInstance> {
+        for principal in [Some(actor), auth.and_then(Verified::read_home)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(home) = self.get(principal.0)
+                && let Some(&target) = home.externals.get(&handle)
+            {
+                return Some(target);
+            }
+        }
+        None
     }
 
     pub fn prepare_labels(
@@ -434,6 +454,7 @@ pub(crate) struct Snapshot {
     identity: SpaceIdentity,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
+    externals: BTreeMap<Id, ExternalInstance>,
     rows: SnapshotRows,
 }
 
@@ -520,6 +541,7 @@ impl Snapshot {
             hash: root.plan,
             identity: store.space_identity()?,
             classes: table(&labels, &policy, &rows)?,
+            externals: store.read(|s| s.external_instances())?,
             policy,
             rows: SnapshotRows::Dynamic { rows, lock },
         };
@@ -612,6 +634,7 @@ impl Snapshot {
             hash: self.hash,
             identity: store.space_identity()?,
             classes: table(labels, &policy, &rows)?,
+            externals: store.read(|s| s.external_instances())?,
             policy,
             rows: SnapshotRows::Dynamic {
                 rows,
@@ -1046,6 +1069,7 @@ impl BrowserBindings {
                 relations: relations.clone(),
                 classes: counts,
             };
+            let externals = store.read(|s| s.external_instances())?;
             let snapshot = Arc::new(Snapshot {
                 generation: image.positions().generation,
                 role_revision: self.publication.role_revision,
@@ -1055,6 +1079,7 @@ impl BrowserBindings {
                 hash,
                 identity: store.space_identity()?,
                 classes,
+                externals,
                 policy,
                 rows,
             });
@@ -1150,6 +1175,7 @@ fn cached_projection_releases_replaced_home_and_its_query_parameter() -> HostRes
             revisions: Default::default(),
             refused: Default::default(),
             assets: Default::default(),
+            externals: Default::default(),
             hash: plan.hash(),
             identity: SpaceIdentity::new(&[1; 32]),
             policy: Default::default(),

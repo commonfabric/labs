@@ -5,9 +5,11 @@
 
 import {
   type AuthoredByCurrentUser,
+  type BlobRef,
   type Default,
   handler,
   type InstanceRef,
+  isUnavailable,
   pattern,
   type PatternState,
   type PerSession,
@@ -73,6 +75,7 @@ export interface Member {
   room: string;
   actor: Principal;
   name: AuthoredByCurrentUser<string>;
+  profile?: InstanceRef<ProfileView>;
 }
 
 interface Reaction {
@@ -86,24 +89,45 @@ interface SharedFile extends Entry {}
 
 export interface PendingFile extends Entry {}
 
-/** Public identity resolved in the viewer's home. */
-export interface SelectedProfile {
-  /** Owner of the name. */
-  principal: Principal;
-
-  /** Display name shown on new messages. */
-  name: string;
+/** What a public profile space exports (`patterns/system/profile`). */
+export interface ProfileView {
+  profile?: {
+    principal: Principal;
+    displayName: string;
+    picture?: BlobRef;
+  };
 }
 
-/** Returns a name only for the authenticated actor. */
+/** Returns a verified name for `actor` from a wished Profile space inside handlers. */
 export function displayName(
-  profile: SelectedProfile | undefined,
+  profile: InstanceRef<ProfileView> | undefined,
   actor: Principal,
 ) {
-  return profile !== undefined && profile.principal === actor &&
-      principalOf(profile.principal, "represents-principal") === actor
-    ? profile.name.trim()
+  if (profile === undefined) return "";
+  const record = profile.profile;
+  return record !== undefined && record.principal === actor &&
+      principalOf(record.principal, "represents-principal") === actor
+    ? record.displayName.trim()
     : "";
+}
+
+/** Returns a verified name for `actor` in views, guarding unavailable profile spaces. */
+export function viewDisplayName(
+  profile: InstanceRef<ProfileView> | undefined,
+  actor: Principal,
+) {
+  if (profile === undefined || isUnavailable(profile.profile)) return "";
+  const record = profile.profile;
+  return record !== undefined && record.principal === actor &&
+      principalOf(record.principal, "represents-principal") === actor
+    ? record.displayName.trim()
+    : "";
+}
+
+/** Live display name for a room member, falling back to the joined snapshot. */
+export function memberName(member: Member): string {
+  const live = viewDisplayName(member.profile, member.actor);
+  return live === "" ? member.name : live;
 }
 
 /** Shared rows, personal selections and session editors. */
@@ -121,7 +145,7 @@ export interface Chat {
     TrustedActionWrite<unknown, typeof obliterate>,
   ]>;
   members: Default<Member[], []>;
-  profile?: Wish<SelectedProfile, "home", "chatProfile">;
+  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
   current: Default<string, "studio">;
   count: PerSession<Default<number, 30>>;
   thread?: PerUser<Message>;
@@ -145,7 +169,7 @@ export const joinAsViewer = handler<
     name === "" ||
     s.members.some((p) => p.room === room && p.actor === issuer)
   ) return;
-  s.members.push({ room, actor: issuer, name });
+  s.members.push({ room, actor: issuer, name, profile: s.profile });
 });
 
 /** A text control supplies its new value under detail. */

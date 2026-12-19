@@ -202,12 +202,7 @@ export async function prepare(
   Deno.env.set("CARGO_TARGET_DIR", resolve(release, ".."));
   const build = await tools(temp, release, rebuild);
   const server = join(release, "commonfabric-row-server");
-  const poll: SeedRow[] = [{
-    relation: "/PerUser",
-    fields: {
-      profile: { 0: { context: "subject" }, 1: { context: "principal" } },
-    },
-  }];
+  const poll: SeedRow[] = [];
   const compiled = new Map<string, Awaited<ReturnType<typeof compile>>>();
   async function create(name: keyof typeof entries, scenario: Scenario) {
     const { kind } = scenario;
@@ -255,13 +250,21 @@ export async function prepare(
       : name === "poll"
       ? poll
       : [];
-    if (name === "chat" && !compiled.has("home")) {
+    if ((name === "chat" || name === "poll") && !compiled.has("home")) {
       compiled.set(
         "home",
         await compile(
           join(temp, "build-home"),
           release,
           resolve(core, "../../patterns", entries.home),
+        ),
+      );
+      compiled.set(
+        "profile",
+        await compile(
+          join(temp, "build-profile"),
+          release,
+          resolve(core, "../../patterns/system/profile/main.tsx"),
         ),
       );
     }
@@ -273,7 +276,8 @@ export async function prepare(
       app,
       rows,
       users,
-      name === "chat" ? compiled.get("home") : undefined,
+      name === "chat" || name === "poll" ? compiled.get("home") : undefined,
+      name === "chat" || name === "poll" ? compiled.get("profile") : undefined,
     );
     const { space, signers } = installed;
     const optionRelation = name === "poll" ? app.relation("options") : 0;

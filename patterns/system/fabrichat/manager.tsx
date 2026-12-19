@@ -4,8 +4,10 @@
 /** Starts conversations through the shell and stores their returned addresses. */
 
 import {
+  type BlobRef,
   type Default,
   handler,
+  type InstanceRef,
   isReady,
   isRefused,
   isUnavailable,
@@ -35,6 +37,15 @@ import {
   type Starts,
 } from "./starts.ts";
 
+/** What a public profile space exports (`patterns/system/profile`). */
+interface ProfileView {
+  profile?: {
+    principal: Principal;
+    displayName: string;
+    picture?: BlobRef;
+  };
+}
+
 /** The source instance and lock IDs belong to the same installed room plan. */
 interface Manager extends Starts {
   editor?: EditorSlot;
@@ -47,7 +58,7 @@ interface Manager extends Starts {
     "home",
     "activeOffers"
   >;
-  profile?: Wish<{ principal: Principal; name: string }, "home", "chatProfile">;
+  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
   prepared: PerUser<Default<boolean, false>>;
   proposals: PerUser<
     TrustedActionWrite<Default<Proposal[], []>, typeof prepare>
@@ -72,11 +83,12 @@ const prepare: (s: Draft) => Verb<Start> = handler<RequiresOwner<Start>, Draft>(
   ({ direct }, s, { issuer }) => {
     if (s.prepared) throw new Error("Finish the pending room first.");
     const profile = s.profile;
+    const record = profile === undefined ? undefined : profile.profile;
     if (
-      profile === undefined ||
-      principalOf(profile.principal, "represents-principal") !== issuer ||
-      profile.principal !== issuer || profile.name.trim() === ""
-    ) throw new Error("Share a chat name from Home first.");
+      record === undefined ||
+      principalOf(record.principal, "represents-principal") !== issuer ||
+      record.principal !== issuer || record.displayName.trim() === ""
+    ) throw new Error("Set up a profile from Home first.");
     const title = direct ? "Direct chat" : s.name.trim();
     const recipient = direct ? s.recipient : undefined;
     if (
@@ -124,11 +136,14 @@ const selectRoom = handler<
 export const FabriChatManager = pattern(
   (s: PatternState<Manager>, { viewer }) => {
     const profile = s.profile;
-    const ready = profile !== undefined && profile.principal === viewer &&
-      principalOf(profile.principal, "represents-principal") === viewer &&
-      profile.name.trim() !== "";
+    const record = profile !== undefined && !isUnavailable(profile.profile)
+      ? profile.profile
+      : undefined;
+    const ready = record !== undefined && record.principal === viewer &&
+      principalOf(record.principal, "represents-principal") === viewer &&
+      record.displayName.trim() !== "";
     const title = s.name;
-    const sender = profile?.name ?? "";
+    const sender = record === undefined || !ready ? "" : record.displayName;
     const peer = s.recipient;
     const proposal = s.prepared ? s.proposals.at(0) : undefined;
     const move = moveShortcut(s);
@@ -304,7 +319,7 @@ export const FabriChatManager = pattern(
                 )
                 : (
                   <p>
-                    Open Home → Profile → Share name in chats to start a
+                    Open Home → Profile to set up your profile and start a
                     conversation.
                   </p>
                 )}

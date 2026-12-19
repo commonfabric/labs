@@ -1133,13 +1133,18 @@ it("T-CLIENT-27 sends the record event before leaving the pattern's own space", 
     }
   }, true));
 
-/** Publishes a name from the same Home that will send messages. */
-async function chatProfile(page: Page, name: string) {
+/** Creates a default-public Profile space from Home and names it inline. */
+async function createHomeProfile(page: Page, name: string) {
   await page.getByRole("button", { name: "Profile", exact: true }).click();
-  await input(page, "Chat display name").fill(name);
+  await page.locator('#profile-picker cf-space-act[act="create"] button')
+    .click();
+  await approve(page, "Everyone", "reader");
+  await input(page, "Profile name").waitFor();
+  await input(page, "Profile name").fill(name);
   await settled(page);
-  await page.getByRole("button", { name: "Share name in chats" }).click();
-  await page.getByText("Chat display name · " + name, { exact: true })
+  await page.getByRole("button", { name: "Save name", exact: true }).click();
+  await page.locator("#home-profile-summary").getByText(name, { exact: true })
+    .first()
     .waitFor();
 }
 
@@ -1197,8 +1202,8 @@ it("FabriChat creates a space, shares a file and thread, and enforces ownership 
       const button = (page: Page, name: string) =>
         page.getByRole("button", { name, exact: true });
       try {
-        await chatProfile(ada, "Ada");
-        await chatProfile(bea, "Bea");
+        await createHomeProfile(ada, "Ada");
+        await createHomeProfile(bea, "Bea");
         const source = await install(chatRoom, "root");
         const manager = await install(
           chatManager,
@@ -1657,21 +1662,11 @@ describe("row-assets", () => {
         );
         expect(await joinPoll.isVisible()).toBe(true);
         await open(home.instance);
-        await page.getByRole("button", { name: "Profile", exact: true })
-          .click();
         const name = "Sam";
-        await input(page, "Profile name").fill(name);
-        await settled(page);
-        await page.getByRole("button", { name: "Create profile" }).click();
-        await settled(page);
+        await createHomeProfile(page, name);
         await page.getByText("default", { exact: true }).waitFor();
         await open(chat);
-        await prompt.waitFor();
-        expect(await page.getByText(name, { exact: true }).count()).toBe(0);
-        await open(home.instance);
-        await chatProfile(page, "Sam in chats");
-        await open(chat);
-        await page.getByText("Sam in chats", { exact: true }).waitFor();
+        await page.getByText(name, { exact: true }).waitFor();
         await open(poll);
         await joinPoll.click();
         await settled(page);

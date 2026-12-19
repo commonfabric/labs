@@ -2154,6 +2154,48 @@ impl Execution<'_> {
                 &mut external,
             )
             .ok_or(ReasonClass::Invalid)?;
+            if !plan.interface.requires.is_empty() {
+                let wish_bindings = BTreeMap::new();
+                let wish_authority = BTreeMap::new();
+                let eval = commonfabric_core_exec::eval::Evaluator::new(
+                    &verified,
+                    &world,
+                    &caller,
+                    &self.application.identity,
+                    &wish_bindings,
+                    &wish_authority,
+                );
+                let mut wish_edges = Vec::new();
+                for (&input, slot) in &plan.inputs {
+                    if slot.wish.is_none() || world.inputs.contains_key(&input) {
+                        continue;
+                    }
+                    let Ok(datum) = eval.wish(input, &mut labels) else {
+                        continue;
+                    };
+                    let public = labels.public();
+                    let _ = commonfabric_core_exec::instances::visit_handles(
+                        plan,
+                        slot.ty,
+                        &datum,
+                        &public,
+                        &mut labels,
+                        &mut |id, interface, mark| {
+                            wish_edges.push((id, interface, mark));
+                        },
+                    );
+                }
+                for (id, interface, _) in wish_edges {
+                    edges.insert((id, interface));
+                    if let Some(target) = self.application.homes.external(
+                        peer.session.principal,
+                        Some(&peer.verified),
+                        id,
+                    ) {
+                        external.entry(id).or_insert(target);
+                    }
+                }
+            }
             if !edges.is_empty() {
                 let live = self
                     .live

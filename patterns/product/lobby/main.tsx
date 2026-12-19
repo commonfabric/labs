@@ -2,14 +2,18 @@
 
 import {
   type AuthoredByCurrentUser,
+  type BlobRef,
   type Default,
   handler,
+  type InstanceRef,
+  isUnavailable,
   myRole,
   pattern,
   type PatternState,
   type PerSession,
   type PerSpace,
   type Principal,
+  principalOf,
   type RepresentsCurrentUser,
   type RequiresOwner,
   TITLE,
@@ -19,6 +23,11 @@ import {
   type Wish,
   type WritePolicyAnyOf,
 } from "@commonfabric/pattern-language";
+
+/** What a public profile space exports (`patterns/system/profile`). */
+interface ProfileView {
+  profile?: { principal: Principal; displayName: string; picture?: BlobRef };
+}
 
 /** Identity and fallback label captured on joining. */
 interface Person {
@@ -49,7 +58,7 @@ interface Roster {
 
 /** The viewer may supply a name when Home has no matching profile. */
 interface State extends Roster {
-  profile?: Wish<{ principal: Principal; name: string }, "home", "profile">;
+  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
   draft: PerSession<Default<string, "">>;
 }
 
@@ -159,9 +168,14 @@ export default pattern((s: PatternState<State>, { viewer }) => {
     name: p.name,
     isAdmin: open || s.admins.some((a) => a.subject === p.principal),
   }));
-  const name = s.profile !== undefined && s.profile.principal === viewer
-    ? s.profile.name
-    : s.draft;
+  const record = s.profile !== undefined && !isUnavailable(s.profile.profile)
+    ? s.profile.profile
+    : undefined;
+  const ownProfile = record !== undefined && record.principal === viewer &&
+      principalOf(record.principal, "represents-principal") === viewer
+    ? record
+    : undefined;
+  const name = ownProfile !== undefined ? ownProfile.displayName : s.draft;
   const add = join(s);
   const discard = remove(s);
   const change = toggle(s);
@@ -190,14 +204,13 @@ export default pattern((s: PatternState<State>, { viewer }) => {
             ? <button type="button" onClick={leave(s)}>Leave lobby</button>
             : (
               <div>
-                {(s.profile === undefined || s.profile.principal !== viewer) &&
-                  (
-                    <cf-input
-                      aria-label="Display name"
-                      value={s.draft}
-                      oncf-input={edit(s)}
-                    />
-                  )}
+                {ownProfile === undefined && (
+                  <cf-input
+                    aria-label="Display name"
+                    value={s.draft}
+                    oncf-input={edit(s)}
+                  />
+                )}
                 {name.trim() !== "" && (
                   <button
                     type="button"

@@ -185,6 +185,29 @@ impl Snapshot<'_> {
         }
         Ok(target)
     }
+
+    pub fn external_instances(&self) -> Result<std::collections::BTreeMap<Id, ExternalInstance>> {
+        let rows = self.db().query(
+            "SELECT handle,space,instance FROM external_instances",
+            [],
+            |row| {
+                let handle = Id::from_bytes(row.get(0)?);
+                let target = ExternalInstance {
+                    space: row.get(1)?,
+                    instance: Id::from_bytes(row.get(2)?),
+                };
+                Ok((handle, target))
+            },
+        )?;
+        let mut out = std::collections::BTreeMap::new();
+        for (handle, target) in rows {
+            if target.handle() != handle {
+                return Err(Error::Format("Mismatched instance address"));
+            }
+            out.insert(handle, target);
+        }
+        Ok(out)
+    }
 }
 
 impl Writer<'_> {

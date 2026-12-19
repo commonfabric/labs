@@ -35,6 +35,7 @@ import {
   verifyChain,
   verifyDelegation,
   verifyPrincipalSignature,
+  verifyReadsFor,
 } from "../../../client/src/identity/mod.ts";
 import {
   confirmAction,
@@ -194,10 +195,23 @@ export interface DeviceRequest {
   ): Promise<DeviceIdentity>;
 }
 
+/** Verified `IDENT-11` control statement and optional `IDENT-24` read grant. */
+export interface PersonaSession {
+  /** Persona principal DID named as issuer of the control statement. */
+  principal: string;
+
+  /** Encoded `represents` control statement (`principal -> person`, no expiry). */
+  control: Bytes;
+
+  /** Optional encoded `reads-for` delegation (`person -> principal`, `reader`). */
+  readsFor?: Bytes;
+}
+
 /** Loads and verifies a single device link before using its key. */
 export class DeviceIdentity {
   readonly #key: SigningKey;
   readonly #principal: string;
+  readonly #persona?: PersonaSession;
   readonly #storage?: StoragePort;
   readonly #renewed = new Set<() => void>();
   #statement: Bytes;
@@ -211,24 +225,62 @@ export class DeviceIdentity {
     principal: string,
     now: () => bigint,
     storage?: StoragePort,
+    persona?: PersonaSession,
   ) {
     const link = decodeDelegation(statement);
     if (
       link.kind !== "represents" || link.expires === undefined ||
       link.issuer !== principal || principal === key.did
     ) throw new Error("Invalid device identity");
-    verifyChain([link], key.did, undefined, now(), () => false);
+    if (persona) {
+      const control = decodeDelegation(persona.control);
+      if (
+        control.kind !== "represents" || control.expires !== undefined ||
+        control.issuer !== persona.principal || control.delegate !== principal
+      ) {
+        throw new Error("Invalid persona control statement");
+      }
+      const authority = verifyChain(
+        [control, link],
+        key.did,
+        undefined,
+        now(),
+        () => false,
+      );
+      if (persona.readsFor) {
+        verifyReadsFor(
+          authority,
+          decodeDelegation(persona.readsFor),
+          now(),
+          () => false,
+        );
+      }
+    } else {
+      verifyChain([link], key.did, undefined, now(), () => false);
+    }
     this.#scope = link.scope;
     this.#expires = link.expires;
     this.#now = now;
     this.#key = key;
     this.#statement = statement;
     this.#principal = principal;
+    this.#persona = persona
+      ? {
+        principal: persona.principal,
+        control: persona.control.slice(),
+        readsFor: persona.readsFor?.slice(),
+      }
+      : undefined;
     this.#storage = storage;
   }
 
-  /** Public identifier of the person represented by this device. */
+  /** Acting principal of sessions opened with this identity. */
   get principal() {
+    return this.#persona?.principal ?? this.#principal;
+  }
+
+  /** Underlying person's root identifier, even when acting as a persona. */
+  get rootPrincipal() {
     return this.#principal;
   }
 
@@ -303,6 +355,42 @@ export class DeviceIdentity {
     };
   }
 
+  /** Returns a session identity acting as an `IDENT-11` persona controlled by this person. */
+  asPersona(persona: PersonaSession) {
+    return new DeviceIdentity(
+      this.#key,
+      this.#statement,
+      this.#principal,
+      this.#now,
+      this.#storage,
+      persona,
+    );
+  }
+
+  /** Issues an `IDENT-24` `reads-for` delegation from the person's root key to a persona. */
+  async issueReadsFor(
+    delegate: string,
+    prompt: RootPrompt,
+    record: RecordStatement,
+    lifetimeMs = 86_400_000n,
+  ) {
+    if (!parseDid(delegate) || delegate === this.#principal) {
+      throw new Error("Invalid persona delegate");
+    }
+    const statement = await this.#withRoot(prompt, (key) => {
+      const notBefore = this.#now();
+      return encodeDelegation(issueDelegation(key, {
+        kind: "reads-for",
+        delegate,
+        notBefore,
+        expires: notBefore + lifetimeMs,
+        scope: { spaces: "all", role: "reader", verbs: [], further: false },
+      }));
+    });
+    await record("record-delegation", statement.slice());
+    return statement;
+  }
+
   /** Binds an authenticated socket without exposing the device signing key. */
   driver(socket: WebSocket, did: string) {
     return RowDriver.directory(socket, spaceDigest(did), this.#key);
@@ -322,6 +410,10 @@ export class DeviceIdentity {
     const started = performance.now();
     const serverTime = challenge.time;
     const clientNonce = crypto.getRandomValues(new Uint8Array(16));
+    const expectedPrincipal = this.principal;
+    const chain = this.#persona
+      ? [this.#persona.control.slice(), this.#statement.slice()]
+      : [this.#statement.slice()];
     const message: Open = {
       kind: "open",
       ...(core
@@ -333,17 +425,20 @@ export class DeviceIdentity {
       signature: this.#key.sign(
         challengeBytes("open", challenge.nonce, identity + server.host),
       ),
-      chain: [this.#statement.slice()],
+      chain,
+      ...(this.#persona?.readsFor
+        ? { readsFor: this.#persona.readsFor.slice() }
+        : {}),
     };
     let used = false;
     return {
       message,
       accept: (welcome: Welcome, socket?: WebSocket) => {
         if (
-          used || welcome.principal !== this.#principal ||
+          used || welcome.principal !== expectedPrincipal ||
           !verifyPrincipalSignature(
             identity,
-            challengeBytes("welcome", clientNonce, this.#principal),
+            challengeBytes("welcome", clientNonce, expectedPrincipal),
             welcome.serverSignature,
           )
         ) {

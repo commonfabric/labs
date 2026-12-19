@@ -148,8 +148,7 @@ impl Context<'_> {
         {
             return self.check(e, t, partial, env);
         }
-        if env.event
-            && matches!(want, S::Instance)
+        if matches!(want, S::Instance)
             && let Some(name) = id(e)
             && env.read.as_deref() != Some(name)
             && let Some(&index) = self.instances.get(name)

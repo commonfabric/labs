@@ -1,19 +1,28 @@
 /** Ring Loops stores shared edits separately from viewer settings. */
 
 import {
+  type BlobRef,
   type Default,
   guest,
   handler,
+  type InstanceRef,
+  isUnavailable,
   pattern,
   type PatternState,
   type PerSpace,
   type PerUser,
   type Presence,
   type Principal,
+  principalOf,
   TITLE,
   UI,
   type Wish,
 } from "@commonfabric/pattern-language";
+
+/** What a public profile space exports (`patterns/system/profile`). */
+interface ProfileView {
+  profile?: { principal: Principal; displayName: string; picture?: BlobRef };
+}
 
 import type { Contract, Jam, Note } from "./contract.ts";
 
@@ -26,7 +35,7 @@ interface State {
   muted: PerUser<Default<{ ringId: string }[], []>>;
   started: PerSpace<Default<boolean, false>>;
   jam: Presence<Jam>;
-  profile?: Wish<{ principal: Principal; name: string }, "home", "profile">;
+  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
 }
 
 const Frame = guest<Contract>({
@@ -248,9 +257,16 @@ export default pattern((s: PatternState<State>, { viewer }) => ({
       jam={s.jam}
       self={{
         principal: viewer,
-        displayName: s.profile !== undefined && s.profile.principal === viewer
-          ? s.profile.name
-          : "",
+        displayName:
+          s.profile !== undefined && !isUnavailable(s.profile.profile) &&
+            s.profile.profile !== undefined &&
+            s.profile.profile.principal === viewer &&
+            principalOf(
+                s.profile.profile.principal,
+                "represents-principal",
+              ) === viewer
+            ? s.profile.profile.displayName
+            : "",
       }}
       onStart={start(s)}
       onAddNote={addNote(s)}

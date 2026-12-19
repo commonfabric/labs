@@ -1447,7 +1447,13 @@ fn compatible_value(
         | (TypeDef::Bytes, Value::Bytes(_))
         | (TypeDef::Record { .. }, Value::Record(_))
         | (TypeDef::Union { .. }, Value::Union(..))
-        | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
+        | (TypeDef::Vector { .. }, Value::Vector(_))
+        | (
+            TypeDef::Reference {
+                kind: commonfabric_core_ir::plan::RefKind::Instance { .. },
+            },
+            Value::Ref(_),
+        ) => true,
         (TypeDef::Array { element }, Value::Array(items)) => items.iter().all(|item| match item {
             Some(item) => compatible_value(types, *element, item),
             None => matches!(types[element.0 as usize], TypeDef::Optional { .. }),

@@ -750,12 +750,100 @@ impl Live {
                 .ok()?;
             }
         }
-        if targets.is_empty() {
+        let mut wish_targets: BTreeMap<
+            Id,
+            Vec<(InterfaceId, commonfabric_core_kernel::TimedLabel)>,
+        > = BTreeMap::new();
+        let has_wishes = installed
+            .plan
+            .inputs
+            .iter()
+            .any(|(id, slot)| slot.wish.is_some() && !current.world.inputs.contains_key(id));
+        if targets.is_empty() && !has_wishes {
             return Some(current);
         }
         let program = Program::load(self, installed)?;
         let d = program.declaration();
         let mut host = current.frame(installed.hash)?;
+        if has_wishes {
+            let bindings = BTreeMap::new();
+            let authority = BTreeMap::new();
+            let eval = commonfabric_core_exec::eval::Evaluator::new(
+                &d.plan,
+                &host.world,
+                &host.session,
+                &self.application.identity,
+                &bindings,
+                &authority,
+            );
+            for (&input, slot) in &installed.plan.inputs {
+                if slot.wish.is_none() || host.world.inputs.contains_key(&input) {
+                    continue;
+                }
+                let Ok(datum) = eval.wish(input, &mut current.labels) else {
+                    continue;
+                };
+                let public = current.labels.public();
+                commonfabric_core_exec::instances::visit_handles(
+                    &installed.plan,
+                    slot.ty,
+                    &datum,
+                    &public,
+                    &mut current.labels,
+                    &mut |id, interface, mark| {
+                        wish_targets.entry(id).or_default().push((interface, mark));
+                    },
+                )
+                .ok()?;
+            }
+        }
+        if targets.is_empty() && wish_targets.is_empty() {
+            current.world = host.world;
+            return Some(current);
+        }
+        for (id, edges) in wish_targets {
+            current.dependencies.insert(*id.as_bytes());
+            let external = self
+                .reader
+                .borrow_mut()
+                .read(|s| s.external_instance(id))
+                .ok()?
+                .or_else(|| {
+                    self.application.homes.external(
+                        peer.session.principal,
+                        Some(&peer.verified),
+                        id,
+                    )
+                });
+            if let Some(address) = external {
+                current.dependencies.insert(address.space);
+            }
+            for (interface, mut mark) in edges {
+                if let Some(expiry) = self.project_handle(
+                    peer,
+                    &mut host,
+                    &d.plan,
+                    (id, interface, &mut mark),
+                    external,
+                    &mut current.labels,
+                ) {
+                    current.provider_expiry.include(expiry);
+                } else {
+                    for export in std::iter::once(None).chain(
+                        d.plan.interface.requires[&interface]
+                            .outputs
+                            .keys()
+                            .copied()
+                            .map(Some),
+                    ) {
+                        host.world.member_unavailable.insert(
+                            (id, interface, export),
+                            commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
+                        );
+                    }
+                }
+            }
+        }
         let mut counters = Default::default();
         let mut providers = BTreeMap::new();
         let mut exports = BTreeMap::new();

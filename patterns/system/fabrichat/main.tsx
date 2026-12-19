@@ -25,8 +25,8 @@ import {
   type Card,
   type Change,
   type Chat,
-  displayName,
   joinAsViewer,
+  memberName,
   type Message,
   MessageRow,
   obliterate,
@@ -37,6 +37,7 @@ import {
   retitleThread,
   saveEdit,
   submit,
+  viewDisplayName,
 } from "./rows.tsx";
 
 interface Invitation {
@@ -234,7 +235,7 @@ export const clear = handler<void, Pick<Chat, "draft">>((_, s) => {
 /** Renders the conversation held by this space for its authenticated viewer. */
 export const FabriChat = pattern(
   (s: PatternState<Conversation>, { viewer }) => {
-    const name = displayName(s.profile, viewer);
+    const name = viewDisplayName(s.profile, viewer);
     const unavailable = name === "";
     const removing = s.pending !== undefined;
     const editedMessage = s.editing;
@@ -292,7 +293,10 @@ export const FabriChat = pattern(
       title: s.title,
       role,
       profileName: name,
-      participants: participants.map((p) => ({ actor: p.actor, name: p.name })),
+      participants: participants.map((p) => ({
+        actor: p.actor,
+        name: memberName(p),
+      })),
       joinAsViewer: join,
       invitations: s.invitations.length,
       retitle: retitle(s),
@@ -322,7 +326,7 @@ export const FabriChat = pattern(
             <h4>Participants · {participants.length}</h4>
             {participants.map((person) => (
               <p>
-                ● {person.name} <cf-principal value={person.actor} />
+                ● {memberName(person)} <cf-principal value={person.actor} />
                 {owner && !direct && person.actor !== viewer && (
                   <cf-space-act
                     act="revoke"
@@ -355,7 +359,7 @@ export const FabriChat = pattern(
                 : name}
             </p>
             {unavailable && (
-              <p>In Home, open Profile and choose Share name in chats.</p>
+              <p>In Home, open Profile to create or select your profile.</p>
             )}
           </nav>
           <section style="display:flex;flex-direction:column;min-width:0;flex-grow:1;padding:0 18px;gap:8px">

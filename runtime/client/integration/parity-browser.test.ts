@@ -383,18 +383,15 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       await unavailable();
       await openProfile();
       await owner.page.getByText("No profiles yet.", exact).waitFor();
-      await owner.commit(() => owner.input("Profile name").fill(name));
-      await owner.click("Create profile");
-      const profile = async () => {
-        const summary = owner.page.locator("#home-profile-summary");
-        await summary.getByText(name, exact).waitFor();
-        await summary.getByText("default", exact).waitFor();
-      };
-      await profile();
+      await owner.page.getByText("Self", exact).click();
+      await owner.commit(() => owner.input("Journal entry").fill(name));
+      await owner.click("Add entry");
+      const entry = () => owner.page.getByText(name, exact).waitFor();
+      await entry();
       await owner.reload();
       await spaces();
-      await openProfile();
-      await profile();
+      await owner.page.getByText("Self", exact).click();
+      await entry();
       await unavailable();
       await visitor.reload();
       await unavailable();

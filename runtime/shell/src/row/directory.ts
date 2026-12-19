@@ -47,9 +47,14 @@ export interface DirectoryPort {
 const runs = 2201290825;
 const offers = 2105535614;
 
-/** Encodes the browser ABI's text, boolean and typed row reference arguments. */
+/** Encodes the browser ABI's text, boolean, principal and typed row reference arguments. */
 function payload(
-  ...values: (string | boolean | { relation: number; id: string })[]
+  ...values: (
+    | string
+    | boolean
+    | { principal: string }
+    | { relation: number; id: string }
+  )[]
 ) {
   const writer = new FrameWriter("payload");
   writer.u32(values.length);
@@ -61,6 +66,9 @@ function payload(
     } else if (typeof v === "boolean") {
       writer.u8(1);
       writer.bool(v);
+    } else if ("principal" in v) {
+      writer.u8(23);
+      writer.text(v.principal);
     } else {
       writer.u8(10);
       writer.u32(v.relation);
@@ -246,5 +254,40 @@ export function personalDirectory(port: DirectoryPort) {
         payload(run.membershipId, { relation: runs, id: run.id }),
         id,
       ),
+    async personas() {
+      if (!port.description.exports.some((v) => v.name === "personas")) {
+        return [];
+      }
+      return (await list("personas")).map((row) => ({
+        control: field(row, 0, "text"),
+        label: field(row, 1, "text"),
+        principal: senderDid(row.get(2)),
+        profileAddress: field(row, 3, "text"),
+        readsFor: field(row, 4, "text"),
+      }));
+    },
+    recordPersona: (
+      persona: {
+        principal: string;
+        control: string;
+        readsFor: string;
+        profileAddress: string;
+        label: string;
+      },
+    ) =>
+      write(
+        "recordPersona",
+        payload(
+          persona.control,
+          persona.label,
+          { principal: persona.principal },
+          persona.profileAddress,
+          persona.readsFor,
+        ),
+      ),
+    updatePersonaReadsFor: (principal: string, readsFor: string) =>
+      write("updatePersonaReadsFor", payload({ principal }, readsFor)),
+    removePersona: (principal: string) =>
+      write("removePersona", payload({ principal })),
   };
 }

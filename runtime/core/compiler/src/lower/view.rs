@@ -2100,7 +2100,7 @@ impl<'a> Lower<'a, '_> {
                         ExportField {
                             name: export(&name),
                             field,
-                            ty: field_type(value.ty),
+                            ty: self.projection_field(value.ty, false),
                         },
                     );
                     let trace = value.trace.clone();

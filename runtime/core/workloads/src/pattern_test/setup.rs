@@ -204,9 +204,11 @@ pub(super) fn open<'a>(
         if saved.insert(lineage) {
             save(&mut space, founder.session, source, &programs)?;
         }
+        let created_ids: Vec<[u8; 32]> = instances.iter().map(|i: &Instance| i.id).collect();
         let values = value::evaluate(
             inputs,
             &space_id,
+            &created_ids,
             &mut |_, _| Err("inputs cannot read exports".into()),
             &mut identities,
         )?;
@@ -525,6 +527,7 @@ fn creation_slots_bind_opaque_principals_in_nested_records() {
     let values = value::evaluate(
         &input,
         &[0; 32],
+        &[],
         &mut |_, _| unreachable!(),
         &mut identities,
     )
