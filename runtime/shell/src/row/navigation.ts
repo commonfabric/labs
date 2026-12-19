@@ -99,11 +99,12 @@ export const shellStyles = `
     flex:1 0 auto; display:flex; flex-direction:column; min-height:0;
     padding-block:24px 48px
   }
-  > main:not(.row-panel):has(
-    > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child,
-    > cf-theme:only-child > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
+  > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
+    > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
+    > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
   ) {
-    max-width:none; padding:0; flex:1 1 0
+    max-width:none; padding:0; flex:1 0 0; min-height:min(32rem, calc(100dvh - 58px));
+    & > p[role=alert] { padding:12px clamp(12px, 3vw, 32px) }
   }
   > main:not(.row-panel) {
     & :where(cf-iframe) { min-height:min(28rem, 65dvh) }
@@ -113,8 +114,10 @@ export const shellStyles = `
     & > cf-theme > cf-theme > cf-vstack > cf-iframe {
       flex:1 0 auto; min-height:min(72dvh, 48rem)
     }
-    & > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child,
-    & > cf-theme:only-child > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child {
+  }
+  > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))) {
+    & > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
+    & > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child {
       flex:1 1 0; min-height:0
     }
   }
@@ -220,10 +223,11 @@ export const shellStyles = `
     > nav a { padding:0 10px; min-height:40px }
     > nav a:not(:first-of-type) span, > nav a:has(bdi:not(:empty)) span { display:none }
     > nav a > svg { width:19px }
-    > main:not(:has(
-      > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child,
-      > cf-theme:only-child > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
-    )) { padding-block:16px 32px }
+    > main { padding-block:16px 32px }
+    > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
+      > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
+      > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
+    ) { padding:0; min-height:min(32rem, calc(100dvh - 54px)) }
     > .row-panel .grant select { flex:1 }
     > .row-panel .invite button { width:100% }
   }

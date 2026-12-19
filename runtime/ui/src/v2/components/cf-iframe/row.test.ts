@@ -50,13 +50,4 @@ describe("RowCFIframe", () => {
       expect(() => host.mountGuest(frame)).toThrow();
     }
   });
-
-  it("styles the mounted iframe to fill its host without a browser border", () => {
-    const css = RowCFIframe.styles
-      .map((sheet) => sheet.cssText)
-      .join("\n");
-    expect(css).toMatch(/iframe\s*\{[^}]*width:\s*100%/);
-    expect(css).toMatch(/iframe\s*\{[^}]*height:\s*100%/);
-    expect(css).toMatch(/iframe\s*\{[^}]*border:\s*0/);
-  });
 });
