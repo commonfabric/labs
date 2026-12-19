@@ -226,6 +226,13 @@ run.
   `ci: 0x` runs only the mandatory tests; use it for a change to documentation
   alone.
 
+To wait on GitHub (checks finishing, a pull request merging, a workflow run
+ending, or a review arriving), do not run `gh` in a loop. Wait through the
+organization's GitHub webhook relay, as
+[`github-webhook-relay/agent-instructions.md`](https://github.com/commonfabric/infra/blob/main/github-webhook-relay/agent-instructions.md)
+in `commonfabric/infra` says. That directory's README says how to add this to
+your own agent's instructions, so that it holds in every repository.
+
 When babysitting a PR through CI, look for review comments in addition to failed
 CI jobs. Cubic reviews nearly every PR here, and its review lands a few minutes
 after each push, so wait for it before concluding a PR has none. Read its
