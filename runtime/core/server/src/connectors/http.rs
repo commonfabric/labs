@@ -689,7 +689,6 @@ mod tests {
 
     #[tokio::test]
     async fn https_requires_a_trusted_server_before_sending_the_request() {
-        // The loopback listener's certificate and key are public test data.
         let cert =
             CertificateDer::from_pem_slice(include_bytes!("../../tests/fixtures/localhost.crt"))
                 .unwrap();

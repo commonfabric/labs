@@ -12,7 +12,6 @@ const native = [
   "runtime/shell/test/row-shell-browser.test.ts",
   "runtime/state-inspector/row/",
   "runtime/fuse/row-mount/live.test.ts",
-  "runtime/core/kernel/test-vectors/",
   "runtime/core/workloads/mail/main.test.ts",
   "runtime/core/workloads/tests/",
 ];
