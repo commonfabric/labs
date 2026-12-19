@@ -195,7 +195,7 @@ export async function displayPanels(
     }
     const space = didFromDigest(Uint8Array.fromHex(genesis.space));
     const href = url(root(space));
-    menu.append(link("Open new space", href));
+    list.before(link("Open new space", href));
     await joinRowSpace(
       await target(space, reply.result.spaceInstance),
       await directory(),
