@@ -166,6 +166,17 @@ A direct call lacks the required gesture evidence.
   `center` with `lat` and `lng`, a numeric `zoom` and `markers` with
   `position`. Bind `oncf-marker-click` to a handler taking `{ index: number }`.
 
+## Move a row by dragging it
+
+A `cf-drag-source` identifies the row with `$cell` and names the kind of drag
+with `type`. A `cf-drop-zone` accepts that kind with `accept`. Bind the
+destination to the zone's `oncf-drop` handler. The handler receives the source
+row in `detail.sourceCell`. Check permission to move that row to the destination
+inside the handler, even when the source is disabled in the view.
+
+The [board example](../../../base/pattern-language/survey/mixed-board/main.tsx)
+uses `board-card` for both `type` and `accept`.
+
 ## Guest frames
 
 Declare a sandboxed view with

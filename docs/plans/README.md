@@ -10,6 +10,11 @@ a record: archive it to `docs/history/plans/` following the procedure in
 
 ## Current plans
 
+- [Compiled-row cutover](compiled-row-cutover.md) tracks launch decisions,
+  the Topics transfer and work to finish after the merge.
+- [Publish compiled patterns from main](compiled-row-index-publishing.md)
+  tracks automatic repository publication after the runtime cutover.
+
 - [Improving pattern creation with an evaluation loop](pattern-creation-eval/README.md)
   splits pattern creation at a framework-agnostic spec seam into two evaluation
   pipelines sharing one calibrated judge: one that improves spec generation and

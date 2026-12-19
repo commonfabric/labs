@@ -178,7 +178,8 @@ These operate across all registered loggers:
 | `resetAllCountBaselines()` | Set count baselines for all loggers |
 | `resetAllTimingBaselines()` | Set timing baselines for all loggers |
 
-Import these functions from `@commonfabric/logger`.
+Import these functions from `@commonfabric/logger`. The console also exposes
+them on `globalThis.commonfabric` when the logger installs its global helpers.
 
 `setLoggerCountObserver()`, importable only, sets the process's one function
 told of every call a logger counts, with the logger's module name, the message

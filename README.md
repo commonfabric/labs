@@ -50,12 +50,12 @@ can run their own spaces or use hosted versions.
    your shell
 2. Clone this repo
 3. Run `mise install` in the repo to install the pinned Deno version
-4. Install the Git hooks: `deno task install-hooks` (optional)
-   - Install Rust with rustup. The toolchain is pinned in `runtime/core/`.
-   - Run `deno task install-cf` to put the checkout wrapper on PATH.
-5. Run [`bin/cf dev`](./docs/development/cf.md) to build and start the server.
-6. Open <http://127.0.0.1:8090/> and select `~/.cf/dev.key` to sign in.
-7. If you're contributing regularly, consider setting up a test-reporting key
+4. Install Rust with rustup. The toolchain is pinned in `runtime/core/`.
+5. Run `deno task install-cf` to put the checkout wrapper on PATH.
+6. Install the Git hooks with `deno task install-hooks` (optional).
+7. Run [`bin/cf dev`](./docs/development/cf.md) to build and start the server.
+8. Open <http://127.0.0.1:8090/> and select `~/.cf/dev.key` to sign in.
+9. If you're contributing regularly, consider setting up a test-reporting key
    (`deno task test-records-key setup`), so your local test runs add to the
    shared history of test durations and flaky tests. There is no rush: a key
    stays active while you have recent pull-request activity, and everything

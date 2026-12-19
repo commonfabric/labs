@@ -164,8 +164,8 @@ repository. That rule also accepts an issue reference in the tag position,
 which does not make one a good idea here: an issue number is exactly what this
 section says to leave out of a comment. Tag a person.
 
-For pattern sources intended for the public index, the privacy check rejects
-developer names. Tag the subject of the `TODO` instead, as in
+In pattern source published to the public index, keep developer names out of
+comments. Only in that source, tag the subject of the `TODO` instead, as in
 `TODO(strict-schema):`.
 
 ### The check that finds these
