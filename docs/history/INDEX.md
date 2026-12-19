@@ -234,6 +234,8 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Executed plans and work orders
 
+- [Compiled row runtime implementation plan](plans/compiled-row-runtime/) ([overview](plans/compiled-row-runtime/README.md)) — Milestones, work packages, measurements and cutover criteria for the Rust engine and its clients.
+
 - [`cf view` language and syntax coverage](plans/cf-view-language-coverage.md) — 2026-07 to 2026-12 plan for syntax highlighting, structure trees, and file-format selection in `cf view`, archived 2026-12-14 when `cf view` was extracted to the standalone `hixide` tool in the `contraptions` repository and removed from `labs`.
 - [Indexed collections without server execution](plans/indexed-collections-without-server-execution.md) — 2026-11-24 plan, executed the same day: toolshed's `IndexedCollectionHost` keeps indexed collections current while server execution is off, with one maintenance runtime fed by the memory server's admitted commits and built only once a space lists a collection, the toolshed identity a memory service principal on that arm, clients that maintain `"none"`, and `add()` listing its collection in its own commit; rehearsed on a local toolshed with `cf` and two browser tabs.
 - [Sending a message to a local job](plans/agent-runner-job-continuation.md) — 2026-10-27 plan, executed 2026-10-28: the local job route `POST /jobs/<id>/messages`, which steers a queued or running job before its next model turn and follows up a finished one as a new job continuing its conversation; the message lifecycle in which every accepted message is delivered, opens a follow-up, or is dropped with a reason before its holder's terminal event; replay on the caller's key; the cf-harness steer seam (`takeMessages`) and `--continue-run`, a new run from another run's last complete checkpoint; the runner wiring that gives a conversation one workspace and each job its own result file; and stage 5, which shares one next-run builder between continuation and chat turns, rebuilds a continued run's system prompt from recorded inputs, carries attachments into follow-ups, streams text and usage, and lets a conversation survive a runner restart.
@@ -421,6 +423,219 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 
 ## Runtime specifications superseded at cutover
 
+- [INTRODUCTION](common/INTRODUCTION.md) — 2026-01-08, superseded by the compiled row runtime and its authoring tools.
+- [CFC Helper Authoring Guide](common/ai/cfc-helper-authoring-guide.md) — 2026-05-26, superseded by the compiled row runtime and its authoring tools.
+- [Babylon.js iframe-first pattern guide](common/ai/iframe-pattern-babylon-guide.md) — 2026-08-28, superseded by the compiled row runtime and its authoring tools.
+- [D3 iframe-first pattern guide](common/ai/iframe-pattern-d3-guide.md) — 2026-08-28, superseded by the compiled row runtime and its authoring tools.
+- [Iframe-first pattern guide](common/ai/iframe-pattern-guide.md) — 2026-08-28, superseded by the compiled row runtime and its authoring tools.
+- [Phaser iframe-first pattern guide](common/ai/iframe-pattern-phaser-guide.md) — 2026-08-28, superseded by the compiled row runtime and its authoring tools.
+- [React iframe-first pattern guide](common/ai/iframe-pattern-react-guide.md) — 2026-08-28, superseded by the compiled row runtime and its authoring tools.
+- [Manual Testing Guide](common/ai/manual-testing-guide.md) — 2026-03-18, superseded by the compiled row runtime and its authoring tools.
+- [Pattern Defaults](common/ai/pattern-defaults.md) — 2026-12-10, superseded by the compiled row runtime and its authoring tools.
+- [Pattern Development Guide](common/ai/pattern-development-guide.md) — 2026-03-18, superseded by the compiled row runtime and its authoring tools.
+- [Pattern Testing Guide](common/ai/pattern-testing-guide.md) — 2026-03-18, superseded by the compiled row runtime and its authoring tools.
+- [Agent Requests](common/capabilities/agent.md) — 2026-09-20, superseded by the compiled row runtime and its authoring tools.
+- [Fetching Data](common/capabilities/fetch.md) — 2026-07-01, superseded by the compiled row runtime and its authoring tools.
+- [Files](common/capabilities/files.md) — 2026-09-11, superseded by the compiled row runtime and its authoring tools.
+- [LLM Generation](common/capabilities/llm.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Reading a SQLite Database](common/capabilities/sqlite.md) — 2026-09-07, superseded by the compiled row runtime and its authoring tools.
+- [Form Components](common/components/forms.md) — 2026-03-04, superseded by the compiled row runtime and its authoring tools.
+- [Handling Events](common/concepts/action.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [computed()](common/concepts/computed/computed.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Reusable Handlers](common/concepts/handler.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Object Identity and Equality](common/concepts/identity.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Patterns](common/concepts/pattern.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Finding Pieces](common/concepts/piece-discovery.md) — 2026-07-29, superseded by the compiled row runtime and its authoring tools.
+- [Reactive collections](common/concepts/reactive-collections.md) — 2026-09-11, superseded by the compiled row runtime and its authoring tools.
+- [Reactivity and Write Access](common/concepts/reactivity.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Self-Referential Types with SELF](common/concepts/self-reference.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [default](common/concepts/types-and-schemas/default.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [optional](common/concepts/types-and-schemas/optional.md) — 2026-11-04, superseded by the compiled row runtime and its authoring tools.
+- [unknown](common/concepts/types-and-schemas/unknown.md) — 2026-08-17, superseded by the compiled row runtime and its authoring tools.
+- [Writable<>](common/concepts/types-and-schemas/writable.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Home Space and User Identity](common/conventions/HOME_SPACE.md) — 2025-11-26, superseded by the compiled row runtime and its authoring tools.
+- [Mentionables](common/conventions/mentionable.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Summary Convention](common/conventions/summary.md) — 2026-02-25, superseded by the compiled row runtime and its authoring tools.
+- [wish()](common/conventions/wish.md) — 2026-02-06, superseded by the compiled row runtime and its authoring tools.
+- [Pattern Composition](common/patterns/composition.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [conditional](common/patterns/conditional.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Interfaces for the pieces a pattern holds](common/patterns/held-item-interfaces.md) — 2026-08-31, superseded by the compiled row runtime and its authoring tools.
+- [llmDialog: Tools, Built-ins, and Message Flow](common/patterns/llm-dialog.md) — 2026-08-21, superseded by the compiled row runtime and its authoring tools.
+- [Drag and Drop](common/patterns/meta/drag-and-drop.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Multi-User Patterns](common/patterns/multi-user-patterns.md) — 2026-05-27, superseded by the compiled row runtime and its authoring tools.
+- [Navigation to Detail Views](common/patterns/navigation.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [new-cells](common/patterns/new-cells.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Primitives: the composition contract](common/patterns/primitives.md) — 2026-06-11, superseded by the compiled row runtime and its authoring tools.
+- [two-way-binding](common/patterns/two-way-binding.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [UI Cookbook](common/patterns/ui-cookbook.md) — 2026-04-06, superseded by the compiled row runtime and its authoring tools.
+- [View Switching](common/patterns/view-switching.md) — 2026-03-16, superseded by the compiled row runtime and its authoring tools.
+- [Verbs](common/verbs/README.md) — 2026-08-19, superseded by the compiled row runtime and its authoring tools.
+- [An agent over the CLI](common/verbs/agents-over-the-cli.md) — 2026-08-19, superseded by the compiled row runtime and its authoring tools.
+- [Verbs over the CLI](common/verbs/over-the-cli.md) — 2026-08-03, superseded by the compiled row runtime and its authoring tools.
+- [An author's prose, over the CLI](common/verbs/prose-over-the-cli.md) — 2026-08-18, superseded by the compiled row runtime and its authoring tools.
+- [A verb session, measured](common/verbs/session-walkthrough.md) — 2026-08-10, superseded by the compiled row runtime and its authoring tools.
+- [The Verb Session](common/verbs/the-verb-session.md) — 2026-08-19, superseded by the compiled row runtime and its authoring tools.
+- [The bulk operations session](common/workflows/bulk-operations.md) — 2026-08-26, superseded by the compiled row runtime and its authoring tools.
+- [Check syntax (fast)](common/workflows/development.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Testing Mounted Callables via CLI](common/workflows/handlers-cli-testing.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Pattern Testing](common/workflows/pattern-testing.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [The read and write session](common/workflows/reading-and-writing.md) — 2026-08-27, superseded by the compiled row runtime and its authoring tools.
+- [CLI-Based Debugging](development/debugging/cli-debugging.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Browser Console Commands](development/debugging/console-commands.md) — 2026-02-11, superseded by the compiled row runtime and its authoring tools.
+- [Browser UI Stale After a Handler Write](development/debugging/gotchas/browser-stale-ui.md) — 2026-06-10, superseded by the compiled row runtime and its authoring tools.
+- [Cell Reference Overwrite Pitfall](development/debugging/gotchas/cell-reference-overwrite.md) — 2026-01-15, superseded by the compiled row runtime and its authoring tools.
+- [`(cellCall() ?? ).map(...)` nested in another `.map(...)` — if you mean the cell, just map the cell](development/debugging/gotchas/closure-capture-in-nested-map.md) — 2026-05-28, superseded by the compiled row runtime and its authoring tools.
+- [Cross-Space Handler State Must Be a Cell Link](development/debugging/gotchas/cross-space-handler-state-link.md) — 2026-08-21, superseded by the compiled row runtime and its authoring tools.
+- [Custom `id` Property Pitfall](development/debugging/gotchas/custom-id-property-pitfall.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Eager Ternary Branch Evaluation](development/debugging/gotchas/eager-ternary-branch-evaluation.md) — 2026-06-10, superseded by the compiled row runtime and its authoring tools.
+- [handler() or Function Inside Pattern](development/debugging/gotchas/handler-inside-pattern.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Immediate Event Invocation](development/debugging/gotchas/immediate-event-invocation.md) — 2026-05-06, superseded by the compiled row runtime and its authoring tools.
+- [A mapped list reorders in a `computed()` and the rows never move](development/debugging/gotchas/mapped-list-order-from-computed.md) — 2026-08-29, superseded by the compiled row runtime and its authoring tools.
+- [perSession read inside a `computed()` nested in a mapped `computed()` list](development/debugging/gotchas/persession-read-in-mapped-computed.md) — 2026-05-28, superseded by the compiled row runtime and its authoring tools.
+- [Persisting Images: store the blob `url`, not the inline `data`](development/debugging/gotchas/persisting-images-in-cells.md) — 2026-05-28, superseded by the compiled row runtime and its authoring tools.
+- [Quick Gotchas](development/debugging/gotchas/quick.md) — 2026-06-10, superseded by the compiled row runtime and its authoring tools.
+- [Reactive Reference Outside Context](development/debugging/gotchas/reactive-reference-outside-context.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Scoped Cell Pitfalls](development/debugging/gotchas/scoped-cell-pitfalls.md) — 2026-05-21, superseded by the compiled row runtime and its authoring tools.
+- [Stale Source Closure: Reserved Helper Symbol on Load](development/debugging/gotchas/stale-source-closure-cfhelpers.md) — 2026-08-21, superseded by the compiled row runtime and its authoring tools.
+- [A field typed `unknown` reads back as a reference](development/debugging/gotchas/unknown-typed-field-reads-a-reference.md) — 2026-07-28, superseded by the compiled row runtime and its authoring tools.
+- [Browser Integration Test Diagnostics](development/debugging/integration-test-diagnostics.md) — 2026-07-14, superseded by the compiled row runtime and its authoring tools.
+- [Profiling a Slowness](development/debugging/profiling.md) — 2026-08-19, superseded by the compiled row runtime and its authoring tools.
+- [Reactivity Issues](development/debugging/reactivity-issues.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Runtime Errors](development/debugging/runtime-errors.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Debugging Settle Waves](development/debugging/settle-wave-investigation.md) — 2026-03-26, superseded by the compiled row runtime and its authoring tools.
+- [Style Errors](development/debugging/style-errors.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [VDOM Debug Helpers](development/debugging/vdom-debug.md) — 2026-02-20, superseded by the compiled row runtime and its authoring tools.
+- [Debugging Workflow](development/debugging/workflow.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [deno coverage: one-line guard reported uncovered when its branch is not taken](development/deno-coverage-guard-line-artifact.md) — 2026-06-26, superseded by the compiled row runtime and its authoring tools.
+- [Runtime Glossary](development/runtime-glossary.md) — 2026-06-10, superseded by the compiled row runtime and its authoring tools.
+- [Compacting a space's history on a host](development/space-compaction.md) — 2026-10-13, superseded by the compiled row runtime and its authoring tools.
+- [Reaping a deleted space's store on a host](development/space-reaping.md) — 2026-11-03, superseded by the compiled row runtime and its authoring tools.
+- [Serving a copy of a space on staging](development/staging-space-copy.md) — 2026-08-31, superseded by the compiled row runtime and its authoring tools.
+- [Test waits: rationale and case studies](development/waiting-in-tests-rationale.md) — 2026-08-04, superseded by the compiled row runtime and its authoring tools.
+- [Counting Active Users](features/active-user-counting.md) — 2026-07-15, superseded by the compiled row runtime and its authoring tools.
+- [Surfacing authorization failures from storage sync](features/authorization-failure-surfacing.md) — 2026-07-24, superseded by the compiled row runtime and its authoring tools.
+- [Saying what a Contextual Flow Control gate turned away](features/cfc-denial-reporting.md) — 2026-09-10, superseded by the compiled row runtime and its authoring tools.
+- [Value stamps — what `ifc.addIntegrity` puts on a written value](features/cfc-value-stamps.md) — 2026-10-02, superseded by the compiled row runtime and its authoring tools.
+- [Collaborative fields](features/collaborative-fields.md) — 2026-08-26, superseded by the compiled row runtime and its authoring tools.
+- [Incremental collection aggregates](features/collection-aggregates.md) — 2026-09-10, superseded by the compiled row runtime and its authoring tools.
+- [Collection indexes](features/collection-indexes.md) — 2026-09-11, superseded by the compiled row runtime and its authoring tools.
+- [Committed-write backpressure](features/committed-write-backpressure.md) — 2026-06-23, superseded by the compiled row runtime and its authoring tools.
+- [The principal a handler acts for](features/current-principal.md) — 2026-09-30, superseded by the compiled row runtime and its authoring tools.
+- [Custom roots at space genesis](features/custom-space-roots.md) — 2026-09-20, superseded by the compiled row runtime and its authoring tools.
+- [Document release](features/document-release.md) — 2026-10-20, superseded by the compiled row runtime and its authoring tools.
+- [The key of the event a handler handles](features/event-key.md) — 2026-09-30, superseded by the compiled row runtime and its authoring tools.
+- [The Fetch Builtins' Request Deadlines](features/fetch-request-deadlines.md) — 2026-07-29, superseded by the compiled row runtime and its authoring tools.
+- [Gmail push architecture](features/gmail-push-architecture.md) — 2026-10-08, superseded by the compiled row runtime and its authoring tools.
+- [Gmail push ingest](features/gmail-push-ingest.md) — 2026-10-08, superseded by the compiled row runtime and its authoring tools.
+- [Gmail push setup](features/gmail-push-setup.md) — 2026-10-08, superseded by the compiled row runtime and its authoring tools.
+- [Home Space Runtime Internals](features/home-space-internals.md) — 2026-06-10, superseded by the compiled row runtime and its authoring tools.
+- [Immutable cell identifiers](features/immutable-cell-identifiers.md) — 2026-10-14, superseded by the compiled row runtime and its authoring tools.
+- [Indexed collections](features/indexed-collections.md) — 2026-11-19, superseded by the compiled row runtime and its authoring tools.
+- [Invoking Handlers from Outside a Pattern](features/invoking-handlers-outside-a-pattern.md) — 2026-01-13, superseded by the compiled row runtime and its authoring tools.
+- [Keyed-collection mergeable writes](features/keyed-collection-writes.md) — 2026-06-26, superseded by the compiled row runtime and its authoring tools.
+- [Lazy cell materialization](features/lazy-cell-materialization.md) — 2026-08-12, superseded by the compiled row runtime and its authoring tools.
+- [Canonical meeting-room allocation](features/meeting-room-allocation.md) — 2026-10-15, superseded by the compiled row runtime and its authoring tools.
+- [Mergeable collection writes (operation-based append, add-unique, increment, remove-by-value)](features/mergeable-collection-writes.md) — 2026-06-26, superseded by the compiled row runtime and its authoring tools.
+- [Migrating a collection write](features/migrating-collection-writes.md) — 2026-07-17, superseded by the compiled row runtime and its authoring tools.
+- [Multi-document runtime attachment](features/multi-document-runtime-attachment.md) — 2026-09-01, superseded by the compiled row runtime and its authoring tools.
+- [Patch operations: the registry and how to add one](features/patch-operations.md) — 2026-07-02, superseded by the compiled row runtime and its authoring tools.
+- [Bulk piece operations](features/piece-bulk-operations.md) — 2026-08-26, superseded by the compiled row runtime and its authoring tools.
+- [The principal a label attests](features/principal-of.md) — 2026-10-01, superseded by the compiled row runtime and its authoring tools.
+- [The private inbox](features/private-inbox.md) — 2026-10-06, superseded by the compiled row runtime and its authoring tools.
+- [Reactive action read accounting](features/read-accounting.md) — 2026-09-10, superseded by the compiled row runtime and its authoring tools.
+- [Schema graph queries, and the memory–runner seam](features/schema-graph-queries.md) — 2026-08-20, superseded by the compiled row runtime and its authoring tools.
+- [Self-Serve Ingest Channels](features/self-serve-ingest-channels.md) — 2026-08-12, superseded by the compiled row runtime and its authoring tools.
+- [Pattern lifecycle verbs on the serving runtime](features/server-pattern-lifecycle.md) — 2026-09-11, superseded by the compiled row runtime and its authoring tools.
+- [Shared Identity Development Workflow](features/shared-identity.md) — 2026-05-25, superseded by the compiled row runtime and its authoring tools.
+- [Shared-space catalog](features/shared-space-catalog.md) — 2026-10-05, superseded by the compiled row runtime and its authoring tools.
+- [Changing a space's access list from a handler](features/space-access-changes.md) — 2026-09-30, superseded by the compiled row runtime and its authoring tools.
+- [A principal's own access to a space](features/space-access.md) — 2026-09-30, superseded by the compiled row runtime and its authoring tools.
+- [Space history](features/space-history.md) — 2026-11-19, superseded by the compiled row runtime and its authoring tools.
+- [A space's declared kind](features/space-kinds.md) — 2026-10-08, superseded by the compiled row runtime and its authoring tools.
+- [View-scoped client replication](features/view-scoped-client-replication.md) — 2026-09-13, superseded by the compiled row runtime and its authoring tools.
+- [Vouched Ingest Channel — the split-mint seam](features/vouched-ingest-channel-mint.md) — 2026-06-30, superseded by the compiled row runtime and its authoring tools.
+- [Cast-free patterns](plans/cast-free-patterns.md) — 2026-09-04, implementation proposal tied to the retired Cell stack.
+- [CFC Exchange-Rule Authoring — Implementation Plan](plans/cfc-exchange-rule-authoring.md) — 2026-07-11, implementation proposal tied to the retired Cell stack.
+- [Independent reference labels: retiring the carried target view and the `LinkReference` atom](plans/cfc-independent-reference-labels.md) — 2026-10-12, implementation proposal tied to the retired Cell stack.
+- [CFC llm-sink admission](plans/cfc-llm-sink-admission.md) — 2026-09-02, implementation proposal tied to the retired Cell stack.
+- [CFC spec correspondence: the process and what enforces it](plans/cfc-spec-correspondence-process.md) — 2026-10-05, implementation proposal tied to the retired Cell stack.
+- [CFC TypeScript Authoring Implementation Plan](plans/cfc_typescript_authoring.md) — 2026-04-14, implementation proposal tied to the retired Cell stack.
+- [Shell completion coverage — implementation plan](plans/cli-completion-coverage.md) — 2026-08-24, implementation proposal tied to the retired Cell stack.
+- [Seed: codeless graph rebuild (parked arc)](plans/codeless-graph-rebuild-seed.md) — 2026-08-27, implementation proposal tied to the retired Cell stack.
+- [Collection naming: the first customer](plans/collection-naming-topics.md) — 2026-09-03, implementation proposal tied to the retired Cell stack.
+- [`compact-space` — shrinking one space's history after a write storm](plans/compact-space.md) — 2026-10-08, implementation proposal tied to the retired Cell stack.
+- [First-Class Serializable Factories — Implementation Plan](plans/first-class-serializable-factories.md) — 2026-07-10, implementation proposal tied to the retired Cell stack.
+- [Handler-callable egress](plans/handler-callable-egress.md) — 2026-09-16, implementation proposal tied to the retired Cell stack.
+- [Turning instance names on](plans/instance-names-on.md) — 2026-10-31, implementation proposal tied to the retired Cell stack.
+- [Discovering Loom resources with wish](plans/loom-resource-discovery.md) — 2026-09-15, implementation proposal tied to the retired Cell stack.
+- [Memory `apply-op` — Implementation Plan](plans/memory-apply-op.md) — 2026-08-26, implementation proposal tied to the retired Cell stack.
+- [Memory Router Security Requirements](plans/memory-router-security-requirements.md) — 2026-10-01, implementation proposal tied to the retired Cell stack.
+- [Sending a pattern's navigation to the document that raised it](plans/navigate-to-the-raising-document.md) — 2026-12-07, implementation proposal tied to the retired Cell stack.
+- [Pattern verb contract](plans/pattern-verb-contract.md) — 2026-07-24, implementation proposal tied to the retired Cell stack.
+- [Interaction cost in the unified inbox: what to fix, in order](plans/person-inbox-interaction-cost.md) — 2026-09-12, implementation proposal tied to the retired Cell stack.
+- [Bulk piece operations](plans/piece-bulk-operations.md) — 2026-08-21, implementation proposal tied to the retired Cell stack.
+- [A piece's creator owns the fields an update adds](plans/piece-creator-owns-update-added-fields.md) — 2026-11-01, implementation proposal tied to the retired Cell stack.
+- [Revising a piece's source from an agent session](plans/piece-revision-from-a-session.md) — 2026-09-16, implementation proposal tied to the retired Cell stack.
+- [Finishing the piece source lifecycle](plans/piece-source-lifecycle-completion.md) — 2026-08-28, implementation proposal tied to the retired Cell stack.
+- [Pre-syncing from node plans](plans/presync-from-node-plans.md) — 2026-09-13, implementation proposal tied to the retired Cell stack.
+- [Random Space Identity Implementation Plan](plans/random-space-identities.md) — 2026-09-15, implementation proposal tied to the retired Cell stack.
+- [References as arguments](plans/references-as-arguments.md) — 2026-08-11, implementation proposal tied to the retired Cell stack.
+- [Cutting the resume pre-sync's cost](plans/resume-presync-cost.md) — 2026-10-10, implementation proposal tied to the retired Cell stack.
+- [Revision-keyed schema memo](plans/revision-keyed-schema-memo.md) — 2026-08-31, implementation proposal tied to the retired Cell stack.
+- [CFC Runner Implementation Plan](plans/runner_cfc_implementation.md) — 2026-04-14, implementation proposal tied to the retired Cell stack.
+- [Scheduled Work in the Server](plans/scheduled-work-in-the-server.md) — 2026-09-02, implementation proposal tied to the retired Cell stack.
+- [A scheduler breaker for remote-echo write loops](plans/scheduler-remote-echo-breaker.md) — 2026-10-09, implementation proposal tied to the retired Cell stack.
+- [The served vote's remaining cost: the main thread's fan-out](plans/served-vote-fan-out.md) — 2026-10-26, implementation proposal tied to the retired Cell stack.
+- [Server execution topics verification and implementation campaign](plans/server-execution-topics-campaign.md) — 2026-09-11, implementation proposal tied to the retired Cell stack.
+- [Server-primary execution v2 — implementation plan](plans/server-execution-v2.md) — 2026-08-04, implementation proposal tied to the retired Cell stack.
+- [Server-execution v2 — stage C design pass, reconciled](plans/server-execution-v2/stage-c-design.md) — 2026-08-18, implementation proposal tied to the retired Cell stack.
+- [The serving loop off the request thread](plans/serving-loop-worker.md) — 2026-10-26, implementation proposal tied to the retired Cell stack.
+- [What a create leaves on a serving worker's heap](plans/serving-worker-heap.md) — 2026-11-04, implementation proposal tied to the retired Cell stack.
+- [Shaped reads and verb results](plans/shaped-reads-and-verb-results.md) — 2026-08-07, implementation proposal tied to the retired Cell stack.
+- [Shared-space catalog in Home](plans/shared-space-catalog-pattern-access.md) — 2026-10-05, implementation proposal tied to the retired Cell stack.
+- [Shuttle — a place-aware fabric shell](plans/shuttle/README.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [Shuttle — build sequence](plans/shuttle/build-sequence.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [Shuttle — futures](plans/shuttle/futures.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [Shuttle — line grammar and place resolution](plans/shuttle/grammar.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [The path reference](plans/shuttle/pathref.md) — 2026-09-03, implementation proposal tied to the retired Cell stack.
+- [Shuttle — runtime integration](plans/shuttle/runtime-integration.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [Shuttle — live views](plans/shuttle/views.md) — 2026-08-29, implementation proposal tied to the retired Cell stack.
+- [`cf space clone` — rehearsal-grade space copies](plans/space-clone-rehearsal.md) — 2026-07-24, implementation proposal tied to the retired Cell stack.
+- [What patterns and agents are made of, in the spec's terms](plans/spec-surface-alignment.md) — 2026-11-25, implementation proposal tied to the retired Cell stack.
+- [Serving a stored output that depends on another space or on a wish](plans/stored-output-currency-across-spaces.md) — 2026-11-20, implementation proposal tied to the retired Cell stack.
+- [Serving a piece's stored outputs while they are current](plans/stored-output-currency.md) — 2026-11-19, implementation proposal tied to the retired Cell stack.
+- [Stream markers out of stored data](plans/stream-markers-out-of-stored-data.md) — 2026-09-16, implementation proposal tied to the retired Cell stack.
+- [The Topics verb surface](plans/topics-verb-surface.md) — 2026-08-27, implementation proposal tied to the retired Cell stack.
+- [Designing verbs so they can change](plans/verb-evolution.md) — 2026-08-13, implementation proposal tied to the retired Cell stack.
+- [Verb calls: working notes](plans/verb-result-selection.md) — 2026-08-07, implementation proposal tied to the retired Cell stack.
+- [Verbs — implementation plan](plans/verbs-implementation.md) — 2026-08-07, implementation proposal tied to the retired Cell stack.
+- [View-scoped client replication and speculative execution](plans/view-scoped-client-replication.md) — 2026-09-13, implementation proposal tied to the retired Cell stack.
+- [Mentionable internals](runtime/ui/docs/mentionable-internals.md) — 2026-06-10, how the Cell editor resolved display names and mention references.
+- [CFC specification change list for the Cell runtime](specs/cfc-spec-changes-runner.md) — proposal history and implementation notes for SC-1 through SC-57.
+- [CFC conformance statement: the reactive-runtime profile](specs/cfc-conformance-statement.md) — 2026-10-06, superseded by the compiled row runtime and its authoring tools.
+- [CFC enforcement × propagation × write-floor × trigger gating — the deployment mode matrix](specs/cfc-enforcement-matrix.md) — 2026-07-02, superseded by the compiled row runtime and its authoring tools.
+- [Private versions keep data files on the person's machine](specs/pattern-index-private-data-files.md) — 2026-12-16, superseded by the compiled row runtime and its authoring tools.
+- [Sandboxing specs](specs/sandboxing/README.md) — 2026-07-28, superseded by the compiled row runtime and its authoring tools.
+- [SES Sandboxing Specification for Pattern Execution](specs/sandboxing/SES_SANDBOXING_SPEC.md) — 2026-01-28, superseded by the compiled row runtime and its authoring tools.
+- [Timing side-channel mitigations](specs/sandboxing/TIMING_SIDE_CHANNELS.md) — 2026-07-18, superseded by the compiled row runtime and its authoring tools.
+- [Cross-Origin Isolation Posture](specs/sandboxing/cross-origin-isolation.md) — 2026-06-16, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 1 — The Problem and the Big Picture](tutorial/01-big-picture.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 2 — Cells: Reactive, Durable State](tutorial/02-cells.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 3 — Patterns: Programs as Reactive Graphs](tutorial/03-patterns.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 4 — UI: Rendering and Binding](tutorial/04-ui.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 5 — Composition, Pieces, and Capabilities](tutorial/05-composition-and-pieces.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 6 — The Development Workflow](tutorial/06-workflow.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 7 — From TypeScript to a Runnable Graph](tutorial/07-compilation.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 8 — The Reactive Runtime](tutorial/08-runtime-internals.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 9 — Storage and Sync](tutorial/09-storage-and-sync.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 10 — Identity, Authorization, and Isolation](tutorial/10-identity-and-security.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [Chapter 11 — The Deployed System, End to End](tutorial/11-deployed-system.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+- [The Common Fabric Tutorial](tutorial/README.md) — 2026-06-12, superseded by the compiled row runtime and its authoring tools.
+
+- [Adding Pieces](common/conventions/adding-pieces.md) — 2026-12-19; Cell runtime API guide.
+- [LLM Testing](features/llm-testing.md) — 2026-12-19; Cell runtime API guide.
+- [Bidirectional Sync with External Canonical Source](features/bidirectional-sync.md) — 2026-12-19; Cell runtime API guide.
+- [Transaction commit stages](features/transaction-commit.md) — 2026-12-19; Cell runtime API guide.
 - [cfc-render-boundary-composition.md](specs/cfc-render-boundary-composition.md) — Browser worker and live Cell render boundaries.
 - [PATTERN_TESTING_SPEC.md](specs/PATTERN_TESTING_SPEC.md) — Pattern testing.
 - [cell-reference-grammar.md](specs/cell-reference-grammar.md) — The cell reference grammar.

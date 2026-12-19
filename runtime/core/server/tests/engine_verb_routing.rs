@@ -273,6 +273,11 @@ async fn review_of_file_does_not_block_the_close_export_with_a_colliding_handler
     let mut click = socket::browser_event(&browser, 7, hash, &[3; 32]);
     click.handler = file_handler;
     click.arguments.clear();
+    let mut stale = socket::browser_event(&browser, 7, PlanHash([0; 32]), &[4; 32]);
+    stale.handler = file_handler;
+    stale.arguments.clear();
+    send(&mut browser, &stale).await;
+    assert_eq!(receipt(&mut browser, &stale).await, Outcome::PlanChanged);
     send(&mut browser, &click).await;
     let outcome = receipt(&mut browser, &click).await;
     assert!(

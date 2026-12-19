@@ -2,7 +2,7 @@
 
 Module 13 of [the runtime](README.md). It specifies what
 happens to a space over time: how a schema and a plan change on a space that
-holds data, undo, branches, and recovery, the one transition from today's
+holds data, undo, branches, and recovery, the one transition from the Cell
 runtime, what a rewritten pattern has to pass, and how the command line, the
 inspector, and the file-system mount reach the engine.
 Review it with knowledge of pattern updates and operations.
@@ -10,9 +10,9 @@ Review it with knowledge of pattern updates and operations.
 ## Scope
 
 Patterns are rewritten for this engine and there is no compatibility path
-for today's pattern source (D2). This module covers the data. A populated
+for Cell pattern source (D2). This module covers the data. A populated
 space of this engine keeps its rows, identities, and labels through a plan
-upgrade. Data of today's runtime is carried once, for a few kinds of
+upgrade. Data of the Cell runtime is carried once, for a few kinds of
 pattern and on a best effort, and nothing in this engine is shaped by that
 (LIFE-27).
 
@@ -171,7 +171,7 @@ that space's queue.
 - **LIFE-10.** Both versions are static, so the installation compares them:
   relations and fields by identifier, verbs and exported views against the
   promises of
-  [Designing verbs so they can change](../../plans/verb-evolution.md), and
+  [Designing verbs so they can change](../../history/plans/verb-evolution.md), and
   sites by the lock. The comparison's result is the list of changes in
   the table above. A stored plan whose prediction is no longer admissible
   can supply declarations for this comparison only. Its bytes must decode,
@@ -258,13 +258,11 @@ anything in this section.
 
 ### The transition
 
-The deployment moves to this engine once, with every space at the same
-time. Today's runtime has not been launched to the public, so the move is
-closer to starting over than to a migration: data is carried for a few
-kinds of pattern, on a best effort, and the rest is left behind in an
-archive.
+A deployment importing Cell data transitions all spaces together. The
+owner selects which kinds of pattern to carry. The tool copies what it can
+and reports what remains in the archive.
 
-- **LIFE-26.** There is one transition for the whole deployment. Today's
+- **LIFE-26.** There is one transition for the whole deployment. The Cell
   runtime stops serving every space, the transition tool runs, and this
   engine starts serving. At no time do both engines serve spaces. There is
   no mark that says which engine a space is on, no routing by engine, no
@@ -276,7 +274,7 @@ archive.
   part of this design. Where carrying data well and the design disagree,
   the data is carried less well.
 - **LIFE-28.** The transition tool is a client. It reads the databases of
-  today's runtime offline, through the existing store's own reader and
+  the Cell runtime offline, through the Cell store's own reader and
   types, and its tests run against copies of real spaces. It writes to
   this engine through the server's protocol, by calling the verbs of the
   rewritten patterns as a _transition principal_, and each write passes the
@@ -294,8 +292,8 @@ archive.
   kind, each entity it carried and each thing it left behind with the
   reason. A thing it cannot carry does not stop the transition.
 - **LIFE-31.** Every carried entity gets a new identifier, minted by this
-  engine as for any other creation (D5). No identifier of today's runtime
-  is kept, and an address of today's runtime does not resolve afterward. A
+  engine as for any other creation (D5). No identifier of the Cell runtime
+  is kept, and an address of the Cell runtime does not resolve afterward. A
   reference between two carried entities becomes a reference to the new
   identifier. A reference to something that was not carried is left out
   and reported.
@@ -341,7 +339,7 @@ archive.
   carried as data.
 - **LIFE-33.** The tool reads every source value through one serializer,
   the repository's canonical value encoding, which accepts every value the
-  existing store can hold. The fingerprint of a source value is the
+  Cell store can hold. The fingerprint of a source value is the
   repository's canonical value hash over that encoding. A source value that
   the destination's type cannot hold is left out and reported.
 - **LIFE-34.** A carried value is the argument of an ordinary event by the
@@ -365,7 +363,7 @@ archive.
   not carried.
 - **LIFE-35.** What was carried is checked against the source. For each kind
   on the carry list and a stated set of viewers, the fields of each carried
-  entity, read through today's runtime on the copy, are compared with what
+  entity, read through the Cell runtime on the copy, are compared with what
   the rewritten pattern's views return here. The check never compares the
   tool's output with itself. Its differences are in the report, and the
   owner decides whether they are acceptable. The tool holds no person's key.
@@ -373,15 +371,15 @@ archive.
   the role of one carried member for the length of the check and removed
   before the tool leaves. What a label lets only a named person read is not
   checked, and the report lists it.
-- **LIFE-36.** The transition runs in this order. Today's runtime stops
+- **LIFE-36.** The transition runs in this order. The Cell runtime stops
   admitting events for every space, runs each event it has admitted to an
   outcome, and syncs. The tool reads copies taken at that position and
-  writes to this engine, which serves no client yet. The check of LIFE-35
-  runs and the report is printed. The owner then says whether this engine
-  opens. If the owner says no, today's runtime resumes with its databases
-  as they were, and what the tool wrote is discarded.
+  writes to the row engine as its only client. The tool runs the check
+  of LIFE-35 and prints the report. The owner decides whether to open the
+  row engine. If the owner declines, the Cell runtime resumes with its
+  databases unchanged and the tool's writes are discarded.
 - **LIFE-37.** After this engine opens, the deployment does not move back.
-  The databases of today's runtime are kept, unwritten, as an archive for
+  The databases of the Cell runtime are kept, unwritten, as an archive for
   a stated period. A defect found afterward is repaired on this engine, by
   a new plan or by a recovery (LIFE-24).
 - **LIFE-38.** The whole transition is first run on copies of every space,
@@ -390,9 +388,8 @@ archive.
 
 ### Rewritten patterns
 
-The owner also chooses which existing patterns are rewritten for this
-engine. A pattern that is not rewritten is removed with today's runtime. A
-pattern that is rewritten is held to what the original passed.
+The owner selects Cell patterns for rewriting. Each rewrite must
+pass the original pattern's tests or document the exceptions.
 
 - **LIFE-39.** Each test of the original pattern has a counterpart for the
   rewritten one, or a recorded decision that the behavior is dropped. A
@@ -901,8 +898,8 @@ an outcome, a retry key, and a place in the batch log
 - **T-LIFE-12. One switch.** The transition is run while clients send
   events. Every event admitted before the stop is in the copies, and an
   event sent after the stop is refused with an outcome. When the owner says
-  no, today's runtime serves again with its databases unchanged. Until the
-  owner says yes, this engine accepts no client. The core's build exports
+  no, the Cell runtime serves again with its databases unchanged. Until the
+  owner says yes, the tool is the row engine's only client. The core exports
   no call that writes rows other than through an event.
 - **T-LIFE-16. A conditional save.** Two editors fetch a bundle at one
   revision. The first saves with its condition and commits. The second
@@ -1011,8 +1008,7 @@ an outcome, a retry key, and a place in the batch log
 ## Rulings needed
 
 Every row is also in
-[the tables of module 08](08-labels-and-policy.md#rulings-needed). The
-first two are parked until the milestone on lifecycle.
+[the tables of module 08](08-labels-and-policy.md#rulings-needed).
 
 | Item | Why it needs a ruling |
 | --- | --- |
@@ -1024,23 +1020,22 @@ first two are parked until the milestone on lifecycle.
 ## Open questions
 
 - **The carry list and the list of rewritten patterns** are the owner's to
-  choose, and neither is chosen. The transition tool and the rewrite are
-  sized by them.
+  choose for each deployment. They determine the scope of the import.
 - **Authorship of carried data.** A carried entity is issued by the
-  transition principal (LIFE-34), so the person who wrote it under today's
+  transition principal (LIFE-34), so the person who wrote it under the Cell
   runtime cannot later act on it as its issuer. If that is wanted for a
   kind, the person issues it again from their own session after the
   transition. Asserting another person's authorship would need a CFC
   ruling and is not designed.
 - **Who writes the parity map,** and how an original test written against
-  today's interfaces is shown to have a faithful counterpart.
+  the Cell interfaces is shown to have a faithful counterpart.
 - **The retention of the batch log** sets how far undo and recovery reach,
   and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.
   Whether a later plan may claim it is not decided.
 - **The file-system mount's layout.** [Surfaces](24-surfaces.md#the-file-system-mount)
   gives a layout over names, exports, and rows. Whether a view's rows
-  are files or one file is decided when the mount is built.
+  appear in one file or in separate files is a question for that surface.
 - **A write for development.** LIFE-73 gives a tool no way to set a
   field that no verb writes. A developer who wants one exports a verb,
   or works on a branch. Whether a space may be put in a mode that admits

@@ -171,7 +171,7 @@ runs:
     # The provisioning is best-effort. The download runs in every job that opts into
     # dependency caching, but a failure only warns, so a job that never opens a
     # database (lint, build, deploy) is not failed by a SQLite download. The cache is
-    # saved only after `deno task initialize-db` both fetches the library and opens a
+    # saved only after `deno task check-sqlite` both fetches the library and opens a
     # database with it, and only when the library is present under a cached path — so
     # a flaked, partial, or misplaced (custom DENO_DIR) download never persists an
     # empty entry under the immutable version key. Restore and save are split for
@@ -216,7 +216,7 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        deno task initialize-db
+        deno task check-sqlite
         for dir in "$HOME/.cache/deno/plug" "$HOME/Library/Caches/deno/plug"; do
           if [ -n "$(find "$dir" -type f \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \) 2>/dev/null)" ]; then
             exit 0

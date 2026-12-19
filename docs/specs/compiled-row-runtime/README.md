@@ -1,60 +1,26 @@
 # Runtime
 
-The runtime is partially implemented. The
-[CFC conformance statement](conformance-statement.md) describes the implemented
-decisions, profile gaps and open rulings.
-
-This directory specifies a replacement for most of the runtime. A pattern is
-compiled to a verified plan. One engine, written in Rust, runs plans on the
-server and in the browser. State is typed rows with labels in the row header,
-one sequencer per space orders events, only inputs are logged, and a screen is
-drawn from templates and row deltas.
-
-The specification is written for a clean implementation. It reuses no code from
-the runtime it replaces, keeps no stored format, and runs no pattern unchanged.
-Existing patterns are rewritten in the language that
-[the pattern language](02-pattern-language.md) defines. The deployment moves to
-this engine once, and data is carried for a few kinds of pattern on a best
-effort, as [Lifecycle and migration](13-lifecycle-and-migration.md) describes.
-Nothing in the design exists to make that move easier.
-
-The reason for a replacement is where the time goes. The profiles on record
-attribute about 0.1% of CPU time to a pattern's own JavaScript
-([Topic creation](../../history/development/performance/2026-08-topics-create-off-screen.md),
-[serving benchmarks](../../history/development/performance/2026-09-25-server-execution-topics-lunch-benchmarks.md)).
-The rest is runtime work that exists because the runtime learns what a pattern
-is while running it: it walks schemas at each read, records reads to find
-dependencies, derives labels from that record at each commit, and stores derived
-values and view trees as documents. A plan states all of that before the pattern
-runs.
-
-The Contextual Flow Control (CFC) specification stays the authority on what is
-allowed. This specification changes where label work happens and how much of it
-there is. Each place where it needs a ruling is listed in
-[Labels and policy](08-labels-and-policy.md#rulings-needed) with its state:
-ruled by the owner, parked for a later milestone, or open. A parked or an open
-row does not hold up the build: what depends on it is built as proposed and
-marked, and the owner rules on it after the build.
+Common Fabric compiles each [pattern](02-pattern-language.md) into a
+[verified plan](03-compiler-and-plan.md). The Rust engine executes the plan
+over typed rows. Row headers carry labels. A sequencer orders each space's
+events, and clients subscribe to projections and render templates from row
+deltas. The [CFC conformance statement](conformance-statement.md) records
+implemented decisions, profile gaps and open rulings. The CFC specification
+in `commonfabric/specs` governs those decisions.
 
 ## What is replaced and what is kept
 
-| Part of today's tree                                                       | In this design                                                                                                                                                                                                                                                                                                                             |
-| -------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `runtime/runner`: cells, the scheduler, traversal, the builder             | Replaced by the core ([04](04-core-execution.md), [07](07-queries-views-and-rules.md))                                                                                                                                                                                                                                                     |
-| `runtime/memory`: storage, transactions, queries                           | Replaced by the core's store ([06](06-store-and-commit.md))                                                                                                                                                                                                                                                                                |
-| `runtime/runner/src/cfc` and the memory package's CFC sources              | Replaced by a kernel written from the specification's pseudocode ([08](08-labels-and-policy.md))                                                                                                                                                                                                                                           |
-| `runtime/html`, `runtime/runtime-client`                                   | Replaced by templates, deltas, and the browser host ([09](09-client-and-rendering.md))                                                                                                                                                                                                                                                     |
-| `base/ts-transformers`, `base/schema-generator`, as used to lower patterns | Replaced by a new compiler ([03](03-compiler-and-plan.md))                                                                                                                                                                                                                                                                                 |
-| `runtime/piece`, the serving loop in `runtime/toolshed`                    | Replaced by the server host ([11](11-server-host.md))                                                                                                                                                                                                                                                                                      |
-| `patterns/`                                                                | Rewritten in the new language, each against the tests of its original                                                                                                                                                                                                                                                                      |
-| The CFC specification in `commonfabric/specs`                              | Kept, and the authority                                                                                                                                                                                                                                                                                                                    |
-| `runtime/ui`: the `cf-*` components                                        | Kept, and bound to templates through handles. Most of its source files import `runtime-client`, `runner`, or `html` today. Before any component is bound it is moved onto an interface of handles and services that imports none of them, and the components that exist only to show cells are retired ([09](09-client-and-rendering.md)). |
-| `runtime/shell`, `runtime/lib-shell`, `runtime/navigation`                 | Kept as the application around the engine. The shell loads the WebAssembly build, signs gesture evidence, and draws confirmation surfaces ([09](09-client-and-rendering.md)). Its views import the replaced packages today and are moved onto the browser host.                                                                            |
-| `base/identity`: principals, keys, signatures                              | Kept as the one identity library, for ML-DSA-65 principals alone. The core verifies with it from Rust, and delegations are specified in [22](22-identity-and-delegation.md).                                                                                                                                                               |
-| Language-model, blob, and connector services                               | Kept, and reached as connectors ([10](10-effects-and-agents.md))                                                                                                                                                                                                                                                                           |
-| `runtime/core/cf`, `runtime/fuse`, `runtime/state-inspector`                   | Kept as surfaces, and pointed at the new protocol. The Rust binary `cf` provides the command line and server host (D35) ([13](13-lifecycle-and-migration.md), [17](17-connection-and-compatibility.md) to [20](20-invocation-and-outcomes.md)). [24](24-surfaces.md) lists what each needs.                                            |
-| `runtime/core/harness/`: the agent harness | Runs in Rust on the engine's client library and label kernel (D48) ([26](26-agent-harness.md) to [29](29-harness-targets-and-conformance.md)) |
-| Access-control lists, invitations, and the routes that serve them          | Replaced by the member relation and the space instance ([21](21-spaces-and-membership.md), [23](23-sharing-and-invitations.md))                                                                                                                                                                                                            |
+[Lifecycle and migration](13-lifecycle-and-migration.md) defines the data
+carried at cutover. These are the entry points for work on the running system.
+
+| Responsibility | Implementation and contract |
+| --- | --- |
+| Execution and storage | `runtime/core/` runs [events](04-core-execution.md), commits [rows](06-store-and-commit.md) and maintains [views](07-queries-views-and-rules.md). |
+| Policy | `runtime/core/kernel/` implements [label decisions](08-labels-and-policy.md). See [open rulings](08-labels-and-policy.md#rulings-needed). |
+| Browser | `runtime/client/` applies deltas and binds [templates](09-client-and-rendering.md) to controls. The shell builds locations from client addresses and displays UI controls. |
+| Server and clients | `runtime/core/cf/` provides the CLI and [server host](11-server-host.md). [Surfaces](24-surfaces.md) covers the shell, mount and inspection tools. |
+| Identity and sharing | `base/identity/` supplies ML-DSA-65 identities. [Delegation](22-identity-and-delegation.md), [membership](21-spaces-and-membership.md) and [invitations](23-sharing-and-invitations.md) govern access. |
+| External actions | [Connectors](10-effects-and-agents.md) handle effects. The [agent harness](26-agent-harness.md) in `runtime/core/harness/` uses the native client and label kernel. |
 
 ## Modules
 
@@ -77,7 +43,7 @@ a review needs.
 | [10 Effects and agents](10-effects-and-agents.md)                            | Sinks and connectors, fetch and generation as derived values, dialogs and agents as rules, streaming                                                                                                        | Language-model features and the agent harness                                                        |
 | [11 Server host](11-server-host.md)                                          | The server process: transport, sessions, threads, parking, operations                                                                                                                                       | The server and its deployment                                                                        |
 | [12 Across spaces and servers](12-across-spaces-and-servers.md)              | Reads across spaces, mirrors, leases, remote stages, the freshness fence                                                                                                                                    | Multi-space and multi-server behavior                                                                |
-| [13 Lifecycle and migration](13-lifecycle-and-migration.md)                  | Schema and plan changes, undo, branches, recovery, the one transition from today's runtime, tools                                                                                                           | Pattern updates and operations                                                                       |
+| [13 Lifecycle and migration](13-lifecycle-and-migration.md)                  | Schema and plan changes, undo, branches, recovery, the cutover, tools                                                                                                           | Pattern updates and operations                                                                       |
 | [14 Verification](14-verification.md)                                        | The tests that define what correct means, the rules every test follows, and the catalog of each module's tests                                                                                              | Testing and continuous integration                                                                   |
 | [15 Search](15-search.md)                                                    | Full-text search ranked by relevance, nearest neighbors among embedding vectors, their indexes in SQLite through FTS5 and sqlite-vec, and embeddings                                                        | Search ranking, SQLite, and the embedding services                                                   |
 | [16 Chat extensions: a conformance workload](16-chat-extensions-workload.md) | One workload in full: a chat that holds message kinds and reaction kinds its source does not name, with the scenarios and the counts a run must pass                                                        | Pattern authors, and anyone checking that the design composes                                        |
@@ -115,12 +81,11 @@ states what 26 to 28 are held to and depends on 01 and 14.
 These documents sit beside the specification:
 
 - [The decision register](decisions.md) lists what the owner has ruled, what
-  this specification proposes, what is left for the owner to decide, and which
+  this specification defines, what is left for the owner to decide, and which
   rulings the CFC specification has to make.
 
-- [The implementation plan](../../plans/compiled-row-runtime/README.md) orders
-  the work into milestones and work packages that an agent with subagents can
-  execute.
+- [The archived implementation plan](../../history/plans/compiled-row-runtime/README.md)
+  records the milestones and their acceptance criteria.
 - [Lessons from the compiled relational runtime prototype](../../history/development/2026-12-09-compiled-relational-runtime-prototype/lessons.md)
   records what a first prototype of this design got wrong and what held up.
   Three ledgers beside it hold every finding with its evidence, and each
@@ -129,15 +94,15 @@ These documents sit beside the specification:
   records the findings of two reviews of this specification, which the failure
   tables cite in the same way.
 - [Ledger E](../../history/development/2026-12-12-compiled-row-runtime-replacement-contracts/ledger-e-replacement-contracts.md)
-  records what the runtime being replaced, its tools, and the products around it
+  records what the Cell runtime, its tools, and the products around it
   do that modules 17 to 24 and the administration section of module 13 had to
   cover.
 - [Ledger F](../../history/development/2026-12-13-pattern-updates-in-the-runtime-being-replaced/ledger-f-pattern-updates.md)
-  records how the runtime being replaced brings an instance to a later version
+  records how the Cell runtime brings an instance to a later version
   of its pattern and what fails there, which module 25 had to cover.
 - [Ledger
   G](../../history/development/2026-12-14-agent-harness-inventory/ledger-g-agent-harness.md)
-  records what the agent harness being replaced does, where its layers are
+  records what the TypeScript harness does, where its layers are
   crossed, and how CFS drives it, which modules 26 to 29 had to cover.
 
 ## Decisions
@@ -149,7 +114,7 @@ open to review.
 |     | Decision                                                                                                                                                                                                                                                                                                                                                                                                                                         | Status                                            |
 | --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- |
 | D1  | The engine is one Rust library, built as native code for the server and as WebAssembly for the browser. Hosts carry bytes and hold no meaning.                                                                                                                                                                                                                                                                                                   | Ruled                                             |
-| D2  | Existing patterns are rewritten. There is no second way to run a pattern, no compatibility with today's stored format, and no compatibility with today's plan or cell identities.                                                                                                                                                                                                                                                                | Ruled                                             |
+| D2  | Patterns use the compiled language, row storage and plan identities. Only verified plans execute.                                                                                                                                                                                                                                                                | Ruled                                             |
 | D3  | The authoring language is TypeScript and JSX. Types declare state. Code uses JavaScript's own methods, and a name is added only where JavaScript has nothing for the job.                                                                                                                                                                                                                                                                        | Ruled                                             |
 | D4  | The language is strictly typed, so that a function can later be compiled and not only interpreted. The interpreter is the default and the oracle.                                                                                                                                                                                                                                                                                                | Ruled                                             |
 | D5  | The system mints every identity. An author declares no key and builds none.                                                                                                                                                                                                                                                                                                                                                                      | Ruled                                             |
@@ -165,13 +130,13 @@ open to review.
 | D15 | The server host is its own Rust process. Services that are not about spaces stay where they are and are reached as connectors.                                                                                                                                                                                                                                                                                                                   | Ruled                                             |
 | D16 | The compiler is a Rust crate beside the core and outside it. It runs in a tool, in the server's process, or in a child process of the server, and it is not trusted. The plan verifier in the core is what an installation trusts.                                                                                                                                                                                                               | Ruled                                             |
 | D17 | Work proceeds one end-to-end slice at a time, with controls and floors recorded first, and no latency is reported for a slice before its meaning tests pass.                                                                                                                                                                                                                                                                                     | Proposed                                          |
-| D18 | The compiler checks flows statically and reports a forbidden one at the write, with the reads that caused it. The kernel gives the verdict, the check at run time stays, and a refusal at run time is explained from the same source locations. The check is built in the language lane and reports on patterns running on today's runtime first.                                                                                                | Ruled                                             |
+| D18 | The compiler checks flows statically and reports a forbidden one at the write, with the reads that caused it. The kernel gives the verdict, the check at run time stays, and a refusal at run time is explained from the same source locations.                                                                                                | Ruled                                             |
 | D19 | The deployment moves to this engine once, with every space at the same time. Data is carried for a few kinds of pattern the owner chooses, on a best effort, by a tool that is an ordinary client. Nothing in the design exists for the move, and the deployment does not move back.                                                                                                                                                             | Ruled                                             |
 | D20 | All instances of a pattern in a space run one version of its plan and are upgraded together.                                                                                                                                                                                                                                                                                                                                                     | Ruled                                             |
 | D21 | Full-text search ranked by relevance, and nearest-neighbor search among embedding vectors, are part of the engine. Both are kept in the space's SQLite file, through FTS5 and the sqlite-vec extension compiled into the core, and both return exactly what their plain JavaScript definitions return.                                                                                                                                           | Ruled                                             |
 | D22 | A client and a server decide whether they can work together by named features, and by the format and execution profile a plan states. No protocol version number is compared, and a deployment retires a client by requiring a feature.                                                                                                                                                                                                          | Proposed                                          |
 | D23 | Every tool, agent, and service is a client of the one protocol a browser uses. A client with no core is sent rows and no plans. There is no second path to read or to write, and no message writes a field by its address.                                                                                                                                                                                                                       | Proposed                                          |
-| D24 | An address is one written form with one reader and one writer in each language. It designates and grants nothing. Its authority locates a space and is no part of any identity. No address of the runtime this replaces resolves.                                                                                                                                                                                                                | Proposed                                          |
+| D24 | An address is one written form with one reader and one writer in each language. It designates and grants nothing. Its authority locates a space and is no part of any identity. No Cell runtime address resolves.                                                                                                                                                                                                                | Proposed                                          |
 | D25 | A client finds things through what patterns export and through a space instance with a fixed interface. The server has no interface for queries a client composes, and no listing of spaces.                                                                                                                                                                                                                                                     | Proposed                                          |
 | D26 | A space is created by a genesis its creator signs. Its members are a relation in the monotone plane, its owners are equal and at least one, "the owner" in every module means any of them, and it is administered by verbs of its space instance. No principal has a role by configuration.                                                                                                                                                      | Proposed                                          |
 | D27 | A device represents its person, and its session acts as the person. An agent or a service acts for a principal under a delegation that narrows the issuer's access (D33). A profile acts as itself through its person.                                                                                                                                                                                                                           | Proposed                                          |
@@ -185,7 +150,7 @@ open to review.
 | D35 | One Rust binary, `cf`, provides the command line on the Rust client library, the server host (`serve`), and the isolated compiler (`compile-worker`). The shell and the mount use the TypeScript row client. Keeping the mount on Deno is proposed. | Ruled for the launch path, proposed for the mount |
 | D36 | One connection carries several sessions, each opened by its own proof and each one principal, so a client acts as a person and as the person's profiles on one connection.                                                                                                                                                                                                                                                                       | Proposed                                          |
 | D37 | A person may let a profile read as the person, by a delegation from the person to the profile. What is read keeps the person's label, and nothing is written as the person. It holds in every deployment, and a scope finer than a delegation's scope states is left open.                                                                                                                                                                       | Ruled                                             |
-| D38 | Data that the runtime this engine replaces wrote with no label is governed by its space when it is carried. Whoever may read the space reads it, and whoever may write the space writes it. The transition adds no label to it.                                                                                                                                                                                                                  | Ruled                                             |
+| D38 | Unlabeled data from the Cell runtime is governed by its space when it is carried. Whoever may read the space reads it, and whoever may write the space writes it. The transition adds no label to it.                                                                                                                                                                                                                  | Ruled                                             |
 | D39 | A pattern's later versions reach a space as releases that the pattern's publisher signs and a space's owner follows, per lineage and per space. Any session of an owner records a follow, an agent's included. The server installs a release on an occasion, with no session sending it. The upgrade acts as the owner who recorded the follow, with the publisher and the release in its record, and the follow goes on when that owner leaves. | Ruled                                             |
 | D40 | A release under a follow is installed whole, whatever it adds: a publisher that an owner follows is trusted for the lineage's code as an owner is. What each release adds is recorded and shown to owners.                                                                                                                                                                                                                                       | Ruled                                             |
 | D41 | A grant carries to a successor by the identifier it names or by a succession statement. A release statement is a succession statement, and a follow names the publisher for its owners' statements.                                                                                                                                                                                                                                              | Proposed                                          |
@@ -208,25 +173,22 @@ open to review.
 - **Evidence** is cited by ledger entry, as `B-076` or `C-012`. The ledgers are
   part of the lessons record: `A` holds what the prototype's own documents say,
   `B` what its reviewers found, and `C` what a further review measured. `D`
-  holds what reviewers of this specification found, `E` what the runtime being
-  replaced and its clients do that this specification had to cover, `F` how
-  that runtime updates the instances of a pattern, and `G` what the agent
-  harness being replaced does. A module's table of failure
+  holds what reviewers of this specification found, `E` the Cell runtime
+  and client contracts, `F` the Cell pattern update process, and `G` the
+  TypeScript harness inventory. A module's table of failure
   modes says, for each failure, which requirement prevents it, which test finds
   it, and which entries show it happening.
 - **CFC.** No module states a rule about what CFC decides on its own authority.
   Such a rule is cited from the specification by section, or it is a row in
   [Rulings needed](08-labels-and-policy.md#rulings-needed), which also records
-  what the owner has ruled. A row with no ruling does not hold up the build: it
-  is built as proposed, marked, and decided after the build with what was
-  learned.
+  what the owner has ruled. For pending rulings, follow the
+  [correspondence procedure](../../development/cfc-spec-correspondence.md).
 - **Examples** are invented, as
   [the documentation rules](../../README.md#examples-in-documentation) require:
   a bakery, its orders, flavors, and tasters. An existing pattern is named only
   where it is the thing being specified, such as a workload in a benchmark.
-- **Code.** Pattern source is shown in TypeScript blocks that are marked as
-  illustration, because the language they are written in does not exist yet.
-  Data layouts and interfaces of the core are shown in Rust or SQL blocks. Every
-  such block is a sketch of shape and not a final signature.
+- **Code.** TypeScript blocks marked as illustrations sketch pattern source.
+  See [Writing a compiled pattern](../../common/patterns/compiled.md) for a
+  working example. Rust and SQL blocks illustrate core interfaces and layouts.
 - **Open questions** are listed at the end of each module. An open question is
   something an implementer must not settle silently.

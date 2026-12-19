@@ -228,8 +228,7 @@ jobs:
       # long, which is what the lane's step becomes. The lane's step packs
       # the same plan again from the same tree and manifest, and names it in
       # one line. It also names, as its `capabilities` output, every
-      # capability the lane will open, and each cache step below runs only in
-      # a lane opening the capability that reads what it restores. The
+      # capability the lane will open. The
       # arguments are a list of words, and splitting them is the point.
       - name: 🗺️ Plan the lane
         id: plan
@@ -238,25 +237,6 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane $LANE_ARGS --dry-run
-
-      - name: 🧮 Resolve the compiler fingerprint
-        id: compile-cache-key
-        if: contains(fromJSON(steps.plan.outputs.capabilities), 'compile-cache')
-        uses: ./.github/actions/compile-cache-key
-
-      # A compiled pattern is reused only where its source is unchanged, so a
-      # cache left by another lane or an earlier commit costs nothing but the
-      # time to restore it. The key moves with the pattern sources, so that a
-      # lane restoring an older entry saves a fresher one; an entry an exact
-      # key hits is never saved again.
-      - name: ♻️ Restore/save the lanes' pattern compile byte cache
-        if: contains(fromJSON(steps.plan.outputs.capabilities), 'compile-cache')
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ci-cache/compile
-          key: cc-lane-${{ steps.compile-cache-key.outputs.fingerprint }}-${{ github.job }}-${{ matrix.lane }}-${{ hashFiles('patterns/**', 'runtime/generated-patterns/**') }}
-          restore-keys: |
-            cc-lane-${{ steps.compile-cache-key.outputs.fingerprint }}-
 
       - name: 🧪 Run the lane
         id: run-lane

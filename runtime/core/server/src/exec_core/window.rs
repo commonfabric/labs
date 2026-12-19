@@ -487,6 +487,7 @@ pub(crate) fn view_image(
 pub(crate) enum DeliveryKind {
     Rows,
     Indexed,
+    Directory,
     Session,
 }
 
@@ -496,7 +497,7 @@ impl DeliveryKind {
         request: &SubscribeMessage,
         projected: &BTreeMap<QueryId, commonfabric_core_exec::eval::indexed::SortedWindow>,
     ) -> Self {
-        use commonfabric_core_ir::plan::SinkClass;
+        use commonfabric_core_ir::plan::{SinkClass, StorageClass};
         let view = ViewId(request.view);
         // A provider can export its entry template as a member output.
         // An engine connection mounting that template needs the browser
@@ -521,7 +522,29 @@ impl DeliveryKind {
             )
             && named.window_relations().next().is_some()
         {
-            Self::Indexed
+            return Self::Indexed;
+        }
+        // Member views and private editors need the instance's bindings.
+        // Resolve those in a live directory window, including providers
+        // created after the queue installed its plans.
+        let member_view = plan.interface.requires.values().any(|contract| {
+            contract
+                .queries
+                .values()
+                .any(|query| query.name.current.index_key() == b"[UI]")
+        }) && plan.templates.values().any(|template| {
+            !commonfabric_core_exec::client::projected::sites(&template.root).is_empty()
+        });
+        let private_text = plan.relations.values().any(|relation| {
+            relation.fields.values().any(|field| {
+                field.storage == StorageClass::CollaborativeText
+                    && (field.floor.is_some()
+                        || relation.policies.declared_floor.is_some()
+                        || relation.policies.existence.is_some())
+            })
+        });
+        if member_view || private_text {
+            Self::Directory
         } else {
             Self::Session
         }

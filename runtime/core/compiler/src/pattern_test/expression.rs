@@ -140,6 +140,17 @@ impl Context<'_> {
         self.check(e, want, partial, &mut env)
     }
 
+    fn resolve_row<'a>(&'a self, shape: &'a Shape, span: Span) -> Result<&'a Shape> {
+        let S::RowRef { pattern, index } = shape else {
+            return Ok(shape);
+        };
+        self.module
+            .patterns
+            .get(pattern)
+            .and_then(|p| p.rows.get(index))
+            .ok_or_else(|| self.module.error(span, "missing row shape"))
+    }
+
     fn check(&self, e: &Expression, want: &Shape, partial: bool, env: &mut Env) -> Result<Expr> {
         let m = self.module;
         let e = e.get_inner_expression();
@@ -148,6 +159,7 @@ impl Context<'_> {
         {
             return self.check(e, t, partial, env);
         }
+        let want = self.resolve_row(want, e.span())?;
         if env.event
             && matches!(want, S::Instance)
             && let Some(name) = id(e)
@@ -243,11 +255,11 @@ impl Context<'_> {
             E::StaticMemberExpression(member) => {
                 let (x, t) = self.expr(&member.object, env)?;
                 let name = member.property.name.to_string();
-                let ty = match t {
+                let ty = match self.resolve_row(&t, e.span())? {
                     S::Array(_) | S::String | S::Literal(_) if name == "length" => S::Number,
                     S::Blob if name == "type" => S::String,
                     S::Blob if name == "size" => S::Number,
-                    S::Record(mut fs) => fs.remove(&name).ok_or_else(|| {
+                    S::Record(fs) => fs.get(&name).cloned().ok_or_else(|| {
                         m.error(member.property.span, format!("unknown field `{name}`"))
                     })?,
                     _ => return Err(bad()),

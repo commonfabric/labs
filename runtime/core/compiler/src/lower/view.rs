@@ -1,6 +1,7 @@
 //! A query returns one projected row for a scalar output or a JSX frame.
 //! The template and event bindings refer only to fields of that projection.
 use super::*;
+use crate::limits::Budget;
 use commonfabric_core_ir::plan::Function;
 mod application;
 mod guest;
@@ -23,14 +24,14 @@ pub(super) struct ProjectionSnapshot {
 }
 
 impl ProjectionSnapshot {
-    fn new(f: &Frame, params: &[Parameter]) -> Self {
+    fn new(f: &Frame, params: &[Parameter], budget: &mut Budget) -> Result<Self> {
         // Frame clones share the allocation counter, which advances as
         // enclosing guards allocate their own collections.
-        Self {
-            base: f.clone(),
+        Ok(Self {
+            base: f.clone_with_budget(budget)?,
             params: params.to_vec(),
             start: f.callback_start(),
-        }
+        })
     }
 }
 
@@ -990,7 +991,7 @@ impl<'a> Lower<'a, '_> {
             inner.branch.extend(condition.trace.iter().cloned());
             self.narrow_wish(&mut inner, test, index == 1)?;
             let root = build(self, &mut inner, &mut arm, index)?;
-            f.merge_bindings(&inner);
+            f.merge_bindings(&inner, self.graph.budget)?;
             self.install_template(Some(&inner), id, root, &mut arm)?;
             // The renderer refreshes the active arm through its selector,
             // including when only a value inside that arm changes.
@@ -1167,7 +1168,7 @@ impl<'a> Lower<'a, '_> {
             && let Some(binding) = f.env.get(&(f.file.clone(), *symbol)).cloned()
         {
             let v = match binding {
-                Binding::Local(v) => Some(v),
+                Binding::Local(v) => Some(std::rc::Rc::unwrap_or_clone(v)),
                 Binding::Field(n) => Some(self.read(f, &n, open.span)?),
                 _ => None,
             };
@@ -1500,7 +1501,7 @@ impl<'a> Lower<'a, '_> {
         self.fork_projection(&mut f);
         let start = f.callback_start();
         let value = self.expr(&mut f, e)?;
-        let wrote_capture = f.wrote_capture(start);
+        let wrote_capture = f.wrote_capture(start, self.graph.budget)?;
         if self.plan.types[value.ty.0 as usize] != TypeDef::Number {
             return Err(f.fail("use a numeric slice bound"));
         }
@@ -1839,7 +1840,7 @@ impl<'a> Lower<'a, '_> {
                 .values()
                 .any(|(_, t, _)| matches!(t,Ty::Author(name) if name=="members"))
         {
-            self.projection = Some(ProjectionSnapshot::new(&f, &parameters));
+            self.projection = Some(ProjectionSnapshot::new(&f, &parameters, self.graph.budget)?);
         }
         let base = f;
         let mut first = true;
@@ -1908,7 +1909,7 @@ impl<'a> Lower<'a, '_> {
                 file,
                 64 * (1 + base.block.instructions.len() + base.env.len() + base.slots.len()),
             )?;
-            let mut f = base.clone();
+            let mut f = base.clone_with_budget(self.graph.budget)?;
             if !first {
                 self.fork_projection(&mut f);
             }
@@ -1969,9 +1970,11 @@ impl<'a> Lower<'a, '_> {
             } else if let Some(returned) = caller
                 && self.caller_collection(&f, returned, &parameters)?
             {
-                let saved = self
-                    .projection
-                    .replace(ProjectionSnapshot::new(&f, &parameters));
+                let saved = self.projection.replace(ProjectionSnapshot::new(
+                    &f,
+                    &parameters,
+                    self.graph.budget,
+                )?);
                 let result = self.pipeline_output(&mut f, returned, query, &path)?;
                 self.projection = saved;
                 result

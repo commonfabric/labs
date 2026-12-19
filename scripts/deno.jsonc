@@ -2,7 +2,6 @@
   // Dependency guide: ../docs/development/DEPENDENCIES.md
   // This directory is explicitly excluded from coverage checking.
   "imports": {
-    "@db/sqlite": "jsr:@db/sqlite@0.13.0",
     "@viz-js/viz": "npm:@viz-js/viz@3.26.0",
     "htmlparser2": "npm:htmlparser2@^12.0.0",
     "marked": "npm:marked@^18.0.6"

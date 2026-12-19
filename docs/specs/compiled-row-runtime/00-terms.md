@@ -112,9 +112,9 @@ defined once, here or in the module that owns it, and the module is named.
 - **Checker.** The part of the compiler that reports every construct of a
   pattern's source that is outside the language. Its results counted over
   a set of patterns are a _census_ ([03](03-compiler-and-plan.md)).
-- **Transition checker.** The TypeScript program that reports on patterns
-  that run on today's runtime, which the compiler cannot type. It emits no
-  plan and is removed at the cutover ([03](03-compiler-and-plan.md)).
+- **Transition checker.** A cutover tool for checking Cell patterns
+  that the compiler cannot type. It emits no plan and is excluded from
+  the deployment ([03](03-compiler-and-plan.md)).
 
 ## Data
 
@@ -349,7 +349,7 @@ defined once, here or in the module that owns it, and the module is named.
   upgrade ([13](13-lifecycle-and-migration.md)).
 - **Migration function.** A pure function that transforms rows from one
   version of a relation to the next.
-- **Transition.** The one move of the whole deployment from today's runtime
+- **Transition.** The one move of the whole deployment from the Cell runtime
   to this engine ([13](13-lifecycle-and-migration.md#the-transition)).
 - **Carry list, carry map.** The kinds of pattern whose data the transition
   carries, and, for one kind, which source documents become which calls of
@@ -364,7 +364,7 @@ defined once, here or in the module that owns it, and the module is named.
 
 - **Target.** A latency or a count of work that the design is held to
   ([01](01-targets-and-measurement.md)).
-- **Control.** The same scenario measured on today's runtime under the same
+- **Control.** The same scenario measured on the Cell runtime under the same
   conditions.
 - **Floor.** The same operation written by hand with no engine.
 - **Count of work.** Rows read, pages read, syncs, entries into the core, and

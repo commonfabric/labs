@@ -167,8 +167,7 @@ and the agreement is asserted at compile time: `api-agreement.ts`, a module
 nothing imports, asserts that `FabricInstance` and `FabricPrimitive`, and their
 constructors, are each the same type as their declarations, and each concrete
 class that `api.ts` declares asserts beside its own definition that it satisfies
-its declaration. `runtime/runner/` wires concrete implementations into builder
-exports.
+its declaration.
 
 The files and directories, in more detail:
 

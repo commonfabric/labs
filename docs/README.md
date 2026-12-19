@@ -69,8 +69,8 @@ because your own change is what completed the plan — archive the document:
 
 1. `git mv` it to `docs/history/<original path>`, dropping a leading `docs/`
    from the original path (so `docs/specs/foo.md` becomes
-   `docs/history/specs/foo.md`, and `runtime/cli/BAR.md` becomes
-   `docs/history/runtime/cli/BAR.md`).
+   `docs/history/specs/foo.md`, and `runtime/client/BAR.md` becomes
+   `docs/history/runtime/client/BAR.md`).
 2. Prepend the metadata header described in
    [`history/README.md`](history/README.md).
 3. Fix references: repoint links elsewhere in the repo to the new path, and
@@ -135,9 +135,7 @@ held to the same standard.
 
 - [`why.md`](why.md) — what Common Fabric is for: the trust model it inverts,
   and which parts already run
-- [`how.md`](how.md) — the same argument as code: what the compiler emits for
-  an ordinary pattern, where the runtime checks the result, what the exits
-  are, and what is not built yet
+- [`how.md`](how.md) — from a view and a handler to a committed change
 - [`inverting-the-physics-of-trust.md`](inverting-the-physics-of-trust.md) —
   the long form of the argument, including the hardware and the objections
 - [`FAQ.md`](FAQ.md) — frequently asked questions with pointers to the
@@ -154,7 +152,8 @@ held to the same standard.
   The [cutover archive](history/INDEX.md#runtime-specifications-superseded-at-cutover)
   lists superseded runtime specifications
 - [`plans/`](plans/README.md) — pending implementation plans
-- [`tutorial/`](tutorial/README.md) — the two-part system tutorial
+- [Write a compiled pattern](common/patterns/compiled.md) — guided example
+  from an entry module through installation and update
 - [`history/`](history/README.md) — archived point-in-time records (see
   above), listed in [`history/INDEX.md`](history/INDEX.md)
 - [`check.md`](check.md) — how the TypeScript code blocks embedded in these

@@ -141,7 +141,7 @@ describe("the workspace unit suites", () => {
         tasks: { test: "deno test test/glaze.test.ts" },
         files: ["test/glaze.test.ts"],
       },
-      "./runtime/runner": {
+      "./base/api": {
         tasks: { test: "deno test --no-check test/cell.test.ts" },
         files: ["test/cell.test.ts"],
       },

@@ -1878,19 +1878,24 @@ async fn private_home_profile_attests_only_its_owner_across_spaces() {
     let server = Server::start(dir.path(), 99).await;
     let source = r#"
 import {pattern, handler, type PatternState, type Default, type Principal,
-    type Confidential, type CurrentPrincipal, type RepresentsCurrentUser,
+    type Confidential, type CurrentPrincipal, type WriteAuthorizedBy, type RepresentsCurrentUser,
     type AuthoredByCurrentUser} from '@commonfabric/pattern-language';
-type Profile = {principal: RepresentsCurrentUser<Principal>; name: AuthoredByCurrentUser<string>};
-type State = {profiles: Confidential<Default<Profile[], []>, readonly [{
+type Private<T> = Confidential<T, readonly [{
     type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
-}]>};
+}]>;
+type State = {
+    profiles: Private<Default<{principal: RepresentsCurrentUser<Principal>}[], []>>;
+    name: Private<AuthoredByCurrentUser<WriteAuthorizedBy<Default<string, "">, typeof add>>>;
+};
 const add = handler<void,State>((_,s,{issuer})=>{
-    if (s.profiles.length === 0) s.profiles.push({principal:issuer, name:"Ada"});
+    if (s.profiles.length === 0) s.profiles.push({principal: issuer});
+    s.name = "Ada";
 });
 export const Home = pattern((s: PatternState<State>) => {
     const profile = s.profiles.at(0);
-    return {add: add(s), profile: profile === undefined
-        ? undefined : {principal: profile.principal, name: profile.name}};
+    // A direct field copy keeps authorship. Selecting the name by index would drop it.
+    return {add: add(s), name: s.name,
+        profile: profile === undefined ? undefined : {principal: profile.principal}};
 });
 "#;
     let (home, _, _) = install_instance(
@@ -1913,15 +1918,15 @@ export const Home = pattern((s: PatternState<State>) => {
 import {pattern, handler, principalOf, type PatternState, type Principal,
     type Default, type PerUser, type Wish} from '@commonfabric/pattern-language';
 type State = {
-    profile?: Wish<{principal:Principal; name:string}, "home", "profile">;
+    profile?: Wish<{principal:Principal}, "home", "profile">;
+    name?: Wish<string, "home", "name">;
     selected: PerUser<Default<boolean,false>>;
 };
 const select = handler<void,State>((_,s)=>{s.selected=true;});
 export const Chat = pattern((s: PatternState<State>, {viewer}) => ({
     select: select(s), selected: s.selected,
-    name: s.profile !== undefined &&
-        principalOf(s.profile.principal, "represents-principal") === viewer &&
-        principalOf(s.profile.name, "authored-by") === viewer ? s.profile.name : "Unavailable"
+    name: principalOf(s.name, "authored-by") === viewer && s.profile !== undefined &&
+        principalOf(s.profile.principal, "represents-principal") === viewer ? s.name : "Unavailable"
 }));
 "#;
     let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", consumer)]).await;

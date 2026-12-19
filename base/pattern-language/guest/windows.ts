@@ -39,11 +39,16 @@ export function guestWindowPatch(before: GuestWindow, after: GuestWindow) {
       rows.splice(index, 0, rows.splice(from, 1)[0]);
     }
     const previous = rows[index].fields;
-    const fields = Object.fromEntries(
-      Object.entries(row.fields).filter(([name, value]) =>
-        !deepEqual(previous[name], value)
-      ),
-    );
+    const fields: Record<string, unknown> = {};
+    for (
+      const name of new Set([
+        ...Object.keys(previous),
+        ...Object.keys(row.fields),
+      ])
+    ) {
+      const value = row.fields[name];
+      if (!deepEqual(previous[name], value)) fields[name] = value;
+    }
     if (Object.keys(fields).length) edits.push({ kind: "change", id, fields });
   }
   return { edits, more: after.more };

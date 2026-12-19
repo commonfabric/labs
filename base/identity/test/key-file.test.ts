@@ -180,3 +180,27 @@ test("readKeyFile() refuses a block whose closing label differs from its opening
     )
   ).toThrow("The input holds a PEM block that is not a key.");
 });
+
+test("readKeyFile() refuses empty or wrong-length ML-DSA-65 seed blocks", () => {
+  expect(() =>
+    readKeyFile(
+      new TextEncoder().encode(
+        `-----BEGIN ${MLDSA65_SEED_LABEL}-----\n-----END ${MLDSA65_SEED_LABEL}-----\n`,
+      ),
+    )
+  ).toThrow("An ML-DSA-65 seed is 32 bytes; this one is 0.");
+
+  expect(() => readKeyFile(toPEM(MLDSA65_SEED_LABEL, new Uint8Array(16))))
+    .toThrow("An ML-DSA-65 seed is 32 bytes; this one is 16.");
+});
+
+test("readKeyFile() refuses a valid block followed by a dangling END marker", () => {
+  const pem = new TextDecoder().decode(toPEM(MLDSA65_SEED_LABEL, SEED));
+  expect(() =>
+    readKeyFile(
+      new TextEncoder().encode(
+        `${pem}-----END ${MLDSA65_SEED_LABEL}-----\n`,
+      ),
+    )
+  ).toThrow("The input holds a PEM block that is not a key.");
+});

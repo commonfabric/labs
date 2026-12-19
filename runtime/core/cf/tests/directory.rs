@@ -3501,6 +3501,21 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
         s.ok(&["call", &target, &args]);
     }
 
+    let matches = |text: &str| {
+        let mut parameter = vec![1, 0, 0, 0, 4];
+        parameter.extend((text.encode_utf16().count() as u32).to_le_bytes());
+        parameter.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        s.ok(&[
+            "read",
+            &format!("{app}/matches"),
+            "--parameters",
+            &hex::encode(parameter),
+        ])
+    };
+    // Compare the projected labels while the posting index still covers
+    // every term. The listing reads the author's name through the hit row.
+    assert_eq!(matches("Next")["rows"], json!([two]));
+
     // A term can outgrow the posting index after joining chunks or folding
     // Unicode. The event still commits and the full term remains searchable.
     let joined = file(&"a".repeat(32750), "b");
@@ -3513,16 +3528,7 @@ fn topics_checks_final_indexed_values_and_the_original_poster() {
         json!({"rows":[{"0":author,"1":"","2":[],"3":"Hello"}]}),
     );
     assert_eq!(folded["status"], "committed", "{folded}");
-    let mut parameter = vec![1, 0, 0, 0, 4];
-    parameter.extend((author.encode_utf16().count() as u32).to_le_bytes());
-    parameter.extend(author.encode_utf16().flat_map(u16::to_le_bytes));
-    let matches = s.ok(&[
-        "read",
-        &format!("{app}/matches"),
-        "--parameters",
-        &hex::encode(parameter),
-    ]);
-    assert_eq!(matches["rows"].as_array().map(Vec::len), Some(1));
+    assert_eq!(matches(&author)["rows"].as_array().map(Vec::len), Some(1));
 }
 
 #[test]

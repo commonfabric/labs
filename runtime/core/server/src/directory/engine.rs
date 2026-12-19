@@ -564,23 +564,18 @@ pub(super) fn invocation(
     {
         return Some(export);
     }
-    // Cursor-backed templates share the same checked mount authority.
-    // Their controls live with the subscription, including on refresh.
-    let cursor_mounted = live.subscribers.get(&peer.id).is_some_and(|subscriber| {
-        subscriber.demands.values().any(|demand| {
-            demand.branch.is_none()
-                && demand.application.as_ref().is_some_and(|read| {
-                    read.is_browser() && read.instance() == instance && read.hash == installed.hash
-                })
-        })
-    });
+    // Directory subscriptions retain their checked controls for both
+    // the root and the member instances they actually delivered.
+    let directory_mounted = live
+        .application
+        .directory_mount(peer, instance, installed.hash);
     if crate::exec_core::is_refresh(event) {
-        return cursor_mounted.then_some(Invocation::Action);
+        return directory_mounted.then_some(Invocation::Action);
     }
     let classify = |plan: &ExecutablePlan| {
         !plan.interface.verbs.contains_key(&VerbId(event.handler))
             || plan.handlers.contains_key(&HandlerId(event.handler))
-                && (cursor_mounted
+                && (directory_mounted
                     || live
                         .engine
                         .as_ref()
@@ -599,9 +594,12 @@ pub(super) fn invocation(
             .ok()
             .flatten()
             .and_then(|bytes| commonfabric_core_ir::plan::decode_executable(&bytes).ok())
-            .is_some_and(|old| {
-                old.header.lineage == installed.plan.header.lineage && classify(&old)
-            })
+            // An unknown version can still name a mounted handler. Let its
+            // session report PlanChanged before interpreting its arguments.
+            .map_or_else(
+                || classify(&installed.plan),
+                |old| old.header.lineage == installed.plan.header.lineage && classify(&old),
+            )
     } else {
         classify(&installed.plan)
     };
@@ -609,7 +607,7 @@ pub(super) fn invocation(
         return Some(export);
     }
     let handler = HandlerId(event.handler);
-    (cursor_mounted
+    (directory_mounted
         || event.evidence.is_some()
         || peer.verified.paired_bytes(event).is_some()
         || policy.requires_review(&installed, handler)

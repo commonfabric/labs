@@ -1,6 +1,5 @@
 import { sleep } from "@commonfabric/async/sleep";
 import { describeThrown } from "./describe-thrown.ts";
-import { ROW_ENGINE } from "./env.ts";
 import type { Page } from "./page.ts";
 import {
   type ConditionElement,
@@ -199,37 +198,13 @@ export const awaitViewSettled = async (page: Page): Promise<boolean> => {
   return await page.evaluate(settleViewIfReady);
 };
 
-/** Waits for the selected engine's barrier, including shell startup. */
-async function waitForEngineSettlement(
-  page: Page,
-  method: "idle" | "allSynced",
-) {
-  if (ROW_ENGINE) {
-    await waitForCondition(page, settleViewIfReady);
-    return;
-  }
-  await waitForCondition(page, async (_probe, method) => {
-    const shell: typeof globalThis & {
-      commonfabric?: {
-        rt?: Partial<Record<typeof method, () => Promise<void>>>;
-      };
-    } = globalThis;
-    const rt = shell.commonfabric?.rt;
-    if (!rt?.[method]) return false;
-    await rt[method]();
-    return true;
-  }, { args: [method] as const });
+/** Waits for the row shell to finish rendering the current view. */
+export async function waitForRuntimeIdle(page: Page): Promise<void> {
+  await waitForCondition(page, settleViewIfReady);
 }
 
-/** Waits for scheduler idle and pending commits or the row view's settlement. */
-export function waitForRuntimeIdle(page: Page): Promise<void> {
-  return waitForEngineSettlement(page, "idle");
-}
-
-/** Waits for all legacy spaces to sync or the current row view to settle. */
-export function waitForRuntimeSynced(page: Page): Promise<void> {
-  return waitForEngineSettlement(page, "allSynced");
-}
+/** Waits for the current row view to settle. */
+export const waitForRuntimeSynced = waitForRuntimeIdle;
 
 /**
  * Shadow-piercing DOM helpers handed to a {@link waitForCondition} predicate.

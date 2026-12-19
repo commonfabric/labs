@@ -12,7 +12,7 @@
     "./jsx-runtime": "./src/jsx-runtime.ts",
     "./plain-eval": "./src/plain-eval.ts",
     "./tokenizer": "./src/tokenizer.ts",
-    "./test": "./src/test.ts",
+    "./test": "./src/testing.ts",
     "./for-testing-only": "./src/for-testing-only.ts"
   },
   "tasks": {

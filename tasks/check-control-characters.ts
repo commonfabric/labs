@@ -67,8 +67,6 @@ const BINARY_EXTENSIONS: readonly string[] = [
 const EXEMPT_PATHS: readonly string[] = [
   // A hashing fixture whose CRLF endings are the whole point of the fixture.
   "base/content-hash/test/fixture-frank.txt",
-  // A drawing, stored as tab-separated data.
-  "runtime/memory/memory.tldr",
   // Tab-separated compiler agreement fixture; a tab separates its five columns.
   "runtime/core/compiler/tests/fixtures/unresolved.tsv",
 ];

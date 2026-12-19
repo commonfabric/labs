@@ -90,8 +90,7 @@ to `addParticipant`, so the profile it checks for is the one it sends, served
 or not. The check loads no profile the roster names, and sends nothing, so
 writes nothing, for a user the roster lists. The add it sends for a user the
 roster misses is `addParticipant`'s, whose set-add loads each listed profile to
-compare it, as every add to the roster does
-([`private-inbox.md`](../features/private-inbox.md#joining-a-space-the-user-visits)).
+compare it, as every add to the roster does.
 
 ## Held for later
 

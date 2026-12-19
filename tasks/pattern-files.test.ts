@@ -3,7 +3,6 @@ import { fromFileUrl } from "@std/path/from-file-url";
 import { join } from "@std/path/join";
 import {
   collectAllPatternFiles,
-  collectBaselineKeys,
   collectPatternFiles,
   collectRowPatternFiles,
   isIframeGuestBundle,
@@ -254,39 +253,6 @@ describe("collectAllPatternFiles", () => {
       );
     } finally {
       await Deno.remove(root, { recursive: true });
-    }
-  });
-});
-
-describe("collectBaselineKeys", () => {
-  it("returns the sorted pattern directories at any depth, and no files", async () => {
-    const dir = await Deno.makeTempDir({ prefix: "pattern-files-" });
-    try {
-      await Deno.mkdir(`${dir}/system/home/home.tsx`, { recursive: true });
-      await Deno.writeTextFile(`${dir}/system/home/home.tsx/a.json`, "");
-      await Deno.mkdir(`${dir}/counter.ts`);
-      await Deno.writeTextFile(`${dir}/README.md`, "");
-      await Deno.writeTextFile(`${dir}/system/stray.tsx`, "");
-
-      expect(await collectBaselineKeys(dir)).toEqual([
-        "counter.ts",
-        "system/home/home.tsx",
-      ]);
-    } finally {
-      await Deno.remove(dir, { recursive: true });
-    }
-  });
-
-  it("returns no keys for an absent tree, and throws for one it cannot read", async () => {
-    const dir = await Deno.makeTempDir({ prefix: "pattern-files-" });
-    try {
-      await Deno.writeTextFile(`${dir}/file`, "");
-
-      expect(await collectBaselineKeys(`${dir}/absent`)).toEqual([]);
-      await expect(collectBaselineKeys(`${dir}/file`)).rejects
-        .toThrow(Deno.errors.NotADirectory);
-    } finally {
-      await Deno.remove(dir, { recursive: true });
     }
   });
 });

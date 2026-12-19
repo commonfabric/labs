@@ -529,7 +529,12 @@ async function run(tmpDir: string): Promise<number> {
     if (ctx === "skip") return;
     const id = `b${idx}`;
     const tmp = join(tmpDir, `${id}.${extFor(block.lang, ctx, body)}`);
-    Deno.writeTextFileSync(tmp, render(ctx, body, block.docDir));
+    // The commonfabric examples use the global DOM declarations. Compiled
+    // patterns use the authoring package's narrower control vocabulary.
+    const jsx = tmp.endsWith(".tsx") && ctx !== "compiled"
+      ? "/** @jsxRuntime classic */\n/** @jsx docElement */\n/** @jsxFrag docFragment */\ndeclare function docElement(): JSX.Element;\ndeclare const docFragment: unique symbol;\n"
+      : "";
+    Deno.writeTextFileSync(tmp, jsx + render(ctx, body, block.docDir));
     jobs.push({ block, ctx, tmp, id });
   });
   const byId = new Map(jobs.map((j) => [j.id, j]));

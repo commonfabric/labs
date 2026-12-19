@@ -46,6 +46,7 @@ fn operations(plan: &ExecutablePlan) -> Result<VerifiedPlan<'_>, Box<dyn std::er
 }
 
 struct Environment<'a> {
+    origin: EventOrigin,
     world: &'a World,
     clearance: &'a Clearance,
     identity: &'a SpaceIdentity,
@@ -116,16 +117,20 @@ fn interpret_handler(
 ) -> Result<Run, Box<dyn std::error::Error>> {
     let world = bound_world(plan, env)?;
     let session = env.session();
-    let run = Evaluator::new(
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let mut evaluator = Evaluator::new(
         env.library,
         &world,
         &session,
         env.identity,
-        &BTreeMap::new(),
-        &BTreeMap::new(),
-    )
-    .trace_handler(handler, arguments, env.ingress, labels, budget)
-    .map_err(|e| format!("handler {handler:?}: {e:?}"))?;
+        &bindings,
+        &authority,
+    );
+    evaluator.origin = env.origin;
+    let run = evaluator
+        .trace_handler(handler, arguments, env.ingress, labels, budget)
+        .map_err(|e| format!("handler {handler:?}: {e:?}"))?;
     Ok(run)
 }
 

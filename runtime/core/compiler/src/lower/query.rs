@@ -149,7 +149,7 @@ impl<'a> Lower<'a, '_> {
                 ));
             }
         }
-        let mut frame = frame.clone();
+        let mut frame = frame.clone_with_budget(self.graph.budget)?;
         let relation = slot.relation;
         let rel = &self.plan.relations[&relation];
         let row_type = rel.row_type;
@@ -233,8 +233,9 @@ impl<'a> Lower<'a, '_> {
                         });
                     } else {
                         let id = ParameterId(parameters.len() as u32);
+                        let candidate = frame.clone_with_budget(self.graph.budget)?;
                         let view::ComputedBound::Query(arg, param, trace) =
-                            self.computed_bound(frame.clone(), bound, Some(id))?
+                            self.computed_bound(candidate, bound, Some(id))?
                         else {
                             return Ok(false);
                         };

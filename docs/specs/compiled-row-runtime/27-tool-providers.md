@@ -242,7 +242,7 @@ tools. It is a mediator for what a process in the container read.
   directory is inside its mounts (AH-CONT-6). A shell command with no terminal
   starts in the session's working directory every time, and a terminal keeps its
   own.
-- **TOOL-22.** A command runs under `runsc` as today's harness runs it: one
+- **TOOL-22.** A command runs under `runsc` as the TypeScript harness runs it: one
   container for a call, or one attached container for a named terminal with
   one `exec` for each call. A session has at most eight terminals. The
   call's

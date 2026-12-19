@@ -52,7 +52,7 @@ function excuses(file: string): boolean {
 describe("typecheck", () => {
   describe("scopeOfPath()", () => {
     it("returns the workspace member owning a path", () => {
-      expect(scopeOfPath("runtime/runner")).toBe("runner");
+      expect(scopeOfPath("runtime/client")).toBe("client");
       expect(scopeOfPath("runtime/cli/lib")).toBe("cli");
       expect(scopeOfPath("patterns/dev/catalog/ui/controls")).toBe(
         "patterns",
@@ -70,7 +70,7 @@ describe("typecheck", () => {
     it("groups every configured path under its scope", async () => {
       const byScope = await collectPathsByScope(REPO_ROOT);
       // Directory entries survive as-is under their member's scope.
-      expect(byScope.get("runner")).toContain("runtime/runner");
+      expect(byScope.get("client")).toContain("runtime/client");
       expect(byScope.get("test-support")).toContain("base/test-support");
       // Glob entries expand to repository-relative files.
       expect(byScope.get("scripts")).toContain("scripts/bundle.ts");
@@ -581,7 +581,7 @@ describe("typecheck", () => {
       expect(matches("runtime/shell/dist/bundle.ts")).toBe(true);
       expect(matches("runtime/x/node_modules/dep/index.js")).toBe(true);
       expect(matches("docs/history/old-plan.ts")).toBe(true);
-      expect(matches("runtime/runner/src/runner.ts")).toBe(false);
+      expect(matches("runtime/client/src/mod.ts")).toBe(false);
       // A directory whose name merely starts with an excluded one stays.
       expect(matches("runtime/x/distribution/index.ts")).toBe(false);
       expect(matches("docs/history-of-things/note.ts")).toBe(false);
@@ -590,9 +590,10 @@ describe("typecheck", () => {
       // `deno check` opens both, so dropping them would leave the gate
       // claiming less than it covers.
       expect(matches("patterns/integration/all.test.ts")).toBe(false);
-      expect(matches("base/js-compiler/test/fixtures/program.ts")).toBe(
-        false,
-      );
+      expect(matches("runtime/ui/src/v2/components/cf-toggle/cf-toggle.ts"))
+        .toBe(
+          false,
+        );
     });
 
     it("refuses an un-exclusion rather than reading it as a literal", async () => {
@@ -665,21 +666,24 @@ describe("typecheck", () => {
 
 describe("selectScopes()", () => {
   const byScope = new Map([
-    ["memory", ["runtime/memory/mod.ts"]],
-    ["runner", ["runtime/runner/mod.ts"]],
+    ["navigation", ["runtime/navigation/mod.ts"]],
+    ["client", ["runtime/client/mod.ts"]],
   ]);
 
   it("returns every scope when the command line names none", () => {
     // A person running the task checks the whole tree; a lane names the
     // groups its change touched.
-    expect([...selectScopes(byScope, []).keys()]).toEqual(["memory", "runner"]);
+    expect([...selectScopes(byScope, []).keys()]).toEqual([
+      "navigation",
+      "client",
+    ]);
     expect([...selectScopes(byScope, ["--list"]).keys()].length).toBe(2);
   });
 
   it("returns only the scopes the command line names", () => {
-    const selected = selectScopes(byScope, ["--scope=runner"]);
-    expect([...selected.keys()]).toEqual(["runner"]);
-    expect(selected.get("runner")).toEqual(["runtime/runner/mod.ts"]);
+    const selected = selectScopes(byScope, ["--scope=client"]);
+    expect([...selected.keys()]).toEqual(["client"]);
+    expect(selected.get("client")).toEqual(["runtime/client/mod.ts"]);
   });
 
   it("refuses a scope that no group covers", () => {

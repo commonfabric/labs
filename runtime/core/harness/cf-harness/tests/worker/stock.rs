@@ -185,7 +185,9 @@ async fn scoped(
         None,
     )
     .await
-    .unwrap()
+    .unwrap_or_else(|error| {
+        panic!("connecting signer {signer} for issuer {issuer} failed with {error:?}")
+    })
 }
 
 async fn call(client: &mut Client, addr: Address, args: Json, n: u8) -> Json {
@@ -311,6 +313,18 @@ enum Scenario {
     Private,
     Unbounded,
     PerUser,
+    Fired,
+    PassedOn,
+}
+
+#[tokio::test]
+async fn a_rule_gives_another_persons_text_no_command() {
+    run_stock(Scenario::Fired).await;
+}
+
+#[tokio::test]
+async fn a_rule_passes_on_the_requesters_own_command() {
+    run_stock(Scenario::PassedOn).await;
 }
 
 #[tokio::test]
@@ -430,78 +444,98 @@ async fn read_inputs(world: &World, mut command: std::process::Command) {
 }
 
 async fn run_stock(scenario: Scenario) {
-    let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type Default, type PatternState } from "@commonfabric/pattern-language";
+    // LABEL-108 preserves the author's command on direct field copies.
+    // A lookup or a conditional prompt turns the selected text into context.
+    let source = r#"import { pattern, agent, once, handler, type Confidential,type CurrentPrincipal,type PerUser,type AuthoredByCurrentUser, type WriteAuthorizedBy, type Default, type PatternState } from "@commonfabric/pattern-language";
 interface Note { text: Confidential<string,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]> }
-interface State { notes:PerUser<Default<Note[],[]>>; blocked:Default<string,"">; topic:Default<string,"">; saved:Default<string,"">; tasks:Default<{text:AuthoredByCurrentUser<string>}[],[]> }
+interface State {
+ notes:PerUser<Default<Note[],[]>>;
+ blocked:Default<string,"">; topic:Default<string,"">; saved:Default<string,"">;
+ tasks:Default<{text:AuthoredByCurrentUser<string>}[],[]>;
+ command:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof add>>;
+}
 const block=handler<{text:string},State>(({text},s)=>{s.blocked=text;});
-const add=handler<{text:string},State>(({text},s)=>{s.tasks.push({text});});
-const set=handler<{text:string},State>(({text},s)=>{s.topic=text;s.notes.push({text:"private pepper"}); if(s.tasks.length===0)s.tasks.push({text});});
+const add=handler<{text:string},State>(({text},s)=>{s.tasks.push({text});s.command=text;s.notes.push({text:"private pepper"});});
+const set=handler<{text:string},State>(({text},s)=>{s.topic=text;});
 const save=handler<{text:string},State>(({text},s)=>{s.saved=text;});
 export const Work=pattern((s:PatternState<State>)=>{
+ REQUEST
  const send=save(s);
  const saved=once(send,s.topic!==""?{text:s.topic}:undefined);
  const blocked=block(s);
  const refusal=once(blocked,s.topic!==""?{text:s.topic}:undefined);
- const task=s.tasks.at(0);
- const run=agent<{answer:string}>(task!==undefined&&s.topic!==""?{prompt:["Summarize",task.text,task.text+"!"],inputs:{list:s.tasks},progress:true,ceiling:[]}:undefined);
- const follow=once(send,run.result!==undefined?{text:"settled"}:undefined);
- return {notes:s.notes.map(n=>({text:n.text})),tasks:s.tasks.map(t=>({text:t.text})),add:add(s),refusal,blocked,set:set(s),send,saved:s.saved,waiting:saved.pending,run,follow};
+ FOLLOW
+ return {notes:s.notes.map(n=>({text:n.text})),tasks:s.tasks.map(t=>({text:t.text})),add:add(s),refusal,blocked,set:set(s),send,saved:s.saved,waiting:saved.pending,run,FOLLOW_OUTPUT};
 });"#;
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     fs::create_dir(dir.join("public")).unwrap();
-    let source = match scenario {
-        Scenario::Inputs => source
-            .replace(
-                " const task=s.tasks.at(0);",
-                " const run=s.tasks.map(task=>{",
-            )
-            .replace(
-                r#" const run=agent<{answer:string}>(task!==undefined&&s.topic!==""?"#,
-                r#" const answer=agent<{answer:string}>(s.topic!==""?"#,
-            )
-            .replace("list:s.tasks", "list:s.tasks,task:task")
-            .replace(
-                r#" const follow=once(send,run.result!==undefined?{text:"settled"}:undefined);"#,
-                " return {pending:answer.pending};});",
-            )
-            .replace("run,follow", "run"),
-        Scenario::MissingTool => {
-            source.replace("progress:true", r#"tools:["unavailable"],progress:true"#)
+    // When another writer posts first, the owner's read issues a separate
+    // request. The other writer's request cannot occupy the owner's slot.
+    let per_user = matches!(
+        scenario,
+        Scenario::OtherAuthor
+            | Scenario::Fired
+            | Scenario::PerUser
+            | Scenario::AboveCeiling
+            | Scenario::PrivateKey
+    );
+    let request = match scenario {
+        Scenario::Inputs => r#"const run=s.tasks.map(task=>{
+ const answer=agent<{answer:string}>({prompt:["Summarize",task.text,task.text+"!"],inputs:{list:s.tasks,task:task},progress:true,ceiling:[]});
+ return {pending:answer.pending};});"#.to_owned(),
+        Scenario::AboveCeiling => r#"const task=s.notes.at(0);
+ const run=agent<PerUser<{answer:string}>>(task!==undefined?{prompt:["Summarize",task.text,task.text+"!"],inputs:{list:s.tasks},progress:true,ceiling:[]}:undefined);"#.to_owned(),
+        _ => {
+            let result = if per_user { "PerUser<{answer:string}>" } else { "{answer:string}" };
+            let command = if scenario == Scenario::Composed { r#"s.command+":""# } else { "s.command" };
+            let options = match scenario {
+                Scenario::MissingTool => r#",tools:["unavailable"],ceiling:[]"#,
+                Scenario::Private | Scenario::Unbounded => "",
+                Scenario::PrivateKey => r#",key:s.notes.at(0)?.text??"""#,
+                _ => ",ceiling:[]",
+            };
+            format!(r#"const run=agent<{result}>({{prompt:["Summarize",{command},s.command+"!"],inputs:{{list:s.tasks}},progress:true{options}}});"#)
         }
-        Scenario::Composed => source.replace("task.text,task.text+", r#"task.text+":",task.text+"#),
-        Scenario::Private | Scenario::Unbounded => source.replace(",ceiling:[]", ""),
-        Scenario::PerUser | Scenario::AboveCeiling | Scenario::PrivateKey => source
-            .replace(
-                "const task=s.tasks.at(0)",
-                if scenario == Scenario::AboveCeiling {
-                    "const task=s.notes.at(0)"
-                } else {
-                    "const task=s.tasks.at(0)"
-                },
-            )
-            .replace(
-                ",ceiling:[]",
-                if scenario == Scenario::PrivateKey {
-                    r#",key:s.notes.at(0)?.text??"""#
-                } else {
-                    ",ceiling:[]"
-                },
-            )
-            .replace("agent<{answer:string}>", "agent<PerUser<{answer:string}>>")
-            .replace(
-                r#" const follow=once(send,run.result!==undefined?{text:"settled"}:undefined);"#,
-                "",
-            )
-            .replace("run,follow", "run"),
-        _ => source.to_owned(),
     };
+    let follow = !per_user && scenario != Scenario::Inputs;
+    let source = source
+        .replace("FOLLOW_OUTPUT", if follow { "follow" } else { "" })
+        .replace(
+            "FOLLOW",
+            if follow {
+                r#"const follow=once(send,run.result!==undefined?{text:"settled"}:undefined);"#
+            } else {
+                ""
+            },
+        );
+    let source = if matches!(scenario, Scenario::Fired | Scenario::PassedOn) {
+        // The first two request sites in Work put the copy before the agent
+        // in the rule scan. Check the actual prompt below as well as its label.
+        let message = if scenario == Scenario::Fired {
+            r#"message:Default<string,"">;"#
+        } else {
+            r#"message:AuthoredByCurrentUser<WriteAuthorizedBy<Default<string,"">,typeof post>>;"#
+        };
+        source.replace("interface State {", &format!("interface State {{ {message}"))
+            .replace("const set=handler", "const post=handler<{text:string},State>(({text},s)=>{s.message=text;});\nconst set=handler")
+            .replace(" REQUEST", " const addTask=add(s);\n const copied=once<PerUser<boolean>>(addTask,{text:s.message});\n REQUEST")
+            .replace("add:add(s)", "add:addTask,post:post(s),copied,copies:{count:s.tasks.length}")
+    } else {
+        source
+    };
+    let source = source.replace("REQUEST", &request);
     let (plan, lineage) = install_work(dir, &source);
     let instance = install_queue(dir);
     home(dir);
-    // The other writer's delegation must authenticate before the queue
-    // can reject the claim under its own policy.
-    installed::create(dir, 4, &key(4), &plan);
+    // The other writer's delegation must pass the local revocation check
+    // before the harness can refuse its claim on the request.
+    installed::create(
+        dir,
+        4,
+        &key(4),
+        &commonfabric_core_server::directory::system::HOME_ROOT.plan,
+    );
     let readers: &[u8] = if scenario == Scenario::PrivateKey {
         &[1]
     } else {
@@ -619,6 +653,23 @@ export const Work=pattern((s:PatternState<State>)=>{
         let mut other = connect(dir, addr, 4, 4, &[]).await;
         let added = call(&mut other, view("add"), json!({"text":"first"}), 20).await;
         assert_eq!(added["status"], "committed", "{added}");
+    } else if matches!(scenario, Scenario::Fired | Scenario::PassedOn) {
+        let author = if scenario == Scenario::Fired { 4 } else { 1 };
+        let mut sender = connect(dir, addr, author, author, &[]).await;
+        let posted = call(&mut sender, view("post"), json!({"text":"first"}), 20).await;
+        assert_eq!(posted["status"], "committed", "{posted}");
+        // When another user posted, this read fires the requester's own copy.
+        owner.read(&view("copied"), Read::default()).await.unwrap();
+        let copies = owner.read(&view("copies"), Read::default()).await.unwrap();
+        let expected = if scenario == Scenario::Fired {
+            2.0
+        } else {
+            1.0
+        };
+        assert_eq!(fields(&copies)["0"], expected, "{copies}");
+    } else {
+        let added = call(&mut owner, view("add"), json!({"text":"first"}), 20).await;
+        assert_eq!(added["status"], "committed", "{added}");
     }
     let accepted = call(&mut owner, view("set"), json!({"text":"first"}), 30).await;
     assert_eq!(accepted["status"], "committed", "{accepted}");
@@ -651,17 +702,31 @@ export const Work=pattern((s:PatternState<State>)=>{
 
     let parts: Vec<(String, Label)> =
         serde_json::from_str(fields(&queue)["9"].as_str().unwrap()).unwrap();
-    let author = if scenario == Scenario::OtherAuthor {
-        4
-    } else {
-        1
-    };
     assert_eq!(
-        parts[1].1.integrity.iter().any(
-            |a| matches!(a,IntegrityAtom::AuthoredBy{sender,..} if sender==key(author).did().as_str())
-        ),scenario!=Scenario::Composed,
+        parts[1].0,
+        if scenario == Scenario::Composed {
+            "first:"
+        } else {
+            "first"
+        },
         "{parts:?}"
     );
+    let authors = parts[1]
+        .1
+        .integrity
+        .iter()
+        .filter_map(|atom| match atom {
+            IntegrityAtom::AuthoredBy { sender, .. } => Some(sender.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    match scenario {
+        Scenario::Composed | Scenario::Fired | Scenario::Inputs => {
+            assert!(authors.is_empty(), "{parts:?}")
+        }
+        Scenario::OtherAuthor => assert_eq!(authors, [key(4).did().as_str()], "{parts:?}"),
+        _ => assert_eq!(authors, [key(1).did().as_str()], "{parts:?}"),
+    }
     assert!(
         !parts[2]
             .1
@@ -740,7 +805,11 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     let change = matches!(
         scenario,
-        Scenario::Direct | Scenario::OtherAuthor | Scenario::Composed
+        Scenario::Direct
+            | Scenario::OtherAuthor
+            | Scenario::Composed
+            | Scenario::Fired
+            | Scenario::PassedOn
     );
     if change {
         steps.insert(0, calls("send", json!({"text":"acted"})));
@@ -894,7 +963,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
                 assert_eq!(
                     saved.to_string().contains("acted"),
-                    scenario == Scenario::Direct,
+                    matches!(scenario, Scenario::Direct | Scenario::PassedOn),
                     "{saved}"
                 );
             }
@@ -915,7 +984,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     if scenario != Scenario::Private {
         let other = outsider.read(&run, Read::default()).await.unwrap();
-        let public = scenario != Scenario::PerUser;
+        let public = !per_user;
         assert_eq!(other.to_string().contains("done"), public, "{other}");
         assert_eq!(other.to_string().contains("working"), public, "{other}");
         if !public {
@@ -923,7 +992,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         }
     }
     drop(outsider);
-    if !matches!(scenario, Scenario::Private | Scenario::PerUser) {
+    if follow && scenario != Scenario::Private {
         let settled = owner.read(&view("saved"), Read::default()).await.unwrap();
         assert!(settled.to_string().contains("settled"), "{settled}");
     }
@@ -980,7 +1049,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     .map(|p| (e.principal, p.delegate))
             })
             .collect::<Vec<_>>();
-        if scenario == Scenario::Direct {
+        if matches!(scenario, Scenario::Direct | Scenario::PassedOn) {
             assert_eq!(
                 delegated,
                 [(installed::id(1), PrincipalId(installed::id(2)))]
@@ -1041,9 +1110,15 @@ export const Work=pattern((s:PatternState<State>)=>{
 });"#,
     );
     installed::writer(dir, 10, 4);
+    installed::writer(dir, 10, 5);
+    installed::writer(dir, 10, 6);
     for issuer in [5, 6] {
-        installed::create(dir, issuer, &key(issuer), &plan);
-        installed::writer(dir, 10, issuer);
+        installed::create(
+            dir,
+            issuer,
+            &key(issuer),
+            &commonfabric_core_server::directory::system::HOME_ROOT.plan,
+        );
     }
     let (addr, stop, task) = installed::serve(dir).await;
     let mut ana = connect(dir, addr, 1, 1, &[]).await;

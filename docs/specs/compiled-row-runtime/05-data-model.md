@@ -3,7 +3,7 @@
 Module 05 of [the runtime](README.md). It defines what state is:
 entities, rows, references, identity, scopes, collections, instances, the
 state a row owns, and how the engine knows where each field a reader asks for
-comes from. Review it with knowledge of today's data model and of how
+comes from. Review it with knowledge of the row data model and of how
 patterns compose.
 
 ## Scope
@@ -180,7 +180,7 @@ decided by the person's access.
   vectors for it are shared by the native build and the WebAssembly build,
   and both produce the same bytes.
 - **DATA-21.** The text form of an identifier names its version. No
-  identifier of today's runtime is accepted or kept
+  identifier of the Cell runtime is accepted or kept
   ([LIFE-31](13-lifecycle-and-migration.md#the-transition)). Nothing
   produces an identifier under an existing version tag by a different
   recipe.

@@ -160,7 +160,7 @@ function declarations(ts: typeof TS) {
   }
   readSinks(parse("runtime/client/src/render/sinks.ts"));
   for (const tag of hostTags) expect(sinkTags.has(tag)).toBe(true);
-  const jsx = parse("runtime/html/src/jsx.d.ts");
+  const jsx = parse("base/pattern-language/src/dom.d.ts");
   const attrs = new Map<string, Record<string, string>>();
   const names = new Map<string, string>();
   function collect(n: TS.Node) {

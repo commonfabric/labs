@@ -53,27 +53,14 @@ import { readWorkspaceMembers } from "../workspace-tests.ts";
 
 /**
  * Cell packages kept in the workspace for porting. Their tests stay outside
- * the lanes. The native workflow owns the server controls under the runner.
+ * the lanes.
  */
 export const FROZEN_CELL_PACKAGES: ReadonlySet<string> = new Set([
   "base/api",
   "base/data-model",
   "base/data-model-schema",
-  "base/home-schemas",
   "base/iframe-sandbox",
-  "base/js-compiler",
-  "base/llm",
-  "base/schema-generator",
-  "base/spec-model",
   "base/static",
-  "base/ts-transformers",
-  "runtime/generated-patterns",
-  "runtime/html",
-  "runtime/memory",
-  "runtime/navigation",
-  "runtime/pattern-index",
-  "runtime/piece",
-  "runtime/runner",
 ]);
 
 /** Reads the workspace members eligible for lane tests and coverage. */

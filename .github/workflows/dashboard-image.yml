@@ -18,8 +18,6 @@ on:
       - "base/github-webhooks/**"
       - "base/js-values/**"
       - "base/text/**"
-      - "runtime/runner/deno.jsonc"
-      - "runtime/runner/src/storage/array-edit-script.ts"
       - "scripts/ci-gantt.ts"
       - "deno.jsonc"
       - "deno.lock"

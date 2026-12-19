@@ -16,10 +16,7 @@ import { expandGlob, walkSync } from "@std/fs";
 import { parse as parseJsonc } from "@std/jsonc";
 import * as path from "@std/path";
 
-import {
-  readDenoConfig,
-  runDenoCheckWithTemporaryConfig,
-} from "@commonfabric/test-support/isolated-deno";
+import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { FragmentWriter } from "@commonfabric/test-support/records";
 
 import {
@@ -45,49 +42,32 @@ const DIRS = [
   "base/felt",
   "base/github-webhooks",
   "runtime/fuse",
-  "runtime/generated-patterns",
   "runtime/harness-console",
-  "base/home-schemas",
-  "runtime/html",
   "base/identity",
   "base/iframe-sandbox",
   "runtime/integration",
-  "base/js-compiler",
   "base/js-values",
   "base/json",
   "runtime/lib-shell",
-  "base/llm",
   "base/logger",
-  "runtime/memory",
   "runtime/navigation",
   "base/pattern-compiler",
   "base/pattern-contract",
   "base/pattern-language",
   "base/ui-handles",
   ROW_PATTERNS_DIR,
-  "runtime/pattern-index",
-  "runtime/piece",
   "base/platform",
   "runtime/client",
-  "runtime/runner",
-  "base/schema-generator/src",
   "runtime/shell",
-  "base/spec-model",
   "runtime/state-inspector",
-  "runtime/transition",
   "base/static/scripts",
   "base/static/test",
   "base/ci",
   "base/test-support",
   "base/text",
-  "base/ts-transformers/lint-plugins",
-  "base/ts-transformers/src",
-  "base/ts-transformers/test/diagnostics",
-  "base/ts-transformers/test/reactive",
   "runtime/ui",
   "skills",
   "scripts/implementation-progress",
-  "scripts/server-execution-topics",
   "tasks",
 ];
 
@@ -95,17 +75,6 @@ const DIRS = [
 const GLOBS = [
   "scripts/*.ts",
   "base/static/*.ts",
-  // `deno check` takes no exclusion, so a tree holding a `test/fixtures`
-  // subtree it must not open is reached by glob rather than as one directory
-  // entry: per tree, a pattern for the test files at any depth and another
-  // for the helper modules beside them at the top level. A subtree holding no
-  // fixtures needs none of that and is named in `DIRS` above, which is where
-  // the transformer's `test/diagnostics` and `test/reactive` sit;
-  // `UNCHECKED_TREES` records the fixtures these patterns leave behind.
-  "base/ts-transformers/test/*.ts",
-  "base/ts-transformers/test/**/*.test.ts",
-  "base/schema-generator/test/*.ts",
-  "base/schema-generator/test/**/*.test.ts",
 ];
 
 /** Whether a repository-relative path is a test rather than a source file. */
@@ -142,39 +111,10 @@ export interface UncheckedTree {
  */
 export const UNCHECKED_TREES: readonly UncheckedTree[] = [
   {
-    tree: "base/schema-generator/test/fixtures",
-    because:
-      "the generator's fixture corpus: inputs the tests feed it, and the " +
-      "outputs they compare against. These are data for the tests beside " +
-      "them rather than modules the repository builds, and the corpus does " +
-      "not compile as a unit, because inputs among them name the ambient " +
-      "wrappers (Cell, Stream, Writable) the generator supplies rather than " +
-      "importing them. Individual files here may well compile alone; what " +
-      "earns the exemption is being corpus, not being uncompilable.",
-  },
-  {
-    tree: "base/ts-transformers/test/fixtures",
-    because: "the transformer's fixture corpus, exempt for the reason the " +
-      "generator's is: inputs and expected outputs that are data for the " +
-      "tests beside them, not modules the repository builds.",
-  },
-  {
-    tree: "runtime/runner/test/fixtures/compile-cache-corpus",
-    because: "the compile-cache version's corpus: frozen copies of pattern " +
-      "sources that a build compiles through the runtime harness, under " +
-      "the classic-`h` JSX runtime patterns compile under, to hash what the " +
-      "compiler emits. They are data for that build step rather than " +
-      "modules the repository builds, and they stand as they were copied " +
-      "rather than as the tree now authors them.",
-  },
-  {
     tree: "base/static/assets/types",
     because:
       "the declaration bundles handed to the in-memory pattern compiler. " +
-      "The set is the ambient environment a pattern compiles against rather " +
-      "than modules this repository builds, and it does not compile beside " +
-      "the tree it describes, since it redeclares what `runtime/html` " +
-      "declares.",
+      "The set is the ambient environment a pattern compiles against rather than modules of this workspace.",
   },
   {
     tree: "runtime/core",
@@ -562,22 +502,19 @@ interface GroupResult {
   output: string;
 }
 
-/**
- * Checks rewrites with the authoring package's JSX declarations. The root
- * config supplies the workspace graph and defaults JSX to the runner.
- */
-export async function checkRowTypes(root: string, files: string[]) {
-  const config = await readDenoConfig(path.join(root, "deno.jsonc"));
-  const language = await readDenoConfig(
-    path.join(root, "base/pattern-language/deno.jsonc"),
-  );
-  config.compilerOptions.jsxImportSource =
-    language.compilerOptions.jsxImportSource;
-  return runDenoCheckWithTemporaryConfig({
+/** Use the workspace JSX declarations even for patterns in temporary trees. */
+export function checkRowTypes(root: string, files: string[]) {
+  return runDenoCommandWithTemporaryLock({
     root,
-    config,
-    files,
-    tempConfigPrefix: "row-patterns",
+    args: (lock) => [
+      "check",
+      "--config",
+      "deno.jsonc",
+      "--lock",
+      lock,
+      "--frozen",
+      ...files,
+    ],
   });
 }
 

@@ -1,5 +1,10 @@
 /** Exercises the shell through HTTP with the headers of a loopback proxy. */
 
+// deno-lint-ignore no-external-import -- Restore the tail omitted by permessage-deflate.
+import { Buffer } from "node:buffer";
+// deno-lint-ignore no-external-import -- Check Chrome's decoder against the wire capture.
+import { constants, inflateRawSync } from "node:zlib";
+
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
@@ -106,6 +111,7 @@ async function measureChat(
     const errors: string[] = [];
     let sample: {
       extension?: string;
+      conversation: string;
       decoded: number;
       sent: number;
       received: number;
@@ -140,8 +146,19 @@ async function measureChat(
       expect(reply[0]).toBe(compression ? 0xc2 : 0x82);
       expect(reply[1]).toBe(126);
       expect(reply.length).toBe(4 + reply.readUInt16BE(2));
+      const body = reply.subarray(4);
+      const decoded = compression
+        ? inflateRawSync(Buffer.concat([body, Buffer.from([0, 0, 255, 255])]), {
+          finishFlush: constants.Z_SYNC_FLUSH,
+        })
+        : body;
+      expect(typeof payload !== "string" && decoded.equals(payload)).toBe(true);
+      const articles = await page.locator("article").allTextContents();
+      expect(articles).toHaveLength(31);
       sample = {
         extension,
+        conversation: sha256(new TextEncoder().encode(JSON.stringify(articles)))
+          .toHex(),
         decoded: payload.length,
         sent: event.length,
         received: reply.length,
@@ -360,9 +377,12 @@ describe("serve", () => {
         const before = await measureChat(local, proxy, false);
         const after = await measureChat(local, proxy, true);
         console.log({ before, after });
+        // The viewers can receive different deltas for the same conversation.
+        // Measure the savings against the compressed frame's own decoded size.
+        expect(after.conversation).toBe(before.conversation);
         expect(before.decoded).toBeGreaterThan(10_000);
-        expect(before.decoded).toBe(after.decoded);
-        expect(before.received).toBeGreaterThanOrEqual(3 * after.received);
+        expect(after.decoded).toBeGreaterThan(10_000);
+        expect(after.decoded + 4).toBeGreaterThanOrEqual(3 * after.received);
       });
     });
 

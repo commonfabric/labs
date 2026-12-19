@@ -208,6 +208,11 @@ fn handler_runs(
             Datum::new(Value::Time(time), public.clone()),
         );
         let environment = Environment {
+            origin: match step["origin"].as_str() {
+                Some("session") => EventOrigin::Session,
+                Some("engine") | None => EventOrigin::Engine,
+                Some(_) => return Err("Unknown event origin".into()),
+            },
             world: &world,
             clearance: &actor,
             reader: None,
@@ -290,6 +295,7 @@ fn handler_runs(
                     world.query_parameters.insert((qid, param.id), value);
                 }
                 let env = Environment {
+                    origin: Default::default(),
                     world: &world,
                     clearance: &actor,
                     reader: Some(&Embeddings(&step["embeddings"])),

@@ -7,7 +7,7 @@ wire format for PLAN-55 and validates that stored schemas exclude function-local
 types. Whole-plan verification of cross-section references, instruction types,
 declared effects, and policy is the responsibility of
 [`runtime/core/verify`](../verify) under
-[M1.5](../../../docs/plans/compiled-row-runtime/m1-core-foundations.md#m15-the-plan-verifier).
+[M1.5](../../../docs/history/plans/compiled-row-runtime/m1-core-foundations.md#m15-the-plan-verifier).
 The scalar `function` module provides the bootstrap function format used by the
 reference interpreter and verifier.
 

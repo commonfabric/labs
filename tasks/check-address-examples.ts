@@ -8,7 +8,7 @@
  * grammar tells you that prose somewhere teaches the spelling it retired.
  *
  * The row client checks `cf://` addresses with `parseAddressStrict()`. Cell
- * references go to the runner's `parseCellReference()`.
+ * references go to the navigation package's `parseCellReference()`.
  *
  * ## What counts as an address example
  *
@@ -73,7 +73,7 @@ import { dirname, fromFileUrl } from "@std/path";
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { parseAddressStrict } from "@commonfabric/client/address";
-import { parseCellReference } from "@commonfabric/runner/shared";
+import { parseCellReference } from "@commonfabric/navigation";
 
 import { repositoryFiles } from "./repository-files.ts";
 
@@ -125,12 +125,6 @@ export const EXEMPTIONS: readonly Exemption[] = [
     example: "cf://bakery.example/did:peer:3zQmBakerySpace/~space/members",
     reason:
       "shortened illustrative ML-DSA-65 space identifier noted as abbreviated for the page",
-  },
-  {
-    file: "docs/common/verbs/over-the-cli.md",
-    example: "//space/piece@scope",
-    reason: "a grammar line, whose three parts are holes rather than " +
-      "one address",
   },
   {
     file: "runtime/navigation/test/view.test.ts",
@@ -499,7 +493,7 @@ function reportFindings(findings: readonly Finding[]): void {
       ]),
       "",
       "Row addresses must pass `parseAddressStrict()` in the row client.",
-      "Cell references must pass `parseCellReference()` in the runner.",
+      "Cell references must pass `parseCellReference()` in the navigation package.",
       "",
       "Write the address the way the parser reads it. Where the string is",
       "written on purpose — a retired form quoted as retired, a spelling of",

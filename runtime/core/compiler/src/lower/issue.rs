@@ -61,7 +61,7 @@ impl<'a> Lower<'a, '_> {
             {
                 continue;
             }
-            let mut f = frame.clone();
+            let mut f = frame.clone_with_budget(self.graph.budget)?;
             self.fork_projection(&mut f);
             let row_type = self.ty(TypeDef::Row {
                 fields: [(FieldId(0), field_type(ty))].into(),
@@ -345,7 +345,9 @@ impl<'a> Lower<'a, '_> {
             event.trace.into_iter().chain(key.trace).collect(),
         );
         if let Some((cond, yes)) = guard {
-            let active = frame.clone().arm(output, Some(result.id));
+            let active = frame
+                .clone_with_budget(self.graph.budget)?
+                .arm(output, Some(result.id));
             let mut idle = self.branch_frame(f, u32::from(yes))?;
             let pending = self.literal(&mut idle, TypeDef::Bool, Literal::Bool { value: true });
             let empty = idle.push(

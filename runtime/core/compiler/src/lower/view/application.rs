@@ -128,8 +128,10 @@ impl<'a> Lower<'a, '_> {
                 (Binding::State, Some(name)) | (Binding::Field(name), None) => {
                     self.read(f, &name, open.span)?
                 }
-                (Binding::Local(v), Some(name)) if p.item => self.member(f, v, &name, open.span)?,
-                (Binding::Local(v), None) => v,
+                (Binding::Local(v), Some(name)) if p.item => {
+                    self.member(f, std::rc::Rc::unwrap_or_clone(v), &name, open.span)?
+                }
+                (Binding::Local(v), None) => std::rc::Rc::unwrap_or_clone(v),
                 (Binding::Row(rel, row), Some(name)) | (Binding::Column(rel, row, name), None)
                     if p.item =>
                 {

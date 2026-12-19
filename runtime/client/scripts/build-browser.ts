@@ -5,7 +5,7 @@ import { dirname, fromFileUrl, resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
 
-import { buildShell, scriptData } from "../src/boot/assets.ts";
+import { buildPage, buildShell, scriptData } from "../src/boot/assets.ts";
 import { assetPath, buildManifest } from "../src/boot/manifest.ts";
 import { type BrowserLock, compileRust } from "./rust-compiler.ts";
 
@@ -201,6 +201,10 @@ export async function build(
     source = source.replaceAll(literal, JSON.stringify(path));
   }
   const js = new TextEncoder().encode(source);
+  const prefilled = browserEntry
+    ? js
+    : await buildPage("src/boot/prefilled.ts", map);
+  await Deno.writeFile(resolve(assets, "prefilled.js"), prefilled);
   await Deno.writeFile(resolve(assets, "main.js"), js);
   await Deno.writeFile(resolve(assets, "map.js"), map);
   await Deno.writeFile(resolve(assets, "worker.js"), worker);

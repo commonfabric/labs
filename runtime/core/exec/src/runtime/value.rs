@@ -7,7 +7,9 @@ use std::{
 };
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, TimedLabel};
+use commonfabric_core_kernel::{
+    ExternalIngest, IntegrityAtom, KernelFault, LabelDictionary, TimedLabel,
+};
 
 use super::QueryCursor;
 
@@ -93,17 +95,20 @@ pub(super) struct CollectionIndex {
     pub scanned: usize,
     heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
     aliases: usize,
+    pending_selections: usize,
 }
 
 impl CollectionIndex {
     pub fn add(&mut self, value: &Datum) {
         self.heights[value.height] += 1;
         self.aliases += usize::from(value.has_aliases());
+        self.pending_selections += usize::from(value.pending_selection);
     }
 
     pub fn remove(&mut self, value: &Datum) {
         self.heights[value.height] -= 1;
         self.aliases -= usize::from(value.has_aliases());
+        self.pending_selections -= usize::from(value.pending_selection);
     }
 
     pub fn apply(&self, datum: &mut Datum) {
@@ -113,6 +118,7 @@ impl CollectionIndex {
             .rposition(|n| *n > 0)
             .map_or(0, |i| i + 1);
         datum.nested_aliases = self.aliases != 0;
+        datum.pending_selection = self.pending_selections != 0;
     }
 }
 
@@ -130,6 +136,7 @@ pub(super) enum ScalarKey {
     Time(i64),
     Date(i64),
     Enum(u32),
+    Union(u32, Box<Self>),
     Bytes(Bytes),
     Opaque(Bytes),
     Row(RowKey),
@@ -155,6 +162,9 @@ impl ScalarKey {
             Value::Time(v) => Self::Time(*v),
             Value::Date(v) => Self::Date(*v),
             Value::Enum(v) => Self::Enum(*v),
+            Value::Union { tag, payload } => {
+                Self::Union(*tag, Box::new(Self::new(&payload.value)?))
+            }
             Value::Bytes(v) => Self::Bytes(v.clone()),
             Value::Opaque(v) => Self::Opaque(v.clone()),
             Value::Reference(Reference::Row(v)) => Self::Row(v.clone()),
@@ -176,6 +186,10 @@ pub struct Datum {
     // Put the discriminant niche first on Wasm so Option and Result
     // can copy the remaining fields together.
     nested_aliases: bool,
+    // Selection follows projections and aliases, even after a snapshot.
+    // Only paths with deferred work need rebuilding at the boundary.
+    pub(super) pending_selection: bool,
+    pub(super) selected: bool,
     pub value: Rc<Value>,
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
@@ -217,13 +231,15 @@ const _: () = assert!(
 impl Datum {
     /// Labels a scalar or the shape of a compound value.
     pub fn new(value: Value, label: TimedLabel) -> Self {
-        let (height, nested_aliases) = value.shape();
+        let (height, nested_aliases, pending_selection) = value.shape();
         Self {
             value: Rc::new(value),
             label,
             query_cursor: None,
             height,
             nested_aliases,
+            pending_selection,
+            selected: false,
             alias: None,
         }
     }
@@ -238,6 +254,8 @@ impl Datum {
         self.value = other.value.clone();
         self.height = other.height;
         self.nested_aliases = other.nested_aliases;
+        self.selected |= other.selected;
+        self.pending_selection = other.pending_selection || (self.selected && self.height != 0);
     }
 
     pub(super) fn fits_child(&self) -> bool {
@@ -245,12 +263,28 @@ impl Datum {
     }
 
     pub(super) fn refresh_shape(&mut self) {
-        (self.height, self.nested_aliases) = self.value.shape();
+        (self.height, self.nested_aliases, self.pending_selection) = self.value.shape();
     }
 
     pub(super) fn append_child(&mut self, child: &Datum) {
         self.height = self.height.max(child.height + 1);
         self.nested_aliases |= child.has_aliases();
+        self.pending_selection |= child.pending_selection;
+    }
+
+    /// Selection drops authorship on this path and on later projections of its fields.
+    pub(crate) fn strip_authorship(
+        &mut self,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), KernelFault> {
+        self.label = labels.without_authorship(&self.label)?;
+        self.mark_selected();
+        Ok(())
+    }
+
+    pub(super) fn mark_selected(&mut self) {
+        self.pending_selection |= !self.selected && self.height != 0;
+        self.selected = true;
     }
 
     pub(super) fn has_aliases(&self) -> bool {
@@ -264,15 +298,17 @@ impl Datum {
 }
 
 impl Value {
-    /// Collects both shape properties in one traversal of the immediate children.
-    fn shape(&self) -> (usize, bool) {
+    /// Collects shape properties in one traversal of the immediate children.
+    fn shape(&self) -> (usize, bool, bool) {
         let mut height = 0;
         let mut aliases = false;
+        let mut pending = false;
         for child in self.children() {
             height = height.max(child.height.saturating_add(1));
             aliases |= child.has_aliases();
+            pending |= child.pending_selection;
         }
-        (height, aliases)
+        (height, aliases, pending)
     }
 
     /// Estimates the allocation of this value's own data and shared child slots.
@@ -403,10 +439,20 @@ pub enum Value {
 }
 
 impl Value {
-    /// Optionals and unions share a key with their scalar payload.
+    /// Charges for the scalar payload and the tag of each enclosing union.
+    pub(super) fn key_allocation_bytes(&self) -> usize {
+        match self.key_payload() {
+            Self::Union { payload, .. } => {
+                VALUE_ACCOUNTED_BYTES.saturating_add(payload.value.key_allocation_bytes())
+            }
+            value => value.allocation_bytes(),
+        }
+    }
+
+    /// A present optional shares its key with its payload.
     pub(super) fn key_payload(&self) -> &Self {
         let mut value = self;
-        while let Self::Some(inner) | Self::Union { payload: inner, .. } = value {
+        while let Self::Some(inner) = value {
             value = &inner.value;
         }
         value
@@ -432,8 +478,39 @@ impl Value {
                         .zip(b)
                         .all(|((k, x), (l, y))| k == l && x.value.same_key(&y.value))
             }
-            (Self::Array(a), Self::Array(b)) => {
+            (Self::Array(a), Self::Array(b)) | (Self::Set(a), Self::Set(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.value.same_key(&y.value))
+            }
+            (Self::Map(a), Self::Map(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|((k, x), (l, y))| {
+                        k.value.same_key(&l.value) && x.value.same_key(&y.value)
+                    })
+            }
+            (Self::Union { tag: a, payload: x }, Self::Union { tag: b, payload: y }) => {
+                a == b && x.value.same_key(&y.value)
+            }
+            (
+                Self::Vector {
+                    origin: a,
+                    components: x,
+                },
+                Self::Vector {
+                    origin: b,
+                    components: y,
+                },
+            ) => {
+                a == b
+                    && x.len() == y.len()
+                    && x.iter()
+                        .zip(y)
+                        .all(|(u, v)| f32::from_bits(u.bits()) == f32::from_bits(v.bits()))
+            }
+            (Self::Blob(a), Self::Blob(b)) => {
+                a.space == b.space
+                    && a.hash == b.hash
+                    && a.media_type == b.media_type
+                    && a.size == b.size
             }
             (left, right) => left == right,
         }
@@ -608,4 +685,94 @@ fn direct_input_is_neither_authorship_nor_ingest_evidence() {
             }
         ));
     }
+}
+
+#[test]
+fn same_key_compares_ordered_collections_and_tagged_payloads_without_labels() {
+    use commonfabric_core_kernel::{Atom, Label, LabelDictionary};
+
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let secret = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::Expires(5)]],
+            ..Label::default()
+        })
+        .unwrap();
+    let nested = |tag, n: f32, label: &TimedLabel| {
+        let datum = |value| Datum::new(value, label.clone());
+        let number = datum(Value::Number(Number::new(n.into())));
+        let vector = datum(Value::Vector {
+            origin: VectorOrigin::Numbers,
+            components: vec![Component::new(n).unwrap()],
+        });
+        let items = datum(Value::Set(vec![number.clone(), vector]));
+        Value::Union {
+            tag,
+            payload: datum(Value::Map(vec![(number, items)])),
+        }
+    };
+    let zero = nested(1, 0., &public);
+    assert!(zero.same_key(&nested(1, -0., &secret)));
+    assert!(!zero.same_key(&nested(1, 1., &public)));
+    assert!(!zero.same_key(&nested(2, 0., &public)));
+    let tagged = |tag| Value::Union {
+        tag,
+        payload: Datum::new(Value::Int(1), public.clone()),
+    };
+    assert!(!tagged(1).same_key(&tagged(2)));
+    assert!(ScalarKey::new(&tagged(1)) != ScalarKey::new(&tagged(2)));
+
+    let item = |i| Datum::new(Value::Int(i), public.clone());
+    let set = |a, b| Value::Set(vec![item(a), item(b)]);
+    let map = |a, b| Value::Map(vec![(item(a), item(a)), (item(b), item(b))]);
+    assert!(!set(1, 2).same_key(&set(2, 1)));
+    assert!(!map(1, 2).same_key(&map(2, 1)));
+    assert!(!map(1, 2).same_key(&Value::Map(vec![])));
+    assert!(!map(1, 2).same_key(&Value::Map(vec![(item(1), item(1)), (item(2), item(3))])));
+    let vector = |n| Value::Vector {
+        origin: VectorOrigin::Numbers,
+        components: vec![Component::new(n).unwrap()],
+    };
+    assert!(!vector(0.).same_key(&vector(1.)));
+}
+
+#[test]
+fn same_key_uses_blob_identity_without_upload_evidence() {
+    use commonfabric_core_store::schema::{BlobRef, Upload};
+
+    let file = BlobRef {
+        space: [1; 32],
+        hash: [2; 32],
+        media_type: "text/plain".into(),
+        size: 42,
+        upload: Some(Box::new(Upload {
+            id: [3; 32],
+            received_at: 7,
+        })),
+    };
+    let blob = |file| Value::Blob(Box::new(file));
+    let stored = blob(file.clone());
+    let projected = blob(BlobRef {
+        upload: None,
+        ..file.clone()
+    });
+    assert_ne!(stored, projected);
+    assert!(stored.same_key(&projected));
+    assert!(!stored.same_key(&blob(BlobRef {
+        space: [4; 32],
+        ..file.clone()
+    })));
+    assert!(!stored.same_key(&blob(BlobRef {
+        hash: [4; 32],
+        ..file.clone()
+    })));
+    assert!(!stored.same_key(&blob(BlobRef {
+        size: 43,
+        ..file.clone()
+    })));
+    assert!(!stored.same_key(&blob(BlobRef {
+        media_type: "text/html".into(),
+        ..file
+    })));
 }

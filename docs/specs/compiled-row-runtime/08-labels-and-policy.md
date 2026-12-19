@@ -182,7 +182,7 @@ carried in the plan and stored in the `policies` table.
   and `check-cfc-correspondence` are extended to the kernel's sources before
   its first function is merged. A kernel function takes no input the
   pseudocode lacks.
-- **LABEL-18.** While today's runtime is also in use, both implementations
+- **LABEL-18.** While the Cell runtime is also in use, both implementations
   run one shared set of test vectors, and a difference between them is a
   finding against one of them, decided by the specification.
 - **LABEL-19.** Every lattice entry a plan relies on is validated by the
@@ -748,11 +748,7 @@ sequence numbers.
   events into a faster stream than one of them could send. This is part of
   the accepted risk.
 
-The shaping that
-[the timing side-channel requirements](../sandboxing/TIMING_SIDE_CHANNELS.md)
-describe for today's runtime applies, in this engine, only to input that
-wakes pattern code, and within that only to the input LABEL-58 names. Those
-requirements are changed to say so when this engine implements D13.
+D13 limits input shaping to the input in LABEL-58 that wakes pattern code.
 
 ## Failure modes this design rules out
 
@@ -830,7 +826,7 @@ requirements are changed to say so when this engine implements D13.
   ends, a test for the presence of a row the caller may not know of, and a
   fault raised after reading the field.
 - **T-LABEL-2. Kernel vectors.** The kernel passes the shared vectors, and
-  today's implementation passes the same vectors.
+  the Cell implementation passes the same vectors.
 - **T-LABEL-3. Reopen.** A reader authorized for a label that is a join of
   two classes reads a row, the database is closed and reopened, and the same
   reader reads the same row. The dictionary holds no placeholder entry.
@@ -888,7 +884,7 @@ requirements are changed to say so when this engine implements D13.
 - **T-LABEL-17. Expiry.** A label is live at its expiry and refused at the
   first check after it, with no timer running. A view over
   rows that expire changes when the time bucket does.
-- **T-LABEL-18. One set of authored examples.** While today's runtime is in
+- **T-LABEL-18. One set of authored examples.** While the Cell runtime is in
   use, the same authored policies run through handlers and derived views on
   both runtimes. The expected decisions come from the specification: who
   reads before and after an expiry, a reopen, a revocation, and an edit to

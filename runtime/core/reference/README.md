@@ -74,11 +74,12 @@ field requires admission confidentiality to fit the field's declared label
 joined with the relation's existence label. Under CFC §8.12.4.1, a declared
 write-side floor checks the attempted write's integrity, so sibling certificates
 that satisfy the same floor can replace each other. The stored replacement
-carries the attempted integrity alongside admission confidentiality. For fields
-without a declared floor, the interpreter conservatively preserves the evidence
-readers of the existing field can require (LABEL-92). A fault discards the whole
-batch. `Run::apply_rows` advances an in-memory snapshot for a subsequent event.
-The host owns transaction delivery, including dispatch of staged sent events.
+carries the attempted integrity alongside admission confidentiality. Without a
+declared floor, a replacement may drop the previous value's authorship
+(LABEL-108). The interpreter conservatively preserves other evidence readers of
+the existing field can require (LABEL-92). A fault discards the whole batch.
+`Run::apply_rows` advances an in-memory snapshot for a subsequent event. The
+host owns transaction delivery, including dispatch of staged sent events.
 
 Direct queries recompute from the snapshot and the overlay. The reference
 evaluates scans, array bindings, reference lookups, point reads, filters, maps,

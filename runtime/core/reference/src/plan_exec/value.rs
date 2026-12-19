@@ -64,17 +64,20 @@ pub(super) struct CollectionIndex {
     pub scanned: usize,
     heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
     aliases: usize,
+    pending_selections: usize,
 }
 
 impl CollectionIndex {
     pub fn add(&mut self, value: &Datum) {
         self.heights[value.height] += 1;
         self.aliases += usize::from(value.has_aliases());
+        self.pending_selections += usize::from(value.pending_selection);
     }
 
     pub fn remove(&mut self, value: &Datum) {
         self.heights[value.height] -= 1;
         self.aliases -= usize::from(value.has_aliases());
+        self.pending_selections -= usize::from(value.pending_selection);
     }
 
     pub fn apply(&self, datum: &mut Datum) {
@@ -84,6 +87,7 @@ impl CollectionIndex {
             .rposition(|n| *n > 0)
             .map_or(0, |i| i + 1);
         datum.nested_aliases = self.aliases != 0;
+        datum.pending_selection = self.pending_selections != 0;
     }
 }
 
@@ -101,6 +105,7 @@ pub(super) enum ScalarKey {
     Time(i64),
     Date(i64),
     Enum(u32),
+    Union(u32, Box<Self>),
     Bytes(Bytes),
     Opaque(Bytes),
     Row(RowKey),
@@ -126,6 +131,9 @@ impl ScalarKey {
             Value::Time(v) => Self::Time(*v),
             Value::Date(v) => Self::Date(*v),
             Value::Enum(v) => Self::Enum(*v),
+            Value::Union { tag, payload } => {
+                Self::Union(*tag, Box::new(Self::new(&payload.value)?))
+            }
             Value::Bytes(v) => Self::Bytes(v.clone()),
             Value::Opaque(v) => Self::Opaque(v.clone()),
             Value::Reference(Reference::Row(v)) => Self::Row(v.clone()),
@@ -148,6 +156,10 @@ pub struct Datum {
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
     nested_aliases: bool,
+    // Selection follows projections and aliases, even after a snapshot.
+    // Only paths with deferred work need rebuilding at the boundary.
+    pub(super) pending_selection: bool,
+    pub(super) selected: bool,
     pub(super) alias: Option<Weak<RefCell<LocalCollection>>>,
 }
 
@@ -191,12 +203,15 @@ impl Datum {
             .max()
             .unwrap_or(0);
         let nested_aliases = value.children().any(Datum::has_aliases);
+        let pending_selection = value.children().any(|child| child.pending_selection);
         Self {
             value: Rc::new(value),
             label,
             query_cursor: None,
             height,
             nested_aliases,
+            pending_selection,
+            selected: false,
             alias: None,
         }
     }
@@ -211,6 +226,8 @@ impl Datum {
         self.value = other.value.clone();
         self.height = other.height;
         self.nested_aliases = other.nested_aliases;
+        self.selected |= other.selected;
+        self.pending_selection = other.pending_selection || (self.selected && self.height != 0);
     }
 
     pub(super) fn fits_child(&self) -> bool {
@@ -225,11 +242,18 @@ impl Datum {
             .max()
             .unwrap_or(0);
         self.nested_aliases = self.value.children().any(Datum::has_aliases);
+        self.pending_selection = self.value.children().any(|child| child.pending_selection);
     }
 
     pub(super) fn append_child(&mut self, child: &Datum) {
         self.height = self.height.max(child.height + 1);
         self.nested_aliases |= child.has_aliases();
+        self.pending_selection |= child.pending_selection;
+    }
+
+    pub(super) fn mark_selected(&mut self) {
+        self.pending_selection |= !self.selected && self.height != 0;
+        self.selected = true;
     }
 
     pub(super) fn has_aliases(&self) -> bool {
@@ -335,10 +359,20 @@ pub enum Value {
 }
 
 impl Value {
-    /// Optionals and unions share a key with their scalar payload.
+    /// Charges for the scalar payload and the tag of each enclosing union.
+    pub(super) fn key_allocation_bytes(&self) -> usize {
+        match self.key_payload() {
+            Self::Union { payload, .. } => {
+                VALUE_ACCOUNTED_BYTES.saturating_add(payload.value.key_allocation_bytes())
+            }
+            value => value.allocation_bytes(),
+        }
+    }
+
+    /// A present optional shares its key with its payload.
     pub(super) fn key_payload(&self) -> &Self {
         let mut value = self;
-        while let Self::Some(inner) | Self::Union { payload: inner, .. } = value {
+        while let Self::Some(inner) = value {
             value = &inner.value;
         }
         value
@@ -364,8 +398,33 @@ impl Value {
                         .zip(b)
                         .all(|((k, x), (l, y))| k == l && x.value.same_key(&y.value))
             }
-            (Self::Array(a), Self::Array(b)) => {
+            (Self::Array(a), Self::Array(b)) | (Self::Set(a), Self::Set(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.value.same_key(&y.value))
+            }
+            (Self::Map(a), Self::Map(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|((k, x), (l, y))| {
+                        k.value.same_key(&l.value) && x.value.same_key(&y.value)
+                    })
+            }
+            (Self::Union { tag: a, payload: x }, Self::Union { tag: b, payload: y }) => {
+                a == b && x.value.same_key(&y.value)
+            }
+            (
+                Self::Vector {
+                    origin: a,
+                    components: x,
+                },
+                Self::Vector {
+                    origin: b,
+                    components: y,
+                },
+            ) => {
+                a == b
+                    && x.len() == y.len()
+                    && x.iter()
+                        .zip(y)
+                        .all(|(u, v)| f32::from_bits(u.bits()) == f32::from_bits(v.bits()))
             }
             (left, right) => left == right,
         }

@@ -219,7 +219,7 @@ describe("the test topology", () => {
       { test: { k: "gate", s: "repo", n: "check-test-aliases" } },
       { test: { k: "gate", s: "repo", n: "check-host-boundary" } },
       { test: { k: "gate", s: "repo", n: "check-ruling-markers" } },
-      { test: { k: "typecheck", s: "memory", n: "deno-check" } },
+      { test: { k: "typecheck", s: "client", n: "deno-check" } },
     ];
     for (const record of records) {
       const claims = claimsFor(suites, record);

@@ -1,14 +1,24 @@
 import { assertNotDID, DID, isDID } from "@commonfabric/identity/did";
 import type { CellScope } from "@commonfabric/api";
-import {
-  parseCellReference,
-  renderCellReference,
-} from "@commonfabric/runner/shared";
-import {
-  EMBED_PATH_PREFIX,
-  readSpaceSegment,
-} from "@commonfabric/runner/fabric-url";
-import { isSlugAddress, isValidSlug } from "@commonfabric/runner/slugs";
+import { parseCellReference, renderCellReference } from "./cell-reference.ts";
+
+const EMBED_PATH_PREFIX = ".embed";
+
+function readSpaceSegment(segment: string): string | undefined {
+  try {
+    return decodeURIComponent(segment).replace(/^@/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+function isSlugAddress(value: string): boolean {
+  return !value.includes(":");
+}
+
+function isValidSlug(slug: string): boolean {
+  return slug.length <= 80 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug);
+}
 
 export type AppBuiltInView = "home";
 

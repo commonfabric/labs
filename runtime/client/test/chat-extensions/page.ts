@@ -22,6 +22,8 @@ import { instantiatePlan } from "./instantiate.ts";
 
 let driver: RowDriver;
 let engine: RowDriver;
+let ensureEngine: () => Promise<void>;
+let renewals = 0;
 let key: SigningKey;
 let sub = 0;
 let active = 0;
@@ -92,17 +94,26 @@ const probe = {
       identity,
       space,
     );
-    const socket = await sessionSocket(location.origin, identity);
-    const welcome = await authenticateSocket(socket, {
-      key,
-      identity,
-      core: browserSupport,
-    });
-    if (welcome.principal !== driver.principal) {
-      throw new Error("Wrong engine identity");
-    }
-    token = welcome.token.toHex();
-    engine = RowDriver.directory(socket, space, key);
+    let socket: WebSocket;
+    ensureEngine = async () => {
+      if (socket?.readyState === WebSocket.OPEN) return;
+      const next = await sessionSocket(location.origin, identity);
+      const welcome = await authenticateSocket(next, {
+        key,
+        identity,
+        core: browserSupport,
+      });
+      if (welcome.principal !== driver.principal) {
+        next.close();
+        throw new Error("Wrong engine identity");
+      }
+      token = welcome.token.toHex();
+      if (socket) renewals++;
+      engine = RowDriver.directory(next, space, key);
+      socket = next;
+      active = 0;
+    };
+    await ensureEngine();
     return driver.principal;
   },
   async bootstrap(space: string) {
@@ -164,6 +175,9 @@ const probe = {
     const desc = await driver.describe(instance);
     const declaration = desc.exports.find((e) => e.name === name);
     if (!declaration) throw new Error("Missing export " + name);
+    // Installing another extension can retire the previous engine. Open a
+    // session for the next mount without replaying gestures from the old one.
+    if (name === "[UI]") await ensureEngine();
     const session = name === "[UI]" ? engine : driver;
     if (session === engine && active) {
       engine.unsubscribe(active);
@@ -273,9 +287,10 @@ const probe = {
       return null;
     });
   },
-  close() {
+  async close() {
     screen?.dispose();
-    return Promise.all([driver.close(), engine.close()]);
+    await Promise.all([driver.close(), engine.close()]);
+    return renewals;
   },
 };
 declare global {

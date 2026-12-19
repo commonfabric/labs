@@ -291,7 +291,7 @@ and this section is built on its proposal.
   outside the directory (AH-ART-3). The export holds everything AH-ART-1
   and AH-CFC-16 list.
 - **RUN-19.** The audit reads an export and nothing else. It checks the
-  clauses the audit of today's harness checks, AUD-1 to AUD-25, and a
+  clauses the audit of the TypeScript harness checks, AUD-1 to AUD-25, and a
   clause for each requirement of module 26 that an export can show. It
   links no crate of the harness other than the records crate.
 - **RUN-20.** A closed session's records are removed after the age the
@@ -304,7 +304,7 @@ and this section is built on its proposal.
   in a file only its owner may read, and the skills it acquired. The agent's
   key, the delegations, the deployment's identifier, and the target are given by
   the settings [the launch
-  path](../../plans/compiled-row-runtime/launch-path.md#the-agent-harness)
+  path](../../history/plans/compiled-row-runtime/launch-path.md#the-agent-harness)
   names, with the same names. A gateway's entry may instead name an environment
   variable that holds an API key. A credential is written under a lock and never
   appears in a record. A model service's response that repeats the credential it

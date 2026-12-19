@@ -3197,8 +3197,53 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
 }
 
 #[test]
+fn copying_an_overwritten_position_reads_the_latest_binding() {
+    let mut app = Survey::source(
+        r#"
+        import {type Text,type TextRange,type Default,type PatternState,pattern,handler} from "@commonfabric/pattern-language";
+        interface State {body:Default<Text,"abc">;mark?:TextRange;copy?:TextRange}
+        const select=handler<void,State>((_,s)=>{s.mark=s.body.range(1,2);});
+        const reselect=handler<void,State>((_,s)=>{
+          s.body.applyChanges([{from:0,to:0,insert:"!"}]);
+          s.mark=s.body.range(1,2);
+          s.copy=s.mark;
+        });
+        const replace=handler<void,State>((_,s)=>{
+          s.mark={from:1,to:2};
+          s.copy=s.mark;
+        });
+        export const Note=pattern((s:PatternState<State>)=>({
+          select:select(s),reselect:reselect(s),replace:replace(s)
+        }));
+        "#,
+    );
+    let mark = app.input("mark");
+    let copy = app.input("copy");
+    app.send("select", vec![]);
+    let body = app.input("body");
+    assert_eq!(app.world.positions[&mark], body);
+    app.send("reselect", vec![]);
+    assert_eq!(app.world.positions[&copy], body);
+    assert_eq!(
+        app.world.text[&body]
+            .anchors
+            .keys()
+            .map(|k| k.0)
+            .collect::<Vec<_>>(),
+        [1, 1, 2, 2]
+    );
+    app.send("replace", vec![]);
+    assert_eq!(
+        app.world.rows[&copy.0].fields[&copy.1],
+        app.world.rows[&mark.0].fields[&mark.1]
+    );
+    assert!(!app.world.positions.contains_key(&mark));
+    assert!(!app.world.positions.contains_key(&copy));
+}
+
+#[test]
 fn handler_and_client_edits_share_one_batch_and_restore_the_range() {
-    use commonfabric_core_exec::runtime::collaborative::{Address, durable};
+    use commonfabric_core_exec::runtime::collaborative::{Address, TextWrite, durable};
     use commonfabric_core_ir::collaborative;
     use commonfabric_core_store::{
         binding::{Row as StoredRow, RowLabels, Store},
@@ -3208,9 +3253,12 @@ fn handler_and_client_edits_share_one_batch_and_restore_the_range() {
     };
     let source = r#"
 import {type Text,type TextRange,type Default,type PatternState,pattern,handler,UI} from "@commonfabric/pattern-language";
-interface State {body:Default<Text,"abc">;mark?:TextRange}
+interface State {body:Default<Text,"abc">;mark?:TextRange;notes:{range:TextRange}[]}
 const stamp=handler<void,State>((_,s)=>{
   s.mark=s.body.range(1,2);
+  s.notes.push({range:s.body.range(1,2)});
+  const note=s.notes.at(0);
+  if(note!==undefined) note.range={from:0,to:1};
   s.body.applyChanges([{from:0,to:0,insert:"!"}]);
 });
 export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value={s.body} highlights={s.mark ? [{range:s.mark,active:true}] : []}/>,version:s.body.version,stamp:stamp(s)}));
@@ -3230,6 +3278,20 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
     let writes = app
         .dispatch_writes(None, handler, app.record(vec![]), public.clone())
         .unwrap();
+    let notes = app.relation("notes");
+    let range = app.field(notes, "range");
+    let holder = (app.only_row("notes"), range);
+    assert!(writes.iter().any(|write| matches!(
+        &write.text,
+        Some(TextWrite::Created(fields)) if fields == &[(range, body.clone(), 0)]
+    )));
+    assert!(!app.world.positions.contains_key(&holder));
+    let replacement = commonfabric_core_exec::client::encode_field(
+        &app.plan,
+        app.plan.relations[&notes].fields[&range].ty.ty,
+        &app.world.rows[&holder.0].fields[&range],
+    )
+    .unwrap();
     let mut store = Store::open_in_memory().unwrap();
     store.install_plan(&app.plan).unwrap();
     let plan_hash = executable_hash(&app.plan).unwrap().0;
@@ -3293,6 +3355,15 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
                         reference_labels: Default::default(),
                         visibility: [(commonfabric_core_store::schema::Index::Owner, 0)].into(),
                     };
+                    let note = resolve(&holder)?;
+                    overlay.upserts.push((
+                        note.relation,
+                        StoredRow {
+                            id: note.row,
+                            fields: [(note.field, replacement.clone())].into(),
+                            ..row.clone()
+                        },
+                    ));
                     overlay.upserts.push((target.relation, row));
                     for write in &writes {
                         durable::stage(view, &mut overlay, write, resolve, |_| Ok(0))?;
@@ -3313,7 +3384,7 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
             Default::default(),
         )
         .unwrap();
-    assert_eq!(report.physical_row_writes, 1);
+    assert_eq!(report.physical_row_writes, 2);
     app.world.text.clear();
     app.world.positions.clear();
     store
@@ -3350,6 +3421,7 @@ export const Note=pattern((s:PatternState<State>)=>({[UI]:<cf-code-editor $value
         })
         .unwrap();
     assert_eq!(app.output("version"), number(2.));
+    assert!(!app.world.positions.contains_key(&holder));
     assert_eq!(app.world.positions[&mark], body);
     assert_eq!(
         app.world.text[&body]
