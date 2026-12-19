@@ -37,8 +37,8 @@ import {
   signRevocation,
   verifyChain,
   verifyDelegation,
-  verifyPrincipalSignature,
   verifyReadsFor,
+  verifySignature,
   verifyWelcome,
 } from "../../../client/src/identity/mod.ts";
 import {
@@ -113,7 +113,7 @@ export function hostProofBytes(
   space: string,
 ) {
   return utf8.encode(
-    "cf-row/host\0" + JSON.stringify([challenge, origin, space]),
+    "cf-row/host-v2\0" + JSON.stringify([challenge, origin, space]),
   );
 }
 
@@ -536,23 +536,27 @@ export class DeviceIdentity {
     request: {
       origin: string;
       challenge: string;
-      delegate: string;
       space: string;
-      proof: Bytes;
+
+      /** The public key of the device that asks, which the grant names. */
+      key: Bytes;
+
+      /** That key's signature over `hostProofBytes()`, alone. */
+      signature: Bytes;
       lifetimeMs: bigint;
     },
     prompt: RootPrompt,
     record: RecordStatement,
   ) {
-    const { origin, challenge, delegate, space, proof, lifetimeMs } = request;
+    const { origin, challenge, space, key, signature, lifetimeMs } = request;
+    const delegate = verifySignature(
+      key,
+      hostProofBytes(challenge, origin, space),
+      signature,
+    );
     if (
-      !parseDid(space) || delegate === this.#key.did ||
-      delegate === this.#principal ||
-      !verifyPrincipalSignature(
-        delegate,
-        hostProofBytes(challenge, origin, space),
-        proof,
-      ) ||
+      delegate === undefined || !parseDid(space) ||
+      delegate === this.#key.did || delegate === this.#principal ||
       lifetimeMs <= 0n || lifetimeMs > 3_600_000n
     ) throw new Error("Invalid delegation request");
     await confirmInShell(

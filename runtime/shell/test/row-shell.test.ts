@@ -418,8 +418,10 @@ describe("Row shell browser", () => {
     const request = {
       kind: "delegate",
       space,
-      delegate: external.did,
-      proof: external.sign(hostProofBytes(host.challenge, origin, space)),
+      key: external.publicKey,
+      signature: external.signBare(
+        hostProofBytes(host.challenge, origin, space),
+      ),
     };
     for (
       const message of [

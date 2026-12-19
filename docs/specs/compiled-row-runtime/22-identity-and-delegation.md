@@ -39,9 +39,9 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   under the empty ML-DSA context, where that specification signs in the
   context of the signer's identifier, and a signature made in that context
   is refused. Where the engine reads a stored release statement, upgrade
-  record, succession statement, endorsement, forwarded revocation or
-  export seal and refuses it for that reason, it logs a warning that says
-  so. The signed bytes do not name the signer for the signature's
+  record, succession statement, endorsement or forwarded revocation and
+  refuses it for that reason, it logs a warning that says so. The signed
+  bytes do not name the signer for the signature's
   sake: the signer is the key the signature verifies with, and its
   identifier is derived from that key. One identity library
   implements both representations, in TypeScript and in Rust, and each

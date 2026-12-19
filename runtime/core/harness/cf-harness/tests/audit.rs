@@ -283,7 +283,8 @@ fn t_run_9_audit_checks_each_projection_and_proof_without_a_home() {
         reject(name, b"", clause);
     }
     for (file, field, clause) in [
-        ("seal.json", "proof", "RUN-19"),
+        ("seal.json", "signature", "RUN-19"),
+        ("seal.json", "key", "RUN-19"),
         ("snapshot.json", "workspace", "RUN-19"),
     ] {
         let mut document: Value = serde_json::from_slice(&original[file]).unwrap();
