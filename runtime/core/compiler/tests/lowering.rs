@@ -5991,6 +5991,144 @@ fn invalid_guest_declarations_are_refused() {
 }
 
 #[test]
+fn guest_script_must_be_a_classic_browser_script() {
+    for (case, script, expected) in [
+        (
+            "esm import",
+            "import { connect } from \"@commonfabric/pattern-language/guest\";\nconnect();",
+            "classic browser script",
+        ),
+        (
+            "esm export",
+            "export const ready = true;",
+            "classic browser script",
+        ),
+        (
+            "top-level await",
+            "const conn = await Promise.resolve(1);",
+            "classic browser script",
+        ),
+        (
+            "import.meta",
+            "console.log(import.meta.url);",
+            "classic browser script",
+        ),
+        (
+            "typescript syntax",
+            "const count: number = 1;",
+            "classic browser script",
+        ),
+        (
+            "duplicate binding",
+            "let x = 1; let x = 2;",
+            "valid classic JavaScript",
+        ),
+        (
+            "invalid regex",
+            "const re = /(/;",
+            "valid classic JavaScript",
+        ),
+        (
+            "syntax error",
+            "function broken( {",
+            "valid classic JavaScript",
+        ),
+    ] {
+        let mut req = guest_request();
+        req.modules.insert("guest.js".into(), script.into());
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("expected {case} to be rejected");
+        };
+        assert!(
+            errors.iter().any(|e| {
+                e.file == "guest.js" && e.rule == "PLAN-104" && e.message.contains(expected)
+            }),
+            "{case}: unexpected diagnostics {errors:?}"
+        );
+    }
+
+    // Non-UTF-8 guest scripts remain rejected under PLAN-104.
+    {
+        let mut req = guest_request();
+        req.modules.insert(
+            "guest.js".into(),
+            commonfabric_core_ir::bundle::source_text("guest.js", &[0xff, 0xfe]).unwrap(),
+        );
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("expected non-UTF-8 guest script to be rejected");
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.file == "guest.js" && e.rule == "PLAN-104"),
+            "unexpected diagnostics {errors:?}"
+        );
+    }
+
+    // Deeply nested guest scripts and exhausted work budgets respect PLAN-94 (D16).
+    {
+        let mut req = guest_request();
+        req.modules.insert(
+            "guest.js".into(),
+            format!("{}1{}", "(".repeat(200), ")".repeat(200)),
+        );
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("expected deeply nested guest script to be rejected");
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.file == "guest.js" && e.rule == "D16"),
+            "unexpected diagnostics {errors:?}"
+        );
+    }
+    {
+        let mut req = guest_request();
+        req.limits.work_budget = 6_000;
+        req.modules
+            .insert("guest.js".into(), "var x = 1;\n".repeat(400));
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("expected guest script to respect work budget");
+        };
+        assert!(
+            errors.iter().any(|e| e.rule == "D16"),
+            "unexpected diagnostics {errors:?}"
+        );
+    }
+
+    for (_case, script) in [
+        (
+            "bundled classic iife",
+            "(() => { const label = \"import { connect } from 'x'\"; // export default\nconsole.log(label); })();",
+        ),
+        (
+            "strict mode and valid regex",
+            "\"use strict\"; const re = /[a-z]+/gi; console.log(re.test('ok'));",
+        ),
+        (
+            "legal duplicate var and dynamic import syntax",
+            "var x = 1; var x = 2; function load(p) { return import(p); }",
+        ),
+        (
+            "real guest-counter bundle",
+            include_str!("../../../../patterns/examples/guest-counter/guest.js"),
+        ),
+        (
+            "real guest-list bundle",
+            include_str!("../../../../patterns/examples/guest-list/guest.js"),
+        ),
+        (
+            "large showcase bundle (407 KB)",
+            include_str!("../../../../patterns/showcase/iframe-impossible-machine/guest.js"),
+        ),
+    ] {
+        let mut req = guest_request();
+        req.modules.insert("guest.js".into(), script.into());
+        let _ = accepted(&req);
+    }
+}
+
+#[test]
 fn t_lang_29_guest_board() {
     let mut req = guest_request();
     let source = GUEST
