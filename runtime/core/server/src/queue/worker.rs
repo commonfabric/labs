@@ -1067,7 +1067,11 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
             return None;
         }
         let mut frame = if last == head {
-            if replacement {
+            // Durable counters cannot identify the browser's checked policy,
+            // session columns or mounted child windows across connections.
+            if replacement
+                || (self.core as &dyn std::any::Any).is::<crate::exec_core::ExecSpaceCore>()
+            {
                 return None;
             }
             FrameMessage {

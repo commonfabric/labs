@@ -438,12 +438,11 @@ async fn reviewed_submission_uses_the_draft_after_resuming_at_the_current_positi
     let mut event = socket::browser_event(&browser, 10, PlanHash(action.hash), &[10; 32]);
     drop(browser);
     let (mut reconnect, reply) = action.resume(server.addr).await;
-    let ServerMessage::Frame(frame) = reply else {
-        panic!("Expected a catch-up frame, got {reply:?}");
+    let ServerMessage::First(first) = reply else {
+        panic!("Expected a checked session baseline, got {reply:?}");
     };
-    assert_eq!(frame.deltas.len(), 1);
-    assert_eq!(frame.deltas[0].positions, action.binding.positions);
-    assert!(frame.deltas[0].delta.is_empty());
+    assert_eq!(first.positions, action.binding.positions);
+    assert!(!first.dictionaries.identifiers.is_empty());
 
     let (&relation, fields) = action
         .lock

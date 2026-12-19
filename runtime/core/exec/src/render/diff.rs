@@ -111,7 +111,7 @@ impl Renderer {
 
     /// Builds the next mount tree while the caller retains the last
     /// published tree for event routing and rollback.
-    pub(super) fn render(
+    pub(crate) fn render(
         &mut self,
         mut previous: Option<&Mounted>,
         scene: Scene,

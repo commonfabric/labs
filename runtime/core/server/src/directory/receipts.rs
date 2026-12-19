@@ -606,6 +606,7 @@ impl Live {
                         instance,
                         content_hash(&target),
                         &mut receipt,
+                        None,
                     )?;
                 }
                 return Ok(SettledState::Found(receipt));

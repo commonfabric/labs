@@ -1559,8 +1559,12 @@ impl BrowserCore {
     // Policy and grant positions are scoped to each space. The contiguous
     // delivery number invalidates dictionary decisions across all spaces.
     fn delivery_policy(&mut self, id: u32) -> Result<BrowserPolicy, Refusal> {
-        let snapshot = self.snapshots.get(&id).ok_or(Refusal::Missing)?;
+        let snapshot = self.snapshots.get_mut(&id).ok_or(Refusal::Missing)?;
+        // Child windows belong to the confirmed snapshot. Event execution
+        // and clearance refresh only need the policy parameters.
+        let mounts = snapshot.policy.mounts.take();
         let mut policy = snapshot.policy.clone();
+        snapshot.policy.mounts = mounts;
         let high = self.watermarks[&snapshot.request.space];
         if high.grants > policy.position.grants || high.policy > policy.position.policy {
             return Err(Refusal::Refused);
@@ -1839,7 +1843,7 @@ impl BrowserCore {
                 let mut roots = subscriptions.browser_scene(request.id, scene)?;
                 let mut labels = std::mem::take(&mut self.labels);
                 let mut counters = std::mem::take(&mut self.counters);
-                let result = if let Some(mounts) = &policy.mounts {
+                let result = if let Some(mounts) = &self.snapshots[&request.id].policy.mounts {
                     trees.windows(
                         request.id,
                         subscriptions,

@@ -68,7 +68,8 @@ pub(super) struct Projection {
     pub head: (u64, u64),
     position: Option<commonfabric_core_kernel::MemoPosition>,
     pub(super) plan: Option<PlanHash>,
-    integrity_facts: Vec<Atom>,
+    inputs: BrowserPolicy,
+    grants: (usize, usize),
     time: u64,
 }
 
@@ -376,7 +377,7 @@ impl<'a> Hydration<'a, '_> {
             self.query.actor.principal.into(),
             vec![],
         )?;
-        projection.mark_current(self.verified.hash(), self.query.policy);
+        projection.mark_current(self.verified.hash(), self.query.policy, self.query.labels);
         Ok(ProjectionScan {
             plan,
             query: self.query,
@@ -667,22 +668,21 @@ impl Worlds {
         let entry = &mut *projection;
         let head = (root.positions().generation, root.positions().batch);
         let position = entry.position;
-        // Reapply defaults only to missing fields after a singleton changes.
-        let changed_input = reader.selection.directory.is_some()
-            && entry
-                .dirty
-                .iter()
-                .any(|(key, _)| policy.inputs.values().any(|f| f.relation == key.relation));
-        let mut rebuild = changed_input
-            || entry.head != head
+        let mut changed_input = false;
+        // The clock and consumed-claim cursor feed clearance checks. All
+        // other authenticated inputs must still describe this exact image.
+        entry.inputs.time = policy.time;
+        entry.inputs.position.grants = policy.position.grants;
+        let mut rebuild = entry.head != head
             || entry.loaded != loaded
             || entry.plan != Some(verified.hash())
             || entry.time > policy.time
-            // Resolved integrity floors capture both the clock and the facts
-            // of a session. Two sessions can share a principal and position.
-            || (!entry.world.integrity.is_empty()
-                && (entry.time != policy.time || entry.integrity_facts != policy.access.facts))
-            || position != Some(policy.position)
+            || entry.inputs != *policy
+            || entry.grants != labels.grant_revision()
+            || position.is_none_or(|p| {
+                p.grants > policy.position.grants
+                    || (p != policy.position && policy.position != labels.position())
+            })
             || entry.expiry.is_some_and(|t| t < policy.time as i64);
         if rebuild {
             entry.dirty.clear();
@@ -735,6 +735,21 @@ impl Worlds {
                 rebuild = true;
             }
             if let Some(row) = current {
+                if reader.selection.directory.is_some()
+                    && policy.inputs.values().any(|f| f.relation == k.relation)
+                {
+                    // Only an in-place replacement preserves the singleton
+                    // lookup, including its uniqueness and reference targets.
+                    if !was_visible
+                        || row
+                            .expiry
+                            .is_some_and(|end| end < 0 || (end as u64) < policy.time)
+                        || !entry.world.inputs.values().any(|(key, _)| *key == row_key)
+                    {
+                        rebuild = true;
+                    }
+                    changed_input = true;
+                }
                 changed.push(confirmed_row(k.relation, row));
             }
         }
@@ -747,14 +762,45 @@ impl Worlds {
                 dirty: std::mem::take(&mut entry.dirty),
                 ..Default::default()
             };
-            entry.dictionary.advance_positions(policy.position)?;
+        }
+        entry.dictionary.advance_positions(policy.position)?;
+        if rebuild {
             entry.load(plan, policy, labels, root, viewer, changed)?;
         } else {
+            if !entry.world.integrity.is_empty()
+                && (entry.time != policy.time || position != Some(policy.position))
+            {
+                // Write destinations also hold a copy of each resolved floor.
+                checked(commonfabric_core_exec::cfc::resolve(
+                    plan,
+                    policy,
+                    &entry.classes,
+                    &mut entry.dictionary,
+                    &mut entry.world,
+                ))?;
+            }
+            let directory = reader
+                .selection
+                .directory
+                .as_ref()
+                .filter(|_| changed_input);
+            if let Some(directory) = directory {
+                // Binding fills missing fields and appends synthetic defaults
+                // for absent singletons. Keep only the actual replacements.
+                let count = changed.len();
+                directory.bind(plan, policy, &mut changed)?;
+                changed.truncate(count);
+            }
             viewer.restore(plan, Some(verified.hash()), policy.instance, &mut changed)?;
             entry.register(&changed)?;
             entry.update(plan, policy, labels, changed, true)?;
+            if let Some(directory) = directory {
+                directory.apply_references(plan, &mut entry.world, &mut entry.dictionary)?;
+                crate::directory::application::inputs::attach(plan, policy, &mut entry.world)
+                    .ok_or("Invalid collection binding")?;
+            }
         }
-        entry.mark_current(verified.hash(), policy);
+        entry.mark_current(verified.hash(), policy, labels);
         if let Some(overlay) = overlay
             && collaborative::enabled(plan)
         {
@@ -771,14 +817,13 @@ impl Worlds {
 }
 
 impl Projection {
-    fn mark_current(&mut self, hash: PlanHash, policy: &BrowserPolicy) {
+    fn mark_current(&mut self, hash: PlanHash, policy: &BrowserPolicy, labels: &LabelStore) {
         self.instance = policy.instance;
         self.dirty.clear();
         self.position = Some(policy.position);
         self.plan = Some(hash);
-        if !self.world.integrity.is_empty() {
-            self.integrity_facts.clone_from(&policy.access.facts);
-        }
+        self.inputs.clone_from(policy);
+        self.grants = labels.grant_revision();
         self.time = policy.time;
     }
 
@@ -1227,6 +1272,59 @@ mod tests {
             assert_eq!(read(&mut Worlds::default())?, expected);
             assert_eq!(read(&mut worlds)?, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn only_claim_consumption_preserves_the_viewers_dictionary() -> HostResult<()> {
+        use commonfabric_core_store::labels::{ConsumedClaim, Grant};
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let mut labels = LabelStore::open(&store)?;
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let image = MemoryImage::new(Default::default());
+        let mut worlds = Worlds::default();
+        let mut project = |viewer, labels: &LabelStore, policy_revision| -> HostResult<_> {
+            let mut policy = BrowserPolicy {
+                position: labels.position(),
+                ..Default::default()
+            };
+            policy.position.policy += policy_revision;
+            let projection = worlds.project(
+                &plan,
+                PrincipalId([viewer; 32]),
+                &policy,
+                labels,
+                image.sequenced(),
+                None,
+            )?;
+            Ok(projection.dictionary.public())
+        };
+        let original = project(1, &labels, 0)?;
+        assert_ne!(original, project(2, &labels, 0)?);
+        labels.write(&mut store, |tx| {
+            tx.record_consumed_claim(ConsumedClaim {
+                class: 0,
+                id: [9; 32],
+            })
+        })?;
+        assert_eq!(original, project(1, &labels, 0)?);
+        labels.write(&mut store, |tx| {
+            tx.record_grant(Grant {
+                id: [1; 32],
+                kind: "read".into(),
+                resource: [8; 32],
+                grantee: Atom::User("reader".into()),
+                deadline: None,
+            })
+        })?;
+        let granted = project(1, &labels, 0)?;
+        assert_ne!(original, granted);
+        labels.write(&mut store, |tx| tx.record_revocation([1; 32]))?;
+        let revoked = project(1, &labels, 0)?;
+        assert_ne!(granted, revoked);
+        assert_ne!(revoked, project(1, &labels, 1)?);
         Ok(())
     }
 

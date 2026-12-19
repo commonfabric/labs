@@ -7318,10 +7318,17 @@ interface State {tasks:Default<Task[],[]>; stamp:PerSpace<Default<string,"">>}
 const seed=handler<void,State>((_,s)=>{s.tasks.push({text:"seed"});});
 const x=handler<void,State>((_,s)=>{s.tasks.push({text:"X"});});
 const y=handler<void,State>((_,s)=>{s.tasks.push({text:"Y"});});
+const hide=handler<void,State>((_,s)=>{
+ for(const task of s.tasks) if(task.text==="X") task.text="withdrawn";
+});
+const show=handler<void,State>((_,s)=>{
+ for(const task of s.tasks) if(task.text==="withdrawn") task.text="X";
+});
 const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
 export const Tasks=pattern((s:PatternState<State>)=>{
  const send=save(s);
- return {seed:seed(s),x:x(s),y:y(s),send,tasks:s.tasks.map(task=>{
+ return {seed:seed(s),x:x(s),y:y(s),hide:hide(s),show:show(s),send,
+ tasks:s.tasks.map(task=>{
  const saved=once(send,{text:task.text},task.text);
  return {pending:saved.pending};
  })};
@@ -7530,21 +7537,9 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
             let scan = super::super::restore::deferred_scan(&path, ingress)?.unwrap();
             let key = scan.targets.first().unwrap();
-            turn.slot.update(|mut live| {
-                let mut store = live.core.into_store()?;
-                let rows = store.read(|s| s.scan_relation(tasks))?;
-                assert_eq!(rows.len(), 2);
-                store.write(|w| {
-                    for row in rows {
-                        w.delete(tasks, &row.id)?;
-                    }
-                    Ok(())
-                })?;
-                live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
-                shared.policy.configure(&mut live.core);
-                live.application.clear_page();
-                Ok(live)
-            })?;
+            // The marker includes the owning row. Withdraw the candidate
+            // through a normal write and restore that same occurrence.
+            submit(&mut turn, 3, &first, "hide")?;
             turn.slot.update(|mut live| {
                 live.application.issue_time = Some(at);
                 Ok(live
@@ -7559,7 +7554,14 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                         .exists([key])?
                 );
             }
-            submit(&mut turn, 4, &first, "x")?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(
+                live.core
+                    .store()
+                    .read(|s| s.get(markers, key[36..].try_into().unwrap()))?
+                    .is_none()
+            );
+            submit(&mut turn, 4, &first, "show")?;
             let live = turn.slot.live.as_ref().unwrap();
             let row = live
                 .core

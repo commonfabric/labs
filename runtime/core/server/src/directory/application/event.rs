@@ -115,6 +115,7 @@ impl super::Worker {
                 m.instance.as_slice().try_into()?,
                 m.outcome_target().ok_or("Invalid invocation site")?,
                 receipt,
+                self.assets.borrow().as_ref(),
             )?;
         }
         Ok(())
@@ -1443,6 +1444,7 @@ impl Live {
                                     installed.hash,
                                     report.durable.batch,
                                     ui.map(|ui| ui.edits.borrow()).as_deref(),
+                                    session_changed,
                                 );
                                 session_changed = true;
                             }
@@ -1645,6 +1647,7 @@ impl Live {
                 m.instance.as_slice().try_into()?,
                 m.outcome_target().ok_or("Invalid invocation site")?,
                 receipt,
+                None,
             )?;
         }
         Ok(())
@@ -3106,14 +3109,13 @@ impl Execution<'_> {
                     .push((address, entry.clone(), class(&value.label)?));
             }
         }
-        let previous = world.row_order.clone();
-        apply_rows(&mut world, &run.changes, &policy.partition.to_le_bytes());
-        changed.extend(
-            world
-                .row_order
-                .iter()
-                .filter(|(k, v)| previous.get(k).map(|p| p.0) != Some(v.0))
-                .map(|(k, _)| k.clone()),
+        commonfabric_core_exec::runtime::apply_rows_tracking_order(
+            &mut world,
+            &run.changes,
+            &policy.partition.to_le_bytes(),
+            |key| {
+                changed.insert(key.clone());
+            },
         );
         for &relation in world.append_positions.keys() {
             if seeks.keys().any(|(r, _)| *r == relation) {

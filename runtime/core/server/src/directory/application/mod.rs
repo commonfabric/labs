@@ -776,12 +776,15 @@ impl Execution<'_> {
                     .map(Into::into)
                     .collect());
             }
-            let Some(live) = self.live.filter(|_| !cursor::check_loads()) else {
-                return Ok(snapshot
+            let scan = || {
+                Ok(snapshot
                     .scan_relation(key)?
                     .into_iter()
                     .map(Into::into)
-                    .collect());
+                    .collect::<Vec<commonfabric_core_store::image::Row>>())
+            };
+            let Some(live) = self.live else {
+                return scan();
             };
             let (root, work) = live
                 .with_space_engine(|engine| {
@@ -797,6 +800,21 @@ impl Execution<'_> {
                     .ok_or(commonfabric_core_store::binding::Error::Format(
                         "Missing directory relation",
                     ))?;
+            if cursor::check_loads() {
+                // Live reads also establish the sequenced image for the next
+                // commit. Check the portable fields and labels against SQLite
+                // without projecting index metadata into the reader's world.
+                let whole = scan()?;
+                assert_eq!(source.slots().count(), whole.len(), "Directory row count");
+                for mut row in whole {
+                    let slot = source.slot(&row.id).expect("Missing directory row");
+                    row.visibility.clear();
+                    assert!(
+                        source.unindexed_row(slot).as_ref() == Some(&row),
+                        "Directory row disagrees with snapshot"
+                    );
+                }
+            }
             source
                 .slots()
                 .map(|slot| {

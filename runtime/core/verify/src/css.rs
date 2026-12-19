@@ -1,21 +1,89 @@
 //! Validates style declarations against the row renderer’s CSS subset.
 
 fn property(name: &str) -> bool {
-    const PROPERTIES: &str = "
-        align-items align-self aspect-ratio background-color border border-bottom
-        border-color border-left border-radius border-right border-style border-top
-        border-width bottom box-shadow box-sizing color column-gap cursor display flex
-        flex-basis flex-direction flex-grow flex-shrink flex-wrap font-family font-size
-        font-style font-weight gap grid-column grid-row grid-template-columns
-        grid-template-rows height inset justify-content justify-items justify-self left
-        letter-spacing line-height margin margin-bottom margin-left margin-right
-        margin-top max-height max-width min-height min-width object-fit opacity overflow
-        overflow-wrap overflow-x overflow-y padding padding-bottom padding-left
-        padding-right padding-top place-items position right row-gap text-align
-        text-decoration text-overflow text-transform top transition user-select
-        vertical-align visibility white-space width word-break z-index
-    ";
-    PROPERTIES.split_ascii_whitespace().any(|p| p == name)
+    const PROPERTIES: &[&str] = &[
+        "align-items",
+        "align-self",
+        "aspect-ratio",
+        "background-color",
+        "border",
+        "border-bottom",
+        "border-color",
+        "border-left",
+        "border-radius",
+        "border-right",
+        "border-style",
+        "border-top",
+        "border-width",
+        "bottom",
+        "box-shadow",
+        "box-sizing",
+        "color",
+        "column-gap",
+        "cursor",
+        "display",
+        "flex",
+        "flex-basis",
+        "flex-direction",
+        "flex-grow",
+        "flex-shrink",
+        "flex-wrap",
+        "font-family",
+        "font-size",
+        "font-style",
+        "font-weight",
+        "gap",
+        "grid-column",
+        "grid-row",
+        "grid-template-columns",
+        "grid-template-rows",
+        "height",
+        "inset",
+        "justify-content",
+        "justify-items",
+        "justify-self",
+        "left",
+        "letter-spacing",
+        "line-height",
+        "margin",
+        "margin-bottom",
+        "margin-left",
+        "margin-right",
+        "margin-top",
+        "max-height",
+        "max-width",
+        "min-height",
+        "min-width",
+        "object-fit",
+        "opacity",
+        "overflow",
+        "overflow-wrap",
+        "overflow-x",
+        "overflow-y",
+        "padding",
+        "padding-bottom",
+        "padding-left",
+        "padding-right",
+        "padding-top",
+        "place-items",
+        "position",
+        "right",
+        "row-gap",
+        "text-align",
+        "text-decoration",
+        "text-overflow",
+        "text-transform",
+        "top",
+        "transition",
+        "user-select",
+        "vertical-align",
+        "visibility",
+        "white-space",
+        "width",
+        "word-break",
+        "z-index",
+    ];
+    PROPERTIES.binary_search(&name).is_ok()
 }
 
 fn identifier(b: u8) -> bool {

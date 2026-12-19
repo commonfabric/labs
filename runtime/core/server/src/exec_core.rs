@@ -189,7 +189,7 @@ pub struct BrowserBindings {
     sessions: Arc<columns::Sessions>,
     // Authenticated verb batches supply their own receipts. A session
     // field can change even when the report has no durable row edits.
-    session_change: Option<(SessionId, [u8; 32])>,
+    session_change: Option<(SessionId, Option<[u8; 32]>)>,
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     identity: Option<SpaceIdentity>,
@@ -3042,7 +3042,11 @@ impl BrowserBindings {
         self.publication
             .publish(&self.roots, self.root.as_ref().ok_or("Missing image")?);
         let changed_session = self.session_change.take().map(|(id, instance)| {
-            resources.worlds.invalidate_instance(instance);
+            // Editor controls are overlaid and restored for every projection.
+            // Stored occurrence columns are part of the decoded rows.
+            if let Some(instance) = instance {
+                resources.worlds.invalidate_instance(instance);
+            }
             id
         });
         let mut session_edits = std::mem::take(&mut self.session_edits);
@@ -3388,8 +3392,9 @@ impl ExecSpaceCore {
         hash: PlanHash,
         batch: u64,
         edits: Option<&crate::directory::application::Controls>,
+        columns_changed: bool,
     ) {
-        self.bindings.session_change = Some((id, instance));
+        self.bindings.session_change = Some((id, columns_changed.then_some(instance)));
         if let Some(peer) = self.bindings.peers.get_mut(&id) {
             for demand in peer.demand.values_mut() {
                 if let Some(edits) = edits
@@ -4371,6 +4376,7 @@ impl Receipts {
             target,
             &self.policies,
             receipt,
+            None,
         )
     }
 
@@ -4395,6 +4401,7 @@ impl Receipts {
                     target,
                     &self.policies,
                     receipt,
+                    None,
                 ))
             })?
             .map(|_| ())
@@ -4407,6 +4414,7 @@ impl Receipts {
         instance: [u8; 32],
         target: [u8; 32],
         receipt: &mut call::Outcome,
+        assets: Option<&crate::http::RetainedPlans>,
     ) -> HostResult<()> {
         store
             .read(|s| {
@@ -4418,6 +4426,7 @@ impl Receipts {
                     target,
                     &self.policies,
                     receipt,
+                    assets,
                 ))
             })?
             .map(|_| ())
@@ -4441,10 +4450,29 @@ pub(crate) fn plan_for_row(
     key: RelationKey,
     row: &Row,
 ) -> binding::Result<Option<(PlanHash, ExecutablePlan)>> {
-    let load = |hash: PlanHash| -> binding::Result<Option<(PlanHash, ExecutablePlan)>> {
+    Ok(row_plan(snapshot, key, row, None)?.map(|(hash, plan)| (hash, Arc::unwrap_or_clone(plan))))
+}
+
+fn row_plan(
+    snapshot: &binding::Snapshot<'_>,
+    key: RelationKey,
+    row: &Row,
+    assets: Option<&crate::http::RetainedPlans>,
+) -> binding::Result<Option<(PlanHash, Arc<ExecutablePlan>)>> {
+    let load = |hash: PlanHash| -> binding::Result<Option<(PlanHash, Arc<ExecutablePlan>)>> {
         let Some(bytes) = snapshot.plan_bytes(hash)? else {
             return Ok(None);
         };
+        // Match the snapshot bytes as well as the store key before sharing
+        // the verified executable with receipt visibility checks.
+        if let Some(plan) = assets
+            .and_then(|a| a.for_root(hash))
+            .and_then(|a| a.entries.get(&hash)?.executable(&bytes))
+        {
+            return Ok((plan.header.lineage == key.lineage
+                && plan.relations.contains_key(&key.relation))
+            .then_some((hash, plan)));
+        }
         let Ok(plan) = decode_executable(&bytes) else {
             return Ok(None);
         };
@@ -4452,7 +4480,7 @@ pub(crate) fn plan_for_row(
             && plan.header.lineage == key.lineage
             && plan.relations.contains_key(&key.relation)
         {
-            return Ok(Some((hash, plan)));
+            return Ok(Some((hash, Arc::new(plan))));
         }
         Ok(None)
     };
@@ -4573,6 +4601,7 @@ impl RowAccess<'_> {
 
 /// Applies the current instance and row ceilings to the observations that
 /// survived execution. A removed reference cannot confer a name on a session.
+#[allow(clippy::too_many_arguments)]
 fn check_delivery(
     snapshot: &binding::Snapshot<'_>,
     roles: &SpaceRoles,
@@ -4581,6 +4610,7 @@ fn check_delivery(
     target: [u8; 32],
     policies: &BTreeMap<[u8; 32], OutcomePolicy>,
     receipt: &mut call::Outcome,
+    assets: Option<&crate::http::RetainedPlans>,
 ) -> HostResult<std::ops::RangeInclusive<u64>> {
     let observation = receipt.observation.take();
     let actor = authority.access_principal();
@@ -4707,7 +4737,7 @@ fn check_delivery(
             {
                 return Ok(false);
             }
-            let Some((_, plan)) = plan_for_row(snapshot, key, &row)? else {
+            let Some((_, plan)) = row_plan(snapshot, key, &row, assets)? else {
                 return Ok(false);
             };
             let Some(viewer_role) = role(actor, roles) else {

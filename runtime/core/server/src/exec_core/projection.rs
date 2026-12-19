@@ -173,7 +173,29 @@ impl Read<'_> {
         demand: &mut Demand,
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
-        self.project_at(verified, demand, worlds, false)
+        let actual = self.project_at(verified, demand, worlds, false);
+        if cursor::check_loads() {
+            // Compare complete checked windows, including child mounts, with
+            // a fresh dictionary and no retained rows or query indexes.
+            let mut cold = Demand::new(
+                self.assets,
+                verified.executable(),
+                demand.subscription.clone(),
+                self.policy,
+                self.host.installations[&self.policy.instance]
+                    .selection
+                    .directory
+                    .is_some(),
+            )?;
+            cold.controls.clone_from(&demand.controls);
+            let expected = self.project_at(verified, &mut cold, &mut Worlds::default(), false);
+            assert!(
+                actual.as_ref().map_err(ToString::to_string)
+                    == expected.as_ref().map_err(ToString::to_string),
+                "Incremental projection disagrees with fresh hydration"
+            );
+        }
+        actual
     }
 
     fn project_at(

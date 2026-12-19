@@ -292,6 +292,43 @@ mod tests {
     use commonfabric_core_kernel::{Atom, Label};
 
     #[test]
+    fn advancing_consumed_claims_only_indexes_the_appended_row() {
+        let mut world = crate::World::default();
+        let mut labels = LabelDictionary::new();
+        let relation = RelationId(1);
+        let mut counts = EvalCounters::default();
+        let mut append = |start: u64, end, grants| {
+            labels
+                .advance_positions(commonfabric_core_kernel::MemoPosition { policy: 0, grants })
+                .unwrap();
+            for i in start..end {
+                let mut id = [0; 32];
+                id[..8].copy_from_slice(&i.to_be_bytes());
+                let key = RowKey {
+                    relation,
+                    id: Id::from_bytes(id),
+                };
+                world.rows.insert(
+                    key.clone(),
+                    crate::Row {
+                        existence: labels.public(),
+                        fields: Default::default(),
+                    },
+                );
+                world.row_order.insert(key, (i, labels.public()));
+            }
+            let before = counts.index_rows;
+            let mut index = world.rows.slices.borrow_mut();
+            let range = index.range(&world, relation, vec![], &mut counts).unwrap();
+            assert_eq!(range.positions.len(), end as usize);
+            counts.index_rows - before
+        };
+        assert_eq!(append(0, 1_000, 0), 1_000);
+        assert_eq!(append(1_000, 1_001, 1), 1);
+        assert_eq!(append(1_001, 1_002, 2), 1);
+    }
+
+    #[test]
     fn tail_index_tracks_edits_relabels_and_order_without_a_second_scan() {
         let mut world = crate::World::default();
         let mut labels = LabelDictionary::new();

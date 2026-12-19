@@ -286,6 +286,7 @@ impl Engine {
         hash: commonfabric_core_ir::plan::PlanHash,
         batch: u64,
         edits: Option<&super::application::Controls>,
+        columns_changed: bool,
     ) {
         if let Some(client) = self.clients.get(&peer.id) {
             self.core.get_mut().commit_controls(
@@ -294,6 +295,7 @@ impl Engine {
                 hash,
                 batch,
                 edits,
+                columns_changed,
             );
         }
     }

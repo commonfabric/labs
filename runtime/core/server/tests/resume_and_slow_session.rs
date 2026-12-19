@@ -268,36 +268,29 @@ async fn t_server_18_resume_sends_incremental_changes_when_retained() {
 }
 
 #[tokio::test]
-async fn t_server_18_resume_at_head_sends_no_redundant_rows() {
+async fn t_server_18_resume_at_head_rechecks_the_window_and_reuses_the_plan() {
     let server = Server::start().await;
     let (mut writer, _) = server.first(2).await;
     server.commit(&mut writer, 11, 128).await;
     let (reader, first) = server.first(1).await;
     drop(reader);
     let mut reader = server.socket(1).await;
-    let ServerMessage::Frame(frame) = server
+    let ServerMessage::First(mut fresh) = server
         .subscribe(&mut reader, 1, Some(first.positions))
         .await
     else {
-        panic!("Expected empty catch-up")
+        panic!("Expected a checked baseline")
     };
-    assert_eq!(frame.seq, 1);
-    assert_eq!(
-        frame.deltas,
-        [SubscriptionDelta {
-            sub_id: 1,
-            request_id: Some(2),
-            positions: first.positions,
-            delta: vec![]
-        }]
-    );
-    assert_eq!(frame.dictionaries.plans, 0u32.to_le_bytes());
+    assert_eq!(fresh.seq, 1);
+    assert_eq!(fresh.sub_id, 1);
+    assert_eq!(fresh.request_id, 2);
+    assert_eq!(fresh.positions, first.positions);
+    assert_eq!(fresh.dictionaries.plans, 0u32.to_le_bytes());
+    assert!(contains(&fresh.rows, 11));
     let mut client = Core::default();
     apply(&mut client, ServerMessage::First(first));
-    apply(
-        &mut client,
-        ServerMessage::Frame(FrameMessage { seq: 2, ..frame }),
-    );
+    fresh.seq = 2;
+    apply(&mut client, ServerMessage::First(fresh));
     server.stop().await;
 }
 

@@ -186,6 +186,7 @@ type SubscriptionReply = Extract<
 >;
 
 interface Subscription {
+  policyEpoch?: number;
   readonly view: ViewSubscription;
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
@@ -1345,7 +1346,10 @@ export class RowClientHost {
     if (delivery.kind === "frame") this.#deliveringOutcomes = delivery.outcomes;
     const ordinal = this.#applied + 1n;
     const mode =
-      mountReuse && delivery.kind === "frame" && delivery.deltas.length === 1
+      mountReuse && delivery.kind === "frame" && delivery.deltas.length === 1 &&
+        epoch === this.#recoveryEpoch &&
+        this.#subscriptions.get(delivery.deltas[0]!.subId)?.policyEpoch ===
+          epoch
         ? "mountReuse"
         : action === "replay"
         ? "replay"
@@ -1556,6 +1560,7 @@ export class RowClientHost {
         }
         const sub = this.#subscriptions.get(message.subId);
         if (sub) {
+          sub.policyEpoch = epoch;
           sub.render = render(message.rows);
           sub.positions = message.positions;
           sub.includeChanges = false;
@@ -1573,6 +1578,14 @@ export class RowClientHost {
         for (const delta of message.deltas) {
           const sub = this.#subscriptions.get(delta.subId);
           if (!sub) continue;
+          // A catch-up may carry no policy. Only a successfully decoded
+          // single-policy table can establish its own compact window base.
+          if (message.identifiers.length >= 8 && message.deltas.length === 1) {
+            const table = new FrameReader(message.identifiers, "payload");
+            if (table.u32() === 1 && table.u32() === delta.subId) {
+              sub.policyEpoch = epoch;
+            }
+          }
           sub.render = render(delta.delta, sub.render?.labels);
           sub.positions = delta.positions;
           if (

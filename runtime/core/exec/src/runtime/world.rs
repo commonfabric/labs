@@ -819,6 +819,17 @@ impl World {
 
 /// Applies a transaction's row changes to a private working snapshot.
 pub fn apply_rows(world: &mut World, changes: &[Staged], partition: &[u8]) {
+    apply_rows_tracking_order(world, changes, partition, |_| {});
+}
+
+/// Reports new and renumbered occurrences while applying the transaction.
+/// A dense reorder can move rows outside the explicit write set.
+pub fn apply_rows_tracking_order(
+    world: &mut World,
+    changes: &[Staged],
+    partition: &[u8],
+    mut changed: impl FnMut(&RowKey),
+) {
     let mut edits = PlanTable::<RelationId, Vec<&Staged>>::new();
     for entry in changes {
         if let Change::Create(key, _) | Change::MoveAfter(key, _) = &entry.change {
@@ -870,11 +881,15 @@ pub fn apply_rows(world: &mut World, changes: &[Staged], partition: &[u8]) {
             if world.rows.contains_key(&key) {
                 let next = start + index as u64;
                 if let Some((position, prior)) = world.row_order.get_mut(&key) {
-                    *position = next;
+                    if *position != next {
+                        changed(&key);
+                        *position = next;
+                    }
                     if moved {
                         *prior = label.clone();
                     }
                 } else {
+                    changed(&key);
                     world.row_order.insert(key, (next, label.clone()));
                 }
             }

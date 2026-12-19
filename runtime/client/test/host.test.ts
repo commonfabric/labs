@@ -1128,6 +1128,43 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([pending, pending]);
     });
 
+    it("requires a policy for each subscription on the current socket before resolving mounts", () => {
+      const f = fixture();
+      f.transport.welcome = {
+        kind: "welcome",
+        offers: ["mount-reuse"],
+        principal: "viewer",
+        expires: 1000n,
+        renewalNonce: empty,
+        retryWindowMs: 100n,
+        limits: { message: 100000, window: 100, eventsPerSecond: 10 },
+        token: empty,
+        serverSignature: empty,
+      };
+
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      const [, , a, b] = f.transport.subscriptions();
+      f.transport.receive(first(a!, 1n));
+      const delta = {
+        subId: 2,
+        positions: { space: 10n, user: 1n },
+        delta: empty,
+      };
+      f.transport.receive(
+        frame(2n, [], [{ ...delta, requestId: b!.requestId }]),
+      );
+      expect(f.modes.at(-1)).toBe("live");
+      const identifiers = new Uint8Array([1, 0, 0, 0, 2, 0, 0, 0]);
+      f.transport.receive({ ...frame(3n, [], [delta]), identifiers });
+      expect(f.modes.at(-1)).toBe("live");
+      f.transport.receive({ ...frame(4n, [], [delta]), identifiers });
+      expect(f.modes.at(-1)).toBe("mountReuse");
+    });
+
     it("preserves the original negotiation and delta count through recovery", () => {
       for (
         const [negotiated, multiple, expected] of [

@@ -211,19 +211,14 @@ pub(super) fn scene_owners(
     plan: &ExecutablePlan,
     scene: render::Scene,
 ) -> Result<Vec<(TemplateId, crate::eval::OutputRow)>, Refusal> {
-    let mut tree = BrowserMounts::default();
-    let batch = tree.browser_scene(1, Some(scene))?;
     let mut result = vec![];
-    let nodes = tree.nodes(1);
-    for id in batch.changes.iter().filter_map(address) {
-        if let Some(owner) = nodes.get(&id)
-            && (!sites(&plan.templates[&owner.template].root).is_empty()
-                || !plan.interface.reviewed_writers.is_empty())
-            && let Some(row) = &owner.row
+    scene.visit_owners(|template, row| {
+        if !plan.interface.reviewed_writers.is_empty()
+            || !sites(&plan.templates[&template].root).is_empty()
         {
-            result.push((owner.template, row.clone()));
+            result.push((template, row));
         }
-    }
+    });
     Ok(result)
 }
 

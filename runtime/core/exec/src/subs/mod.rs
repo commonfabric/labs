@@ -231,8 +231,20 @@ pub(crate) struct BrowserMounts {
 
 #[derive(Clone, Default)]
 struct MountState {
-    mounted: Option<Mounted>,
+    // A provisional tick reads the published tree until its replacement
+    // has passed every check and the publisher accepts the batch.
+    mounted: Option<Rc<Mounted>>,
     refused: bool,
+}
+
+impl MountState {
+    fn remove(&mut self, changes: &mut Vec<Change>) {
+        if let Some(root) = self.mounted.take() {
+            changes.push(Change::Unmount {
+                instance: root.instance.clone(),
+            });
+        }
+    }
 }
 
 impl BrowserMounts {
@@ -246,10 +258,13 @@ impl BrowserMounts {
         let entry = self.entries.entry(id).or_default();
         let mut batch = RenderBatch::default();
         if let Some(scene) = scene {
-            self.renderer.diff(&mut entry.mounted, scene, &mut batch)?;
+            entry.mounted = self
+                .renderer
+                .render(entry.mounted.as_deref(), scene, &mut batch)?
+                .map(Rc::new);
             entry.refused = false;
         } else {
-            Renderer::remove(&mut entry.mounted, &mut batch.changes);
+            entry.remove(&mut batch.changes);
             if !entry.refused {
                 batch.changes.push(Change::Refused { event: None });
             }
@@ -260,7 +275,7 @@ impl BrowserMounts {
 
     pub(crate) fn unsubscribe(&mut self, id: u32, changes: &mut Vec<Change>) {
         if let Some(mut entry) = self.entries.remove(&id) {
-            Renderer::remove(&mut entry.mounted, changes);
+            entry.remove(changes);
         }
     }
 
@@ -270,7 +285,7 @@ impl BrowserMounts {
             .get_mut(&id)
             .and_then(|entry| entry.mounted.as_mut())
         {
-            mounted.rekey(from, to, changes);
+            Rc::make_mut(mounted).rekey(from, to, changes);
         }
     }
 
@@ -481,7 +496,8 @@ impl<'a> Frame<'a> {
                 rows.push(row.clone());
                 continue;
             }
-            let mut fields = PlanTable::new();
+            // Keep the original record when every field survives the sink checks.
+            let mut filtered = None;
             for (&id, value) in row.fields()? {
                 if cfc::readable(value, viewer, self.labels).map_err(|_| Refusal::Refused)?
                     && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
@@ -505,16 +521,19 @@ impl<'a> Frame<'a> {
                         }
                     }
                     if allowed {
-                        fields.insert(id, value.clone());
+                        continue;
                     } else if self.releasing {
                         return Err(Refusal::Refused);
                     }
                 }
+                let fields = row.fields()?;
+                filtered.get_or_insert_with(|| fields.clone()).remove(&id);
             }
-            rows.push(OutputRow {
-                record: Datum::new(Value::Record(fields), row.record.label.clone()),
-                ..row.clone()
-            });
+            let mut checked = row.clone();
+            if let Some(fields) = filtered {
+                checked.record = Datum::new(Value::Record(fields), row.record.label.clone());
+            }
+            rows.push(checked);
         }
         Ok(rows)
     }

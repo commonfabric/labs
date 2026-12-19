@@ -579,6 +579,15 @@ impl LabelStore {
         &self.policies
     }
 
+    /// The grant log is create-only and each ID can be revoked once.
+    /// Only consumed claims can advance the log without changing this pair.
+    pub fn grant_revision(&self) -> (usize, usize) {
+        (
+            self.grant_state.active.len(),
+            self.grant_state.revoked.len(),
+        )
+    }
+
     /// Returns an unrevoked grant by ID for evaluation against the current event.
     pub fn grant(&self, id: &GrantId) -> Option<&Grant> {
         self.grant_state.active.get(id)

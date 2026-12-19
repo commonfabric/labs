@@ -1966,6 +1966,53 @@ export const Page = pattern((s: PatternState<{}>) => ({[UI]:<div><Panel/></div>}
         );
     }
     drop((writer, owner));
+    let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let (reader, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.clone(), false, view).await;
+    assert!(!contains_value(
+        &first.dictionaries.identifiers,
+        Value::text(&"Guest".into())
+    ));
+    drop(reader);
+    server.stop().await;
+
+    // An authority projection advances the roster without an application
+    // write. The reconnect still names the last durable row positions.
+    let path = sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite");
+    commonfabric_core_store::binding::Store::open(path)
+        .unwrap()
+        .set_member(person(3), Some(Role::Reader))
+        .unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut reader = socket::authenticate_url(format!("ws://{}/ws", server.addr), 2).await;
+    let resume = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 43,
+        space: target.0.to_vec(),
+        instance: instance.clone(),
+        view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: Some(first.positions),
+        include_changes: false,
+    });
+    reader
+        .send(Message::Binary(resume.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let ServerMessage::First(fresh) = socket::receive(&mut reader).await else {
+        panic!("Expected a new checked child projection");
+    };
+    assert_eq!(fresh.positions, first.positions);
+    assert_value(
+        &fresh.dictionaries.identifiers,
+        Value::text(&"Guest".into()),
+    );
+    drop(reader);
     server.stop().await;
 }
 
