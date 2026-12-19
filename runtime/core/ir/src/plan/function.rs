@@ -318,6 +318,30 @@ impl ExecutablePlan {
     pub fn reads_viewer_role(&self) -> bool {
         self.functions.iter().any(|f| f.body.reads_viewer_role())
     }
+
+    /// Reads an export or availability flag through a row-embedded instance handle.
+    pub fn reads_member_exports(&self) -> bool {
+        self.interface
+            .requires
+            .values()
+            .any(|contract| !contract.outputs.is_empty())
+            && self.functions.iter().any(|f| {
+                f.body.contains_op(|op| {
+                    matches!(
+                        op,
+                        Operation::Library { op, .. }
+                            if matches!(
+                                op.member_parts(),
+                                Some((
+                                    LibraryOpId::MEMBER_VALUE | LibraryOpId::MEMBER_UNAVAILABLE,
+                                    _,
+                                    _,
+                                ))
+                            )
+                    )
+                })
+            })
+    }
 }
 
 record! {

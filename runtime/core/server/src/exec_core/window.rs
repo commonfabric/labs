@@ -538,29 +538,7 @@ impl DeliveryKind {
         }) && plan.templates.values().any(|template| {
             !commonfabric_core_exec::client::projected::sites(&template.root).is_empty()
         });
-        let member_exports = plan
-            .interface
-            .requires
-            .values()
-            .any(|contract| !contract.outputs.is_empty())
-            && plan.functions.iter().any(|function| {
-                function.body.contains_op(|op| {
-                    matches!(
-                        op,
-                        commonfabric_core_ir::plan::Operation::Library { op, .. }
-                            if matches!(
-                                op.member_parts(),
-                                Some((
-                                    commonfabric_core_ir::plan::LibraryOpId::MEMBER_VALUE
-                                        | commonfabric_core_ir::plan::LibraryOpId::MEMBER_UNAVAILABLE,
-                                    _,
-                                    _,
-                                ))
-                            )
-                    )
-                })
-            });
-        if (member_view || member_exports) && plan.interface.text_editors.is_empty() {
+        if (member_view || plan.reads_member_exports()) && plan.interface.text_editors.is_empty() {
             Self::Directory
         } else {
             Self::Session
