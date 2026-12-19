@@ -4332,6 +4332,15 @@ fn oracle_value(datum: &Datum) -> oracle::Datum {
                 .map(|(id, value)| (*id, oracle_value(value)))
                 .collect(),
         ),
+        Value::Reference(commonfabric_core_exec::Reference::Pattern { use_id, bindings }) => {
+            oracle::Value::Reference(oracle::Reference::Pattern {
+                use_id: *use_id,
+                bindings: bindings
+                    .iter()
+                    .map(|(id, value)| (*id, oracle_value(value)))
+                    .collect(),
+            })
+        }
         Value::Some(value) => oracle::Value::Some(oracle_value(value)),
         Value::Reason(reason) => oracle::Value::Reason(*reason),
         Value::Vector { origin, components } => oracle::Value::Vector {
