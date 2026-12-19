@@ -460,19 +460,9 @@ impl<'p> Machine<'p, '_, '_> {
             if value.value.exceeds_depth() {
                 return Err(RunFault::ResourceLimit.into());
             }
-            // A public field needs no rewrite if it already carries the
-            // selection or is a scalar that cannot expose fresh evidence.
-            // Charge the walk but share the unchanged fields across rows.
+            // Charge the walk but share unchanged fields across rows.
             self.charge(value.children().count() as u64)?;
-            let unchanged = matches!(&*value.value, Value::Record(_))
-                && !value.has_aliases()
-                && value.children().all(|field| {
-                    field.label == self.labels.public()
-                        && (field.selected
-                            || (!matches!(*field.value, Value::Reference(_))
-                                && field.children().next().is_none()))
-                });
-            if !unchanged {
+            if !value.can_share_selected_record(&self.labels.public()) {
                 let alias = value.alias.take();
                 value = self.map_children(value, Self::without_authorship)?;
                 value.alias = alias;

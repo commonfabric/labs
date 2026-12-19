@@ -243,6 +243,33 @@ impl Datum {
         self.alias.is_some() || self.nested_aliases
     }
 
+    /// A public scalar cannot expose fresh evidence. A collection needs
+    /// the selection flag even when empty because a copy can grow later.
+    pub(super) fn can_share_selected_record(&self, public: &TimedLabel) -> bool {
+        let Value::Record(fields) = &*self.value else {
+            return false;
+        };
+        !self.has_aliases()
+            && fields.values().all(|field| {
+                &field.label == public
+                    && (field.selected
+                        || matches!(
+                            &*field.value,
+                            Value::Undefined
+                                | Value::Null
+                                | Value::Bool(_)
+                                | Value::Int(_)
+                                | Value::Number(_)
+                                | Value::Decimal { .. }
+                                | Value::Text(_)
+                                | Value::Principal(_)
+                                | Value::Enum(_)
+                                | Value::Time(_)
+                                | Value::Date(_)
+                        ))
+            })
+    }
+
     /// Visits the children in the value's deterministic structural order.
     pub(super) fn children(&self) -> Box<dyn Iterator<Item = &Self> + '_> {
         self.value.children()
