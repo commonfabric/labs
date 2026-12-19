@@ -11,6 +11,7 @@ const scope = self as unknown as {
 };
 let loading: Promise<CoreBridge> | undefined;
 let failed = false;
+let entered = false;
 
 scope.onmessage = ({ data }) => {
   if (failed) return;
@@ -70,6 +71,10 @@ async function run(core: CoreBridge, call: WorkerCall): Promise<void> {
 function execute(core: CoreBridge, call: WorkerCall) {
   switch (call.entry) {
     case "deliver":
+      if (!entered) {
+        performance.mark("row-first-entry");
+        entered = true;
+      }
       return core.deliver(call.bytes);
     case "submit":
       return core.submit(call.bytes, call.nowMs, call.mode);

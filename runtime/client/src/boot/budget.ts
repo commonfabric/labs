@@ -30,7 +30,10 @@ export interface NetworkSample {
   subresources: number;
   transfer: number;
   workerMs: number;
+  /** First response byte to the worker entering the core. */
   startMs: number;
+  /** First response byte to the page receiving the first core reply. */
+  deliveryMs: number;
   interactiveMs: number;
   fromFirstByteMs: number;
 }
@@ -40,7 +43,9 @@ export interface NetworkSample {
  * so the sum of separately gzipped executables measures the bundle budget.
  * The navigation and transfer fields measure actual network traffic.
  */
-export async function networkSample(): Promise<NetworkSample> {
+export async function networkSample(
+  workerEntry: number,
+): Promise<NetworkSample> {
   const gzip = async (bytes: Uint8Array<ArrayBuffer>) => {
     const stream = new Blob([bytes]).stream().pipeThrough(
       new CompressionStream("gzip"),
@@ -98,7 +103,9 @@ export async function networkSample(): Promise<NetworkSample> {
     ),
     transfer,
     workerMs: performance.getEntriesByName("row-worker")[0].duration,
-    startMs: performance.getEntriesByName("row-start")[0].duration,
+    // The worker and page have different time origins.
+    startMs: workerEntry - performance.timeOrigin - nav.responseStart,
+    deliveryMs: performance.getEntriesByName("row-start")[0].duration,
     interactiveMs: ready.startTime,
     fromFirstByteMs: ready.startTime - nav.responseStart,
   };

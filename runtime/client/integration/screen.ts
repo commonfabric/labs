@@ -269,13 +269,23 @@ export async function measure(
   strictWasm: boolean,
 ) {
   await openScreen(workload, async (page) => {
-    const sample = await page.evaluate(networkSample);
+    const entry = await page.workers()[0].evaluate(() => {
+      const [mark] = performance.getEntriesByName("row-first-entry", "mark");
+      return performance.timeOrigin + mark.startTime;
+    });
+    const sample = await page.evaluate(networkSample, entry);
     console.log(workload, JSON.stringify(sample));
     expect(sample.subresources).toBe(0);
     expect(sample.transfer).toBeGreaterThanOrEqual(sample.navigation);
     expect(sample.workerTransfer).toBeGreaterThan(sample.decodedWasm);
     expect(sample.workerMs).toBeGreaterThan(0);
-    expect(sample.fromFirstByteMs).toBeGreaterThanOrEqual(sample.startMs);
+    expect(sample.deliveryMs).toBeGreaterThanOrEqual(sample.startMs);
+    expect(sample.fromFirstByteMs).toBeGreaterThanOrEqual(sample.deliveryMs);
+    if (sample.fromFirstByteMs > 150) {
+      console.warn(
+        `CLIENT-61: ${workload} took ${sample.fromFirstByteMs} ms to become interactive (proposed p95 150 ms)`,
+      );
+    }
     checkBudget(sample, strictWasm);
   });
 }
