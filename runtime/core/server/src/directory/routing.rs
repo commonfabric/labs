@@ -5114,6 +5114,12 @@ export default pattern((s: PatternState<State>)=>({add:add(s), names:s.items.map
     }
 
     #[test]
+    fn confidential_editor_with_protected_highlights_keeps_editor_stream_and_edits()
+    -> HostResult<()> {
+        check_editor_stream(CONFIDENTIAL_HIGHLIGHTS_EDITOR)
+    }
+
+    #[test]
     fn mixed_member_view_and_editor_keeps_editor_stream_and_edits() -> HostResult<()> {
         check_editor_stream(MIXED_MEMBER_EDITOR)
     }
@@ -5125,6 +5131,18 @@ interface NoteState { body: SecretText; title: Default<string,""> }
 const rename = handler<void,NoteState>((_,s)=>{s.title="Named";});
 export const ConfidentialNote = pattern((s: PatternState<NoteState>) => ({
     title: s.title, rename: rename(s), [UI]: <div><cf-code-editor $value={s.body} /></div>
+}));
+"#;
+
+    const CONFIDENTIAL_HIGHLIGHTS_EDITOR: &str = r#"
+import {handler,pattern,UI,type Confidential,type CurrentPrincipal,type Default,type PatternState,type Text,type TextRange} from "@commonfabric/pattern-language";
+type Secret<T> = Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+interface NoteState { body: Secret<Default<Text,"">>; comments: Secret<Default<{ range: TextRange }[],[]>>; title: Default<string,""> }
+const rename = handler<void,NoteState>((_,s)=>{s.title="Named";});
+export const HighlightedNote = pattern((s: PatternState<NoteState>) => ({
+    title: s.title,
+    rename: rename(s),
+    [UI]: <div><cf-code-editor $value={s.body} highlights={s.comments.map((row) => ({ range: row.range, active: true }))} /></div>
 }));
 "#;
 
