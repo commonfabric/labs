@@ -1834,10 +1834,25 @@ export function normalizeAndDiff(
   // decides whether the walk writes here, and what it returns reaches no
   // written value. The two branches below where a stored link sends the
   // write elsewhere read the slot again through `consumeSteeringSlot`.
+  //
+  // An append (`diffAndAppend()`) writes the elements it adds past the end
+  // of the array it carries the stored elements through, at the positions
+  // the runtime chose, and attempts no element the array already held. So
+  // its read of that array marks no attempted write there, which would be an
+  // attempt at every element beneath it, and is a mergeable op's read, which
+  // keeps it out of the commit's conflict set as the attempted-write marker
+  // did.
+  const appended = state.carried !== undefined &&
+    state.carried.array === newValue;
   let currentValue = precomputedCurrent === NO_PRECOMPUTED
     ? tx.readValueOrThrow(link, {
       ...options,
-      meta: Object.freeze({ ...options?.meta, ...writeDestinationRead }),
+      meta: Object.freeze({
+        ...(appended
+          ? { ...withoutAttemptedWriteMark(options?.meta), ...mergeableOpRead }
+          : options?.meta),
+        ...writeDestinationRead,
+      }),
     })
     : precomputedCurrent;
 

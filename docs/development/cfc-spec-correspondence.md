@@ -567,6 +567,23 @@ discharges carries the `SPEC-PENDING` marker for specs#67. @danfuzz ruled on
 same way, ahead of that ruling, as he ruled for specs#96 and specs#103. The
 conformance statement's §10 records the gap.
 
+Under the same marker, the members of a list held in an argument slot a
+setup re-stages are held only where the setup changes them, though the setup
+writes the argument through `Cell.set()`, whose attempt above them holds them
+otherwise (§8.10.2.1). A release that appends a writer to the policy of such
+members is therefore adopted, where one that appends a writer to the policy
+of a re-staged concrete slot is not. This admits nothing the runtime did not
+admit before the change that holds attempts above list members to every member:
+before it, no attempt above list members held an unchanged member, so these
+releases were adopted, and they still are. It is a narrower exemption from that
+new rule, not a new admission. Against the pin it admits more, with no dial:
+the dial step 4 asks for would default to this same behavior, the runtime's
+current one. It has no `SPEC-PENDING` marker of its own, since the budget of
+forty is taken; its comment in `ifcEntryAppliesToAttemptedWrite` names
+specs#67. Berni directed landing it with that change; whether the members and
+the slot are to be decided alike is open with specs#67. The conformance
+statement's §15 records it.
+
 The resolution that certifies a new JavaScript action node's static read set
 (`#collectStaticReadTargetsWithCompleteness` in `runner.ts`) implements
 [specs#100](https://github.com/commonfabric/specs/pull/100) ahead of its
