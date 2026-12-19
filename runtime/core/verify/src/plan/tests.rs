@@ -2087,6 +2087,13 @@ fn presence_projection() -> ExecutablePlan {
 }
 
 #[test]
+fn presence_projection_is_valid_for_a_template_but_cannot_be_exported() {
+    mutation(&presence_projection(), ViewType, |plan| {
+        plan.interface.outputs = query_fixture().interface.outputs;
+    });
+}
+
+#[test]
 fn presence_projections_cannot_feed_derived_relations_kept_views_or_indexes() {
     let plan = presence_projection();
     mutation(&plan, InvalidBinding, |plan| {
