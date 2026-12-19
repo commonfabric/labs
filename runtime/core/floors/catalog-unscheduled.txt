@@ -1,0 +1,27 @@
+# Tests the specification defines that no work package holds yet.
+# The implementation plan in docs/history/plans/compiled-row-runtime is
+# archived, so these wait here until a live plan schedules them.
+
+# Queries, views, and rules: a warning before a bound.
+T-VIEW-29
+
+# Client and rendering: native host, web views that only draw, and widgets.
+T-CLIENT-33
+T-CLIENT-34
+T-CLIENT-35
+
+# Client replica (module 30). Follows M8; T-REPLICA-12 follows M11.
+T-REPLICA-1
+T-REPLICA-2
+T-REPLICA-3
+T-REPLICA-4
+T-REPLICA-5
+T-REPLICA-6
+T-REPLICA-7
+T-REPLICA-8
+T-REPLICA-9
+T-REPLICA-10
+T-REPLICA-11
+T-REPLICA-12
+T-REPLICA-13
+T-REPLICA-14

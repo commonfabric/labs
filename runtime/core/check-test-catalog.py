@@ -186,17 +186,52 @@ def assigned_tests(root, errors):
     return assignments
 
 
+def unscheduled_tests(root, errors):
+    """Read the tests the specification defines that no work package holds yet.
+
+    The implementation plan is archived, so a test a later specification change
+    adds is listed here until a live plan or a package takes it.
+    """
+    path = root / "runtime/core/floors/catalog-unscheduled.txt"
+    unscheduled = set()
+    if not path.exists():
+        return unscheduled
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split()
+        if len(fields) != 1 or not re.fullmatch(TEST_ID, fields[0]):
+            errors.append(f"{path.name}:{number}: invalid unscheduled test: {line}")
+            continue
+        if fields[0] in unscheduled:
+            errors.append(f"{path.name}:{number}: duplicate unscheduled test {fields[0]}")
+        unscheduled.add(fields[0])
+    return unscheduled
+
+
 def main(root=Path(__file__).resolve().parents[2]):
     """Exit unsuccessfully with diagnostics if either side omits a test."""
     errors = []
     try:
         catalog = catalog_tests(root / "docs/specs/compiled-row-runtime", errors)
         assignments = assigned_tests(root, errors)
+        unscheduled = unscheduled_tests(root, errors)
     except (OSError, ValueError) as error:
         errors.append(str(error))
     else:
         errors.extend(f"Unknown test in plan: {test}" for test in sorted(assignments - catalog))
-        errors.extend(f"Test has no work package: {test}" for test in sorted(catalog - assignments))
+        errors.extend(
+            f"Unscheduled test is not in the catalog: {test}"
+            for test in sorted(unscheduled - catalog)
+        )
+        errors.extend(
+            f"Unscheduled test has a work package: {test}"
+            for test in sorted(unscheduled & assignments)
+        )
+        errors.extend(
+            f"Test has no work package: {test}"
+            for test in sorted(catalog - assignments - unscheduled)
+        )
 
     if errors:
         print("\n".join(errors), file=sys.stderr)

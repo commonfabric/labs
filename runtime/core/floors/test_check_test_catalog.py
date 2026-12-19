@@ -43,6 +43,24 @@ class CatalogTest(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(checker.main(root), 0)
             supplement.unlink()
+            unscheduled = root / "runtime/core/floors/catalog-unscheduled.txt"
+            unscheduled.write_text("T-EXAMPLE-1\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(checker.main(root), 0)
+            supplement.write_text("T-EXAMPLE-1 M0.1\n")
+            with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+                self.assertEqual(checker.main(root), 1)
+            self.assertIn(
+                "Unscheduled test has a work package: T-EXAMPLE-1", diagnostics.getvalue()
+            )
+            supplement.unlink()
+            unscheduled.write_text("T-EXAMPLE-2\n")
+            with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
+                self.assertEqual(checker.main(root), 1)
+            self.assertIn(
+                "Unscheduled test is not in the catalog: T-EXAMPLE-2", diagnostics.getvalue()
+            )
+            unscheduled.unlink()
             package.write_text("### M0.1 A package\n\n- **Tests.** T-EXAMPLE-1.\n")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(checker.main(root), 0)
