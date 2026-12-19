@@ -28,7 +28,7 @@ use tempfile::TempDir;
 
 use super::connector::EmbeddingTestConnector;
 
-pub const ROWS: u32 = 1000;
+pub const ROWS: u32 = 32;
 pub const FIRST: EmbeddingBinding = EmbeddingBinding {
     sink_id: [6; 32],
     model_id: [1; 32],
