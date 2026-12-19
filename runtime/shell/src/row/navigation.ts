@@ -90,11 +90,49 @@ export function spaceNavigation(
 /** Shell styles stay outside the pattern's controls and embedded hosts. */
 export const shellStyles = `
 .row-shell {
+  display:flex; flex-direction:column;
   font:16px/1.6 system-ui; overflow-wrap:anywhere;
   > main, > header, > section {
-    max-width:64rem; margin-inline:auto; padding-inline:clamp(12px, 3vw, 32px)
+    width:100%; max-width:64rem; margin-inline:auto; padding-inline:clamp(12px, 3vw, 32px)
   }
-  > main { padding-block:24px 48px }
+  > main {
+    flex:1 0 auto; display:flex; flex-direction:column; min-height:0;
+    padding-block:24px 48px
+  }
+  > main:not(.row-panel):has(
+    > cf-theme > cf-iframe,
+    > cf-theme > cf-theme > cf-iframe,
+    > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe,
+    > cf-theme > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe
+  ) {
+    padding-block:12px
+  }
+  > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
+    > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
+    > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
+  ) {
+    max-width:none; padding:0; flex:1 0 0; min-height:min(32rem, calc(100dvh - 58px));
+    & > p[role=alert] { padding:12px clamp(12px, 3vw, 32px) }
+  }
+  > main:not(.row-panel) {
+    & :where(cf-iframe) { min-height:min(28rem, 65dvh) }
+    & > cf-theme > :where(cf-vstack, div:only-child):has(> cf-iframe),
+    & > cf-theme > cf-theme > :where(cf-vstack, div:only-child):has(> cf-iframe) {
+      flex:1 0 auto; display:flex; flex-direction:column; min-height:0
+    }
+    & > cf-theme > cf-iframe,
+    & > cf-theme > cf-theme > cf-iframe,
+    & > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe,
+    & > cf-theme > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe {
+      flex:1 0 0; min-height:max(min(28rem, 65dvh), calc(100dvh - 11rem))
+    }
+  }
+  > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))) {
+    & > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
+    & > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child {
+      flex:1 1 0; min-height:0
+    }
+  }
   > :where(nav, aside, section, .row-panel) {
     color:var(--font-color); font:14px/1.5 system-ui;
     & a { color:inherit; text-decoration:none }
@@ -111,7 +149,7 @@ export const shellStyles = `
     & pre { white-space:pre-wrap; font-size:13px }
   }
   > nav {
-    display:flex; align-items:center; gap:4px; min-height:58px;
+    flex:none; display:flex; align-items:center; gap:4px; min-height:58px;
     padding:0 clamp(12px, 2vw, 32px); background:var(--shell-surface);
     position:sticky; top:0; z-index:3; border-bottom:1px solid var(--shell-divider);
     & button, & a {
@@ -198,6 +236,10 @@ export const shellStyles = `
     > nav a:not(:first-of-type) span, > nav a:has(bdi:not(:empty)) span { display:none }
     > nav a > svg { width:19px }
     > main { padding-block:16px 32px }
+    > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))):has(
+      > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,
+      > cf-theme:only-of-type > cf-theme:only-child > :is(cf-iframe, cf-screen):only-child
+    ) { padding:0; min-height:min(32rem, calc(100dvh - 54px)) }
     > .row-panel .grant select { flex:1 }
     > .row-panel .invite button { width:100% }
   }
