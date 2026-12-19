@@ -23,9 +23,10 @@ inside the pattern mount use the same theme defaults as iframe guests. A pattern
 can override those defaults with its own styles.
 
 History opens a timeline over the current pattern. Owners can step through
-retained positions and use the pattern's interface at each position. Actions in
-a preview apply to its private branch. Close History or choose Return to Live to
-follow the space again. Edited branches remain under Saved branches.
+retained data using the pattern installed when they open a preview. Actions in a
+preview apply to its private branch. Close History or choose Return to Live to
+follow the space again. Edited branches remain under Saved branches. A branch
+saved before a pattern upgrade can still show the earlier interface.
 
 A direct link to a view or output that needs no arguments keeps that projection
 and its available actions. For a pattern without an interface, History shows the

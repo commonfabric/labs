@@ -1,14 +1,48 @@
 /** Keeps the pattern mounted when the owner opens the timeline. */
 
 import type { ViewSubscription } from "@commonfabric/client";
+import type { Described } from "@commonfabric/client/protocol";
 import { interfaceView, type RowDriver } from "@commonfabric/lib-shell/row";
 
 import { element } from "./controls.ts";
 import {
   HistoryScrubberController,
+  type HistoryView,
   mountHistoryScrubber,
+  projectedHistoryView,
 } from "./history-scrubber.ts";
 import { type RowLocation, rowLocation } from "./location.ts";
+import { projectedRows } from "./projected-rows.ts";
+
+/** Chooses an argument-free projection when this version has no interface. */
+export function previewExport(description: Described) {
+  return description.exports.find((e) =>
+    e.kind === "view" && !e.parameters.length
+  ) ??
+    description.exports.find((e) =>
+      e.kind === "output" && !e.parameters.length
+    );
+}
+
+/** An output chosen as a fallback has no associated actions. */
+export function projectionFor(
+  app: HTMLElement,
+  driver: RowDriver,
+  instance: string,
+  view: Described["exports"][number],
+  readOnly: boolean,
+) {
+  const rows = readOnly ? element("div") : app;
+  if (readOnly) {
+    rows.className = "history-output";
+    app.append(element("h2", view.name), rows);
+  }
+  return projectedHistoryView(driver, {
+    instance,
+    view: view.id,
+    subId: 1,
+  }, projectedRows(rows, readOnly));
+}
 
 /** Opens one engine session for the lifetime of the selected position. */
 export type Mount = (
@@ -40,7 +74,11 @@ export async function mountWithHistory(
   };
   let mounted = await mount(app, initial, showTitle, { changed });
   if (!mounted) return;
+  let projection: HistoryView | undefined;
   async function close() {
+    const rows = projection;
+    projection = undefined;
+    if (rows) return rows.close();
     const previous = mounted;
     mounted = undefined;
     await previous?.close();
@@ -58,7 +96,7 @@ export async function mountWithHistory(
         app.inert = false;
       }
     },
-    async show(branch, _invoke, refresh, preserve) {
+    async show(branch, invoke, refresh, preserve) {
       notify = refresh;
       if (first) {
         first = false;
@@ -69,6 +107,7 @@ export async function mountWithHistory(
         showTitle(value, branch !== undefined);
       title(undefined);
       app.replaceChildren();
+      app.classList.remove("row-panel");
       const target = await driver.resolve(address, { branch });
       if (target.kind === "unavailable") throw new Error("Server unavailable");
       if (target.kind === "found") {
@@ -82,6 +121,19 @@ export async function mountWithHistory(
             changed,
             preserve,
           });
+          return;
+        }
+        const view = previewExport(api);
+        if (view) {
+          app.classList.add("row-panel");
+          projection = projectionFor(
+            app,
+            driver,
+            instance,
+            view,
+            view.kind === "output",
+          );
+          await projection.show(branch, invoke, refresh);
           return;
         }
       }

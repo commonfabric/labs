@@ -167,7 +167,7 @@ function fixture() {
       });
     },
   };
-  const controller = new HistoryScrubberController(client, {
+  const view: HistoryView = {
     show(id, action) {
       views.push(id);
       invoke = action;
@@ -176,10 +176,12 @@ function fixture() {
     close() {
       views.push("closed");
     },
-  });
+  };
+  const controller = new HistoryScrubberController(client, view);
   return {
     client,
     controller,
+    view,
     views,
     calls,
     saved,
@@ -259,6 +261,37 @@ describe("HistoryScrubberController", () => {
     await controller.scrub(1n);
     await controller.disconnect();
     expect(saved.size).toBe(0);
+  });
+
+  it("discards an untouched preview when unsubscribe throws", async () => {
+    const { controller, view, saved } = fixture();
+    await controller.connect();
+    await controller.scrub(1n);
+    view.close = () => {
+      throw new Error("Session expired");
+    };
+    await expect(controller.disconnect()).rejects.toThrow("Session expired");
+    expect(saved.size).toBe(0);
+  });
+
+  it("retries Live after both closing and restoring the pattern fail", async () => {
+    const { controller, view, views, saved } = fixture();
+    await controller.connect();
+    const { close, show } = view;
+    view.close = () => {
+      close();
+      throw new Error("Close failed");
+    };
+    view.show = () => Promise.reject(new Error("Restore failed"));
+    await expect(controller.scrub(1n)).rejects.toThrow("Restore failed");
+    expect(views.at(-1)).toBe("closed");
+    expect(saved.size).toBe(0);
+    view.show = show;
+    view.close = close;
+    await controller.live();
+    await controller.live();
+    expect(views).toEqual([undefined, "closed", undefined]);
+    await controller.disconnect();
   });
 
   it("routes edits to the preview and preserves it across scrubs and remounts", async () => {

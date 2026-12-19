@@ -58,7 +58,7 @@ type MountCallbacks =
     theme?: HostTheme;
     /** Keeps a rehearsal branch alive from submission through its receipt. */
     onSubmit?: () => void;
-    /** Refreshes the timeline after a pattern action settles. */
+    /** Refreshes the timeline after a pattern action commits. */
     onCommit?: () => void;
   };
 

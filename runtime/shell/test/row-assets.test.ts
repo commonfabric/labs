@@ -603,6 +603,53 @@ async function waitForVisit(page: Page, address: string) {
     });
 }
 
+it("previews an output from before the pattern had an interface", () =>
+  withPatterns(async ({ page, cli, open }) => {
+    const dir = await Deno.makeTempDir();
+    try {
+      await cli("home", "setup", entry);
+      const file = join(dir, "shelf.tsx");
+      const lock = join(dir, "root.lock");
+      const source = (ui: string) => `
+        import {pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+        interface Shelf { title: Default<string,"First edition"> }
+        export default pattern((s:PatternState<Shelf>)=>({
+          edition: s.title,
+          ${ui}
+        }));
+      `;
+      const { address } = await cli("create");
+      await Deno.writeTextFile(file, source(""));
+      const saved = await cli("save", address, file, "--first");
+      await Deno.writeTextFile(lock, saved.lock);
+      const { instance } = await cli(
+        "instantiate",
+        address,
+        saved.lineage,
+      );
+      // A branch retains the plan installed when it was created.
+      const history = await cli("history", address);
+      const latest = history.edits.findLast((edit: { op: string }) =>
+        edit.op === "update"
+      );
+      const { branch } = await cli("branch", address, String(latest.fields[1]));
+      await Deno.writeTextFile(file, source("[UI]: <div>Live shelf</div>"));
+      await cli("save", address, file, "--lock", lock, "--update-lock");
+      await open(instance);
+      const live = page.getByText("Live shelf");
+      await live.waitFor();
+      await page.getByRole("link", { name: "History" }).click();
+      await page.getByLabel("Saved branches").selectOption(String(branch));
+      const output = page.locator(".history-output");
+      await output.getByText("First edition").waitFor();
+      expect(await output.getByRole("button").count()).toBe(0);
+      await page.getByRole("button", { name: "Return to Live" }).click();
+      await live.waitFor();
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }));
+
 it("previews a recorded pattern under History and reads its source in Chrome", () =>
   withPatterns(async ({ page, cli, install, open }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });

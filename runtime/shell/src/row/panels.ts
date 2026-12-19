@@ -20,7 +20,6 @@ import { action, element } from "./controls.ts";
 import {
   HistoryScrubberController,
   mountHistoryScrubber,
-  projectedHistoryView,
 } from "./history-scrubber.ts";
 import {
   acceptRowOffer,
@@ -38,10 +37,14 @@ import {
   rootTitle,
 } from "./membership.ts";
 import { shellStyles, spaceNavigation } from "./navigation.ts";
-import { type Mount, mountWithHistory } from "./pattern-history.ts";
+import {
+  type Mount,
+  mountWithHistory,
+  previewExport,
+  projectionFor,
+} from "./pattern-history.ts";
 import { proposalsPanel } from "./proposals.ts";
 import { resumeSpaceAct } from "./space-act.ts";
-import { projectedRows } from "./projected-rows.ts";
 
 export { type Connect, directoryFor, localSpace } from "./membership.ts";
 
@@ -417,12 +420,7 @@ export async function displayPanels(
         !view || view.parameters.length ||
         (view.kind !== "view" && view.kind !== "output")
       ) {
-        view = description.exports.find((e) =>
-          e.kind === "view" && !e.parameters.length
-        ) ??
-          description.exports.find((e) =>
-            e.kind === "output" && !e.parameters.length
-          );
+        view = previewExport(description);
       }
     } else if (designation.kind !== "export") {
       view = description.exports.find((e) => e.kind === "view");
@@ -440,16 +438,7 @@ export async function displayPanels(
       return;
     }
     const output = history && view.kind === "output" && view !== requested;
-    const rows = output ? element("div") : app;
-    if (output) {
-      rows.className = "history-output";
-      app.append(element("h2", view.name), rows);
-    }
-    const projection = projectedHistoryView(driver, {
-      instance,
-      view: view.id,
-      subId: 1,
-    }, projectedRows(rows, output));
+    const projection = projectionFor(app, driver, instance, view, output);
     if (history) {
       const toolbar = element("header");
       app.before(toolbar);

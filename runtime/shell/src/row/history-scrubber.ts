@@ -71,9 +71,13 @@ export function projectedHistoryView(
 ): HistoryView {
   let stop: (() => void) | undefined;
   function close() {
-    stop?.();
+    const unsubscribe = stop;
     stop = undefined;
-    render();
+    try {
+      unsubscribe?.();
+    } finally {
+      render();
+    }
   }
   return {
     close,
@@ -146,6 +150,7 @@ export class HistoryScrubberController extends EventTarget {
   #outcomes?: MergeOutcome[];
   #busy?: Promise<void>;
   #binding = 0;
+  #viewReady = false;
   #closed = false;
   #owner = false;
   #error = "";
@@ -195,9 +200,9 @@ export class HistoryScrubberController extends EventTarget {
         throw new Error("Unknown history position");
       }
       // Creating a branch can retire the live engine before the fork reply.
-      if (!this.#active) await this.#view.close();
       let id: bigint;
       try {
+        if (!this.#active) await this.#closeView();
         id = await this.#client.branch(position);
       } catch (error) {
         if (!this.#active) await this.#show(undefined);
@@ -227,7 +232,7 @@ export class HistoryScrubberController extends EventTarget {
   async live() {
     // Escape can arrive after a branch renders but before its metadata does.
     while (this.#busy) await this.#busy;
-    if (this.#closed || !this.#active) return;
+    if (this.#closed || (!this.#active && this.#viewReady)) return;
     return this.#move(() => this.#switch(undefined));
   }
 
@@ -268,9 +273,14 @@ export class HistoryScrubberController extends EventTarget {
     this.#active = undefined;
     // Send the discard during pagehide, before the directory socket closes.
     await Promise.all([
-      this.#view.close(),
+      this.#closeView(),
       active?.preview && this.#client.discard(active.id),
     ]);
+  }
+
+  async #closeView() {
+    this.#viewReady = false;
+    await this.#view.close();
   }
 
   #selected() {
@@ -331,6 +341,7 @@ export class HistoryScrubberController extends EventTarget {
 
   /** Binds each action to the view that supplied its handler. */
   async #show(active: Active | undefined) {
+    this.#viewReady = false;
     const binding = ++this.#binding;
     await this.#view.show(
       active?.id,
@@ -362,6 +373,7 @@ export class HistoryScrubberController extends EventTarget {
         if (active) active.preview = false;
       },
     );
+    this.#viewReady = true;
   }
 
   /** Removes an unused fork before opening an engine that discard would retire. */
