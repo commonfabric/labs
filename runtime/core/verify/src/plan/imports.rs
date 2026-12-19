@@ -105,14 +105,20 @@ fn compatible(
             .types
             .get(remote.0 as usize)
             .ok_or(UnknownType(remote))?;
-        if !shape(local, remote, &mut pairs) {
+        if !shape(plan, local, imported, remote, &mut pairs) {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn shape(local: &TypeDef, remote: &TypeDef, pairs: &mut Vec<(TypeId, TypeId)>) -> bool {
+fn shape(
+    plan: &ExecutablePlan,
+    local: &TypeDef,
+    imported: &ExecutablePlan,
+    remote: &TypeDef,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> bool {
     match (local, remote) {
         (TypeDef::Array { element: l }, TypeDef::Array { element: r })
         | (TypeDef::Set { element: l }, TypeDef::Set { element: r })
@@ -152,7 +158,7 @@ fn shape(local: &TypeDef, remote: &TypeDef, pairs: &mut Vec<(TypeId, TypeId)>) -
             return fields(l, r, pairs);
         }
         (TypeDef::Reference { kind: l }, TypeDef::Reference { kind: r }) => {
-            return reference(l, r, pairs);
+            return reference(plan, l, imported, r, pairs);
         }
         // Effect-vector provenance is local to the sink that produced it.
         (
@@ -183,7 +189,13 @@ fn fields<K: Ord>(
     true
 }
 
-fn reference(local: &RefKind, remote: &RefKind, pairs: &mut Vec<(TypeId, TypeId)>) -> bool {
+fn reference(
+    plan: &ExecutablePlan,
+    local: &RefKind,
+    imported: &ExecutablePlan,
+    remote: &RefKind,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> bool {
     match (local, remote) {
         (RefKind::RowRef { row_type: l }, RefKind::RowRef { row_type: r })
         | (RefKind::Collection { row_type: l }, RefKind::Collection { row_type: r })
@@ -220,7 +232,104 @@ fn reference(local: &RefKind, remote: &RefKind, pairs: &mut Vec<(TypeId, TypeId)
                 owner: r,
             },
         ) if li == ri => pairs.push((*l, *r)),
+        (RefKind::Instance { interface: li }, RefKind::Instance { interface: ri }) => {
+            return compatible_interface(plan, *li, imported, *ri, pairs);
+        }
         _ => return local == remote,
+    }
+    true
+}
+
+/// Checks an instance reference contract across independently interned plans.
+fn compatible_interface(
+    plan: &ExecutablePlan,
+    local: InterfaceId,
+    imported: &ExecutablePlan,
+    remote: InterfaceId,
+    pairs: &mut Vec<(TypeId, TypeId)>,
+) -> bool {
+    let Some(expected) = plan.interface.requires.get(&local) else {
+        return local == remote;
+    };
+    let Some(supplied) = imported
+        .interface
+        .requires
+        .get(&remote)
+        .or_else(|| imported.interface.provides.get(&remote))
+    else {
+        return local == remote;
+    };
+    if expected.allow_skip && !supplied.allow_skip {
+        return false;
+    }
+    let text_ok = plan
+        .interface
+        .text_contracts
+        .get(&local)
+        .is_none_or(|fields| {
+            fields.iter().all(|(field, write)| {
+                expected.outputs.get(field).is_some_and(|want| {
+                    supplied.outputs.iter().any(|(id, have)| {
+                        have.name.accepts(&want.name)
+                            && imported
+                                .interface
+                                .text_contracts
+                                .get(&remote)
+                                .and_then(|map| map.get(id))
+                                .is_some_and(|actual| !*write || *actual)
+                    })
+                })
+            })
+        });
+    if !text_ok {
+        return false;
+    }
+    for (ours, theirs) in [
+        (&expected.inputs, &supplied.inputs),
+        (&expected.outputs, &supplied.outputs),
+    ] {
+        for want in ours.values() {
+            let Some(have) = theirs
+                .values()
+                .find(|have| have.name.accepts(&want.name) && want.ty.optional == have.ty.optional)
+            else {
+                return false;
+            };
+            pairs.push((want.ty.ty, have.ty.ty));
+        }
+    }
+    for want in expected.queries.values() {
+        let Some(have) = supplied.queries.values().find(|have| {
+            have.name.accepts(&want.name)
+                && want.parameters.len() == have.parameters.len()
+                && want
+                    .parameters
+                    .iter()
+                    .zip(&have.parameters)
+                    .all(|(l, r)| l.id == r.id && l.source == r.source)
+        }) else {
+            return false;
+        };
+        pairs.extend(
+            want.parameters
+                .iter()
+                .zip(&have.parameters)
+                .map(|(l, r)| (l.ty, r.ty)),
+        );
+        pairs.push((want.row_type, have.row_type));
+    }
+    for want in expected.verbs.values() {
+        let Some(have) = supplied.verbs.values().find(|have| {
+            have.name.accepts(&want.name)
+                && want.caller_requirements.is_none_or(|id| {
+                    have.caller_requirements
+                        .is_some_and(|rid| imported.policies.get(&rid) == plan.policies.get(&id))
+                })
+        }) else {
+            return false;
+        };
+        pairs.push((want.argument_row_type, have.argument_row_type));
+        pairs.push((want.result, have.result));
     }
     true
 }

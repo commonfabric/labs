@@ -8045,3 +8045,35 @@ type State = { a?: { b: { c: string } } };
 export default pattern((s: PatternState<State>) => ({ value: s.a?.b.c ?? "absent" }));"#,
     ));
 }
+
+#[test]
+fn optional_instance_ref_export_lowers_and_verifies() {
+    use commonfabric_core_ir::plan::{RefKind, TypeDef};
+    let (_, plan) = accepted(&request(
+        r#"import {pattern,type Default,type InstanceRef,type PatternState} from "@commonfabric/pattern-language";
+interface ProfileView { profile?: { displayName: string } }
+interface Entry { target: InstanceRef<ProfileView>; retired: boolean }
+interface State { entries: Default<Entry[], []>; chosen?: Entry }
+export default pattern((s: PatternState<State>) => {
+  const picked = s.chosen ?? s.entries.find((e) => !e.retired);
+  return { profile: picked?.target };
+});"#,
+    ));
+    let output = plan
+        .interface
+        .outputs
+        .values()
+        .find(|o| o.name.current.index_key() == b"profile")
+        .expect("profile export");
+    let field = output.fields.values().next().expect("export field");
+    let inner = match plan.types[field.ty.ty.0 as usize] {
+        TypeDef::Optional { value } => value,
+        _ => field.ty.ty,
+    };
+    assert!(matches!(
+        plan.types[inner.0 as usize],
+        TypeDef::Reference {
+            kind: RefKind::Instance { .. }
+        }
+    ));
+}

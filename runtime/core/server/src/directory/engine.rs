@@ -531,6 +531,47 @@ impl crate::exec_core::DirectoryLinks for Destinations {
     fn outside(&self, url: &str) -> bool {
         super::application::outside_url(url)
     }
+
+    fn project_external(
+        &self,
+        external: &dyn Fn(
+            commonfabric_core_ir::identity::Id,
+        ) -> Option<commonfabric_core_store::instances::ExternalInstance>,
+        homes: &crate::exec_core::roots::Homes,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        world: &mut commonfabric_core_exec::World,
+        session: &commonfabric_core_exec::cfc::Session,
+        labels: &mut commonfabric_core_kernel::LabelDictionary,
+        handle: commonfabric_core_ir::identity::Id,
+        interface: commonfabric_core_ir::plan::InterfaceId,
+        mark: &mut commonfabric_core_kernel::TimedLabel,
+    ) -> Option<commonfabric_core_store::instances::ExternalInstance> {
+        let peer = self.peer.upgrade()?;
+        if !peer.active() || !peer.verified.covers(&self.space) {
+            return None;
+        }
+        peer.verified.live(crate::lifecycle::now()).ok()?;
+        let target = external(handle).or_else(|| {
+            homes.external(peer.session.principal, Some(&peer.verified), handle)
+        })?;
+        if target.space == self.space || !peer.verified.covers(&target.space) {
+            return None;
+        }
+        let directory = self.directory.upgrade()?;
+        let mut reads = self.reads.lock().unwrap();
+        let turn = reads.target(&directory, target.space)?;
+        let remote = turn.slot.live.as_ref()?;
+        remote.project_external_handle(
+            &peer,
+            reader,
+            world,
+            session,
+            (handle, interface, mark),
+            target,
+            labels,
+        )?;
+        Some(target)
+    }
 }
 
 pub(super) enum Invocation {

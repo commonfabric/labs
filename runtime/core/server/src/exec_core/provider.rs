@@ -967,6 +967,113 @@ impl BrowserBindings {
     }
 }
 
+/// Projects cross-space `InstanceRef` handles stored in rows or returned by Home wishes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_external_handles(
+    verified: &VerifiedPlan,
+    world: &mut commonfabric_core_exec::World,
+    session: &commonfabric_core_exec::cfc::Session,
+    identity: &SpaceIdentity,
+    labels: &mut LabelDictionary,
+    homes: &roots::Homes,
+    resolver: Option<&dyn DirectoryLinks>,
+    external: &dyn Fn(Id) -> Option<commonfabric_core_store::instances::ExternalInstance>,
+    mut targets_read: Option<&mut BTreeSet<Target>>,
+) -> HostResult<Vec<commonfabric_core_store::instances::ExternalInstance>> {
+    let plan = verified.executable();
+    if plan.interface.requires.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut handles: BTreeMap<Id, Vec<(InterfaceId, TimedLabel)>> = BTreeMap::new();
+    for (key, row) in &world.rows {
+        let Some(relation) = plan.relations.get(&key.relation) else {
+            continue;
+        };
+        for (field, value) in &row.fields {
+            checked(commonfabric_core_exec::instances::visit_handles(
+                plan,
+                relation.fields[field].ty.ty,
+                value,
+                &row.existence,
+                labels,
+                &mut |id, interface, mark| {
+                    handles.entry(id).or_default().push((interface, mark));
+                },
+            ))?;
+        }
+    }
+    let has_wishes = plan
+        .inputs
+        .iter()
+        .any(|(id, slot)| slot.wish.is_some() && !world.inputs.contains_key(id));
+    if has_wishes {
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let eval = Evaluator::new(verified, world, session, identity, &bindings, &authority);
+        let public = labels.public();
+        for (&input, slot) in &plan.inputs {
+            if slot.wish.is_none() || world.inputs.contains_key(&input) {
+                continue;
+            }
+            let Ok(datum) = eval.wish(input, labels) else {
+                continue;
+            };
+            checked(commonfabric_core_exec::instances::visit_handles(
+                plan,
+                slot.ty,
+                &datum,
+                &public,
+                labels,
+                &mut |id, interface, mark| {
+                    handles.entry(id).or_default().push((interface, mark));
+                },
+            ))?;
+        }
+    }
+    let mut resolved = Vec::new();
+    for (id, edges) in handles {
+        for (interface, mut mark) in edges {
+            if world
+                .member_unavailable
+                .contains_key(&(id, interface, None))
+                || world
+                    .member_values
+                    .keys()
+                    .any(|(h, i, _)| *h == id && *i == interface)
+            {
+                continue;
+            }
+            if let Some(targets) = targets_read.as_deref_mut() {
+                targets.insert(Target::Handle(*id.as_bytes()));
+            }
+            if let Some(target) = resolver.and_then(|links| {
+                links.project_external(
+                    external,
+                    homes,
+                    verified,
+                    world,
+                    session,
+                    labels,
+                    id,
+                    interface,
+                    &mut mark,
+                )
+            }) {
+                resolved.push(target);
+            } else {
+                crate::directory::application::unavailable_instance(
+                    world,
+                    plan,
+                    id,
+                    interface,
+                    mark,
+                );
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

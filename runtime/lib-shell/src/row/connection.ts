@@ -24,7 +24,6 @@ import {
   type DeviceIdentity,
   didFromDigest,
   newSpace,
-  type RecordStatement,
   type RootPrompt,
   RowDriver,
   signGenesis,
@@ -362,7 +361,6 @@ async function installSystemRoot(
     [1, bytes(lineage)],
     [2, { kind: "record", fields: new Map() }],
     [3, { kind: "bool", value: true }],
-    [4, { kind: "bytes", value: new TextEncoder().encode("[]") }],
   );
 }
 
@@ -375,7 +373,6 @@ export async function mintPersona(
   deployment: Deployment,
   device: DeviceIdentity,
   prompt: RootPrompt,
-  recordPerson: RecordStatement,
   label: string,
 ) {
   const personaKey = new SigningKey();
@@ -420,11 +417,7 @@ export async function mintPersona(
     if (setupDriver) await setupDriver.close();
     else setupSocket.close();
   }
-  const readsFor = await device.issueReadsFor(
-    principal,
-    prompt,
-    recordPerson,
-  );
+  const readsFor = await device.issueReadsFor(principal, prompt);
   // Verify delegated access through the control statement without the persona key.
   const personaDevice = device.asPersona({ principal, control, readsFor });
   let profileAddress = "";

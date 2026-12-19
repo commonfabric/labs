@@ -205,7 +205,7 @@ pub async fn dev(cli: &Cli, args: &Dev) -> Result<Value> {
                 listen,
                 creator_key: vec![key.to_str().ok_or("Invalid key path")?.into()],
                 creator_limit: 8,
-                any_creator_limit: None,
+                any_creator_limit: Some(8),
             },
             true,
         )?;

@@ -227,9 +227,9 @@ async function withPatterns(
       "127.0.0.1:0",
       "--creator-key",
       key,
-      // A new writer registers a personal space before linking a device.
+      // A new writer registers a personal space and a profile space.
       "--any-creator-limit",
-      "1",
+      "2",
     ]);
     const reviewed = new Map<string, { lock: string; hash: string }>();
     if (enableSenders || reviewedSources.length) {
@@ -1136,9 +1136,12 @@ it("T-CLIENT-27 sends the record event before leaving the pattern's own space", 
 /** Creates a default-public Profile space from Home and names it inline. */
 async function createHomeProfile(page: Page, name: string) {
   await page.getByRole("button", { name: "Profile", exact: true }).click();
-  await page.locator('#profile-picker cf-space-act[act="create"] button')
-    .click();
-  await approve(page, "Everyone", "reader");
+  await page.locator("#profile-picker cf-space-act button").click();
+  await approve(
+    page,
+    "any authenticated user on this deployment",
+    "reader access to this space",
+  );
   await input(page, "Profile name").waitFor();
   await input(page, "Profile name").fill(name);
   await settled(page);

@@ -38,6 +38,21 @@ pub(crate) trait DirectoryLinks: Send + Sync {
     fn busy(&self) -> bool;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
+    #[allow(clippy::too_many_arguments)]
+    fn project_external(
+        &self,
+        _external: &dyn Fn(Id) -> Option<commonfabric_core_store::instances::ExternalInstance>,
+        _homes: &roots::Homes,
+        _reader: &commonfabric_core_exec::VerifiedPlan,
+        _world: &mut commonfabric_core_exec::World,
+        _session: &commonfabric_core_exec::cfc::Session,
+        _labels: &mut commonfabric_core_kernel::LabelDictionary,
+        _handle: Id,
+        _interface: InterfaceId,
+        _mark: &mut commonfabric_core_kernel::TimedLabel,
+    ) -> Option<commonfabric_core_store::instances::ExternalInstance> {
+        None
+    }
 }
 pub use links::{LinkResolver, LinkWindow};
 mod projection;
@@ -1244,6 +1259,23 @@ impl BrowserBindings {
             dictionary,
         )?;
         home_inputs.extend(direct);
+        let externals = provider::resolve_external_handles(
+            &verified,
+            world,
+            &session,
+            self.identity.as_ref().ok_or("Missing mint")?,
+            dictionary,
+            &self.roots.homes,
+            self.directory_links.get(&actor.id).map(Arc::as_ref),
+            &|id| {
+                overlay
+                    .durable_snapshot()
+                    .external_instance(id)
+                    .ok()
+                    .flatten()
+            },
+            None,
+        )?;
         let owner = if let Some(bytes) = &message.owning_row {
             let owner = <&[u8; 32]>::try_from(bytes.as_slice()).ok().or_else(|| {
                 let cause = commonfabric_core_abi::Core::allocation_cause(bytes)?;
@@ -1490,6 +1522,7 @@ impl BrowserBindings {
                     Some(head.partitions.get(&policy.partition).copied().unwrap_or(0) + 1);
             }
         }
+        result.externals.extend(externals);
         result.commit_decision = EventOutcome::Invocation {
             receipt: Box::new(receipt(request, head.generation, disposition)),
             applied: true,

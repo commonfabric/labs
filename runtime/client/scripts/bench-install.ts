@@ -229,7 +229,7 @@ export async function compile(
   }
   return {
     dir,
-    sourceRoot,
+    sourceRoot: sourceRoot ?? dirname(entry),
     entry: manifest.entry,
     plans,
     lock,
@@ -421,9 +421,39 @@ export async function install(
     }
   }
 
+  const saveCompiled = async (
+    driver: RowDriver,
+    compiled: Awaited<ReturnType<typeof compile>>,
+  ) => {
+    const modules: Record<string, string> = JSON.parse(
+      await run(build.fixture, ["--modules"], undefined, [
+        compiled.sourceRoot,
+        compiled.entry,
+      ]),
+    );
+    const encoder = new TextEncoder();
+    const { result } = await driver.save(
+      {
+        entry: compiled.entry,
+        modules: new Map(
+          Object.entries(modules).map((
+            [name, body],
+          ) => [name, encoder.encode(body)]),
+        ),
+        lock: await Deno.readFile(join(compiled.dir, "root.lock")),
+      },
+      "check",
+      compiled.hash,
+      { condition: { kind: "first" }, clientEventId: random().toHex() },
+    );
+    if (result.kind !== "accepted" || result.outcome.kind !== "committed") {
+      throw new Error("Failed to save pattern " + Deno.inspect(result));
+    }
+  };
+
   let space = "";
   const homes: string[] = [];
-  const profileSpaces: { space: string; instance: string }[] = [];
+  const profileSpaces: { space: string; instance: string; did: string }[] = [];
   await host(source, "create", async (url) => {
     const created = await createSpace(
       url,
@@ -447,13 +477,16 @@ export async function install(
           )).space,
         );
         if (profile) {
+          const signer = new SigningKey();
           const p = await createSpace(
             url,
             identity,
             key,
             profile.lock.lineage,
+            undefined,
+            signer,
           );
-          profileSpaces.push(p);
+          profileSpaces.push({ ...p, did: signer.did });
           const driver = await RowDriver.connectDirectory(
             url,
             key,
@@ -480,6 +513,8 @@ export async function install(
             if (granted.kind !== "committed") {
               throw new Error("Failed to grant everyone read on profile");
             }
+            await saveCompiled(driver, profile);
+            await instantiate(driver, profile.lock.lineage, true, []);
           } finally {
             await driver.close();
           }
@@ -511,22 +546,9 @@ export async function install(
       await run(build.fixture, [], undefined, [...args, seed, false]);
     }
     if (profile) {
-      for (const [user, p] of profileSpaces.entries()) {
-        const viewer = viewers[user];
-        const path = spaceDatabase(source, p.space);
-        const args = [path, profile.plans, [], [viewer]];
-        await run(build.fixture, ["--import"], undefined, [
-          ...args,
-          null,
-          false,
-        ]);
-        const seed = profile.bootstrap([], viewer);
-        await run(build.fixture, [], undefined, [...args, seed, false]);
-      }
       await host(source, "profiles", async (url) => {
         for (const [user, id] of homes.entries()) {
           const p = profileSpaces[user];
-          let profileEntity = "";
           {
             const { socket, sub } = await openSession(
               url + "/spaces/" + p.space,
@@ -535,27 +557,25 @@ export async function install(
               signers,
             );
             try {
-              profileEntity = sub.instance!;
+              const frame = await signSocketInvocation(socket, {
+                kind: "event",
+                instance: sub.instance!,
+                space: p.space,
+                planHash: profile.hash,
+                handler: profile.lock.handlers.active["entry#rename"],
+                arguments: spaceArguments(
+                  new Map([[0, {
+                    kind: "text",
+                    value: "Member " + (user + 1),
+                  }]]),
+                ),
+                clientEventId: random().toHex(),
+                createdAtMs: Date.now(),
+                sessionValues: new Uint8Array(),
+                dependencies: [],
+              });
               const result = receive(socket);
-              socket.send(
-                await signSocketInvocation(socket, {
-                  kind: "event",
-                  instance: profileEntity,
-                  space: p.space,
-                  planHash: profile.hash,
-                  handler: profile.lock.handlers.active["main.tsx#rename"],
-                  arguments: spaceArguments(
-                    new Map([[0, {
-                      kind: "text",
-                      value: "Member " + (user + 1),
-                    }]]),
-                  ),
-                  clientEventId: random().toHex(),
-                  createdAtMs: Date.now(),
-                  sessionValues: new Uint8Array(),
-                  dependencies: [],
-                }),
-              );
+              socket.send(frame);
               const reply = decodeServerMessage(await result);
               if (
                 reply.kind !== "frame" ||
@@ -569,47 +589,70 @@ export async function install(
               socket.close();
             }
           }
-          const { socket, sub } = await openSession(
-            url + "/spaces/" + id,
-            user,
-            { hash: home.hash },
-            signers,
+          const driver = await RowDriver.connectDirectory(
+            url,
+            keys[user],
+            identity,
+            id,
           );
           try {
+            const address = `cf://${new URL(url).host}/${p.did}/~root`;
+            const resolved = await driver.resolve(address);
+            if (
+              resolved.kind !== "found" ||
+              resolved.target.kind !== "instance"
+            ) {
+              throw new Error("Failed to resolve profile " + address);
+            }
+            const homeAddress = `cf://${
+              new URL(url).host
+            }/${keys[user].did}/~root`;
+            const homeRoot = await driver.resolve(homeAddress);
+            if (
+              homeRoot.kind !== "found" ||
+              homeRoot.target.kind !== "instance"
+            ) {
+              throw new Error("Missing Home root instance");
+            }
+            const api = await driver.describe(homeRoot.entity);
+            const verb = api.exports.find((e) =>
+              e.name === "addProfile" && e.kind === "verb"
+            );
+            const targetField = verb?.kind === "verb" &&
+                verb.event.kind === "record"
+              ? verb.event.fields.find((f) =>
+                f.name === "target" || f.type.kind === "instance"
+              )
+              : undefined;
+            if (verb?.kind !== "verb" || !targetField) {
+              throw new Error(
+                "Missing Home addProfile verb: " + Deno.inspect(api.exports),
+              );
+            }
             const w = new FrameWriter("payload");
             w.u32(2);
             w.u32(0);
             w.u8(4);
-            w.text(`cf://${listen}/${p.space}/~root`);
-            w.u32(2);
+            w.text(address);
+            w.u32(targetField.id);
             w.u8(29);
-            w.bytes(Uint8Array.fromHex(p.space));
-            w.bytes(Uint8Array.fromHex(profileEntity));
-            const result = receive(socket);
-            socket.send(
-              await signSocketInvocation(socket, {
-                kind: "event",
-                instance: sub.instance!,
-                space: id,
-                planHash: home.hash,
-                handler: home.lock.handlers.active["model.ts#addProfile"],
-                arguments: w.finish(),
-                clientEventId: random().toHex(),
-                createdAtMs: Date.now(),
-                sessionValues: new Uint8Array(),
-                dependencies: [],
-              }),
+            w.bytes(Uint8Array.fromHex(resolved.space));
+            w.bytes(Uint8Array.fromHex(resolved.entity));
+            const outcome = await driver.invoke(
+              driver.event(
+                verb.id,
+                w.finish(),
+                random().toHex(),
+                { instance: homeRoot.entity, planHash: api.planHash },
+              ),
             );
-            const reply = decodeServerMessage(await result);
-            if (
-              reply.kind !== "frame" || reply.outcomes[0]?.kind !== "committed"
-            ) {
+            if (outcome.kind !== "committed") {
               throw new Error(
-                "Failed to register profile " + Deno.inspect(reply),
+                "Failed to register profile " + Deno.inspect(outcome),
               );
             }
           } finally {
-            socket.close();
+            await driver.close();
           }
         }
       });
@@ -628,30 +671,7 @@ export async function install(
         if (home) {
           // Directory-backed rooms resolve the viewer's Home and their
           // member collection through the saved source and lock.
-          const source: Record<string, string> = JSON.parse(
-            await run(build.fixture, ["--modules"], undefined, [
-              app.sourceRoot,
-              app.entry,
-            ]),
-          );
-          const encoder = new TextEncoder();
-          const { result } = await driver.save(
-            {
-              entry: app.entry,
-              modules: new Map(
-                Object.entries(source).map((
-                  [name, body],
-                ) => [name, encoder.encode(body)]),
-              ),
-              lock: await Deno.readFile(join(app.dir, "root.lock")),
-            },
-            "check",
-            app.hash,
-            { condition: { kind: "first" }, clientEventId: random().toHex() },
-          );
-          if (
-            result.kind !== "accepted" || result.outcome.kind !== "committed"
-          ) throw new Error("Failed to save room " + Deno.inspect(result));
+          await saveCompiled(driver, app);
         }
         await instantiate(driver, app.lock.lineage, true, inputs);
       } finally {
@@ -681,11 +701,10 @@ export async function install(
   }
   const original = rows.length > 1000 ? await resize(65536) : undefined;
   const bootstrap = app.bootstrap(rows, viewers[0]);
+  const submit = app.lock.handlers.active["fabrichat/rows.tsx#submit"];
   let chat;
-  if (home) {
+  if (home && submit !== undefined) {
     const session = app.relation("/PerSession");
-    const submit = app.lock.handlers.active["fabrichat/rows.tsx#submit"];
-    if (submit === undefined) throw new Error("No room send handler");
     const metadata: {
       send: { template: string; action: string; verb: number };
       actions: object[];
@@ -722,7 +741,7 @@ export async function install(
       creation,
       JSON.stringify({ creators, reviewed_actions: metadata.actions }),
     );
-  } else {
+  } else if (!home) {
     await load(bootstrap);
   }
   if (original) await resize(original);

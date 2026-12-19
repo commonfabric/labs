@@ -329,16 +329,11 @@ describe("DeviceIdentity", () => {
         scope: fullScope,
         notBefore: start,
       }));
-      const recorded: Uint8Array[] = [];
       const readsFor = await device.issueReadsFor(
         persona.did,
         () => Promise.resolve(person),
-        (_verb, bytes) => {
-          recorded.push(bytes);
-          return Promise.resolve();
-        },
       );
-      expect(recorded).toHaveLength(1);
+      expect(readsFor.byteLength).toBeGreaterThan(0);
       const acting = device.asPersona({
         principal: persona.did,
         control,

@@ -155,69 +155,102 @@ function contains(frame: Uint8Array, value: string) {
 describe("parity-browser", { ignore: unitOnly }, () => {
   /** Exercises a fresh poll so each typing speed submits the same title. */
   async function lunchPoll(delay: number) {
-    const seed = JSON.parse(
-      await Deno.readTextFile(
-        new URL("../demo/lunch-poll.json", import.meta.url),
-      ),
-    );
-    seed.rows.push({
-      relation: "options",
-      subject: 0,
-      fields: { title: "Soup", addedBy: { context: "principal" } },
-    });
-    await exercise(
-      "apps/lunch-poll/main.tsx",
-      seed.rows,
-      async (alice, bob) => {
-        const viewers = [alice, bob];
-        for (const viewer of viewers) {
-          await viewer.page.getByRole("heading", {
-            name: "Where should we eat?",
-          }).waitFor();
-          await viewer.page.getByRole("heading", { name: "Soup" }).waitFor();
-          await viewer.click("Join poll");
-          await viewer.page.getByText("Claim host", exact).waitFor();
-        }
-        const input = alice.input("Option title");
-        // The native bootstrap supplies one row per relation. Add the second
-        // choice through the host before both viewers open the populated poll.
-        await input.fill("Rice");
-        await alice.commit(() => input.press("Enter"));
-        for (const viewer of viewers) {
-          await viewer.reload();
-          expect(await viewer.page.locator("article h2").allTextContents())
-            .toEqual(["Soup", "Rice"]);
-        }
-        await input.pressSequentially("Noodles", { delay });
-        expect(await input.inputValue()).toBe("Noodles");
-        await alice.commit(() => input.press("Enter"));
-        const tally = (viewer: Viewer, green: number) =>
-          viewer.page.getByText(
-            `Noodles: ${green} green, 0 yellow, 0 red`,
-            exact,
-          ).waitFor();
-        for (const viewer of viewers) await tally(viewer, 0);
-        expect(await input.inputValue()).toBe("");
-        const option = bob.page.locator("article").filter({
-          has: bob.page.getByRole("heading", {
-            name: "Noodles",
-            exact: true,
-          }),
-        });
-        await bob.commit(() =>
-          option.getByRole("button", { name: "green" }).click()
-        );
-        for (const viewer of viewers) await tally(viewer, 1);
-        for (const viewer of viewers) {
-          await viewer.reload();
-          await tally(viewer, 1);
-          await viewer.page.getByText("Soup: 0 green, 0 yellow, 0 red", exact)
+    const dir = await Deno.makeTempDir();
+    try {
+      const debug = join(workspace, "runtime/core/target/debug");
+      const system = join(workspace, "patterns/system");
+      const assets = await tools(dir, debug);
+      const app = await compile(
+        join(dir, "poll"),
+        debug,
+        join(workspace, "patterns/apps/lunch-poll/main.tsx"),
+      );
+      const home = await compile(
+        join(dir, "home"),
+        debug,
+        join(system, "home/main.tsx"),
+      );
+      const profile = await compile(
+        join(dir, "profile"),
+        debug,
+        join(system, "profile/main.tsx"),
+      );
+      const space = await install(
+        join(dir, "test"),
+        join(debug, "commonfabric-row-server"),
+        0,
+        assets,
+        app,
+        [],
+        2,
+        home,
+        profile,
+      );
+      await space.seed((url) =>
+        chrome(async (page) => {
+          const peer = await page.context().browser()!.newPage();
+          const errors: string[] = [];
+          const [alice, bob] = await Promise.all([page, peer].map((tab, i) =>
+            open(tab, url + "/?viewer=" + i, errors, space.credentials(i))
+          ));
+          expect(alice.identity).not.toBe(bob.identity);
+          const viewers = [alice, bob];
+          for (const viewer of viewers) {
+            await viewer.page.getByRole("heading", {
+              name: "Where should we eat?",
+            }).waitFor();
+            await viewer.click("Join poll");
+            await viewer.page.getByText("Claim host", exact).waitFor();
+          }
+          const input = alice.input("Option title");
+          for (const choice of ["Soup", "Rice"]) {
+            await input.fill(choice);
+            await alice.commit(() => input.press("Enter"));
+          }
+          for (const viewer of viewers) {
+            await viewer.reload();
+            await viewer.page.getByRole("heading", {
+              name: "Rice",
+              exact: true,
+            }).waitFor();
+            expect(await viewer.page.locator("article h2").allTextContents())
+              .toEqual(["Soup", "Rice"]);
+          }
+          await input.pressSequentially("Noodles", { delay });
+          expect(await input.inputValue()).toBe("Noodles");
+          await alice.commit(() => input.press("Enter"));
+          const tally = (viewer: Viewer, green: number) =>
+            viewer.page.getByText(
+              `Noodles: ${green} green, 0 yellow, 0 red`,
+              exact,
+            ).waitFor();
+          for (const viewer of viewers) await tally(viewer, 0);
+          expect(await input.inputValue()).toBe("");
+          const option = bob.page.locator("article").filter({
+            has: bob.page.getByRole("heading", {
+              name: "Noodles",
+              exact: true,
+            }),
+          });
+          await bob.commit(() =>
+            option.getByRole("button", { name: "green" }).click()
+          );
+          for (const viewer of viewers) await tally(viewer, 1);
+          for (const viewer of viewers) {
+            await viewer.reload();
+            await tally(viewer, 1);
+            await viewer.page.getByText("Soup: 0 green, 0 yellow, 0 red", exact)
+              .waitFor();
+          }
+          await option.getByRole("button", { name: "green", pressed: true })
             .waitFor();
-        }
-        await option.getByRole("button", { name: "green", pressed: true })
-          .waitFor();
-      },
-    );
+          await Promise.all([page.close(), peer.close()]);
+          expect(errors).toEqual([]);
+        })
+      );
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
   }
 
   it("shares a new Lunch Poll option and keeps the second viewer's vote across reload", () =>
@@ -286,6 +319,11 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         debug,
         join(system, "home/main.tsx"),
       );
+      const profile = await compile(
+        join(dir, "profile"),
+        debug,
+        join(system, "profile/main.tsx"),
+      );
       const space = await install(
         join(dir, "test"),
         join(debug, "commonfabric-row-server"),
@@ -295,6 +333,7 @@ describe("parity-browser", { ignore: unitOnly }, () => {
         roomRows(false).filter((row) => row.relation === "cards"),
         2,
         home,
+        profile,
       );
       await space.seed((url) =>
         chrome(async (page) => {
@@ -383,7 +422,9 @@ describe("parity-browser", { ignore: unitOnly }, () => {
       await unavailable();
       await openProfile();
       await owner.page.getByText("No profiles yet.", exact).waitFor();
-      await owner.page.getByText("Self", exact).click();
+      await owner.commit(() => owner.page.getByText("Self", exact).click());
+      await owner.page.getByRole("heading", { name: "Journal", exact: true })
+        .waitFor();
       await owner.commit(() => owner.input("Journal entry").fill(name));
       await owner.click("Add entry");
       const entry = () => owner.page.getByText(name, exact).waitFor();

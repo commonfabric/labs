@@ -540,6 +540,90 @@ impl Live {
         }
     }
 
+    /// Projects one external instance from this space into a SpaceEngine world.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::directory) fn project_external_handle(
+        &self,
+        peer: &Peer,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        world: &mut commonfabric_core_exec::World,
+        session: &commonfabric_core_exec::cfc::Session,
+        edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
+        address: commonfabric_core_store::instances::ExternalInstance,
+        labels: &mut LabelDictionary,
+    ) -> Option<()> {
+        let (handle, interface, label) = edge;
+        let role = peer.access(self)?;
+        if !role.can_read() {
+            if peer.verified.live(now()).is_ok() {
+                world
+                    .project_sender(handle, &did(&peer.session.principal.0), labels)
+                    .ok()?;
+            }
+            return None;
+        }
+        let readers = super::super::views::members_label(self);
+        if readers.confidentiality.iter().any(Vec::is_empty) {
+            return None;
+        }
+        let audience = labels.intern(readers).ok()?;
+        *label = labels.observe(label, &audience).ok()?;
+        let target = self.instance_plan(peer, *address.instance.as_bytes(), None)?;
+        if target.existence != Default::default() {
+            return None;
+        }
+        let provider = Program::load(self, &target)?;
+        let pd = provider.declaration();
+        if !reader.accepts_slot(interface, &pd.plan) {
+            return None;
+        }
+        let mut execution = self.execution();
+        execution.capture = Some(Capture::Provider);
+        let current = execution.project_with(
+            peer.session.principal,
+            Some(peer),
+            *address.instance.as_bytes(),
+            &target,
+            true,
+            LabelDictionary::new(),
+            None,
+        )?;
+        let mut nested = self.compose_projection(peer, &target, true, current, 0)?;
+        let frame = nested.frame(target.hash)?;
+        let site = crate::exec_core::composition::ReferenceSite {
+            handle,
+            interface,
+            label: label.clone(),
+            audience: audience.clone(),
+            role,
+        };
+        frame
+            .project_reference(
+                reader,
+                site,
+                &pd,
+                &self.application.identity,
+                labels,
+                Some((&mut nested.labels, audience.clone())),
+                world,
+                session,
+            )
+            .ok()?;
+        if reader.reads_space_members() {
+            let members = commonfabric_core_exec::runtime::MemberSnapshot::project(
+                self.core.store(),
+                &did(&peer.session.principal.0),
+                labels,
+            )
+            .ok()?;
+            world.instance_members.insert(
+                handle,
+                (did(&peer.session.principal.0).as_str().into(), members),
+            );
+        }
+        Some(())
+    }
+
     fn project_provider(
         &self,
         peer: &Peer,

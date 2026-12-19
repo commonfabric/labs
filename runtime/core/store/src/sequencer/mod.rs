@@ -166,6 +166,8 @@ pub struct EventOverlay {
     pub plane_records: Vec<PlaneRecord>,
     /// Provisional class IDs referenced by this event's writes.
     pub classes: Vec<(LabelClassId, commonfabric_core_kernel::FactoredLabel)>,
+    /// External instance handles read from Home wishes and persisted by this event.
+    pub externals: Vec<crate::instances::ExternalInstance>,
     pub commit_decision: EventOutcome,
 }
 
@@ -185,6 +187,7 @@ impl EventOverlay {
             rule_firings: Vec::new(),
             plane_records: Vec::new(),
             classes: Vec::new(),
+            externals: Vec::new(),
             commit_decision,
         }
     }
@@ -1118,6 +1121,7 @@ impl<'a> Sequencer<'a> {
             }
             if overlay.commit_decision.applied() {
                 pending.classes.extend(overlay.classes);
+                pending.externals.extend(overlay.externals);
                 pending.remove_owned.extend(overlay.remove_owned);
                 pending.owned.extend(
                     overlay

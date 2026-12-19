@@ -371,24 +371,26 @@ export class DeviceIdentity {
   async issueReadsFor(
     delegate: string,
     prompt: RootPrompt,
-    record: RecordStatement,
     lifetimeMs = 86_400_000n,
   ) {
     if (!parseDid(delegate) || delegate === this.#principal) {
       throw new Error("Invalid persona delegate");
     }
-    const statement = await this.#withRoot(prompt, (key) => {
+    return await this.#withRoot(prompt, (key) => {
       const notBefore = this.#now();
       return encodeDelegation(issueDelegation(key, {
         kind: "reads-for",
         delegate,
         notBefore,
         expires: notBefore + lifetimeMs,
-        scope: { spaces: "all", role: "reader", verbs: [], further: false },
+        scope: {
+          spaces: [this.#principal],
+          role: "reader",
+          verbs: [],
+          further: false,
+        },
       }));
     });
-    await record("record-delegation", statement.slice());
-    return statement;
   }
 
   /** Binds an authenticated socket without exposing the device signing key. */

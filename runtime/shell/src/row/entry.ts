@@ -4,6 +4,7 @@ import {
   connectDevice,
   type Deployment,
   type DeviceConnection,
+  didFromDigest,
   mintPersona,
   mountPattern,
   type PatternAssets,
@@ -107,17 +108,22 @@ async function browserRuntime(
   let primary: DeviceConnection;
   let title: string | undefined;
   let pattern: Awaited<ReturnType<typeof mountPattern>>;
+  const inlinePatterns = new Map<
+    string,
+    NonNullable<Awaited<ReturnType<typeof mountPattern>>>
+  >();
   let unmount: (() => Promise<void>) | undefined;
   function release() {
     // An untouched preview needs its discard sent before the socket closes.
     const panel = unmount;
     unmount = undefined;
     panel?.().catch(report);
+    inlinePatterns.clear();
     const active = pattern;
     pattern = undefined;
     if (active) {
       const api = page.commonfabric;
-      if (api?.viewSettled === active.whenSettled) delete api.viewSettled;
+      if (api?.viewSettled) delete api.viewSettled;
       active.close().catch(report);
     }
   }
@@ -358,12 +364,11 @@ async function browserRuntime(
             pending = true;
           }
         }
-        const inlinePatterns = new Set<
-          NonNullable<Awaited<ReturnType<typeof mountPattern>>>
-        >();
         const whenAllSettled = async () => {
           await pattern?.whenSettled();
-          await Promise.all([...inlinePatterns].map((p) => p.whenSettled()));
+          await Promise.all(
+            [...inlinePatterns.values()].map((p) => p.whenSettled()),
+          );
         };
         const viewCallbacks = (heading?: HTMLElement) => ({
           onTitleChange(value: string | undefined) {
@@ -480,7 +485,6 @@ async function browserRuntime(
                 server,
                 rootDevice,
                 promptRoot,
-                record,
                 label,
               );
               const conn = rootDevice === device
@@ -540,9 +544,11 @@ async function browserRuntime(
               return undefined;
             }
             if (!active) return undefined;
-            inlinePatterns.add(active);
+            inlinePatterns.set(sub.space, active);
             return async () => {
-              inlinePatterns.delete(active);
+              if (inlinePatterns.get(sub.space) === active) {
+                inlinePatterns.delete(sub.space);
+              }
               await active.close();
             };
           },
@@ -556,10 +562,22 @@ async function browserRuntime(
           );
         }
       },
-      queryOutcome: (event) => primary.driver.queryOutcome(event),
+      async queryOutcome(event) {
+        if (inlinePatterns.has(event.space)) {
+          const conn = await connect(
+            didFromDigest(Uint8Array.fromHex(event.space)),
+          );
+          return await conn.driver.queryOutcome(event);
+        }
+        return await primary.driver.queryOutcome(event);
+      },
       report,
       send(bytes) {
-        return sendRowAction(bytes, pattern, primary.driver);
+        const message = decodeClientMessage(bytes);
+        const target = message.kind === "event"
+          ? inlinePatterns.get(message.space) ?? pattern
+          : pattern;
+        return sendRowAction(bytes, target, primary.driver);
       },
       discard() {
         release();

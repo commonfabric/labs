@@ -12,6 +12,7 @@ import {
 } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
+  decodeRows,
   FrameWriter,
   type Genesis,
   readSpaceArguments,
@@ -368,62 +369,66 @@ async function publishedRoot(
   return release;
 }
 
-/** Finds the latest active release for `lineage` in `source` when no instance exists there. */
-async function latestPublishedRoot(
+/** Waits for a follow row in view 17 to stage a release number. */
+async function stagedReleaseNumber(
   driver: DeviceConnection["driver"],
-  source: string,
   lineage: string,
-): Promise<{ planHash: string; release: NonNullable<Room["release"]> }> {
+  source: string,
+  publisher: string,
+): Promise<string> {
   const instance = await driver.spaceInstance();
-  const api = await driver.describe(instance);
-  const args = new FrameWriter("payload");
-  args.u32(1);
-  writeValue(args, bytes(lineage));
-  let previous: SignedStatement | undefined;
-  let planHash: string | undefined;
-  let release: Room["release"];
-  let number = 0n;
-  for await (
-    const row of reviewRows(driver, api, instance, 16, args.finish())
-  ) {
-    const value = row.fields.get(1)?.value;
-    const recorded = row.fields.get(2)?.value;
-    if (value?.kind !== "bytes" || recorded?.kind !== "int") {
-      throw new Error("Invalid publication");
+  const description = await driver.describe(instance);
+  const sub = 1;
+  let index = driver.messages.length;
+  const first = await driver.subscribe(sub, undefined, { instance, view: 17 });
+  if (first.kind !== "first") throw new Error("Follows unavailable");
+  let followId: string | undefined;
+  try {
+    while (true) {
+      const message = await driver.receive(index++);
+      if (
+        message.kind !== "first" &&
+        (message.kind !== "frame" ||
+          !message.deltas.some((d) => d.subId === sub))
+      ) continue;
+      const rows = decodeRows(message, sub, description);
+      if (rows.hasMore) throw new Error("Incomplete follows");
+      for (const edit of rows.edits) {
+        if (edit.kind !== "update") continue;
+        if (!followId) {
+          const active = edit.fields.get(3)?.value;
+          const id = edit.fields.get(4)?.value;
+          const from = edit.fields.get(5)?.value;
+          const pub = edit.fields.get(6)?.value;
+          if (
+            active?.kind === "bool" && active.value &&
+            id?.kind === "bytes" && id.value.toHex() === lineage &&
+            from?.kind === "bytes" && from.value.toHex() === source &&
+            pub?.kind === "bytes" && pub.value.toHex() === publisher
+          ) {
+            followId = edit.id;
+          }
+        }
+        if (!followId || edit.id !== followId) continue;
+        const active = edit.fields.get(3)?.value;
+        if (active?.kind === "bool" && !active.value) {
+          throw new Error("Follow withdrawn");
+        }
+        const state = edit.fields.get(17)?.value;
+        if (state?.kind !== "text" || state.value === "unavailable") continue;
+        const number = edit.fields.get(22)?.value;
+        if (state.value !== "staged" || number?.kind !== "bytes") {
+          throw new Error("Published system pattern release unavailable");
+        }
+        return number.value.toHex();
+      }
+      if (message.kind === "first" && !followId) {
+        throw new Error("Missing release follow");
+      }
     }
-    const signed = decodeStatement(value.value);
-    const s = signed.statement;
-    if (
-      !("action" in s) || s.sourceSpace !== source ||
-      s.lineage.toHex() !== lineage
-    ) {
-      throw new Error("Unexpected publication");
-    }
-    verifyStatement(signed, previous, s.publisher, recorded.value);
-    previous = signed;
-    if (s.action.kind === "release") {
-      number = s.number;
-      planHash = s.action.plan.toHex();
-      const position = new FrameWriter("payload");
-      position.u64(number);
-      release = {
-        publisher: spaceDigest(s.publisher),
-        number: position.finish().toHex(),
-      };
-    } else if (
-      s.action.kind === "deprecate" ||
-      (s.action.kind === "retract" && s.action.target === number)
-    ) {
-      planHash = undefined;
-      release = undefined;
-    } else if (s.action.kind === "hand-over" && release) {
-      release.publisher = spaceDigest(s.action.successor);
-    }
+  } finally {
+    driver.unsubscribe(sub);
   }
-  if (!planHash || !release) {
-    throw new Error("Published system pattern release unavailable.");
-  }
-  return { planHash, release };
 }
 
 async function roomProposal(
@@ -443,19 +448,16 @@ async function roomProposal(
     if (!deploymentIdentity) {
       throw new Error("Deployment identity required for system lineage root.");
     }
-    const { driver } = await connect(deploymentIdentity);
-    const { planHash, release } = await latestPublishedRoot(
-      driver,
-      deploymentIdentity,
-      input.root,
-    );
     return {
       act: "create",
       origin,
       source: `cf://${location.host}/${deploymentIdentity}/~space`,
-      planHash,
+      planHash: "",
       lineage: input.root,
-      release,
+      release: {
+        publisher: spaceDigest(deploymentIdentity),
+        number: "",
+      },
       subjects: grants,
       bindings: inputs,
       genesis: newSpace(principal, input.root),
@@ -500,7 +502,7 @@ async function install(
   let installed = false;
   for await (const field of catalog(connection, 8)) {
     if (field(1) !== lineage) continue;
-    if (field(2) !== planHash) throw new Error("Room plan changed");
+    if (planHash && field(2) !== planHash) throw new Error("Room plan changed");
     installed = true;
   }
   if (!installed && release) {
@@ -526,10 +528,16 @@ async function install(
         id("follow"),
       );
     }
+    const number = release.number || await stagedReleaseNumber(
+      driver,
+      lineage,
+      spaceDigest(source),
+      release.publisher,
+    );
     await admin(
       connection,
       27,
-      fields([1, bytes(lineage)], [2, bytes(release.number)]),
+      fields([1, bytes(lineage)], [2, bytes(number)]),
       id("apply"),
     );
   } else if (!installed) {
@@ -575,7 +583,9 @@ async function install(
     );
   }
   const root = await resolve(connect, address);
-  if (root.api.lineage !== lineage || root.api.planHash !== planHash) {
+  if (
+    root.api.lineage !== lineage || (planHash && root.api.planHash !== planHash)
+  ) {
     throw new Error("Room root changed");
   }
   return address;
