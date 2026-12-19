@@ -3297,6 +3297,74 @@ fn consecutive_incremental_reconnects_retire_the_previous_live_request() {
 }
 
 #[test]
+fn a_replacement_after_repeated_catch_up_keeps_the_resumed_request_live() {
+    let (mut core, mut first) = incremental_reconnect();
+    core.frame(catch_up(5, 1, 3)).unwrap();
+    let mut sibling = first.clone();
+    sibling.subscription.id = 2;
+    sibling.subscription.instance = vec![3];
+    sibling.sequence = 6;
+    sibling.session.id = vec![3];
+    sibling.request_id = 3;
+    core.first(sibling).unwrap();
+
+    first.sequence = 7;
+    first.session.id = vec![3];
+    first.request_id = 3;
+    core.first(first).unwrap();
+}
+
+#[test]
+fn interrupted_incremental_reconnect_accepts_the_sibling_that_resumed_first() {
+    let (mut core, mut first, mut sibling) = mounted_siblings();
+    core.frame(catch_up(3, 1, 2)).unwrap(); // S2 resumes A only.
+    core.frame(catch_up(4, 2, 3)).unwrap(); // S3 resumes B before A.
+    core.frame(catch_up(5, 1, 4)).unwrap();
+
+    first.sequence = 6;
+    first.space_position = 6;
+    first.session.id = vec![2];
+    first.request_id = 2;
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+
+    sibling.sequence = 6;
+    sibling.space_position = 6;
+    sibling.request_id = 3;
+    assert_eq!(core.first(sibling.clone()), Err(Refusal::InvalidInput));
+    sibling.session.id = vec![3];
+    let mut changed = sibling.clone();
+    changed.subscription.window.count = Some(1);
+    assert_eq!(core.first(changed), Err(Refusal::InvalidInput));
+    core.first(sibling).unwrap();
+
+    // Binding S3 through B keeps A's resumed request live.
+    first.sequence = 7;
+    first.request_id = 4;
+    for stale in [1, 2] {
+        first.session.id = vec![stale];
+        assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    }
+    first.session.id = vec![3];
+    core.first(first).unwrap();
+    core.unsubscribe_session(&[3]).unwrap();
+}
+
+#[test]
+fn incremental_reconnect_rejects_the_retired_session_for_every_first() {
+    let (mut core, mut first) = incremental_reconnect();
+    first.session.id = vec![1];
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    first.request_id = 3;
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    first.subscription.id = 3;
+    first.subscription.instance = vec![4];
+    first.request_id = 1;
+    assert_eq!(core.first(first.clone()), Err(Refusal::InvalidInput));
+    first.session.id = vec![2];
+    core.first(first).unwrap();
+}
+
+#[test]
 fn a_waiting_sibling_can_start_a_new_session_before_recovery_finishes() {
     let (mut core, mut first, mut sibling) = mounted_siblings();
     first.sequence = 3;
