@@ -689,14 +689,13 @@ mod tests {
 
     #[tokio::test]
     async fn https_requires_a_trusted_server_before_sending_the_request() {
-        let cert = CertificateDer::from_pem_slice(include_bytes!(
-            "../../../../memory/test/fixtures/routed-tls/localhost.crt"
-        ))
-        .unwrap();
-        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
-            "../../../../memory/test/fixtures/routed-tls/localhost.key"
-        ))
-        .unwrap();
+        // The loopback listener's certificate and key are public test data.
+        let cert =
+            CertificateDer::from_pem_slice(include_bytes!("../../tests/fixtures/localhost.crt"))
+                .unwrap();
+        let key =
+            PrivateKeyDer::from_pem_slice(include_bytes!("../../tests/fixtures/localhost.key"))
+                .unwrap();
         let server = ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .unwrap()
