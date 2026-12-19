@@ -11,6 +11,7 @@ import { roomRows } from "../scripts/bench-chat.ts";
 import { compile, install, tools } from "../scripts/bench-install.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
+import { testBinDir } from "../scripts/native-fixture.ts";
 import type { SeedRow } from "../scripts/fabrichat-browser.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
 import { bindFixture, chrome, root, unitOnly, withShell } from "./browser.ts";
@@ -134,8 +135,8 @@ async function exercise(
         }
       }, ["--disable-updater-scheduler"]), {
       ROW_FIXTURE_SERVER: join(
-        workspace,
-        "runtime/core/target/debug/commonfabric-row-server",
+        testBinDir(),
+        "commonfabric-row-server",
       ),
     });
   } finally {
@@ -157,27 +158,27 @@ describe("parity-browser", { ignore: unitOnly }, () => {
   async function lunchPoll(delay: number) {
     const dir = await Deno.makeTempDir();
     try {
-      const debug = join(workspace, "runtime/core/target/debug");
+      const bin = testBinDir();
       const system = join(workspace, "patterns/system");
-      const assets = await tools(dir, debug);
+      const assets = await tools(dir, bin);
       const app = await compile(
         join(dir, "poll"),
-        debug,
+        bin,
         join(workspace, "patterns/apps/lunch-poll/main.tsx"),
       );
       const home = await compile(
         join(dir, "home"),
-        debug,
+        bin,
         join(system, "home/main.tsx"),
       );
       const profile = await compile(
         join(dir, "profile"),
-        debug,
+        bin,
         join(system, "profile/main.tsx"),
       );
       const space = await install(
         join(dir, "test"),
-        join(debug, "commonfabric-row-server"),
+        join(bin, "commonfabric-row-server"),
         0,
         assets,
         app,
@@ -307,28 +308,28 @@ describe("parity-browser", { ignore: unitOnly }, () => {
   it("delivers a FabriChat message in a new room and restores it on reload", async () => {
     const dir = await Deno.makeTempDir();
     try {
-      const debug = join(workspace, "runtime/core/target/debug");
+      const bin = testBinDir();
       const system = join(workspace, "patterns/system");
-      const assets = await tools(dir, debug);
+      const assets = await tools(dir, bin);
       const app = await compile(
         join(dir, "room"),
-        debug,
+        bin,
         join(system, "fabrichat/main.tsx"),
         system,
       );
       const home = await compile(
         join(dir, "home"),
-        debug,
+        bin,
         join(system, "home/main.tsx"),
       );
       const profile = await compile(
         join(dir, "profile"),
-        debug,
+        bin,
         join(system, "profile/main.tsx"),
       );
       const space = await install(
         join(dir, "test"),
-        join(debug, "commonfabric-row-server"),
+        join(bin, "commonfabric-row-server"),
         0,
         assets,
         app,

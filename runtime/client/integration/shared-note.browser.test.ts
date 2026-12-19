@@ -11,6 +11,7 @@ import { provision } from "../demo/serve.ts";
 import type { SessionSigners } from "../demo/session.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
+import { testBinDir } from "../scripts/native-fixture.ts";
 import {
   authenticateSocket,
   sessionSocket,
@@ -38,8 +39,7 @@ import { receive } from "./directory.ts";
 const workspace = fromFileUrl(root);
 const server = () =>
   join(
-    Deno.env.get("CARGO_TARGET_DIR") ?? join(workspace, "runtime/core/target"),
-    "debug",
+    testBinDir(),
     "commonfabric-row-server",
   );
 const exact = { exact: true };

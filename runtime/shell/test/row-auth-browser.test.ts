@@ -64,7 +64,10 @@ async function withOwner(
     const target = Deno.env.get("CF_TARGET") ??
       Deno.env.get("CARGO_TARGET_DIR") ??
       fromFileUrl(new URL("runtime/core/target", root));
-    const cli = join(target, "debug/cf");
+    const cli = join(
+      Deno.env.get("CF_TEST_BIN_DIR") ?? join(target, "debug"),
+      "cf",
+    );
     const key = join(dir, "owner.key");
     const { did } = JSON.parse(await run(cli, ["keygen", key]));
     const port = Deno.env.get("CF_TEST_PORT") ?? "0";

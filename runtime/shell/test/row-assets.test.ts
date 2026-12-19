@@ -1,6 +1,7 @@
 /** Exercises the packaged shell on the native directory without an HTTP relay. */
 
 import { expect } from "@std/expect";
+import { copy } from "@std/fs/copy";
 import { fromFileUrl, join } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
@@ -133,6 +134,15 @@ async function checkAssets(origin: string, manifest: BuildManifest) {
 /** Pins a disposable build of the shell and its native executables. */
 async function build(dir: string) {
   const assets = join(dir, "public");
+  const bin = Deno.env.get("CF_TEST_BIN_DIR");
+  if (bin) {
+    await copy(join(bin, "row-assets"), assets);
+    return {
+      assets,
+      binary: (name: string) => join(bin, name),
+      release: undefined,
+    };
+  }
   const result = await runDenoCommandWithTemporaryLock({
     root: fromFileUrl(root),
     args: (

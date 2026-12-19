@@ -176,14 +176,16 @@ export async function build(
     "wasm/build-browser.sh",
     resolve(assets, wasm),
   );
-  await run(
-    core,
-    "cargo",
-    "build",
-    "--locked",
-    "-p",
-    "commonfabric-core-server",
-  );
+  if (!Deno.env.has("CF_TEST_BIN_DIR")) {
+    await run(
+      core,
+      "cargo",
+      "build",
+      "--locked",
+      "-p",
+      "commonfabric-core-server",
+    );
+  }
   const { js: bundle, worker, map } = await buildShell(browserEntry);
   const binary = await Deno.readFile(resolve(assets, wasm));
   // Bind the static entry to the dedicated worker and its Wasm before

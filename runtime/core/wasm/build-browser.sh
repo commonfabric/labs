@@ -7,6 +7,13 @@ if [[ $# != 1 ]]; then
   exit 2
 fi
 
+# The browser suites use the module published by row-assets in this job.
+# Each fixture owns its copy, including tests that replace browser assets.
+if [[ -n ${CF_TEST_BROWSER_WASM:-} ]]; then
+  cp "$CF_TEST_BROWSER_WASM" "$1"
+  exit 0
+fi
+
 logical_core=$(cd "$(dirname "$0")/.." && pwd -L)
 core=$(cd "$logical_core" && pwd -P)
 target="${CARGO_TARGET_DIR:-$core/target}/browser"

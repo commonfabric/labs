@@ -9,6 +9,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { commitGesture, transfers } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
+import { testBinDir } from "../scripts/native-fixture.ts";
 import { provision } from "../demo/serve.ts";
 import { chrome, root, unitOnly, withShell } from "./browser.ts";
 import { type Wire, withProxy } from "./wire.ts";
@@ -200,7 +201,7 @@ describe("compiled instances", { ignore: unitOnly }, () => {
         resources,
         [{ dir: folder }],
         folder,
-        new URL("runtime/core/target/debug/commonfabric-row-server", root),
+        join(testBinDir(), "commonfabric-row-server"),
       );
       await chrome(async (page) => {
         const seed = (await Deno.readFile(join(folder, "viewer-0.seed")))

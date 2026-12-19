@@ -77,15 +77,11 @@ function commandLine(dir: string, key: string): Surface {
 
       /** Invokes the checkout's pinned binary and requires a JSON response. */
       async function cli(...args: string[]) {
-        const result = await new Deno.Command("cargo", {
+        const bin = Deno.env.get("CF_TEST_BIN_DIR");
+        const result = await new Deno.Command(bin ? join(bin, "cf") : "cargo", {
           cwd: new URL("../../core/", import.meta.url),
           args: [
-            "run",
-            "--locked",
-            "--quiet",
-            "--bin",
-            "cf",
-            "--",
+            ...bin ? [] : ["run", "--locked", "--quiet", "--bin", "cf", "--"],
             "--server",
             server,
             "--key",
