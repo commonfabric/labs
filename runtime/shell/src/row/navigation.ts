@@ -102,8 +102,8 @@ export const shellStyles = `
   > main:not(.row-panel):has(
     > cf-theme > cf-iframe,
     > cf-theme > cf-theme > cf-iframe,
-    > cf-theme > :where(div, cf-vstack):only-child > cf-iframe,
-    > cf-theme > cf-theme > :where(div, cf-vstack):only-child > cf-iframe
+    > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe,
+    > cf-theme > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe
   ) {
     padding-block:12px
   }
@@ -116,14 +116,14 @@ export const shellStyles = `
   }
   > main:not(.row-panel) {
     & :where(cf-iframe) { min-height:min(28rem, 65dvh) }
-    & > cf-theme > :where(div, cf-vstack):only-child:has(> cf-iframe),
-    & > cf-theme > cf-theme > :where(div, cf-vstack):only-child:has(> cf-iframe) {
+    & > cf-theme > :where(cf-vstack, div:only-child):has(> cf-iframe),
+    & > cf-theme > cf-theme > :where(cf-vstack, div:only-child):has(> cf-iframe) {
       flex:1 0 auto; display:flex; flex-direction:column; min-height:0
     }
     & > cf-theme > cf-iframe,
     & > cf-theme > cf-theme > cf-iframe,
-    & > cf-theme > :where(div, cf-vstack):only-child > cf-iframe,
-    & > cf-theme > cf-theme > :where(div, cf-vstack):only-child > cf-iframe {
+    & > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe,
+    & > cf-theme > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe {
       flex:1 0 0; min-height:max(min(28rem, 65dvh), calc(100dvh - 11rem))
     }
   }
