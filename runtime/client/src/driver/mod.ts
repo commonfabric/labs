@@ -482,19 +482,22 @@ export class RowDriver {
       | "heldPlanHashes"
     >
   > = {}) {
+    const space = options.space ?? this.#space;
     const request: SubscribeMessage = {
       kind: "subscribe",
       subId,
       requestId: ++this.#request,
-      space: this.#space,
       instance: options.instance ?? this.root.instanceId,
       view: options.view ?? this.root.rootViewId,
       parameters: new Uint8Array(),
       window: { cursor: new Uint8Array(), count: 50 },
-      heldPlanHashes: positions && this.#root ? [this.#root.planHash] : [],
+      heldPlanHashes: positions && this.#root && space === this.#space
+        ? [this.#root.planHash]
+        : [],
       includeChanges: false,
       positions,
       ...options,
+      space,
     };
     const reply = await this.#view(request);
     const next = reply.kind === "first"

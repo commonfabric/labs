@@ -186,7 +186,11 @@ export async function displayPanels(
   let currentLink: HTMLAnchorElement | undefined;
 
   function labelSpace(link: HTMLAnchorElement, value?: string) {
-    link.textContent = value?.trim() || "Space · " + link.title.slice(-6);
+    // A menu read can finish after the root starts publishing titles.
+    const label = liveRootTitle && link === currentLink
+      ? title.textContent
+      : value;
+    link.textContent = label?.trim() || "Space · " + link.title.slice(-6);
   }
 
   // A closed picker and rows below its scroll window need no reads. The
@@ -273,12 +277,10 @@ export async function displayPanels(
         destination.title = space.did;
         destination.dir = "auto";
         const saved = space.name.trim();
-        if (!saved && space.did === did && liveRootTitle) {
-          currentLink = destination;
-          labelSpace(destination, title.textContent);
-        } else {
-          labelSpace(destination, saved);
-          if (!saved) titles.observe(destination);
+        if (!saved && space.did === did) currentLink = destination;
+        labelSpace(destination, saved);
+        if (!saved && !(liveRootTitle && destination === currentLink)) {
+          titles.observe(destination);
         }
         if (space.did === did) {
           destination.setAttribute("aria-current", "location");
@@ -380,9 +382,10 @@ export async function displayPanels(
     if (!state.panel && ui && mount) {
       liveRootTitle = address === root(did) &&
         description.exports.some((e) => e.kind === "title");
+      if (liveRootTitle && currentLink) titles.unobserve(currentLink);
       await mount(app, ui, (value) => {
         title.textContent = value || "";
-        if (currentLink) labelSpace(currentLink, value);
+        if (liveRootTitle && currentLink) labelSpace(currentLink);
       });
       return;
     }
