@@ -5991,6 +5991,241 @@ fn invalid_guest_declarations_are_refused() {
 }
 
 #[test]
+fn guest_script_must_be_a_classic_browser_script() {
+    for (case, script, expected) in [
+        (
+            "esm import",
+            "import { connect } from \"@commonfabric/pattern-language/guest\";\nconnect();",
+            "classic browser script",
+        ),
+        (
+            "esm export",
+            "export const ready = true;",
+            "classic browser script",
+        ),
+        (
+            "top-level await",
+            "const conn = await Promise.resolve(1);",
+            "classic browser script",
+        ),
+        (
+            "import.meta",
+            "console.log(import.meta.url);",
+            "classic browser script",
+        ),
+        (
+            "typescript syntax",
+            "const count: number = 1;",
+            "classic browser script",
+        ),
+        (
+            "duplicate binding",
+            "let x = 1; let x = 2;",
+            "valid classic JavaScript",
+        ),
+        (
+            "invalid regex",
+            "const re = /(/;",
+            "valid classic JavaScript",
+        ),
+        (
+            "syntax error",
+            "function broken( {",
+            "valid classic JavaScript",
+        ),
+        (
+            "html comment opener",
+            "const marker = \"<!--\";",
+            "HTML comment openers",
+        ),
+        ("nul byte", "const bad = \"\0\";", "NUL bytes"),
+    ] {
+        let mut req = guest_request();
+        req.modules.insert("guest.js".into(), script.into());
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("expected {case} to be rejected");
+        };
+        assert!(
+            errors.iter().any(|e| {
+                e.file == "guest.js" && e.rule == "PLAN-104" && e.message.contains(expected)
+            }),
+            "{case}: unexpected diagnostics {errors:?}"
+        );
+    }
+
+    // Non-UTF-8 guest scripts remain rejected under PLAN-104.
+    {
+        let mut req = guest_request();
+        req.modules.insert(
+            "guest.js".into(),
+            commonfabric_core_ir::bundle::source_text("guest.js", &[0xff, 0xfe]).unwrap(),
+        );
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("expected non-UTF-8 guest script to be rejected");
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.file == "guest.js" && e.rule == "PLAN-104"),
+            "unexpected diagnostics {errors:?}"
+        );
+    }
+
+    // Deeply nested guest scripts, operator chains, and exhausted work budgets respect PLAN-94 (D16).
+    for (case, script) in [
+        (
+            "deep parens",
+            format!("{}1{}", "(".repeat(200), ")".repeat(200)),
+        ),
+        (
+            "chained comparisons",
+            format!("let x = 0{};", "<1".repeat(300)),
+        ),
+        (
+            "chained greater-than comparisons",
+            format!("let x = 0{};", ">1".repeat(300)),
+        ),
+        (
+            "chained divisions",
+            format!("let x = 1{};", "/2".repeat(300)),
+        ),
+        (
+            "chained remainders",
+            format!("let x = 1{};", "%2".repeat(300)),
+        ),
+        (
+            "chained bitwise xor",
+            format!("let x = 1{};", "^2".repeat(300)),
+        ),
+        (
+            "chained object additions",
+            format!("let x = a{};", "+{}".repeat(300)),
+        ),
+        (
+            "chained template additions",
+            format!("let x = a{};", "+`${1}`".repeat(300)),
+        ),
+        (
+            "multiline trailing operator chain",
+            format!("let x = 0{};", " +\n1".repeat(300)),
+        ),
+        (
+            "multiline leading operator chain",
+            format!("let x = 0{};", "\n+ 1".repeat(300)),
+        ),
+    ] {
+        let mut req = guest_request();
+        req.modules.insert("guest.js".into(), script);
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("expected {case} to be rejected");
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.file == "guest.js" && e.rule == "D16"),
+            "{case}: unexpected diagnostics {errors:?}"
+        );
+    }
+    {
+        let mut req = guest_request();
+        req.limits.work_budget = 6_000;
+        req.modules
+            .insert("guest.js".into(), "var x = 1;\n".repeat(400));
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("expected guest script to respect work budget");
+        };
+        assert!(
+            errors.iter().any(|e| e.rule == "D16"),
+            "unexpected diagnostics {errors:?}"
+        );
+    }
+    {
+        // Work budget exhaustion during the module/TS probe propagates D16 rather than falling back.
+        let probe_script = format!("const a: number = 1;\n{}", "var x = 1;\n".repeat(400));
+        let mut sufficient = guest_request();
+        sufficient
+            .modules
+            .insert("guest.js".into(), probe_script.clone());
+        let CompileResponse::Rejected(plan_errors) = compile_in_process(&sufficient) else {
+            panic!("expected TS guest script with default budget to be rejected");
+        };
+        assert!(
+            plan_errors.iter().any(|e| e.file == "guest.js"
+                && e.rule == "PLAN-104"
+                && e.message.contains("classic browser script")),
+            "unexpected diagnostics with sufficient budget: {plan_errors:?}"
+        );
+
+        let mut req = guest_request();
+        req.limits.work_budget = 10_000;
+        req.modules.insert("guest.js".into(), probe_script);
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("expected work-budget exhaustion during module probe to be rejected");
+        };
+        assert!(
+            errors.iter().any(|e| e.file == "guest.js"
+                && e.rule == "D16"
+                && e.message.contains("work budget")),
+            "unexpected diagnostics {errors:?}"
+        );
+    }
+
+    let asi_statements = "globalThis.answer = 1\n".repeat(160);
+    let asi_in_block = format!("function init() {{\n{asi_statements}}}\ninit()\n");
+    let asi_postfix_inc = format!("let x = 0\n{}", "x++\n".repeat(300));
+    let asi_prefix_inc = format!("let x = 0\n{}", "++x\n".repeat(300));
+    let asi_postfix_dec = format!("let x = 0\n{}", "x--\n".repeat(300));
+    let asi_prefix_dec = format!("let x = 0\n{}", "--x\n".repeat(300));
+    let many_blank_lines = format!("let x = 1{}let y = 2", "\n".repeat(20_000));
+    for (_case, script) in [
+        (
+            "bundled classic iife",
+            "(() => { const label = \"import { connect } from 'x'\"; // export default\nconsole.log(label); })();",
+        ),
+        (
+            "strict mode and valid regex",
+            "\"use strict\"; const re = /[a-z]+/gi; console.log(re.test('ok'));",
+        ),
+        (
+            "legal duplicate var and dynamic import syntax",
+            "var x = 1; var x = 2; function load(p) { return import(p); }",
+        ),
+        ("semicolon-free ASI statements", asi_statements.as_str()),
+        (
+            "semicolon-free ASI statements inside block",
+            asi_in_block.as_str(),
+        ),
+        (
+            "semicolon-free postfix increments",
+            asi_postfix_inc.as_str(),
+        ),
+        ("semicolon-free prefix increments", asi_prefix_inc.as_str()),
+        (
+            "semicolon-free postfix decrements",
+            asi_postfix_dec.as_str(),
+        ),
+        ("semicolon-free prefix decrements", asi_prefix_dec.as_str()),
+        ("long run of blank lines", many_blank_lines.as_str()),
+        (
+            "real guest-counter bundle",
+            include_str!("../../../../patterns/examples/guest-counter/guest.js"),
+        ),
+        (
+            "real guest-list bundle",
+            include_str!("../../../../patterns/examples/guest-list/guest.js"),
+        ),
+        (
+            "large showcase bundle (407 KB)",
+            include_str!("../../../../patterns/showcase/iframe-impossible-machine/guest.js"),
+        ),
+    ] {
+        let mut req = guest_request();
+        req.modules.insert("guest.js".into(), script.into());
+        let _ = accepted(&req);
+    }
+}
+
+#[test]
 fn t_lang_29_guest_board() {
     let mut req = guest_request();
     let source = GUEST

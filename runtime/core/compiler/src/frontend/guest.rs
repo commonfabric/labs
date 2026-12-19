@@ -166,6 +166,137 @@ impl Declaration {
             bindings: vec![],
         })
     }
+
+    /// Verifies that the declared guest script parses as a classic browser
+    /// script, matching the inline `<script>` tag hosts build at runtime.
+    pub(crate) fn validate_script(
+        &self,
+        modules: &BTreeMap<String, String>,
+        limits: crate::Limits,
+        budget: &mut Budget,
+    ) -> Result<(), Diagnostic> {
+        let error = |msg: &str| Diagnostic::error(&self.script, "PLAN-104", msg);
+        let text = modules
+            .get(&self.script)
+            .ok_or_else(|| error("missing guest file"))?;
+        let bytes =
+            bundle::source_bytes(&self.script, text).map_err(|_| error("invalid file bytes"))?;
+        let source =
+            str::from_utf8(&bytes).map_err(|_| error("guest document and script must be UTF-8"))?;
+        if let Some(offset) = source.find('\0').or_else(|| source.find("<!--")) {
+            return Err(Diagnostic::at(
+                &self.script,
+                source,
+                offset,
+                "PLAN-104",
+                "guest script cannot contain NUL bytes or HTML comment openers (`<!--`)",
+            ));
+        }
+        crate::limits::check_guest_nesting(&self.script, source, limits)?;
+
+        let options = ParseOptions {
+            parse_regular_expression: true,
+            ..ParseOptions::default()
+        };
+        let arena = Allocator::default();
+        let parsed = Parser::new(&arena, source, SourceType::script())
+            .with_options(options)
+            .parse();
+        #[cfg(feature = "oxc-0-158")]
+        let (parse_errors, builder) = (
+            parsed.diagnostics,
+            SemanticBuilder::new_compiler().with_build_nodes(true),
+        );
+        #[cfg(not(feature = "oxc-0-158"))]
+        let (parse_errors, builder) = (
+            parsed.errors,
+            SemanticBuilder::new().with_check_syntax_error(true),
+        );
+        let module_error = "guest script runs as a classic browser script, not an ES module or TypeScript file; bundle guest.ts into guest.js with `deno bundle --platform browser --minify` (or `--format iife`)";
+        let parses_as = |ty, budget: &mut Budget| -> Result<bool, Diagnostic> {
+            budget.charge(&self.script, source.len())?;
+            let alt_arena = Allocator::default();
+            let alt = Parser::new(&alt_arena, source, ty)
+                .with_options(options)
+                .parse();
+            #[cfg(feature = "oxc-0-158")]
+            let (alt_parse_ok, alt_builder) = (
+                alt.diagnostics.is_empty(),
+                SemanticBuilder::new_compiler().with_build_nodes(true),
+            );
+            #[cfg(not(feature = "oxc-0-158"))]
+            let (alt_parse_ok, alt_builder) = (
+                alt.errors.is_empty(),
+                SemanticBuilder::new().with_check_syntax_error(true),
+            );
+            if !alt_parse_ok {
+                return Ok(false);
+            }
+            let alt_sem = alt_builder.build(&alt.program);
+            budget.charge(&self.script, alt_sem.semantic.nodes().len())?;
+            #[cfg(feature = "oxc-0-158")]
+            {
+                Ok(alt_sem.diagnostics.is_empty())
+            }
+            #[cfg(not(feature = "oxc-0-158"))]
+            {
+                Ok(alt_sem.errors.is_empty())
+            }
+        };
+        if let Some(err) = parse_errors.first() {
+            let offset = diagnostic_offset!(err);
+            let message =
+                if parses_as(SourceType::mjs(), budget)? || parses_as(SourceType::ts(), budget)? {
+                    module_error.to_string()
+                } else {
+                    format!("guest script must be valid classic JavaScript: {err}")
+                };
+            return Err(Diagnostic::at(
+                &self.script,
+                source,
+                offset,
+                "PLAN-104",
+                message,
+            ));
+        }
+        if let Some(span) = parsed.program.body.iter().find_map(|stmt| match stmt {
+            crate::ast_lib::ast::Statement::ImportDeclaration(d) => Some(d.span),
+            crate::ast_lib::ast::Statement::ExportAllDeclaration(d) => Some(d.span),
+            crate::ast_lib::ast::Statement::ExportDefaultDeclaration(d) => Some(d.span),
+            crate::ast_lib::ast::Statement::ExportNamedDeclaration(d) => Some(d.span),
+            _ => None,
+        }) {
+            return Err(Diagnostic::at(
+                &self.script,
+                source,
+                span.start as usize,
+                "PLAN-104",
+                module_error,
+            ));
+        }
+        let semantic = builder.build(&parsed.program);
+        budget.charge(&self.script, semantic.semantic.nodes().len())?;
+        #[cfg(feature = "oxc-0-158")]
+        let sem_errors = semantic.diagnostics;
+        #[cfg(not(feature = "oxc-0-158"))]
+        let sem_errors = semantic.errors;
+        if let Some(err) = sem_errors.first() {
+            let offset = diagnostic_offset!(err);
+            let message = if parses_as(SourceType::mjs(), budget)? {
+                module_error.to_string()
+            } else {
+                format!("guest script must be valid classic JavaScript: {err}")
+            };
+            return Err(Diagnostic::at(
+                &self.script,
+                source,
+                offset,
+                "PLAN-104",
+                message,
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn declarations(
