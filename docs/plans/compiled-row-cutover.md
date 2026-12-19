@@ -120,12 +120,17 @@ fixtures and agreement across Rust, the browser and the authoring tools.
        bytes and addresses used by retained plans and blobs, including
        deleted values required for rewind. Test replay across upgrades and
        refusal before commit when a required decoder is unavailable.
-4. [ ] Use one identity-independent key rule, including signed zero (LANG-2).
+4. [ ] Apply the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
+       in plain evaluation (LANG-2). Reconcile compound keys with the
+       operation library's scalar input restriction. Replay the Map and
+       Set vectors in native and WebAssembly builds.
 5. [ ] Match engine immutability in the JavaScript reference evaluator (LANG-5).
 6. [ ] Round-trip nonfinite numbers, signed zero, large integers, text,
        bytes and references through the native client (CONN-2).
-7. [ ] Put the authoritative value definitions in module 05.
-8. [ ] Define equality and ordering once and share conformance cases (CORE-91).
+7. [ ] Complete the value inventory in module 05 with per-type encodings,
+       limits and handling of unknown types.
+8. [ ] Cover every admitted order key with comparisons across scans,
+       indexes and windows, including ties and missing fields (CORE-91).
 9. [ ] Specify mixed sends, verb failure details and result checking for
        `once<Result>` across patterns (CORE-102, LANG-136).
 

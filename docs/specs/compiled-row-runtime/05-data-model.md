@@ -37,6 +37,37 @@ The following cases use an optional, nullable string field called `note`.
   an empty string never share an identity. See LANG-96 for authoring,
   CORE-105 for execution and STORE-81 for the layout.
 
+### Value equality and keys
+
+A stored number retains the sign of zero (CORE-83). Comparison uses
+the rule for the operation. For example, setting the key `-0` and
+then the key `0` replaces one entry in place. Storing `-0` as the
+entry's value preserves its sign. Inspecting a key must leave the
+original operand intact.
+
+| Operation on two numbers | `0` and `-0` | Two NaNs |
+| --- | --- | --- |
+| Strict equality or `indexOf` | Equal | Unequal |
+| `includes`, Map and Set keys, grouping and distinct values | Equal | Equal |
+| Numeric index order (CORE-91) | Tie | Tie |
+| Canonical binary64 payload (CORE-83) | Different | Same canonical NaN |
+
+The key comparison in the second row is SameValueZero. Apply it at
+every depth of an admitted key. A record compares its field identifiers
+and values, an array its elements in order, and a tagged union its tag
+and payload. Values of different kinds stay distinct. A row reference
+compares by identity. Labels affect who can observe the comparison
+and its result under [Labels and policy](08-labels-and-policy.md).
+They do not make equal key contents distinct. A change of label still
+requires reevaluating access.
+
+The same comparison governs an indexed lookup and a scan over the
+same keys. A grouping value used in a cause (DATA-17) must have one
+encoding for equal keys. This normalization applies only to the key.
+A decoder must preserve every distinction carried by the declared
+value type, including signed zero and unpaired UTF-16 surrogates. A
+lossy display representation cannot serve as the input for replay.
+
 ### Entities and rows
 
 An _entity_ is an identity and nothing else. Its content is rows that name

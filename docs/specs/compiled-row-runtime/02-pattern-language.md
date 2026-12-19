@@ -39,13 +39,17 @@ one of the four rules below requires it.
   is an ordinary expression over collections. Its value is what that
   expression gives when it is run as plain JavaScript over arrays of the
   rows the viewer may read. The engine may evaluate it another way, and
-  every such way is an optimization that gives the same value. The plain-evaluation
-  harness models the following differences from JavaScript. A strict row-set read (LANG-29)
+  every such way is an optimization that gives the same value. The
+  plain-evaluation harness models the following differences from
+  JavaScript. A strict row-set read (LANG-29)
   from which a contributor is withheld is a refusal, and not the value over
   the rows that remain, so the harness is given the withheld contributors
   as well. A comparison of two strings with `<` follows LANG-75 and not the
   order of UTF-16 code units, so the harness supplies that comparison.
   Literal construction and `??` distinguish absence from `null` (LANG-96).
+  Where a compound key is admitted, compare its
+  [contents](05-data-model.md#value-equality-and-keys) independently
+  of the JavaScript object that represents it.
 - **LANG-3. The system mints identity** (D5). An author declares no key
   field and builds no key. A value that a person or a client can type is
   never an identity.
