@@ -205,7 +205,9 @@ describe("parity-browser", { ignore: unitOnly }, () => {
           const input = alice.input("Option title");
           for (const choice of ["Soup", "Rice"]) {
             await input.fill(choice);
-            await alice.commit(() => input.press("Enter"));
+            await alice.commit(() =>
+              input.press("Enter")
+            );
           }
           for (const viewer of viewers) {
             await viewer.reload();

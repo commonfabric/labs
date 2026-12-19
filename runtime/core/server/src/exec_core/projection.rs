@@ -327,7 +327,10 @@ impl Read<'_> {
                 self.identity,
                 dictionary,
                 &self.roots.homes,
-                self.host.directory_links.get(&self.actor.id).map(Arc::as_ref),
+                self.host
+                    .directory_links
+                    .get(&self.actor.id)
+                    .map(Arc::as_ref),
                 &|id| self.store.read(|s| s.external_instance(id)).ok().flatten(),
                 Some(&mut demand.targets_read),
             )?;

@@ -6096,9 +6096,20 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
     };
     let mut consumer = fixture();
     let mut provider = fixture();
-    let local_ty = add_contract(&mut consumer, InterfaceId(1), ExportFieldId(1), "profile", STRING);
-    let remote_ty =
-        add_contract(&mut provider, InterfaceId(7), ExportFieldId(9), "profile", STRING);
+    let local_ty = add_contract(
+        &mut consumer,
+        InterfaceId(1),
+        ExportFieldId(1),
+        "profile",
+        STRING,
+    );
+    let remote_ty = add_contract(
+        &mut provider,
+        InterfaceId(7),
+        ExportFieldId(9),
+        "profile",
+        STRING,
+    );
     let local_opt = TypeId(consumer.types.len() as u32);
     consumer.types.push(TypeDef::Optional { value: local_ty });
     let remote_opt = TypeId(provider.types.len() as u32);
@@ -6111,8 +6122,13 @@ fn instance_ref_exports_match_structurally_across_interface_ids() {
 
     // A differently typed or missing field on the remote contract must fail.
     let mut wrong_type = fixture();
-    let wrong_ty =
-        add_contract(&mut wrong_type, InterfaceId(7), ExportFieldId(9), "profile", NUMBER);
+    let wrong_ty = add_contract(
+        &mut wrong_type,
+        InterfaceId(7),
+        ExportFieldId(9),
+        "profile",
+        NUMBER,
+    );
     let wrong_verified = verify_plan(&wrong_type).unwrap();
     assert!(!consumer_verified.accepts_export(local_ty, &wrong_verified, wrong_ty));
 

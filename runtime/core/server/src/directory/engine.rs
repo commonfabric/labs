@@ -551,9 +551,8 @@ impl crate::exec_core::DirectoryLinks for Destinations {
             return None;
         }
         peer.verified.live(crate::lifecycle::now()).ok()?;
-        let target = external(handle).or_else(|| {
-            homes.external(peer.session.principal, Some(&peer.verified), handle)
-        })?;
+        let target = external(handle)
+            .or_else(|| homes.external(peer.session.principal, Some(&peer.verified), handle))?;
         if target.space == self.space || !peer.verified.covers(&target.space) {
             return None;
         }

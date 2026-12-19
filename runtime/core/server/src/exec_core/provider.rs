@@ -1048,25 +1048,13 @@ pub(super) fn resolve_external_handles(
             }
             if let Some(target) = resolver.and_then(|links| {
                 links.project_external(
-                    external,
-                    homes,
-                    verified,
-                    world,
-                    session,
-                    labels,
-                    id,
-                    interface,
-                    &mut mark,
+                    external, homes, verified, world, session, labels, id, interface, &mut mark,
                 )
             }) {
                 resolved.push(target);
             } else {
                 crate::directory::application::unavailable_instance(
-                    world,
-                    plan,
-                    id,
-                    interface,
-                    mark,
+                    world, plan, id, interface, mark,
                 );
             }
         }

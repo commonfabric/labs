@@ -604,9 +604,9 @@ export async function install(
             ) {
               throw new Error("Failed to resolve profile " + address);
             }
-            const homeAddress = `cf://${
-              new URL(url).host
-            }/${keys[user].did}/~root`;
+            const homeAddress = `cf://${new URL(url).host}/${
+              keys[user].did
+            }/~root`;
             const homeRoot = await driver.resolve(homeAddress);
             if (
               homeRoot.kind !== "found" ||
