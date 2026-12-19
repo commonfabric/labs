@@ -1590,6 +1590,32 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
     });
     expect(tallHybrid.height).toBeGreaterThan(hybridBox.frame.height + 150);
     expect(tallHybrid.bottom).toBeGreaterThanOrEqual(1000);
+
+    // Embedded guests inside explicit height or aspect-ratio wrappers honor the wrapper size.
+    const sizedBoxes = await page.evaluate(() => {
+      const main = document.querySelector(".row-shell > main")!;
+      const wrap = document.createElement("div");
+      wrap.innerHTML =
+        '<div id="short-guest" style="height: 96px"><cf-iframe></cf-iframe></div>' +
+        '<div id="tall-guest" style="width: 100%; height: 560px"><cf-iframe></cf-iframe></div>' +
+        '<div id="aspect-guest" style="width: 400px; aspect-ratio: 2 / 1"><cf-iframe></cf-iframe></div>';
+      main.append(wrap);
+      const read = (id: string) =>
+        Math.round(
+          wrap.querySelector(`#${id} cf-iframe`)!.getBoundingClientRect()
+            .height,
+        );
+      const out = {
+        short: read("short-guest"),
+        tall: read("tall-guest"),
+        aspect: read("aspect-guest"),
+      };
+      wrap.remove();
+      return out;
+    });
+    expect(sizedBoxes.short).toBe(96);
+    expect(sizedBoxes.tall).toBe(560);
+    expect(sizedBoxes.aspect).toBe(200);
   }, true));
 
 describe("row-assets", () => {

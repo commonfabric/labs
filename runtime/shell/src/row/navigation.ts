@@ -126,6 +126,9 @@ export const shellStyles = `
     & > cf-theme > cf-theme > :where(cf-vstack, div:only-child) > cf-iframe {
       flex:1 0 0; min-height:max(min(28rem, 65dvh), calc(100dvh - 11rem))
     }
+    & :is([style^="height"], [style*=";height"], [style*="; height"], [style*="aspect-ratio"]) > cf-iframe {
+      flex:1 1 0; min-height:0
+    }
   }
   > main:not(.row-panel):not(:has(> :not(cf-theme, p[role=alert]))) {
     & > cf-theme:only-of-type > :is(cf-iframe, cf-screen):only-child,

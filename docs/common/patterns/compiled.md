@@ -176,6 +176,11 @@ defines `inputs` and `verbs`. Pass inputs as props and bind each verb as
 `on<VerbName>`, such as `onIncrement`. Only declared contract props reach the
 guest. The host accepts `title`, `aria-label` and `aria-describedby` on the
 frame element. Put other HTML attributes such as `style` on a native wrapper.
+When embedding a guest frame alongside native controls, wrap it in a container
+with an explicit `height` or `aspect-ratio` (such as
+`<div style="height: 96px"><Timer ... /></div>` or
+`<div style="height: 560px"><Chart ... /></div>`) so compact bars and tall
+canvases each take their intended height.
 
 To let a guest act on a stored row, use the row type on both sides of the
 contract. The [guest list](../../../patterns/examples/guest-list/) declares
