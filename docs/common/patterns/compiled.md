@@ -177,6 +177,19 @@ defines `inputs` and `verbs`. Pass inputs as props and bind each verb as
 guest. The host accepts `title`, `aria-label` and `aria-describedby` on the
 frame element. Put other HTML attributes such as `style` on a native wrapper.
 
+The host embeds `script` inside a classic inline `<script>` tag, not an ES
+module. Author the guest in `guest.ts` using `connect<Contract>().then(...)` or
+an async IIFE (no top-level `export` or top-level `await`), then bundle it into
+`guest.js` before compiling:
+
+```sh
+deno bundle --platform browser --minify guest.ts -o guest.js
+```
+
+Pass `--format iife` if your guest source uses module exports. The compiler
+rejects a guest `script` containing unbundled `import`/`export` statements,
+top-level `await`, or TypeScript syntax.
+
 To let a guest act on a stored row, use the row type on both sides of the
 contract. The [guest list](../../../patterns/examples/guest-list/) declares
 `inputs: { items: Item[] }` and `verbs: { bump: { item: Item } }`. Bind
@@ -187,7 +200,7 @@ such as `{ item: Item }`, matching exactly one projected collection input in
 that frame. Optional handles, arrays of handles, nested handles, row-valued
 presence and multiple matching collections are unsupported.
 
-In the guest, `const conn = await connect<Contract>()` gives you readable rows
+In the guest, `connect<Contract>().then((conn) => ...)` gives you readable rows
 in `conn.inputs.items` and types the verb's `item` argument as an opaque
 `GuestRowHandle`. Pass the original row object to `conn.rowId(row)`. A copy of
 its fields has no handle. Send `conn.verbs.bump({ item: conn.rowId(row) })` to

@@ -750,9 +750,12 @@ know about a plan without reading its body.
   instruction that writes an entry other than the session's own.
 - **PLAN-104.** A guest declaration (LANG-133) adds its files to the bundle:
   the document, the script, and every file under the assets directory, each
-  with its bytes unchanged. The compiler does not read a guest's code. It
-  checks that each file is in the bundle and within the limits of PLAN-94, and
-  that the document and the script are valid UTF-8. A tool that compiles files
+  with its bytes unchanged. The compiler does not evaluate a guest's code or
+  rewrite its bytes. It checks that each file is in the bundle and within the
+  limits of PLAN-94, that the document and the script are valid UTF-8, and
+  that the script parses as a classic browser script without module syntax
+  (matching the inline `<script>` element a host builds). A tool that compiles
+  files
   reads the declared files into the bundle with the modules (PLAN-90), so a
   check, a save, and a release carry a guest as its author built it, and no
   step of the engine builds one. The template holds a _guest node_ for each

@@ -19,7 +19,7 @@ use oxc_ast::{
         BindingPattern, Expression, MemberExpression, PropertyKey, StringLiteral, TemplateElement,
     },
 };
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
 use oxc_syntax::{
@@ -897,6 +897,7 @@ pub(crate) fn analyze_with(
                 budget.charge(&request.entry, file.size as usize)?;
                 files.insert(file.specifier.index_key().to_vec());
             }
+            declaration.validate_script(&request.modules, request.limits, budget)?;
         }
         if let Some(path) = request
             .modules

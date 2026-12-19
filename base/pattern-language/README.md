@@ -129,7 +129,11 @@ handles, row-valued presence and multiple matching collections are unsupported.
 Inside the guest, `connect<Contract>()` types the verb's `item` argument as a
 frame-local `GuestRowHandle`. For a row from `conn.inputs.items`, call
 `conn.verbs.bump({ item: conn.rowId(row) })`. The native handler receives the
-corresponding row reference.
+corresponding row reference. Because the host embeds the declared `script` as a
+classic inline `<script>`, avoid top-level `export` and top-level `await` (use
+`connect<Contract>().then(...)` or an async IIFE) and bundle `guest.ts` into
+`guest.js` with `deno bundle --platform browser --minify guest.ts -o guest.js`
+(or add `--format iife`) so no module or TypeScript syntax remains.
 
 Nested records, arrays of values, and tagged unions are ordinary TypeScript
 field types. A policy type can wrap a nested field independently of its parent.

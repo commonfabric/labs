@@ -106,6 +106,33 @@ pub(crate) fn validate_module(
         text.as_bytes(),
         limits.max_nesting_depth.min(MAX_DEPTH),
         file.ends_with(".tsx"),
+        false,
+    ) {
+        return Err(Diagnostic::at(
+            file,
+            text,
+            offset,
+            "D16",
+            "nesting limit exceeded",
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects deeply nested classic JavaScript before passing a guest script to oxc.
+/// Bundled guest scripts can be hundreds of kilobytes of minified JS, so this
+/// enforces delimiter, prefix, and operator-chain depth without the 2048-token
+/// per-module cap or TypeScript generic angle tracking.
+pub(crate) fn check_guest_nesting(
+    file: &str,
+    text: &str,
+    limits: Limits,
+) -> Result<(), Diagnostic> {
+    if let Some(offset) = too_deep(
+        text.as_bytes(),
+        limits.max_nesting_depth.min(MAX_DEPTH),
+        false,
+        true,
     ) {
         return Err(Diagnostic::at(
             file,
@@ -120,7 +147,7 @@ pub(crate) fn validate_module(
 
 /// Tracks delimiters and template substitutions iteratively. A separate
 /// ceiling catches long operator and prefix chains with no open delimiters.
-fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
+fn too_deep(bytes: &[u8], max: usize, tsx: bool, guest: bool) -> Option<usize> {
     let mut markers = 0;
     // Each element records the delimiter depth of its opening tag.
     // At that depth its children are JSX text until a tag or expression.
@@ -161,7 +188,9 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
             i += 1;
             continue;
         }
-        if b"([{<!~+-*/%&|^?.=:`".contains(&b) && !(b == b'/' && matches!(next, Some(b'/' | b'*')))
+        if !guest
+            && b"([{<!~+-*/%&|^?.=:`".contains(&b)
+            && !(b == b'/' && matches!(next, Some(b'/' | b'*')))
         {
             markers += 1;
             if markers > 2048 {
@@ -239,10 +268,18 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
                 continue;
             }
             b'\'' | b'"' | b'`' => quoted = Some(b),
-            b'(' | b'[' | b'{' => stack.push(b),
+            b'(' | b'[' | b'{' => {
+                stack.push(b);
+                if guest && b == b'{' {
+                    chain = 0;
+                }
+            }
             b')' | b']' | b'}' => {
                 if stack.pop() == Some(b'$') {
                     quoted = Some(b'`');
+                }
+                if guest && b == b'}' {
+                    chain = 0;
                 }
             }
             b'<' if tsx && next == Some(b'/') => {
@@ -262,7 +299,7 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
             {
                 jsx.push((stack.len(), true));
             }
-            b'<' => angles += 1,
+            b'<' if !guest => angles += 1,
             b'>' if jsx.last() == Some(&(stack.len(), true)) => {
                 if last == Some(b'/') || closing {
                     closing = false;
@@ -276,7 +313,7 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
                 jsx.pop();
                 chain = 0;
             }
-            b'>' => angles = angles.saturating_sub(1),
+            b'>' if !guest => angles = angles.saturating_sub(1),
             b';' | b',' => chain = 0,
             b'!' | b'~' | b'+' | b'-' | b'.' | b'?' | b'=' | b'*' | b'&' | b'|' => chain += 1,
             _ => {}
