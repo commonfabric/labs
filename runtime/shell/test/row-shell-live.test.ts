@@ -760,25 +760,34 @@ async function openTarget(
   };
 }
 
+/** Both recovery cases run the same executables against separate directories. */
+async function serverBinaries() {
+  const prebuilt = Deno.env.get("CF_TEST_BIN_DIR");
+  if (prebuilt) return prebuilt;
+  const core = new URL("../../core/", import.meta.url);
+  const target = resolve(
+    Deno.env.get("CARGO_TARGET_DIR") ?? fromFileUrl(new URL("target/", core)),
+  );
+  await run("cargo", [
+    "build",
+    "--locked",
+    "--target-dir",
+    target,
+    "-p",
+    "commonfabric-core-server",
+    "-p",
+    "commonfabric-core-compiler",
+  ], core);
+  return join(target, "debug");
+}
+
 describe("row-shell-live", () => {
   /** Repeats an interrupted leave with only the durable state on the two servers. */
   async function recoverLeave(access: "private" | "everyone") {
     const dir = await Deno.makeTempDir();
     try {
-      const build = resolve(
-        Deno.env.get("CARGO_TARGET_DIR") ?? join(dir, "target"),
-      );
-      await run("cargo", [
-        "build",
-        "--locked",
-        "--target-dir",
-        build,
-        "-p",
-        "commonfabric-core-server",
-        "-p",
-        "commonfabric-core-compiler",
-      ], new URL("../../core/", import.meta.url));
-      const server = join(build, "debug", "commonfabric-row-server");
+      const bin = await serverBinaries();
+      const server = join(bin, "commonfabric-row-server");
       const seed = crypto.getRandomValues(new Uint8Array(32));
       const principal = new SigningKey(seed.slice());
       const owner = new SigningKey();
@@ -792,7 +801,7 @@ describe("row-shell-live", () => {
         import.meta.url,
       );
       const out = join(dir, "personal");
-      await run(join(build, "debug", "commonfabric-compiler"), [
+      await run(join(bin, "commonfabric-compiler"), [
         "--compile",
         fromFileUrl(new URL("main.tsx", entry)),
         "--out-dir",

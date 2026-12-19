@@ -1,8 +1,18 @@
 /** Links disposable Rust fixtures against the workspace's pinned crates. */
 
-import { join } from "@std/path";
+import { dirname, fromFileUrl, join, relative, resolve } from "@std/path";
 
 const core = new URL("../../core/", import.meta.url);
+const root = fromFileUrl(new URL("../../", core));
+
+/** The browser lanes unpack the signed server and its tools together. */
+export function testBinDir() {
+  return Deno.env.get("CF_TEST_BIN_DIR") ??
+    join(
+      Deno.env.get("CARGO_TARGET_DIR") ?? fromFileUrl(new URL("target/", core)),
+      "debug",
+    );
+}
 
 /** Runs a build step and propagates a failed exit status. */
 async function run(cmd: string, args: string[]) {
@@ -50,6 +60,13 @@ export async function linkTool(
   selection: string[],
   release = false,
 ) {
+  const bin = Deno.env.get("CF_TEST_BIN_DIR");
+  if (bin) {
+    const tool = join(bin, "fixtures", relative(root, resolve(source)));
+    await Deno.copyFile(tool, target);
+    await Deno.chmod(target, 0o755);
+    return join(bin, binary);
+  }
   const output = await run("cargo", [
     "build",
     "--locked",
@@ -57,6 +74,16 @@ export async function linkTool(
     "--message-format=json-render-diagnostics",
     ...selection,
   ]);
+  return await link(output, source, target, binary, release);
+}
+
+async function link(
+  output: string,
+  source: string,
+  target: string,
+  binary: string,
+  release: boolean,
+) {
   const args = [
     "--edition=2024",
     ...(release ? ["-O"] : []),
@@ -106,4 +133,58 @@ export async function linkTool(
   args.push("-L", "dependency=" + join(executable, "../deps"));
   await run("rustc", args);
   return executable;
+}
+
+// Capture the exact rlibs for the three executables before packaging the
+// fixtures. Two tools named members.rs live under different source roots.
+if (import.meta.main) {
+  if (Deno.args.length !== 1) {
+    throw new Error("Usage: native-fixture.ts OUTPUT_DIRECTORY");
+  }
+  const out = resolve(Deno.args[0]);
+  const output = await run("cargo", [
+    "build",
+    "--locked",
+    "--release",
+    "--target-dir",
+    "target",
+    "--message-format=json-render-diagnostics",
+    "--bin",
+    "cf",
+    "--bin",
+    "commonfabric-row-server",
+    "--bin",
+    "commonfabric-compiler",
+  ]);
+  for (
+    const path of [
+      "runtime/client/demo/fixtures.rs",
+      "runtime/client/integration/members.rs",
+      "runtime/client/integration/review.rs",
+      "runtime/client/integration/source.rs",
+      "runtime/client/scripts/rust-compiler.rs",
+      "runtime/core/server/tests/driver.rs",
+      "runtime/shell/test/row-interface.rs",
+      "base/pattern-language/fabrichat/members.rs",
+    ]
+  ) {
+    const target = join(out, "fixtures", path);
+    await Deno.mkdir(dirname(target), { recursive: true });
+    await link(
+      output,
+      join(root, path),
+      target,
+      "commonfabric-row-server",
+      true,
+    );
+  }
+  for (
+    const name of ["cf", "commonfabric-row-server", "commonfabric-compiler"]
+  ) {
+    await Deno.copyFile(
+      new URL("target/release/" + name, core),
+      join(out, name),
+    );
+    await Deno.chmod(join(out, name), 0o755);
+  }
 }

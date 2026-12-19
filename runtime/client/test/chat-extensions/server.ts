@@ -139,15 +139,16 @@ export async function deployment(
     wasm: string,
   ) => Promise<void>,
 ) {
+  const bin = Deno.env.get("CF_TEST_BIN_DIR");
   const release = resolve(
-    Deno.env.get("CF_RELEASE_DIR") ??
+    bin ?? Deno.env.get("CF_RELEASE_DIR") ??
       resolve(
         import.meta.dirname!,
         "../../../core/target/debug",
       ),
   );
   const cli = join(release, "cf");
-  const assets = join(dirname(release), "row-assets");
+  const assets = join(bin ?? dirname(release), "row-assets");
   await using resources = new AsyncDisposableStack();
   const dir = await Deno.makeTempDir();
   resources.defer(() => Deno.remove(dir, { recursive: true }));

@@ -57,29 +57,35 @@ async function compile(
   out: string,
   lock: string,
 ): Promise<number> {
+  const bin = Deno.env.get("CF_TEST_BIN_DIR");
   const args = [
-    "run",
-    "--quiet",
-    "--locked",
-    "-p",
-    "commonfabric-core-compiler",
-    "--bin",
-    "commonfabric-compiler",
-    "--",
+    ...bin ? [] : [
+      "run",
+      "--quiet",
+      "--locked",
+      "-p",
+      "commonfabric-core-compiler",
+      "--bin",
+      "commonfabric-compiler",
+      "--",
+    ],
     "--compile",
     entry,
     "--out-dir",
     out,
   ];
   if (await exists(lock)) args.push("--check-lock", lock);
-  const result = await new Deno.Command("cargo", {
-    cwd: join(REPO_ROOT, "runtime/core"),
-    env: {
-      CARGO_TARGET_DIR: Deno.env.get("CARGO_TARGET_DIR") ??
-        join(REPO_ROOT, ".ci-cache/build/row-patterns"),
+  const result = await new Deno.Command(
+    bin ? join(bin, "commonfabric-compiler") : "cargo",
+    {
+      cwd: join(REPO_ROOT, "runtime/core"),
+      env: {
+        CARGO_TARGET_DIR: Deno.env.get("CARGO_TARGET_DIR") ??
+          join(REPO_ROOT, ".ci-cache/build/row-patterns"),
+      },
+      args,
     },
-    args,
-  }).output();
+  ).output();
   if (!result.success) {
     throw new Error(
       `Compilation failed for ${file}\n${

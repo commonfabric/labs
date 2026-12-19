@@ -5,6 +5,7 @@ import { join } from "@std/path";
 import { type Browser, chromium, type Page } from "playwright-core";
 
 import { build } from "../scripts/build-browser.ts";
+import { testBinDir } from "../scripts/native-fixture.ts";
 import { decodeClientMessage, decodeServerMessage } from "../src/mod.ts";
 import type { RowProbe } from "./page.ts";
 
@@ -338,8 +339,7 @@ async function run(entry: string, test: typeof exercise, bootstrap?: string) {
     );
     // This probe holds raw socket events and checks synchronous predictions.
     const cmd = join(
-      Deno.env.get("CARGO_TARGET_DIR") ?? "runtime/core/target",
-      "debug",
+      testBinDir(),
       "commonfabric-row-server",
     );
     await using resources = new AsyncDisposableStack();

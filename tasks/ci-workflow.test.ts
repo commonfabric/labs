@@ -19,6 +19,8 @@ import {
 } from "@commonfabric/ci/lane";
 import { measuredSetDirectory } from "@commonfabric/ci/coverage-gates";
 import { LABS_DIALS } from "./ci-repository.ts";
+import { repositoryFiles } from "./repository-files.ts";
+import { compiledRowTest } from "./test-topology/compiled-row.ts";
 import { ORDER_JOB_NAME } from "./test-records-config.ts";
 
 function jobBlock(workflow: string, jobId: string): string {
@@ -1803,20 +1805,65 @@ test("the Dashboard workflow records no tests", async () => {
   );
 });
 
-test("both browser jobs build the same assets before running native tests", async () => {
+test("the browser lanes run each native client and shell file once after building assets", async () => {
   const core = await parsedWorkflow("compiled-row-core.yml");
-  const browser = core.jobs["browser-and-harness"].steps!;
-  const scale = core.jobs["inspection-and-scale"].steps!;
-  const end = browser.findIndex((step) => step.run === "deno task row-assets");
+  const job = core.jobs["browser-and-harness"];
+  assertEquals(job.needs, "browser-tools");
+  const browser = job.steps!;
+  const producer = core.jobs["browser-tools"].steps!.map((step) => step.run)
+    .join("\n");
+  assertStringIncludes(producer, "runtime/client/scripts/native-fixture.ts");
+  assertStringIncludes(producer, "deno task row-assets");
+  const end = browser.findIndex((step) =>
+    step.run?.includes("CF_TEST_BIN_DIR=")
+  );
   assert(end >= 0);
-  assertEquals(scale.slice(0, end + 1), browser.slice(0, end + 1));
+  const files = (await repositoryFiles(resolve(import.meta.dirname!, "..")))
+    .filter((file) =>
+      (file.startsWith("runtime/client/") ||
+        file.startsWith("runtime/shell/")) &&
+      compiledRowTest(file)
+    );
+  const assigned: string[] = [];
+  const lanes = [
+    "browser-and-harness",
+    "client-integration",
+    "shell",
+    "inspection-and-scale",
+  ];
+  assertEquals(job.strategy?.["fail-fast"], false);
+  assertEquals(job.strategy?.matrix?.lane, lanes);
+  for (const step of browser.slice(end + 1)) {
+    if (!step.run?.includes("deno test")) continue;
+    assert(
+      lanes.some((lane) =>
+        step.if ===
+          `steps.changes.outputs.skip_browser != 'true' && matrix.lane == '${lane}'`
+      ),
+    );
+    const words = commandWords(step.run);
+    for (const file of files) {
+      if (
+        words.some((word) =>
+          word.endsWith("/") ? file.startsWith(word) : file === word
+        ) &&
+        !words.some((word) =>
+          word.startsWith("--ignore=") && file.startsWith(word.slice(9))
+        )
+      ) assigned.push(file);
+    }
+  }
+  assertEquals(assigned.sort(), files);
+  for (const step of core.jobs["wasm-budget"].steps!) {
+    assertEquals(step.env?.CF_TEST_BROWSER_WASM, undefined);
+  }
   const commands = browser.slice(end + 1).map((step) => step.run).join("\n");
   for (
     const command of [
       "deno task check-iframe-bundles",
       "deno task check-row-patterns",
-      "cf test patterns/",
-      "cf test runtime/core/workloads/mail/main.test.ts",
+      '"$CF_TEST_BIN_DIR/cf" test patterns/',
+      '"$CF_TEST_BIN_DIR/cf" test runtime/core/workloads/mail/main.test.ts',
     ]
   ) assertStringIncludes(commands, command);
 
