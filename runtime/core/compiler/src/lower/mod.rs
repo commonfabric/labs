@@ -39,6 +39,10 @@ struct PendingUse {
     mode: SubPlanMode,
 }
 
+/// Function IDs and block paths identify the same loop on each replay
+/// of the outer walk. Only the IDs of assigned locals survive a replay.
+type LoopAssignments = Map<(FunctionId, Vec<u32>), Set<LocalId>>;
+
 struct Lower<'a, 'b> {
     graph: Graph<'a, 'b>,
     applications: Map<(String, u32), Application>,
@@ -65,6 +69,7 @@ struct Lower<'a, 'b> {
     guest_writes: Vec<Sink>,
     notices: Vec<Error>,
     active: Set<Key>,
+    loop_assignments: Option<LoopAssignments>,
     sites: Map<(String, u32), String>,
     lists: Map<(String, u32), String>,
     projection: Option<view::ProjectionSnapshot>,
@@ -136,7 +141,13 @@ pub(crate) fn compile(
     types: Option<&mut crate::pattern_test::Interface>,
 ) -> Result<Option<CompiledPlan>> {
     let file = graph.request.entry.clone();
-    build(graph, types).map_err(|mut error| {
+    build(
+        graph,
+        types,
+        #[cfg(test)]
+        |_, _| {},
+    )
+    .map_err(|mut error| {
         if error.file.is_empty() {
             error.file = file
         }
@@ -144,9 +155,10 @@ pub(crate) fn compile(
     })
 }
 
-fn build(
+pub(crate) fn build(
     mut graph: Graph<'_, '_>,
     types: Option<&mut crate::pattern_test::Interface>,
+    #[cfg(test)] mut inspect: impl FnMut(&ExecutablePlan, &[flow::Verdict]),
 ) -> Result<Option<CompiledPlan>> {
     let req = graph.request;
     let file = &req.entry;
@@ -328,6 +340,7 @@ fn build(
             guest_writes: vec![],
             notices: vec![],
             active: Set::new(),
+            loop_assignments: None,
             sites,
             regions,
             lists,
@@ -470,6 +483,8 @@ fn build(
         // Check its flow separately from the debug entries keyed by instruction.
         flow::check(&policies, l.guest_writes, true, &inputs, l.graph.budget)?;
         let flows = flow::check(&policies, l.sinks, false, &inputs, l.graph.budget)?;
+        #[cfg(test)]
+        inspect(&l.plan, &flows);
         for (id, mut trace) in l.arguments {
             flow::expand(&mut trace, &inputs, l.graph.budget)?;
             inputs.entry(id).or_default().extend(trace);

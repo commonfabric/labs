@@ -503,7 +503,7 @@ impl<'a> Lower<'a, '_> {
                 value.trace = v.trace;
                 let floor = self.member_floors.get(&(*interface, name.into())).copied();
                 let mut read = self.influence(f, name, span, floor, floor.is_none());
-                read.input = Some(input.0);
+                std::rc::Rc::make_mut(&mut read).input = Some(input.0);
                 value.trace.insert(read);
                 Ok(value)
             }
@@ -705,7 +705,7 @@ impl<'a> Lower<'a, '_> {
             }
             Ok(())
         } else {
-            f.bind(p, Binding::Local(v))
+            f.bind(p, Binding::Local(v.into()))
         }
     }
 
@@ -1127,7 +1127,6 @@ impl<'a> Lower<'a, '_> {
             self.truthy(f, left.clone())?
         };
         let and = op == "&&";
-        let mut keep = self.branch_frame(f, u32::from(and))?;
         let mut evaluate = self.branch_frame(f, u32::from(!and))?;
         if op != "??" {
             self.narrow_wish(&mut evaluate, &expression.left, and)?;
@@ -1156,27 +1155,34 @@ impl<'a> Lower<'a, '_> {
         } else {
             other.ty
         };
-        let first = if absent_ref {
-            keep.push(ty, Operation::OptionalNone, Trace::new())
-        } else {
-            let value = if op == "??"
-                && let TypeDef::Optional { value } = self.plan.types[left.ty.0 as usize]
-            {
-                keep.push(value, Operation::OptionalGet { value: left.id }, left.trace)
-                    .with_allocations(left.allocations)
-            } else {
-                left
+        let (keep, mut allocations) = if op != "??" && !absent_ref && left.ty == ty {
+            let exit = Exit::Yield {
+                value: Some(left.id),
             };
-            self.cast_value(&mut keep, value, ty, expression.left.span())?
+            (self.forwarding_arm(f, Some(ty), exit)?, left.allocations)
+        } else {
+            let mut keep = self.branch_frame(f, u32::from(and))?;
+            let first = if absent_ref {
+                keep.push(ty, Operation::OptionalNone, Trace::new())
+            } else {
+                let value = if op == "??"
+                    && let TypeDef::Optional { value } = self.plan.types[left.ty.0 as usize]
+                {
+                    keep.push(value, Operation::OptionalGet { value: left.id }, left.trace)
+                        .with_allocations(left.allocations)
+                } else {
+                    left
+                };
+                self.cast_value(&mut keep, value, ty, expression.left.span())?
+            };
+            (Box::new(keep.arm(ty, Some(first.id))), first.allocations)
         };
         let other = self.cast_value(&mut evaluate, other, ty, right.span())?;
         if !f.pure {
             f.branch.extend(evaluate.branch.iter().cloned());
         }
-        f.merge_bindings(&evaluate);
-        let mut allocations = first.allocations;
+        f.merge_bindings(&evaluate, self.graph.budget)?;
         allocations.merge(&other.allocations);
-        let keep = Box::new(keep.arm(ty, Some(first.id)));
         let evaluate = Box::new(evaluate.arm(ty, Some(other.id)));
         let (yes, no) = if and {
             (evaluate, keep)
@@ -1302,7 +1308,7 @@ impl<'a> Lower<'a, '_> {
                 arm.block.result = Some(ty);
                 arm.block.exit = Exit::Yield { value: Some(value) };
             }
-            f.merge_bindings(&arm);
+            f.merge_bindings(&arm, self.graph.budget)?;
             trace.extend(arm.branch.iter().cloned());
             if arms.insert(tag, arm.into_arm()).is_some() {
                 return Err(self.plan_error(&f.file, case.span, "duplicate case"));

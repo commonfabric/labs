@@ -694,6 +694,7 @@ enum Source {
     GuardedPositions(u32),
     Record,
     SelectedRecord,
+    IndexedRecord,
     LoopResult,
     SelectedRow,
     SelectedDestination,
@@ -1282,11 +1283,32 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
             get(nested, 0, B),
             select(nested, 4, 5),
         ],
+        Source::IndexedRecord => {
+            let array = plan_type(&mut plan, TypeDef::Array { element: nested });
+            vec![
+                get(nested, 0, B),
+                get(INT, 0, INDEX),
+                instruction(
+                    Some(array),
+                    Operation::ArrayNew {
+                        elements: vec![ValueId(3)],
+                    },
+                ),
+                instruction(
+                    Some(nested),
+                    Operation::ArrayGet {
+                        array: ValueId(5),
+                        index: ValueId(4),
+                        out_of_range: OutOfRange::Fault,
+                    },
+                ),
+            ]
+        }
         Source::LoopResult => vec![get(nested, 0, B), loop_result(nested, 3)],
     };
     if matches!(
         source,
-        Source::Record | Source::SelectedRecord | Source::LoopResult
+        Source::Record | Source::SelectedRecord | Source::IndexedRecord | Source::LoopResult
     ) {
         let record = (parameters.len() + instructions.len() - 1) as u32;
         instructions.extend([
@@ -2052,6 +2074,11 @@ fn a_staged_branch_selection_drops_nested_authorship() {
 }
 
 #[test]
+fn a_staged_array_item_drops_authorship_before_the_field_is_read_back() {
+    check_intermediate(Source::IndexedRecord);
+}
+
+#[test]
 fn a_staged_loop_result_drops_nested_authorship() {
     check_intermediate(Source::LoopResult);
 }
@@ -2187,4 +2214,756 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
             }
         }
     }
+}
+
+#[test]
+fn a_session_batch_keeps_direct_authorship_and_strips_loop_selections_with_linear_work() {
+    let mut plan = fixture();
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let text = plan_type(&mut plan, TypeDef::String);
+    let row = record_type(&mut plan, &[text]);
+    let array = plan_type(&mut plan, TypeDef::Array { element: row });
+    let event = record_type(&mut plan, &[array, row]);
+    let output = record_type(&mut plan, &[text, text, row]);
+    let zero = plan_constant(&mut plan, INT, Literal::Int { value: 0 });
+    let one = plan_constant(&mut plan, INT, Literal::Int { value: 1 });
+
+    // The loop projects the same batch on every iteration. Only the indexed
+    // row escapes through the helper, then a local in its caller.
+    let mut helper = PureBody::new(vec![event]);
+    let start = helper.constant(INT, zero);
+    let mut body = PureBody::new(vec![event, INT]);
+    let rows = body.add(
+        array,
+        Operation::RecordGet {
+            record: ValueId(0),
+            field: 0,
+        },
+    );
+    let item = body.array_get(row, rows, ValueId(1));
+    let step = body.constant(INT, one);
+    let next = body.add(
+        INT,
+        Operation::IntArithmetic {
+            op: Arithmetic::Add,
+            left: ValueId(1),
+            right: step,
+        },
+    );
+    let len = body.add(INT, Operation::ArrayLen { array: rows });
+    let more = body.add(
+        boolean,
+        Operation::IntCompare {
+            op: Comparison::Less,
+            left: next,
+            right: len,
+        },
+    );
+    let last = helper.add(
+        row,
+        Operation::Loop {
+            initial: vec![ValueId(0), start],
+            body: Box::new(Block {
+                parameters: body.parameters,
+                instructions: body.instructions,
+                result: Some(row),
+                exit: Exit::BranchIf {
+                    condition: more,
+                    yes: Branch {
+                        depth: 0,
+                        kind: BranchKind::Continue,
+                        arguments: vec![ValueId(0), next],
+                    },
+                    no: Branch {
+                        depth: 0,
+                        kind: BranchKind::Leave,
+                        arguments: vec![item],
+                    },
+                },
+            }),
+        },
+    );
+    let helper = helper.finish(&mut plan, row, last);
+    let mut caller = PureBody::new(vec![event]);
+    let original = caller.add(
+        row,
+        Operation::RecordGet {
+            record: ValueId(0),
+            field: 1,
+        },
+    );
+    let direct = caller.add(
+        text,
+        Operation::RecordGet {
+            record: original,
+            field: 0,
+        },
+    );
+    let last = caller.add(
+        row,
+        Operation::Call {
+            function: helper,
+            arguments: vec![ValueId(0)],
+        },
+    );
+    let local = LocalId(0);
+    let store = caller.instructions.len();
+    let saved = caller.add(row, Operation::LocalGet { local });
+    let selected = caller.add(
+        text,
+        Operation::RecordGet {
+            record: saved,
+            field: 0,
+        },
+    );
+    let result = caller.record(output, &[direct, selected, saved]);
+    caller.instructions.insert(
+        store,
+        instruction(None, Operation::LocalSet { local, value: last }),
+    );
+    let function = caller.finish(&mut plan, output, result);
+    plan.functions[function.0 as usize].locals.push(row);
+    plan.functions[function.0 as usize].calls.insert(helper);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "alice", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let world = world(&labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let mut evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    evaluator.origin = EventOrigin::Session;
+    let authored = labels
+        .intern(Label {
+            integrity: vec![author("alice")],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut run = |count| {
+        let rows: Vec<_> = (0..count)
+            .map(|i| {
+                let leaf = Datum::new(
+                    Value::Text(Text::from(i.to_string().as_str())),
+                    authored.clone(),
+                );
+                Datum::new(Value::Record([(0, leaf)].into()), authored.clone())
+            })
+            .collect();
+        let last = rows.last().unwrap().clone();
+        let batch = Datum::new(Value::Array(rows), labels.public());
+        let event = Datum::new(
+            Value::Record([(0, batch), (1, last)].into()),
+            labels.public(),
+        );
+        let expected = interpret(
+            &plan,
+            function,
+            vec![oracle_value(&event)],
+            &Environment {
+                origin: EventOrigin::Session,
+                world: &oracle_world(&world),
+                clearance: viewer.clearance(),
+                reader: None,
+                library: &BTreeMap::new(),
+                identity: &identity,
+                ingress: 0,
+            },
+            &mut labels,
+            1_000_000,
+        )
+        .unwrap();
+        let run = evaluator
+            .function(function, vec![event], &mut labels, 1_000_000)
+            .unwrap();
+        let result = run.result.unwrap();
+        assert_eq!(oracle_value(&result), expected.result.unwrap());
+        let Value::Record(fields) = &*result.value else {
+            panic!("expected projections")
+        };
+        let Value::Record(last) = &*fields[&2].value else {
+            panic!("expected the last row")
+        };
+        assert_eq!(
+            *fields[&0].value,
+            Value::Text(Text::from((count - 1).to_string().as_str()))
+        );
+        assert_eq!(
+            labels.resolve(&fields[&0].label).unwrap().integrity(),
+            &[author("alice")]
+        );
+        for leaf in [&fields[&1], &last[&0]] {
+            assert_eq!(leaf.value, fields[&0].value);
+            assert!(labels.resolve(&leaf.label).unwrap().integrity().is_empty());
+        }
+        [run.fuel_used, expected.fuel_used]
+    };
+    let small = run(250);
+    let large = run(500);
+    for (small, large) in small.into_iter().zip(large) {
+        assert!(large > small && large <= 2 * small);
+    }
+}
+
+#[test]
+fn mutations_through_either_alias_strip_only_selected_entries() {
+    for through_selected in [false, true] {
+        check_alias_push(through_selected);
+    }
+}
+
+fn check_alias_push(through_selected: bool) {
+    let mut plan = fixture();
+    let text = plan_type(&mut plan, TypeDef::String);
+    let row = record_type(&mut plan, &[text]);
+    let array = plan_type(&mut plan, TypeDef::Array { element: row });
+    let nested = plan_type(&mut plan, TypeDef::Array { element: array });
+    let mut body = PureBody::new(vec![row, INT]);
+    let item = ValueId(0);
+    let zero = ValueId(1);
+    let original = body.add(
+        array,
+        Operation::ArrayNew {
+            elements: vec![item],
+        },
+    );
+    let wrapper = body.add(
+        nested,
+        Operation::ArrayNew {
+            elements: vec![original],
+        },
+    );
+    let selected = body.array_get(array, wrapper, zero);
+    body.add(
+        INT,
+        Operation::ArrayPush {
+            array: if through_selected { selected } else { original },
+            value: item,
+        },
+    );
+    let slice = body.add(
+        array,
+        Operation::ArraySlice {
+            array: selected,
+            start: zero,
+            end: None,
+        },
+    );
+    let both = body.add(
+        array,
+        Operation::ArrayConcat {
+            arrays: vec![slice, original],
+        },
+    );
+    let function = body.finish(&mut plan, array, both);
+    let mut labels = LabelDictionary::new();
+    let args = vec![
+        authored_row(&mut labels, "hi"),
+        Datum::new(Value::Int(0), labels.public()),
+    ];
+    let result = differential_result(&plan, function, args, &mut labels);
+    let Value::Array(items) = &*result.value else {
+        panic!("expected both arrays")
+    };
+    assert_eq!(items.len(), 4);
+    for (i, item) in items.iter().enumerate() {
+        let Value::Record(fields) = &*item.value else {
+            panic!("expected a row")
+        };
+        assert_eq!(
+            labels.resolve(&fields[&0].label).unwrap().integrity(),
+            if i < 2 || (through_selected && i == 3) {
+                vec![]
+            } else {
+                vec![author("alice")]
+            }
+        );
+    }
+}
+
+fn differential_result(
+    plan: &ExecutablePlan,
+    function: FunctionId,
+    args: Vec<Datum>,
+    labels: &mut LabelDictionary,
+) -> Datum {
+    let verified = verify_plan(plan).unwrap();
+    let viewer = session(labels, "alice", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let world = world(labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let expected = oracle_run(&evaluator, function, &args, labels);
+    let run = evaluator
+        .function(function, args, labels, 1_000_000)
+        .unwrap();
+    assert_eq!(run.bound, None);
+    assert_eq!(run.fuel_used, expected.fuel_used);
+    let result = run.result.unwrap();
+    assert_eq!(oracle_value(&result), expected.result.unwrap());
+    result
+}
+
+fn authored_row(labels: &mut LabelDictionary, text: &str) -> Datum {
+    let label = labels
+        .intern(Label {
+            integrity: vec![author("alice")],
+            ..Default::default()
+        })
+        .unwrap();
+    let leaf = Datum::new(Value::Text(text.into()), label);
+    Datum::new(Value::Record([(0, leaf)].into()), labels.public())
+}
+
+fn assert_selected_row(labels: &LabelDictionary, row: &Datum, text: &str) {
+    let Value::Record(fields) = &*row.value else {
+        panic!("expected a row")
+    };
+    assert_eq!(*fields[&0].value, Value::Text(text.into()));
+    assert!(
+        labels
+            .resolve(&fields[&0].label)
+            .unwrap()
+            .integrity()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_guarded_push_strips_the_inserted_record_through_the_original_alias() {
+    check_guarded_push(false);
+}
+
+#[test]
+fn a_guarded_helper_push_strips_the_inserted_record_through_the_original_alias() {
+    check_guarded_push(true);
+}
+
+fn check_guarded_push(through_helper: bool) {
+    let mut plan = fixture();
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let text = plan_type(&mut plan, TypeDef::String);
+    let row = record_type(&mut plan, &[text]);
+    let array = plan_type(&mut plan, TypeDef::Array { element: row });
+    let push = Operation::ArrayPush {
+        array: ValueId(0),
+        value: ValueId(1),
+    };
+    let helper = through_helper.then(|| {
+        let mut body = PureBody::new(vec![array, row]);
+        let length = body.add(INT, push.clone());
+        body.finish(&mut plan, INT, length)
+    });
+    let mutation = match helper {
+        Some(function) => Operation::Call {
+            function,
+            arguments: vec![ValueId(0), ValueId(1)],
+        },
+        None => push,
+    };
+    let mut body = PureBody::new(vec![boolean, row, row]);
+    let original = body.add(array, Operation::ArrayNew { elements: vec![] });
+    let arm = |item| {
+        Box::new(Arm {
+            arguments: vec![original, item],
+            body: Block {
+                parameters: vec![array, row],
+                result: None,
+                instructions: vec![instruction(Some(INT), mutation.clone())],
+                exit: Exit::Yield { value: None },
+            },
+        })
+    };
+    body.instructions.push(instruction(
+        None,
+        Operation::If {
+            condition: ValueId(0),
+            yes: arm(ValueId(1)),
+            no: arm(ValueId(2)),
+        },
+    ));
+    let function = body.finish(&mut plan, array, original);
+    plan.functions[function.0 as usize].calls.extend(helper);
+    let mut labels = LabelDictionary::new();
+    for (flag, expected) in [(true, "left"), (false, "right")] {
+        let args = vec![
+            Datum::new(Value::Bool(flag), labels.public()),
+            authored_row(&mut labels, "left"),
+            authored_row(&mut labels, "right"),
+        ];
+        let result = differential_result(&plan, function, args, &mut labels);
+        let Value::Array(items) = &*result.value else {
+            panic!("expected an array")
+        };
+        assert_eq!(items.len(), 1);
+        assert_selected_row(&labels, &items[0], expected);
+    }
+}
+
+#[test]
+fn freezing_selected_arrays_charges_the_same_fuel_for_shared_and_independent_values() {
+    use commonfabric_core_exec::runtime::RunFault;
+
+    let mut plan = fixture();
+    let text = plan_type(&mut plan, TypeDef::String);
+    let row = record_type(&mut plan, &[text]);
+    let array = plan_type(&mut plan, TypeDef::Array { element: row });
+    let batches = plan_type(&mut plan, TypeDef::Array { element: array });
+    let mut body = PureBody::new(vec![batches, INT, INT]);
+    let first = body.array_get(array, ValueId(0), ValueId(1));
+    let second = body.array_get(array, ValueId(0), ValueId(2));
+    let result = body.add(
+        batches,
+        Operation::ArrayNew {
+            elements: vec![first, second],
+        },
+    );
+    let function = body.finish(&mut plan, batches, result);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "alice", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let world = world(&labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let env = Environment {
+        origin: Default::default(),
+        world: &oracle_world(&world),
+        clearance: viewer.clearance(),
+        reader: None,
+        library: &BTreeMap::new(),
+        identity: &identity,
+        ingress: 0,
+    };
+    let batches = (0..2)
+        .map(|_| {
+            Datum::new(
+                Value::Array(vec![authored_row(&mut labels, "a")]),
+                labels.public(),
+            )
+        })
+        .collect();
+    let input = Datum::new(Value::Array(batches), labels.public());
+    // Selecting index zero twice shares the batch in both interpreters.
+    let mut run = |index, budget| {
+        let args = vec![
+            input.clone(),
+            Datum::new(Value::Int(0), labels.public()),
+            Datum::new(Value::Int(index), labels.public()),
+        ];
+        let expected = interpret(
+            &plan,
+            function,
+            args.iter().map(oracle_value).collect(),
+            &env,
+            &mut labels,
+            budget,
+        )
+        .unwrap();
+        let actual = evaluator
+            .function(function, args, &mut labels, budget)
+            .unwrap();
+        assert_eq!(actual.fuel_used, expected.fuel_used);
+        match (&actual.result, &expected.result) {
+            (Ok(value), Ok(reference)) => assert_eq!(&oracle_value(value), reference),
+            (Err(error), Err(reference)) => {
+                assert_eq!(error.fault, RunFault::FuelExhausted);
+                assert_eq!(reference.fault, oracle::RunFault::FuelExhausted);
+            }
+            _ => panic!("interpreters disagree at budget {budget}"),
+        }
+        expected
+    };
+    let independent = run(1, 1_000_000);
+    assert!(independent.result.is_ok());
+    let fuel = independent.fuel_used;
+    assert_eq!(run(0, fuel), independent);
+    assert_eq!(run(1, fuel), independent);
+    let exhausted = run(1, fuel - 1);
+    assert!(exhausted.result.is_err());
+    assert_eq!(run(0, fuel - 1), exhausted);
+}
+
+#[test]
+fn freezing_repeated_selected_batches_shares_the_immutable_snapshot() {
+    let mut plan = fixture();
+    let text = plan_type(&mut plan, TypeDef::String);
+    let row = record_type(&mut plan, &[text]);
+    let array = plan_type(&mut plan, TypeDef::Array { element: row });
+    let batches = plan_type(&mut plan, TypeDef::Array { element: array });
+    let mut body = PureBody::new(vec![batches, INT]);
+    let selected = body.array_get(array, ValueId(0), ValueId(1));
+    let repeated = body.add(
+        batches,
+        Operation::ArrayNew {
+            elements: vec![selected; 500],
+        },
+    );
+    let function = body.finish(&mut plan, batches, repeated);
+    let mut labels = LabelDictionary::new();
+    let rows = (0..80)
+        .map(|i| authored_row(&mut labels, &i.to_string()))
+        .collect();
+    let batch = Datum::new(Value::Array(rows), labels.public());
+    let args = vec![
+        Datum::new(Value::Array(vec![batch]), labels.public()),
+        Datum::new(Value::Int(0), labels.public()),
+    ];
+    let result = differential_result(&plan, function, args, &mut labels);
+    let Value::Array(batches) = &*result.value else {
+        panic!("expected batches")
+    };
+    assert_eq!(batches.len(), 500);
+    for batch in batches {
+        assert!(std::rc::Rc::ptr_eq(&batch.value, &batches[0].value));
+        let Value::Array(rows) = &*batch.value else {
+            panic!("expected rows")
+        };
+        assert_eq!(rows.len(), 80);
+        for (i, row) in rows.iter().enumerate() {
+            assert_selected_row(&labels, row, &i.to_string());
+        }
+    }
+}
+
+#[test]
+fn array_set_returns_the_live_destination_on_both_paths() {
+    for selected in [false, true] {
+        let mut plan = fixture();
+        let array = plan_type(&mut plan, TypeDef::Array { element: INT });
+        let nested = plan_type(&mut plan, TypeDef::Array { element: array });
+        let mut body = PureBody::new(vec![INT, INT]);
+        let zero = ValueId(0);
+        let one = ValueId(1);
+        let original = body.add(
+            array,
+            Operation::ArrayNew {
+                elements: vec![zero],
+            },
+        );
+        let destination = if selected {
+            let wrapper = body.add(
+                nested,
+                Operation::ArrayNew {
+                    elements: vec![original],
+                },
+            );
+            body.array_get(array, wrapper, zero)
+        } else {
+            original
+        };
+        let updated = body.add(
+            array,
+            Operation::ArraySet {
+                array: destination,
+                index: zero,
+                value: one,
+            },
+        );
+        let len = body.add(INT, Operation::ArrayLen { array: updated });
+        body.add(
+            INT,
+            Operation::ArrayPush {
+                array: updated,
+                value: len,
+            },
+        );
+        let function = body.finish(&mut plan, array, original);
+        let mut labels = LabelDictionary::new();
+        let args = vec![
+            Datum::new(Value::Int(0), labels.public()),
+            Datum::new(Value::Int(1), labels.public()),
+        ];
+        let result = differential_result(&plan, function, args, &mut labels);
+        let Value::Array(items) = &*result.value else {
+            panic!("expected the updated array")
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(*items[0].value, Value::Int(1));
+        assert_eq!(*items[1].value, Value::Int(1));
+    }
+}
+
+#[test]
+fn guarded_map_replacement_and_set_enumeration_strip_inserted_keys_and_values() {
+    let mut plan = fixture();
+    let text = plan_type(&mut plan, TypeDef::String);
+    let row = record_type(&mut plan, &[text]);
+    let map_ty = plan_type(
+        &mut plan,
+        TypeDef::Map {
+            key: text,
+            value: row,
+        },
+    );
+    let set_ty = plan_type(&mut plan, TypeDef::Set { element: text });
+    let pair = record_type(&mut plan, &[text, row]);
+    let entries = plan_type(&mut plan, TypeDef::Array { element: pair });
+    let values = plan_type(&mut plan, TypeDef::Array { element: text });
+    let output = record_type(&mut plan, &[entries, values]);
+    let mut body = PureBody::new(vec![row, row]);
+    let map = body.add(map_ty, Operation::MapNew { entries: vec![] });
+    let set = body.add(set_ty, Operation::SetNew { values: vec![] });
+    let key = body.add(
+        text,
+        Operation::RecordGet {
+            record: ValueId(0),
+            field: 0,
+        },
+    );
+    let mut block = PureBody::new(vec![map_ty, set_ty, text, row, row]);
+    for value in [ValueId(3), ValueId(4)] {
+        block.add(
+            map_ty,
+            Operation::MapSet {
+                map: ValueId(0),
+                key: ValueId(2),
+                value,
+            },
+        );
+    }
+    block.add(
+        set_ty,
+        Operation::SetAdd {
+            set: ValueId(1),
+            value: ValueId(2),
+        },
+    );
+    let mutation = body.instructions.len();
+    let pairs = body.add(entries, Operation::MapEntries { map });
+    let keys = body.add(values, Operation::SetValues { set });
+    let result = body.record(output, &[pairs, keys]);
+    body.instructions.insert(
+        mutation,
+        instruction(
+            None,
+            Operation::Block {
+                arm: Box::new(Arm {
+                    arguments: vec![map, set, key, ValueId(0), ValueId(1)],
+                    body: Block {
+                        parameters: block.parameters,
+                        instructions: block.instructions,
+                        result: None,
+                        exit: Exit::Yield { value: None },
+                    },
+                }),
+            },
+        ),
+    );
+    let function = body.finish(&mut plan, output, result);
+    let mut labels = LabelDictionary::new();
+    let args = vec![
+        authored_row(&mut labels, "key"),
+        authored_row(&mut labels, "replacement"),
+    ];
+    let result = differential_result(&plan, function, args, &mut labels);
+    let Value::Record(fields) = &*result.value else {
+        panic!("expected enumerations")
+    };
+    let (Value::Array(pairs), Value::Array(keys)) = (&*fields[&0].value, &*fields[&1].value) else {
+        panic!("expected arrays")
+    };
+    assert_eq!((pairs.len(), keys.len()), (1, 1));
+    let Value::Record(pair) = &*pairs[0].value else {
+        panic!("expected a map entry")
+    };
+    for key in [&pair[&0], &keys[0]] {
+        assert_eq!(*key.value, Value::Text("key".into()));
+        assert!(labels.resolve(&key.label).unwrap().integrity().is_empty());
+    }
+    assert_selected_row(&labels, &pair[&1], "replacement");
+}
+
+#[test]
+fn pattern_equality_observes_selection_only_on_fields_inherited_by_record_with() {
+    let mut plan = fixture();
+    let message = message_type(&mut plan);
+    plan.interface
+        .requires
+        .insert(INTERFACE, receive_contract(message));
+    let use_id = SubPlanUseId(0);
+    plan.sub_plans.insert(
+        use_id,
+        SubPlanUse {
+            target: SubPlanTarget::Reference {
+                interface: INTERFACE,
+            },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+            site: SiteId([0; 32]),
+        },
+    );
+    let reference = plan_type(
+        &mut plan,
+        TypeDef::Reference {
+            kind: RefKind::PatternRef {
+                interface: INTERFACE,
+            },
+        },
+    );
+    let pair = record_type(&mut plan, &[reference, reference]);
+    let array = plan_type(&mut plan, TypeDef::Array { element: pair });
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let output = record_type(&mut plan, &[boolean, boolean]);
+    let mut body = PureBody::new(vec![reference, reference, INT]);
+    let original = body.record(pair, &[ValueId(0), ValueId(0)]);
+    let wrapper = body.add(
+        array,
+        Operation::ArrayNew {
+            elements: vec![original],
+        },
+    );
+    let selected = body.array_get(pair, wrapper, ValueId(2));
+    let updated = body.add(
+        pair,
+        Operation::RecordWith {
+            record: selected,
+            fields: vec![RecordEntry {
+                field: 1,
+                value: ValueId(0),
+            }],
+        },
+    );
+    let equal = [0, 1].map(|field| {
+        let left = body.add(
+            reference,
+            Operation::RecordGet {
+                record: updated,
+                field,
+            },
+        );
+        body.add(
+            boolean,
+            Operation::RefEq {
+                left,
+                right: ValueId(1),
+            },
+        )
+    });
+    let result = body.record(output, &equal);
+    let function = body.finish(&mut plan, output, result);
+    let mut labels = LabelDictionary::new();
+    let authored = authored_row(&mut labels, "hi");
+    let plain = Datum::new(
+        Value::Record([(0, Datum::new(Value::Text("hi".into()), labels.public()))].into()),
+        labels.public(),
+    );
+    let bound = |row| {
+        Datum::new(
+            Value::Reference(Reference::Pattern {
+                use_id,
+                bindings: [(InputId(0), row)].into(),
+            }),
+            labels.public(),
+        )
+    };
+    let args = vec![
+        bound(authored),
+        bound(plain),
+        Datum::new(Value::Int(0), labels.public()),
+    ];
+    let result = differential_result(&plan, function, args, &mut labels);
+    let Value::Record(fields) = &*result.value else {
+        panic!("expected comparisons")
+    };
+    assert_eq!(*fields[&0].value, Value::Bool(true));
+    assert_eq!(*fields[&1].value, Value::Bool(false));
 }

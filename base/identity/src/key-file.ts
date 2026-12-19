@@ -93,7 +93,9 @@ export function readKeyFile(
     }
     const decoded = base64pad.baseDecode(body);
     if (field === "mldsa65Seed" && decoded.length !== 32) {
-      throw new SyntaxError("The ML-DSA-65 seed must be 32 bytes.");
+      throw new SyntaxError(
+        `An ML-DSA-65 seed is 32 bytes; this one is ${decoded.length}.`,
+      );
     }
     found[field] = decoded;
   }

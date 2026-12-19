@@ -22,7 +22,14 @@
  */
 
 import { walk } from "@std/fs/walk";
-import { basename, dirname, join, relative, resolve } from "@std/path";
+import {
+  basename,
+  dirname,
+  fromFileUrl,
+  join,
+  relative,
+  resolve,
+} from "@std/path";
 
 import {
   bundleIframeGuest,
@@ -116,7 +123,16 @@ async function usesGuestModule(
     "guest",
     "connect.ts",
   );
-  return map.sources.some((path) => resolve(cwd, path) === connect);
+  return map.sources.some((sourcePath) => {
+    if (sourcePath.startsWith("file://")) {
+      return fromFileUrl(sourcePath) === connect;
+    }
+    try {
+      return resolve(cwd, decodeURIComponent(sourcePath)) === connect;
+    } catch {
+      return resolve(cwd, sourcePath) === connect;
+    }
+  });
 }
 
 /**

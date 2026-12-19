@@ -421,7 +421,10 @@ impl Machine<'_, '_, '_> {
         };
         self.provenance.write(key.relation, key.id, field, copied);
         if relevant && !copied {
-            *value = self.without_authorship(value.clone())?;
+            self.strip_authorship(value)?;
+            if value.pending_selection {
+                *value = self.freeze(value.clone(), 0)?;
+            }
         }
         Ok(copied)
     }

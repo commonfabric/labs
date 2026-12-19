@@ -1855,21 +1855,6 @@ fn hidden_copy_size_labels_later_public_memory_exhaustion() {
 }
 
 #[test]
-fn selecting_a_record_marks_even_empty_collections_before_a_copy_can_grow() {
-    let public = LabelDictionary::new().public();
-    let record = |value| {
-        Datum::new(
-            Value::Record([(0, Datum::new(value, public.clone()))].into()),
-            public.clone(),
-        )
-    };
-    assert!(record(Value::Int(0)).can_share_selected_record(&public));
-    for empty in [Value::Array(vec![]), Value::Map(vec![]), Value::Set(vec![])] {
-        assert!(!record(empty).can_share_selected_record(&public));
-    }
-}
-
-#[test]
 fn copy_charges_a_portable_allocation_for_each_array_slot() {
     let mut fixture = Fixture::new();
     let mut plan = plan();

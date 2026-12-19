@@ -13,6 +13,7 @@ on:
       - "runtime/ui/**"
       - "patterns/**"
       - "runtime/integration/**"
+      - "runtime/harness-console/**"
       - "runtime/state-inspector/**"
       - "runtime/fuse/**"
       - "base/**"
@@ -79,7 +80,7 @@ jobs:
         working-directory: .
         run: |
           if git diff --quiet HEAD^1 HEAD -- bin/cf runtime/core runtime/client \
-            patterns runtime/integration runtime/state-inspector runtime/fuse \
+            patterns runtime/integration runtime/harness-console runtime/state-inspector runtime/fuse \
             runtime/navigation \
             tasks/check-iframe-bundles.ts tasks/iframe-guest-bundles.ts tasks/pattern-files.ts \
             tasks/check-row-patterns.ts tasks/test-topology/compiled-row.ts .github/row-binaryen \
@@ -289,8 +290,16 @@ jobs:
           deno test -A --frozen --shuffle=$(deno task -q test-seed) \
             runtime/shell/test/row-shell-browser.test.ts \
             runtime/shell/test/row-host-browser.test.ts \
+            runtime/shell/test/row-auth-browser.test.ts \
+            runtime/shell/test/row-history-scrubber.test.ts \
+            runtime/shell/test/row-shell-live.test.ts \
             runtime/shell/test/row-assets.test.ts \
             runtime/shell/test/row-entry.test.ts
+
+      - name: 🧪 Run the harness console browser test
+        if: *browser
+        working-directory: runtime/harness-console
+        run: deno task browser-test
 
   inspection-and-scale:
     timeout-minutes: 60

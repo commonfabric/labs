@@ -6,6 +6,7 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel as kernel;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Decision {
@@ -28,7 +29,12 @@ pub struct Influence {
     pub dynamic: bool,
 }
 
-pub(crate) type Trace = BTreeSet<Influence>;
+// Branches share immutable read locations and call paths. The work
+// budget counts one 64-bit reference per copied entry on every target.
+// Verdict construction charges the full strings when it materializes them.
+pub(crate) const TRACE_ENTRY_WORK: usize = 8;
+
+pub(crate) type Trace = BTreeSet<Rc<Influence>>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Verdict {
@@ -141,11 +147,11 @@ pub(crate) fn expand(
                     &read.file,
                     128 + origin.file.len() + origin.read.len() + origin.location.len(),
                 )?;
-                let mut origin = origin.clone();
+                let mut origin = origin.as_ref().clone();
                 // Function IDs and instruction paths are local to the child.
                 origin.function = read.function;
                 origin.calls.clone_from(&read.calls);
-                inherited.insert(origin);
+                inherited.insert(Rc::new(origin));
             }
         }
     }
@@ -305,9 +311,13 @@ fn verdict(
         instruction: sink.site.instruction,
         location: location(&at),
         sink: sink.name,
-        value: sink.value.into_iter().collect(),
-        destination: sink.destination.into_iter().collect(),
-        branch: sink.branch.into_iter().collect(),
+        value: sink.value.into_iter().map(Rc::unwrap_or_clone).collect(),
+        destination: sink
+            .destination
+            .into_iter()
+            .map(Rc::unwrap_or_clone)
+            .collect(),
+        branch: sink.branch.into_iter().map(Rc::unwrap_or_clone).collect(),
         decision,
     })
 }

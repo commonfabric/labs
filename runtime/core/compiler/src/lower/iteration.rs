@@ -113,19 +113,17 @@ impl<'a> Lower<'a, '_> {
             },
             array.trace.clone(),
         );
-        let mut leave = self.branch_frame(&inner, 0)?;
-        leave.block.exit = Exit::Branch {
+        let leave = Exit::Branch {
             target: Branch {
                 kind: BranchKind::Leave,
                 depth: 1,
                 arguments: carried.iter().map(|v| v.id).collect(),
             },
         };
-        let skip = self.branch_frame(&inner, 1)?;
         inner.effect(Operation::If {
             condition: done.id,
-            yes: Box::new(leave.into_arm()),
-            no: Box::new(skip.into_arm()),
+            yes: self.forwarding_arm(&inner, None, leave)?,
+            no: self.forwarding_arm(&inner, None, Exit::Yield { value: None })?,
         });
         let index = if reverse {
             let one = self.literal(&mut inner, TypeDef::Int, Literal::Int { value: 1 });
@@ -176,11 +174,39 @@ impl<'a> Lower<'a, '_> {
             || fold_start.is_some()
             || (passes_source && array.allocations.all_local)
             || !inner.project(&array.allocations, Element).ids.is_empty();
+        // Every assignment includes the entry branch, which is already
+        // present at every guard in the body. Seeding just that part of
+        // the join preserves each guard's difference with its arms. Derive
+        // all other influences and allocation identities afresh.
+        let nested = self.loop_assignments.is_some();
+        let key = (inner.id, inner.path.clone());
+        if replay
+            && let Some(entry) = self.loop_assignments.get_or_insert_default().get(&key)
+            && !inner.branch.is_empty()
+        {
+            for binding in inner.env.values_mut() {
+                if let Binding::Mutable(id, value, _) = binding
+                    && entry.contains(id)
+                {
+                    self.graph
+                        .budget
+                        .charge(&f.file, flow::TRACE_ENTRY_WORK * inner.branch.len())?;
+                    Value::make_mut(value, &f.file, self.graph.budget)?
+                        .trace
+                        .extend(inner.branch.iter().cloned());
+                }
+            }
+        }
         let plan = replay.then(|| self.plan.clone());
         let sinks = self.sinks.len();
         let notices = self.notices.len();
+        let mut grew = false;
         let (mut inner, reads, update) = loop {
-            let mut body = inner.clone();
+            self.graph.budget.charge(
+                &f.file,
+                flow::TRACE_ENTRY_WORK * (inner.branch.len() + inner.return_allocations.ids.len()),
+            )?;
+            let mut body = inner.clone_with_budget(self.graph.budget)?;
             let mut item = item.clone();
             // Appended scalars carry their influences on the array itself.
             if live_length {
@@ -202,16 +228,31 @@ impl<'a> Lower<'a, '_> {
             let Some(entry) = &plan else {
                 break (body, reads, update);
             };
-            let mut changed = inner.merge_bindings(&body);
+            let mut changed = inner.merge_bindings(&body, self.graph.budget)?;
             if let (Some(acc), Some(next)) = (&mut carried, &update) {
+                self.graph.budget.charge(&f.file, next.fact_work())?;
                 changed |= acc.merge(next);
             }
             if !changed {
+                if nested
+                    && grew
+                    && let Some(entries) = &mut self.loop_assignments
+                {
+                    let assigned = inner.assigned_since(f);
+                    if !assigned.is_empty() {
+                        self.graph.budget.charge(
+                            &f.file,
+                            flow::TRACE_ENTRY_WORK * (assigned.len() + key.1.len() + 1),
+                        )?;
+                        entries.insert(key, assigned);
+                    }
+                }
                 break (body, reads, update);
             }
             self.graph
                 .budget
                 .charge(&f.file, 64 * (1 + body.env.len() + body.types.len()))?;
+            grew = true;
             // A body can emit rules and handlers that refer to new
             // functions. Restore them together. Interned types keep their
             // IDs because the name and variant tables also refer to them.
@@ -224,12 +265,15 @@ impl<'a> Lower<'a, '_> {
             self.sinks.truncate(sinks);
             self.notices.truncate(notices);
         };
+        if !nested {
+            self.loop_assignments = None;
+        }
         let mut trace = array.trace;
         trace.extend(reads);
         if let Some(v) = &carried {
             trace.extend(v.trace.iter().cloned());
         }
-        f.merge_bindings(&inner);
+        f.merge_bindings(&inner, self.graph.budget)?;
         if !f.pure {
             f.branch.extend(inner.branch.clone());
             f.branch.extend(trace.clone())
@@ -496,7 +540,7 @@ impl<'a> Lower<'a, '_> {
         let mut trace = value.trace;
         trace.extend(f.branch.iter().cloned());
         if let Some(source) = source {
-            f.restore_call_heap(source.caller);
+            f.restore_call_heap(source.caller, self.graph.budget)?;
         }
         Ok((self.finish(f, number, false)?, trace))
     }
@@ -700,7 +744,7 @@ impl<'a> Lower<'a, '_> {
         };
         // A comparison can accept a wider operand type than the index
         // column. Leave those comparisons with the ordinary predicate.
-        let mut candidate = f.clone();
+        let mut candidate = f.clone_with_budget(self.graph.budget)?;
         for (field, value, ty) in pairs {
             let start = candidate.block.instructions.len();
             let bound = self.expr(&mut candidate, value)?;
@@ -984,7 +1028,14 @@ impl<'a> Lower<'a, '_> {
                 false,
             );
             return self
-                .invoke_helper(f, inner, key, body, vec![Binding::Local(value)], &signature)?
+                .invoke_helper(
+                    f,
+                    inner,
+                    key,
+                    body,
+                    vec![Binding::Local(value.into())],
+                    &signature,
+                )?
                 .ok_or_else(|| f.fail("missing UTC result"));
         }
         if matches!(&target,Ty::Builtin(n) if n=="Number") {
@@ -1193,7 +1244,7 @@ impl<'a> Lower<'a, '_> {
                 let trace = self.append(f, &array, value);
                 array.trace.extend(trace);
             }
-            f.collection_write(&mut array);
+            f.collection_write(&mut array, self.graph.budget)?;
             return Ok(self.array_length(f, array));
         }
         if matches!(name, "has" | "get" | "set" | "add" | "delete") {
@@ -1265,7 +1316,7 @@ impl<'a> Lower<'a, '_> {
                         "An `Array.from` mapper cannot mutate its source `Map` or `Set`.",
                     ));
                 }
-                f.collection_write(&mut array);
+                f.collection_write(&mut array, self.graph.budget)?;
             }
             if matches!(name, "set" | "add") {
                 return Ok(f
