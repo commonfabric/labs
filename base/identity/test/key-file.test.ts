@@ -188,10 +188,10 @@ test("readKeyFile() refuses empty or wrong-length ML-DSA-65 seed blocks", () => 
         `-----BEGIN ${MLDSA65_SEED_LABEL}-----\n-----END ${MLDSA65_SEED_LABEL}-----\n`,
       ),
     )
-  ).toThrow("The ML-DSA-65 seed must be 32 bytes.");
+  ).toThrow("An ML-DSA-65 seed is 32 bytes; this one is 0.");
 
   expect(() => readKeyFile(toPEM(MLDSA65_SEED_LABEL, new Uint8Array(16))))
-    .toThrow("The ML-DSA-65 seed must be 32 bytes.");
+    .toThrow("An ML-DSA-65 seed is 32 bytes; this one is 16.");
 });
 
 test("readKeyFile() refuses a valid block followed by a dangling END marker", () => {
