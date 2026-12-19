@@ -249,9 +249,14 @@ impl Machine<'_, '_, '_> {
                         compare, captures, ..
                     } => {
                         let captures = self.branch_arguments(frame, captures)?;
-                        let items = self.sort(items, *compare, &captures, calls, |vm, item| {
-                            vm.child(&datum, item)
-                        })?;
+                        let items = self.sort(
+                            items,
+                            *compare,
+                            &captures,
+                            calls,
+                            !frame.unconditional(),
+                            |vm, item| vm.child(&datum, item),
+                        )?;
                         self.mutate(&slot, Value::Array(items))?;
                         return Ok(Some(slot));
                     }
@@ -285,6 +290,7 @@ impl Machine<'_, '_, '_> {
         compare: FunctionId,
         captures: &[Slot],
         calls: usize,
+        caller_control_dependent: bool,
         datum: impl Fn(&mut Self, &T) -> Step<Datum>,
     ) -> Step<Vec<T>> {
         let mut sorted = items.to_vec();
@@ -309,7 +315,8 @@ impl Machine<'_, '_, '_> {
                             self.charge(1)?;
                             let mut args = captures.to_vec();
                             args.extend([Slot::selected(a), Slot::selected(b)]);
-                            let result = self.evaluate(compare, args, calls)?;
+                            let result =
+                                self.evaluate(compare, args, calls, caller_control_dependent)?;
                             self.operand(&result.label)?;
                             self.branch_on()?;
                             as_number(&result.value)? > 0.0

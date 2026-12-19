@@ -370,7 +370,14 @@ impl Machine<'_, '_, '_> {
                         compare, captures, ..
                     } => {
                         let captures = self.branch_arguments(frame, captures)?;
-                        let items = self.sort(&datum, items, *compare, &captures, calls)?;
+                        let items = self.sort(
+                            &datum,
+                            items,
+                            *compare,
+                            &captures,
+                            calls,
+                            !frame.unconditional(),
+                        )?;
                         self.replace_array(slot, items)?;
                         return Ok(Some(slot.clone()));
                     }
@@ -423,6 +430,7 @@ impl Machine<'_, '_, '_> {
         compare: FunctionId,
         captures: &[Slot],
         calls: usize,
+        caller_control_dependent: bool,
     ) -> Step<Vec<Datum>> {
         let order = crate::merge_order(
             self,
@@ -441,7 +449,8 @@ impl Machine<'_, '_, '_> {
                         let mut args = captures.to_vec();
                         args.push(Slot::selected(a));
                         args.push(Slot::selected(b));
-                        let result = vm.nested_call(compare, args, calls, None)?;
+                        let result =
+                            vm.nested_call(compare, args, calls, None, caller_control_dependent)?;
                         vm.operand(&result.label)?;
                         vm.branch_on()?;
                         as_number(&result.value)? > 0.0

@@ -167,6 +167,7 @@ impl Slot {
 }
 
 type Locals = Rc<RefCell<Vec<Option<Slot>>>>;
+type FreezeMemo = BTreeMap<(*const Value, bool), (Rc<Value>, u64)>;
 
 struct Frame<'a> {
     function: FunctionId,
@@ -419,9 +420,9 @@ pub(crate) fn execute(
         }
         let value =
             if handler.is_none() && vm.environment.plan.endorsed_operation(function).is_some() {
-                vm.nested_call(function, inputs, evaluator.depth, None)?
+                vm.nested_call(function, inputs, evaluator.depth, None, false)?
             } else {
-                vm.evaluate(function, inputs, evaluator.depth)?
+                vm.evaluate(function, inputs, evaluator.depth, false)?
             };
         let snapshot = vm.freeze(value, 0)?;
         vm.commit()?;
@@ -743,7 +744,7 @@ impl<'p> Machine<'p, '_, '_> {
         &mut self,
         mut value: Datum,
         depth: usize,
-        memo: &mut BTreeMap<(*const Value, bool), Rc<Value>>,
+        memo: &mut FreezeMemo,
     ) -> Step<Datum> {
         let key = if value.has_aliases() {
             value = self.datum(&Slot::selected(value))?;
@@ -761,19 +762,23 @@ impl<'p> Machine<'p, '_, '_> {
         // Immutable children keep their shape. Each occurrence retains its
         // own label and query cursor, even when the payload is shared.
         if let Some(key) = key
-            && let Some(snapshot) = memo.get(&key)
+            && let Some((snapshot, fuel)) = memo.get(&key)
         {
+            self.charge(*fuel)?;
             value.value = snapshot.clone();
             value.pending_selection = false;
             return Ok(value);
         }
+        // Each occurrence pays for the entire subtree, including nested memo hits.
+        let before = self.fuel.remaining();
         let selected = value.selected;
         let snapshot = self.map_children(value, |vm, child| {
             let child = vm.inherit_selection(selected, child)?;
             vm.freeze_inner(child, depth + 1, memo)
         })?;
         if let Some(key) = key {
-            memo.insert(key, snapshot.value.clone());
+            let fuel = before.saturating_sub(self.fuel.remaining());
+            memo.insert(key, (snapshot.value.clone(), fuel));
         }
         Ok(snapshot)
     }
@@ -897,6 +902,7 @@ impl<'p> Machine<'p, '_, '_> {
         args: Vec<Slot>,
         calls: usize,
         dependencies: Option<TimedLabel>,
+        caller_control_dependent: bool,
     ) -> Step<Datum> {
         let transform = if let Some(identity) = self.verified_operation(function)?
             && self.plan.functions[function.0 as usize].effects == EffectSummary::default()
@@ -909,7 +915,7 @@ impl<'p> Machine<'p, '_, '_> {
         } else {
             None
         };
-        let mut result = self.evaluate(function, args, calls)?;
+        let mut result = self.evaluate(function, args, calls, caller_control_dependent)?;
         if let Some(label) = dependencies {
             self.operand(&label)?;
             result.label = self.operation_label()?;
@@ -928,7 +934,13 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(result)
     }
 
-    fn evaluate(&mut self, function: FunctionId, args: Vec<Slot>, calls: usize) -> Step<Datum> {
+    fn evaluate(
+        &mut self,
+        function: FunctionId,
+        args: Vec<Slot>,
+        calls: usize,
+        caller_control_dependent: bool,
+    ) -> Step<Datum> {
         if calls >= MAX_CALLS {
             return Err(RunFault::CallDepth.into());
         }
@@ -940,7 +952,8 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate(def.locals.len().saturating_mul(32))?;
         self.charge(2)?;
         let locals = Rc::new(RefCell::new(vec![None; def.locals.len()]));
-        let root = Frame::new(function, &def.body, locals, vec![], args)?;
+        let mut root = Frame::new(function, &def.body, locals, vec![], args)?;
+        root.control_dependent = caller_control_dependent;
         let mut stack = vec![root];
         #[cfg(not(target_arch = "wasm32"))]
         let mut prefix = if let Some(project) = self.projection.take() {
@@ -1027,8 +1040,13 @@ impl<'p> Machine<'p, '_, '_> {
                 } = &instruction.operation
                 {
                     let inputs = self.branch_arguments(top, arguments)?;
-                    let result =
-                        self.nested_call(*callee, inputs, calls + 1, self.operands.clone())?;
+                    let result = self.nested_call(
+                        *callee,
+                        inputs,
+                        calls + 1,
+                        self.operands.clone(),
+                        !top.unconditional(),
+                    )?;
                     Some(Slot::selected(result))
                 } else if let Operation::ReasonOf { input } = instruction.operation {
                     let root = stack.first().ok_or_else(Failure::invalid_plan)?;

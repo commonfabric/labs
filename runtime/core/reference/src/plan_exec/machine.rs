@@ -83,6 +83,7 @@ enum FrameKind {
 }
 
 type Locals = Rc<RefCell<Vec<Option<Slot>>>>;
+type FreezeMemo = BTreeMap<(*const Value, bool), (Rc<Value>, u64)>;
 
 struct Frame<'a> {
     function: FunctionId,
@@ -207,13 +208,17 @@ pub(super) fn execute(
                         handler.function,
                         arguments.into_iter().map(Slot::immutable).collect(),
                         0,
+                        false,
                     )
                 }),
             None => Err(RunFault::InvalidPlan.into()),
         },
-        Entry::Function(id) => {
-            machine.evaluate(id, arguments.into_iter().map(Slot::immutable).collect(), 0)
-        }
+        Entry::Function(id) => machine.evaluate(
+            id,
+            arguments.into_iter().map(Slot::immutable).collect(),
+            0,
+            false,
+        ),
         Entry::Query(id) => machine.query(id, arguments, &Cardinality::Many, 0),
     }
     .and_then(|result| {
@@ -443,7 +448,7 @@ impl<'p> Machine<'p, '_, '_> {
         &mut self,
         mut value: Datum,
         depth: usize,
-        memo: &mut BTreeMap<(*const Value, bool), Rc<Value>>,
+        memo: &mut FreezeMemo,
     ) -> Step<Datum> {
         let key = if value.has_aliases() {
             value = self.datum(&Slot::selected(value))?;
@@ -461,19 +466,23 @@ impl<'p> Machine<'p, '_, '_> {
         // Immutable children keep their shape. Each occurrence retains its
         // own label and query cursor, even when the payload is shared.
         if let Some(key) = key
-            && let Some(snapshot) = memo.get(&key)
+            && let Some((snapshot, fuel)) = memo.get(&key)
         {
+            self.charge(*fuel)?;
             value.value = snapshot.clone();
             value.pending_selection = false;
             return Ok(value);
         }
+        // Each occurrence pays for the entire subtree, including nested memo hits.
+        let before = self.fuel.remaining();
         let selected = value.selected;
         let snapshot = self.map_children(value, |vm, child| {
             let child = vm.inherit_selection(selected, child)?;
             vm.freeze_inner(child, depth + 1, memo)
         })?;
         if let Some(key) = key {
-            memo.insert(key, snapshot.value.clone());
+            let fuel = before.saturating_sub(self.fuel.remaining());
+            memo.insert(key, (snapshot.value.clone(), fuel));
         }
         Ok(snapshot)
     }
@@ -587,11 +596,14 @@ impl<'p> Machine<'p, '_, '_> {
         function: FunctionId,
         args: Vec<Slot>,
         outer_calls: usize,
+        caller_control_dependent: bool,
     ) -> Step<Datum> {
         if outer_calls >= MAX_CALLS {
             return Err(RunFault::CallDepth.into());
         }
-        let mut frames = vec![self.function_frame(function, args)?];
+        let mut root = self.function_frame(function, args)?;
+        root.control_dependent = caller_control_dependent;
+        let mut frames = vec![root];
         let mut calls = outer_calls + 1;
         self.charge(1)?;
         loop {
@@ -657,6 +669,7 @@ impl<'p> Machine<'p, '_, '_> {
                         let args = self.branch_arguments(frame, arguments)?;
                         calls += 1;
                         let mut callee = self.function_frame(*function, args)?;
+                        callee.control_dependent = !frame.unconditional();
                         callee.call_operands = self.operands.clone();
                         Some(callee)
                     }

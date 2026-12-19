@@ -2496,6 +2496,7 @@ fn differential_result(
         .function(function, args, labels, 1_000_000)
         .unwrap();
     assert_eq!(run.bound, None);
+    assert_eq!(run.fuel_used, expected.fuel_used);
     let result = run.result.unwrap();
     assert_eq!(oracle_value(&result), expected.result.unwrap());
     result
@@ -2528,11 +2529,36 @@ fn assert_selected_row(labels: &LabelDictionary, row: &Datum, text: &str) {
 
 #[test]
 fn a_guarded_push_strips_the_inserted_record_through_the_original_alias() {
+    check_guarded_push(false);
+}
+
+#[test]
+fn a_guarded_helper_push_strips_the_inserted_record_through_the_original_alias() {
+    check_guarded_push(true);
+}
+
+fn check_guarded_push(through_helper: bool) {
     let mut plan = fixture();
     let boolean = plan_type(&mut plan, TypeDef::Bool);
     let text = plan_type(&mut plan, TypeDef::String);
     let row = record_type(&mut plan, &[text]);
     let array = plan_type(&mut plan, TypeDef::Array { element: row });
+    let push = Operation::ArrayPush {
+        array: ValueId(0),
+        value: ValueId(1),
+    };
+    let helper = through_helper.then(|| {
+        let mut body = PureBody::new(vec![array, row]);
+        let length = body.add(INT, push.clone());
+        body.finish(&mut plan, INT, length)
+    });
+    let mutation = match helper {
+        Some(function) => Operation::Call {
+            function,
+            arguments: vec![ValueId(0), ValueId(1)],
+        },
+        None => push,
+    };
     let mut body = PureBody::new(vec![boolean, row, row]);
     let original = body.add(array, Operation::ArrayNew { elements: vec![] });
     let arm = |item| {
@@ -2541,13 +2567,7 @@ fn a_guarded_push_strips_the_inserted_record_through_the_original_alias() {
             body: Block {
                 parameters: vec![array, row],
                 result: None,
-                instructions: vec![instruction(
-                    Some(INT),
-                    Operation::ArrayPush {
-                        array: ValueId(0),
-                        value: ValueId(1),
-                    },
-                )],
+                instructions: vec![instruction(Some(INT), mutation.clone())],
                 exit: Exit::Yield { value: None },
             },
         })
@@ -2561,6 +2581,7 @@ fn a_guarded_push_strips_the_inserted_record_through_the_original_alias() {
         },
     ));
     let function = body.finish(&mut plan, array, original);
+    plan.functions[function.0 as usize].calls.extend(helper);
     let mut labels = LabelDictionary::new();
     for (flag, expected) in [(true, "left"), (false, "right")] {
         let args = vec![
@@ -2575,6 +2596,90 @@ fn a_guarded_push_strips_the_inserted_record_through_the_original_alias() {
         assert_eq!(items.len(), 1);
         assert_selected_row(&labels, &items[0], expected);
     }
+}
+
+#[test]
+fn freezing_selected_arrays_charges_the_same_fuel_for_shared_and_independent_values() {
+    use commonfabric_core_exec::runtime::RunFault;
+
+    let mut plan = fixture();
+    let text = plan_type(&mut plan, TypeDef::String);
+    let row = record_type(&mut plan, &[text]);
+    let array = plan_type(&mut plan, TypeDef::Array { element: row });
+    let batches = plan_type(&mut plan, TypeDef::Array { element: array });
+    let mut body = PureBody::new(vec![batches, INT, INT]);
+    let first = body.array_get(array, ValueId(0), ValueId(1));
+    let second = body.array_get(array, ValueId(0), ValueId(2));
+    let result = body.add(
+        batches,
+        Operation::ArrayNew {
+            elements: vec![first, second],
+        },
+    );
+    let function = body.finish(&mut plan, batches, result);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "alice", 0);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let world = world(&labels);
+    let (bindings, writers) = (Default::default(), Default::default());
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let env = Environment {
+        origin: Default::default(),
+        world: &oracle_world(&world),
+        clearance: viewer.clearance(),
+        reader: None,
+        library: &BTreeMap::new(),
+        identity: &identity,
+        ingress: 0,
+    };
+    let batches = (0..2)
+        .map(|_| {
+            Datum::new(
+                Value::Array(vec![authored_row(&mut labels, "a")]),
+                labels.public(),
+            )
+        })
+        .collect();
+    let input = Datum::new(Value::Array(batches), labels.public());
+    // Selecting index zero twice shares the batch in both interpreters.
+    let mut run = |index, budget| {
+        let args = vec![
+            input.clone(),
+            Datum::new(Value::Int(0), labels.public()),
+            Datum::new(Value::Int(index), labels.public()),
+        ];
+        let expected = interpret(
+            &plan,
+            function,
+            args.iter().map(oracle_value).collect(),
+            &env,
+            &mut labels,
+            budget,
+        )
+        .unwrap();
+        let actual = evaluator
+            .function(function, args, &mut labels, budget)
+            .unwrap();
+        assert_eq!(actual.fuel_used, expected.fuel_used);
+        match (&actual.result, &expected.result) {
+            (Ok(value), Ok(reference)) => assert_eq!(&oracle_value(value), reference),
+            (Err(error), Err(reference)) => {
+                assert_eq!(error.fault, RunFault::FuelExhausted);
+                assert_eq!(reference.fault, oracle::RunFault::FuelExhausted);
+            }
+            _ => panic!("interpreters disagree at budget {budget}"),
+        }
+        expected
+    };
+    let independent = run(1, 1_000_000);
+    assert!(independent.result.is_ok());
+    let fuel = independent.fuel_used;
+    assert_eq!(run(0, fuel), independent);
+    assert_eq!(run(1, fuel), independent);
+    let exhausted = run(1, fuel - 1);
+    assert!(exhausted.result.is_err());
+    assert_eq!(run(0, fuel - 1), exhausted);
 }
 
 #[test]
