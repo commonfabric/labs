@@ -12,7 +12,12 @@ import { chrome, run } from "../../client/integration/browser.ts";
 import { assetPath } from "../../client/src/boot/manifest.ts";
 import { decodeDelegation, SigningKey } from "../../client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
-import { invite, publishFiles, withDirectory } from "./row-shell-directory.ts";
+import {
+  installBuild,
+  invite,
+  publishFiles,
+  withDirectory,
+} from "./row-shell-directory.ts";
 
 const encode = (s: string) => new TextEncoder().encode(s);
 
@@ -102,7 +107,7 @@ describe("Shipped row shell", () => {
         await page.getByRole("link", { name: "History" }).click();
         await page.getByLabel("History position").waitFor();
       });
-    }, install);
+    }, installBuild("../shell/src/row/start.ts"));
   });
 
   for (

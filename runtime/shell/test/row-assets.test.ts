@@ -603,7 +603,54 @@ async function waitForVisit(page: Page, address: string) {
     });
 }
 
-it("previews a recorded output and reads the pattern source in Chrome", () =>
+it("previews an output from before the pattern had an interface", () =>
+  withPatterns(async ({ page, cli, open }) => {
+    const dir = await Deno.makeTempDir();
+    try {
+      await cli("home", "setup", entry);
+      const file = join(dir, "shelf.tsx");
+      const lock = join(dir, "root.lock");
+      const source = (ui: string) => `
+        import {pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+        interface Shelf { title: Default<string,"First edition"> }
+        export default pattern((s:PatternState<Shelf>)=>({
+          edition: s.title,
+          ${ui}
+        }));
+      `;
+      const { address } = await cli("create");
+      await Deno.writeTextFile(file, source(""));
+      const saved = await cli("save", address, file, "--first");
+      await Deno.writeTextFile(lock, saved.lock);
+      const { instance } = await cli(
+        "instantiate",
+        address,
+        saved.lineage,
+      );
+      // A branch retains the plan installed when it was created.
+      const history = await cli("history", address);
+      const latest = history.edits.findLast((edit: { op: string }) =>
+        edit.op === "update"
+      );
+      const { branch } = await cli("branch", address, String(latest.fields[1]));
+      await Deno.writeTextFile(file, source("[UI]: <div>Live shelf</div>"));
+      await cli("save", address, file, "--lock", lock, "--update-lock");
+      await open(instance);
+      const live = page.getByText("Live shelf");
+      await live.waitFor();
+      await page.getByRole("link", { name: "History" }).click();
+      await page.getByLabel("Saved branches").selectOption(String(branch));
+      const output = page.locator(".history-output");
+      await output.getByText("First edition").waitFor();
+      expect(await output.getByRole("button").count()).toBe(0);
+      await page.getByRole("button", { name: "Return to Live" }).click();
+      await live.waitFor();
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  }));
+
+it("previews a recorded pattern under History and reads its source in Chrome", () =>
   withPatterns(async ({ page, cli, install, open }) => {
     const file = await Deno.makeTempFile({ suffix: ".tsx" });
     try {
@@ -611,12 +658,17 @@ it("previews a recorded output and reads the pattern source in Chrome", () =>
       await Deno.writeTextFile(
         file,
         `
-        import {handler,pattern,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+        import {handler,pattern,TITLE,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
         interface Shelf { title: Default<string,"First edition"> }
         const revise = handler<void, Shelf>((_,s)=>{s.title="Second edition";});
+        const annotate = handler<void, Shelf>((_,s)=>{s.title="Private edition";});
         export default pattern((s:PatternState<Shelf>)=>({
+          [TITLE]: s.title,
           books: [{title: s.title}],
-          [UI]: <button onClick={revise(s)}>{s.title}</button>
+          [UI]: <div>
+            <button onClick={revise(s)}>{s.title}</button>
+            <button onClick={annotate(s)}>Annotate</button>
+          </div>
         }));
       `,
       );
@@ -627,13 +679,40 @@ it("previews a recorded output and reads the pattern source in Chrome", () =>
         page.getByRole("button", { name, exact: true });
       await button("First edition").click();
       await button("Second edition").waitFor();
-      await page.getByRole("link", { name: "History" }).click();
+      await settled(page);
+      const live = await button("Second edition").elementHandle();
+      const history = page.getByRole("link", { name: "History" });
+      await history.click();
+      await button("Step back").waitFor();
+      expect(await live?.evaluate((node) => node.isConnected)).toBe(true);
+      const overlay = page.locator(".row-shell > header");
+      expect(await overlay.evaluate((node) => getComputedStyle(node).position))
+        .toBe("fixed");
       const main = page.locator("main");
-      await main.getByText(/Second edition/).waitFor();
       await button("Step back").click();
-      await main.getByText(/First edition/).waitFor();
+      await button("First edition").waitFor();
+      await button("Annotate").click();
+      await button("Private edition").waitFor();
+      await overlay.getByText(/1 local change/).waitFor();
+      await page.locator("nav bdi").filter({ hasText: "Private edition" })
+        .waitFor();
+      expect(
+        await page.locator(".row-shell > aside").getByTitle(room.split("/")[3])
+          .textContent(),
+      )
+        .toBe("Second edition");
       await button("Return to Live").click();
-      await main.getByText(/Second edition/).waitFor();
+      await button("Second edition").waitFor();
+      const returned = await button("Second edition").elementHandle();
+      await button("Close history").click();
+      await overlay.waitFor({ state: "hidden" });
+      expect(await returned?.evaluate((node) => node.isConnected)).toBe(true);
+      await history.click();
+      await overlay.getByLabel("Saved branches").selectOption({ index: 1 });
+      await button("Private edition").waitFor();
+      await page.keyboard.press("Escape");
+      await overlay.waitFor({ state: "hidden" });
+      await button("Second edition").waitFor();
       await page.getByRole("link", { name: "Inspector" }).click();
       await main.getByText("output · books", { exact: true }).click();
       await main.locator("details[open] pre").waitFor();
@@ -1556,6 +1635,20 @@ it("sizes full-bleed and embedded guest iframes without 300x150 collapse", () =>
         mobileBox.height - (mobileBox.viewportHeight - mobileBox.navHeight),
       ),
     ).toBeLessThanOrEqual(2);
+
+    await page.getByRole("link", { name: "History" }).click();
+    const overlay = page.locator(".row-shell > header");
+    await overlay.getByText("History unavailable").waitFor();
+    expect(await overlay.getByRole("slider").count()).toBe(0);
+    const clearance = await overlay.evaluate((header) => {
+      globalThis.scrollTo(0, document.documentElement.scrollHeight);
+      const frame = document.querySelector("cf-iframe")!
+        .getBoundingClientRect();
+      return header.getBoundingClientRect().top - frame.bottom;
+    });
+    expect(clearance).toBeGreaterThanOrEqual(0);
+    await overlay.getByRole("button", { name: "Close history" }).click();
+    await overlay.waitFor({ state: "hidden" });
 
     await page.setViewportSize({ width: 1280, height: 840 });
     await open(hybrid);

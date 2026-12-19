@@ -118,7 +118,7 @@ export const PollHistory = pattern((s: PatternState<Poll>) => ({
 /** Captures the binding handed to the app at each subscription change. */
 function fixture() {
   const saved = new Map<bigint, SpaceBranch>();
-  const views: (bigint | undefined)[] = [];
+  const views: (bigint | undefined | "closed")[] = [];
   const calls: (bigint | undefined)[] = [];
   const report: MergeOutcome[] = [{ ingress: 1n, status: "committed" }, {
     ingress: 2n,
@@ -167,19 +167,21 @@ function fixture() {
       });
     },
   };
-  const controller = new HistoryScrubberController(client, {
+  const view: HistoryView = {
     show(id, action) {
       views.push(id);
       invoke = action;
       return Promise.resolve();
     },
     close() {
-      views.push(undefined);
+      views.push("closed");
     },
-  });
+  };
+  const controller = new HistoryScrubberController(client, view);
   return {
     client,
     controller,
+    view,
     views,
     calls,
     saved,
@@ -252,13 +254,44 @@ describe("HistoryScrubberController", () => {
     await controller.connect();
     await controller.scrub(1n);
     await controller.scrub(3n);
-    expect(views).toEqual([undefined, 11n, 12n]);
+    expect(views).toEqual([undefined, "closed", 11n, 12n]);
     expect([...saved.keys()]).toEqual([12n]);
     await controller.live();
     expect(saved.size).toBe(0);
     await controller.scrub(1n);
     await controller.disconnect();
     expect(saved.size).toBe(0);
+  });
+
+  it("discards an untouched preview when unsubscribe throws", async () => {
+    const { controller, view, saved } = fixture();
+    await controller.connect();
+    await controller.scrub(1n);
+    view.close = () => {
+      throw new Error("Session expired");
+    };
+    await expect(controller.disconnect()).rejects.toThrow("Session expired");
+    expect(saved.size).toBe(0);
+  });
+
+  it("retries Live after both closing and restoring the pattern fail", async () => {
+    const { controller, view, views, saved } = fixture();
+    await controller.connect();
+    const { close, show } = view;
+    view.close = () => {
+      close();
+      throw new Error("Close failed");
+    };
+    view.show = () => Promise.reject(new Error("Restore failed"));
+    await expect(controller.scrub(1n)).rejects.toThrow("Restore failed");
+    expect(views.at(-1)).toBe("closed");
+    expect(saved.size).toBe(0);
+    view.show = show;
+    view.close = close;
+    await controller.live();
+    await controller.live();
+    expect(views).toEqual([undefined, "closed", undefined]);
+    await controller.disconnect();
   });
 
   it("routes edits to the preview and preserves it across scrubs and remounts", async () => {
@@ -291,7 +324,7 @@ describe("HistoryScrubberController", () => {
     await controller.connect();
     await controller.scrub(3n);
     await controller.recover(() => false);
-    expect(views).toEqual([undefined, 11n]);
+    expect(views).toEqual([undefined, "closed", 11n]);
     await click();
     expect(calls).toEqual([11n]);
     await controller.disconnect();
@@ -364,6 +397,18 @@ describe("HistoryScrubberController", () => {
     expect(controller.state.active?.id).toBe(11n);
     await controller.discard();
     expect(controller.state.active).toBeUndefined();
+    expect(saved.size).toBe(0);
+    await controller.disconnect();
+  });
+
+  it("returns to Live when the owner closes History during a fork", async () => {
+    const { controller, saved, views } = fixture();
+    await controller.connect();
+    const scrub = controller.scrub(1n);
+    expect(controller.state.busy).toBe(true);
+    await Promise.all([scrub, controller.live()]);
+    expect(controller.state.active).toBeUndefined();
+    expect(views.at(-1)).toBeUndefined();
     expect(saved.size).toBe(0);
     await controller.disconnect();
   });

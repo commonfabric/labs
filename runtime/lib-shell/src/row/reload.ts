@@ -240,6 +240,11 @@ export class RowSession {
     return this.#rows.get(space)?.get(subId)?.baseline.slice();
   }
 
+  /** A replacement view can have its own clock, including a private branch. */
+  releaseBaseline(space: string, subId: number) {
+    this.#rows.get(space)?.delete(subId);
+  }
+
   /** Returns false when the caller must drop this delivery and await a new baseline. */
   async receive(space: string, message: FirstMessage | FrameMessage) {
     const generation = message.kind === "first"
