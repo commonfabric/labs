@@ -1,4 +1,4 @@
-/** A signed update can start on a prefilled page or a static survey page. */
+/** Choose the client for the page supplied by the server. */
 
 if (document.getElementById("boot")) {
   // deno-lint-ignore cf-imports/no-inline-module-import -- Adopt the prefilled page and its socket.

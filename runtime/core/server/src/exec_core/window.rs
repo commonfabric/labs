@@ -506,6 +506,24 @@ impl DeliveryKind {
         {
             return Self::Rows;
         }
+        if plan.relations.len() == 1
+            && plan
+                .templates
+                .values()
+                .flat_map(|t| t.holes.values())
+                .all(|h| !matches!(h.sink, SinkClass::InsideLink | SinkClass::BlobSource))
+            && let Some(arguments) = commonfabric_core_abi::view_parameters(&request.parameters)
+            && let Some(named) = cursor::view(
+                plan,
+                view,
+                &arguments,
+                Some(request.window.count),
+                projected,
+            )
+            && named.window_relations().next().is_some()
+        {
+            return Self::Indexed;
+        }
         // Member views and private editors need the instance's bindings.
         // Resolve those in a live directory window, including providers
         // created after the queue installed its plans.
@@ -526,25 +544,7 @@ impl DeliveryKind {
             })
         });
         if member_view || private_text {
-            return Self::Directory;
-        }
-        if plan.relations.len() == 1
-            && plan
-                .templates
-                .values()
-                .flat_map(|t| t.holes.values())
-                .all(|h| !matches!(h.sink, SinkClass::InsideLink | SinkClass::BlobSource))
-            && let Some(arguments) = commonfabric_core_abi::view_parameters(&request.parameters)
-            && let Some(named) = cursor::view(
-                plan,
-                view,
-                &arguments,
-                Some(request.window.count),
-                projected,
-            )
-            && named.window_relations().next().is_some()
-        {
-            Self::Indexed
+            Self::Directory
         } else {
             Self::Session
         }

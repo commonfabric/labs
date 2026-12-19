@@ -1895,18 +1895,27 @@ impl ExecSpaceCore {
     ) -> HostResult<(Live, Option<Outcome>, Option<Publication>)> {
         use crate::directory::engine::Invocation;
         let instance = message.instance.as_slice().try_into()?;
-        let target =
-            live.instance_plan(peer, instance, None)
-                .and_then(|installed| match invocation {
-                    Invocation::Action => {
-                        live.authorize_mount(peer, message, None, instance, installed)
-                    }
-                    Invocation::Export(verb) => {
-                        let (handler, required) =
-                            verb_access(peer, verb.0, &installed.plan, Some(&live.core))?;
-                        Some((instance, installed, handler, required))
-                    }
-                });
+        let Some(installed) = live.instance_plan(peer, instance, None) else {
+            return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
+        };
+        let target = match invocation {
+            Invocation::Action => {
+                // A stale click on an active mount needs a new view before
+                // the browser can choose a handler in the current plan.
+                if message.plan.is_some_and(|hash| hash != installed.hash.0)
+                    && live
+                        .mounted_controls(peer, 0, instance, installed.hash)
+                        .is_some()
+                {
+                    return Ok((live, Some(Outcome::PlanChanged), None));
+                }
+                live.authorize_mount(peer, message, None, instance, installed)
+            }
+            Invocation::Export(verb) => {
+                verb_access(peer, verb.0, &installed.plan, Some(&live.core))
+                    .map(|(handler, required)| (instance, installed, handler, required))
+            }
+        };
         let Some(target) = target else {
             return Ok((live, Some(rejected(ReasonClass::NotFound)), None));
         };

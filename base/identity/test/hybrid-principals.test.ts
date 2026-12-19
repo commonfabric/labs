@@ -460,7 +460,9 @@ test("an identity refuses an ML-DSA-65 seed that is not 32 bytes, from a key fil
   for (const length of [0, 31, 33]) {
     const seed = new Uint8Array(length);
     const refusal = `An ML-DSA-65 seed is 32 bytes; this one is ${length}.`;
-    await expect(Identity.fromKeyFile(keyFile(seed))).rejects.toThrow(refusal);
+    await expect(Identity.fromKeyFile(keyFile(seed))).rejects.toThrow(
+      "The ML-DSA-65 seed must be 32 bytes.",
+    );
     await expect(Identity.fromRaw(SEED, { mldsa65Seed: seed })).rejects
       .toThrow(refusal);
     expect(() => Identity.fromMldsa65Seed(seed)).toThrow(refusal);
