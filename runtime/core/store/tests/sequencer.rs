@@ -2336,10 +2336,14 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
         ordinal: 1,
     };
     let identity = mint(&store.space_identity().unwrap(), &cause);
+    let plan_hash = executable_hash(&plan).unwrap();
     let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     for n in 1..=3 {
         seq.submit(
-            vec![event(n)],
+            vec![QueuedEvent {
+                plan_hash: plan_hash.0,
+                ..event(n)
+            }],
             &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
                 let mut overlay = accepted();
                 match n {
@@ -2357,6 +2361,16 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
         )
         .unwrap();
     }
+    let deletion = record(&store, 0, 2);
+    let before_delete = store
+        .reader()
+        .unwrap()
+        .read(|snapshot| rebuild_at_batch(snapshot, 0, 1, &[RELATION]))
+        .unwrap();
+    assert_eq!(
+        before_delete[&RELATION][&id(1)].fields[&2],
+        Value::Bytes(vec![123; 8192])
+    );
     store.park().unwrap();
     // Reproduce a format-4 file larger than the entire recovery WAL allowance.
     let legacy = Connection::open(&path).unwrap();
@@ -2378,7 +2392,26 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
     drop(legacy);
     let mut store = Store::open(&path).unwrap();
     assert!(store.space_identity().unwrap().verifies(&cause, &identity));
-    assert_eq!(record(&store, 0, 2).header.partition_positions[&7], 2);
+    let migrated = record(&store, 0, 2);
+    assert_eq!(migrated.header.partition_positions[&7], 2);
+    assert_eq!(migrated, deletion);
+    let recorded = commonfabric_core_ir::plan::PlanHash(migrated.events[0].plan_hash);
+    assert_eq!(recorded, plan_hash);
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            assert_eq!(
+                snapshot.plan_bytes(recorded)?,
+                Some(commonfabric_core_ir::plan::encode_executable(&plan)?)
+            );
+            assert_eq!(
+                rebuild_at_batch(snapshot, 0, 1, &[RELATION])?,
+                before_delete
+            );
+            Ok(())
+        })
+        .unwrap();
     let inspect = Connection::open(&path).unwrap();
     assert_eq!(
         inspect

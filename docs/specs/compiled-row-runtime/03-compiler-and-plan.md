@@ -826,6 +826,9 @@ know about a plan without reading its body.
 - **PLAN-56.** A plan's identity is the SHA-256 hash of the canonical
   encoding of every section except `debug`. It covers what executes, the
   policies, the interface, the format version, and the execution profile.
+  Re-encoding a plan in a different plan format gives it a new identity.
+  A store upgrade preserves the canonical bytes of each plan still named
+  by retained history (STORE-71).
 - **PLAN-57.** The hash does not cover a file name, a file path, a
   diagnostic, a comment, a source location, or the compiler's version. The
   same source compiled under two paths has one hash.

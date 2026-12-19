@@ -185,7 +185,10 @@ struct Packed<'a> {
   row's large value. An operator that reads the field reads the bytes from
   `blobs`, and the space keeps the values read most recently in a cache
   that is counted against its memory budget (STORE-84). No pattern, query,
-  or client can ask whether a hash is present.
+  or client can ask whether a hash is present. The address identifies the
+  exact stored bytes. A store upgrade keeps those bytes readable under the
+  original address for as long as a row, index or retained log entry refers
+  to them. This includes the prior value of a deleted row.
 - **STORE-82.** A bundle is stored as its canonical encoding and its
   modules, each a value in `blobs` under its hash, whatever its length. A
   module that two bundles list is stored once, and it is counted as held
@@ -429,6 +432,10 @@ keeps.
 - **STORE-71.** Each event's entry names the hash of the plan it ran under,
   so a replay runs each event under the plan it had, across a plan upgrade
   ([Lifecycle and migration](13-lifecycle-and-migration.md), LIFE-13).
+  For the retained replay window, an upgrade must preserve the ability to
+  decode and execute each referenced plan under its recorded hash. If it
+  cannot, it must refuse the upgrade before committing any changes. A
+  recompile from the same source cannot substitute a different plan hash.
 - **STORE-72.** A batch admitted behind a fence records its remote basis,
   in the batch's own transaction. Nothing of a batch is released before the
   batch is durable (XSPACE-12).
@@ -952,7 +959,9 @@ after the database is closed and reopened.
   other row's large value, and after the row is removed and the history is
   trimmed the file returns to a stated size. In paired worlds that differ
   only in whether a withheld row holds the same bytes, every observation
-  of a viewer is the same.
+  of a viewer is the same. After a store format upgrade, resolve the plan
+  by the hash in the deletion event and rewind to the preceding batch.
+  Check the original plan bytes, large value and logged blob address.
 - **T-STORE-25. Edits of a text field.** After a crash at each step of a
   commit that holds edits, the text, the version, the kept edits, and the
   anchors agree with each other and with the batch log. Fifty edits to one
