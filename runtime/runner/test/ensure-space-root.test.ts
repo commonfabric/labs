@@ -16,7 +16,14 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
+import { ProcessModuleByteCache } from "@commonfabric/test-support/compile-byte-cache";
 import { StorageManager } from "../src/storage/cache.deno.ts";
+import {
+  loadCompiledClosure,
+  loadSourceClosure,
+  setCompileCacheRuntimeVersionForTesting,
+} from "../src/compilation-cache/cell-cache.ts";
+import { observeCompilerStackDemandsForTestingOnly } from "../src/harness/deferred-compiler-stack.ts";
 import {
   createSpaceRootIfAbsent,
   DEFAULT_APP_PATTERN_SOURCE,
@@ -76,6 +83,11 @@ describe("space-root ensure core", () => {
         : Promise.reject(new Error(`not found: ${name}`));
     });
 
+  /** Identities the route answers `?identity` with in place of computing
+   * one, by pathname: one computed ahead keeps the computation out of what a
+   * test observes, and one computed over other files is a stale answer. */
+  let advertised: Map<string, string>;
+
   const fetchStub: RuntimeFetch = (input, _init) => {
     const url = new URL(
       typeof input === "string"
@@ -89,7 +101,10 @@ describe("space-root ensure core", () => {
       return Promise.resolve(new Response("not found", { status: 404 }));
     }
     if (url.searchParams.has("identity")) {
-      return identityFor(url.pathname).then((id) => new Response(id));
+      const answer = advertised.get(url.pathname);
+      return answer !== undefined
+        ? Promise.resolve(new Response(answer))
+        : identityFor(url.pathname).then((id) => new Response(id));
     }
     return Promise.resolve(new Response(body));
   };
@@ -108,6 +123,7 @@ describe("space-root ensure core", () => {
       [HOME_PATH, rootSource("home-v1")],
       [APP_PATH, rootSource("app-v1")],
     ]);
+    advertised = new Map();
     storageManager = StorageManager.emulate({ as: signer });
   });
 
@@ -357,5 +373,198 @@ describe("space-root ensure core", () => {
 
     const root = await resolveSpaceRootPattern(runtime, space);
     expect(getPatternIdentityRef(root!)?.identity).toBe(bornIdentity);
+  });
+
+  describe("a root whose modules a runtime on the same host compiled", () => {
+    // Two runtimes stand for two serving workers on one host: each holds
+    // storage of its own, and they share one module byte cache. The first
+    // creates the space's root, compiling it, and the second then creates the
+    // root of the same space in its own storage.
+
+    const HOME_PART_PATH = "/api/patterns/system/home/part.ts";
+
+    let byteCache: ProcessModuleByteCache;
+    let restoreVersion: () => void;
+    let secondStorage: ReturnType<typeof StorageManager.emulate>;
+    let second: Runtime | undefined;
+
+    const runtimeOver = (
+      storage: ReturnType<typeof StorageManager.emulate>,
+    ): Runtime =>
+      new Runtime({
+        apiUrl: new URL("http://toolshed.test"),
+        storageManager: storage,
+        fetch: fetchStub,
+        moduleByteCache: byteCache,
+      });
+
+    beforeEach(() => {
+      files.set(
+        HOME_PATH,
+        [
+          "import { computed, pattern } from 'commonfabric';",
+          "import { marker } from './part.ts';",
+          "const Root = pattern<Record<string, never>, { marker: string }>(" +
+          "() => ({ marker: computed(() => marker) }));",
+          "export default Root;",
+          "",
+        ].join("\n"),
+      );
+      files.set(HOME_PART_PATH, 'export const marker = "home-v1";\n');
+      byteCache = new ProcessModuleByteCache();
+      restoreVersion = setCompileCacheRuntimeVersionForTesting(
+        "ensure-space-root-test",
+      );
+      secondStorage = StorageManager.emulate({ as: signer });
+      second = undefined;
+    });
+
+    afterEach(async () => {
+      await second?.sourceReconciler.idle();
+      await second?.idle();
+      await second?.dispose();
+      await secondStorage.close();
+      restoreVersion();
+    });
+
+    /**
+     * Creates the home root of `space` through `target`, and returns how many
+     * calls asked for the compiler stack meanwhile.
+     */
+    const createCountingDemands = async (target: Runtime): Promise<number> => {
+      let demands = 0;
+      const stop = observeCompilerStackDemandsForTestingOnly(() => demands++);
+      try {
+        const created = await createSpaceRootIfAbsent(
+          target,
+          space,
+          spaceRootPatternConfig(true),
+          { fetch: fetchStub },
+        );
+        expect(created.error).toBeUndefined();
+        expect(created.createdByThisCall).toBe(true);
+        await target.idle();
+      } finally {
+        stop();
+      }
+      return demands;
+    };
+
+    /**
+     * What `target` stores and holds for the root of `space`: the root's
+     * address, value and provenance, the program its pattern carries, and the
+     * compiled and source documents of the pattern's modules.
+     */
+    const rootState = async (target: Runtime) => {
+      const root = await resolveSpaceRootPattern(target, space);
+      const ref = getPatternIdentityRef(root!)!;
+      const runtimeVersion = await target.patternManager
+        .compileCacheRuntimeVersion({ patternCoverage: false });
+      const tx = target.edit();
+      try {
+        return {
+          entity: getEntityId(root!),
+          value: root!.getRaw(),
+          source: getPatternSource(root!),
+          ref,
+          program: target.patternManager.getPatternProgramBySync(
+            ref.identity,
+            ref.symbol,
+          ),
+          compiled: await loadCompiledClosure(
+            target,
+            space,
+            ref.identity,
+            { runtimeVersion: runtimeVersion! },
+            tx,
+          ),
+          sources: await loadSourceClosure(target, space, ref.identity, tx),
+        };
+      } finally {
+        tx.abort();
+      }
+    };
+
+    it("creates the root without asking for the compiler stack", async () => {
+      runtime = runtimeOver(storageManager);
+      await createCountingDemands(runtime);
+      advertised.set(HOME_PATH, await identityFor(HOME_PATH));
+
+      second = runtimeOver(secondStorage);
+      expect(await createCountingDemands(second)).toBe(0);
+    });
+
+    it("creates the root the compile creates", async () => {
+      runtime = runtimeOver(storageManager);
+      await createCountingDemands(runtime);
+      advertised.set(HOME_PATH, await identityFor(HOME_PATH));
+      second = runtimeOver(secondStorage);
+      await createCountingDemands(second);
+
+      const compiled = await rootState(runtime);
+      // The compile emits the injected helper beside the two authored
+      // modules, and no import reaches it.
+      expect([...compiled.compiled.values()].map((doc) => doc.filename).sort())
+        .toEqual([HOME_PATH, HOME_PART_PATH, "cfc.ts"]);
+      expect(await rootState(second)).toEqual(compiled);
+    });
+
+    it("creates the root the compile creates for a program that reads data files", async () => {
+      const dataPath = (name: string) => `/api/patterns/system/home/${name}`;
+      files.set(
+        HOME_PATH,
+        [
+          "import { computed, dataFile, pattern } from 'commonfabric';",
+          "import { marker } from './part.ts';",
+          "const B = dataFile('./b.txt');",
+          "const A = dataFile('./a.txt');",
+          "const Root = pattern<",
+          "  Record<string, never>,",
+          "  { marker: string; a: string; b: string }",
+          ">(() => ({ marker: computed(() => marker), a: A, b: B }));",
+          "export default Root;",
+          "",
+        ].join("\n"),
+      );
+      files.set(
+        HOME_PART_PATH,
+        "import { dataFile } from 'commonfabric';\n" +
+          "export const marker = dataFile('./c.txt');\n",
+      );
+      files.set(dataPath("a.txt"), "alpha\n");
+      files.set(dataPath("b.txt"), "beta\n");
+      files.set(dataPath("c.txt"), "gamma\n");
+
+      runtime = runtimeOver(storageManager);
+      await createCountingDemands(runtime);
+      const compiled = await rootState(runtime);
+      advertised.set(HOME_PATH, compiled.ref.identity);
+      second = runtimeOver(secondStorage);
+      expect(await createCountingDemands(second)).toBe(0);
+
+      // The program holds its data files in the order the sources declare
+      // them, which is not the order of their names.
+      expect(compiled.program?.dataFiles).toEqual([
+        dataPath("b.txt"),
+        dataPath("a.txt"),
+        dataPath("c.txt"),
+      ]);
+      expect(await rootState(second)).toEqual(compiled);
+    });
+
+    it("compiles a source that changed after the route computed its identity", async () => {
+      runtime = runtimeOver(storageManager);
+      await createCountingDemands(runtime);
+      const stale = await identityFor(HOME_PATH);
+      advertised.set(HOME_PATH, stale);
+      files.set(HOME_PART_PATH, 'export const marker = "home-v2";\n');
+      const current = await identityFor(HOME_PATH);
+      expect(current).not.toBe(stale);
+
+      second = runtimeOver(secondStorage);
+      expect(await createCountingDemands(second)).toBeGreaterThan(0);
+      const root = await resolveSpaceRootPattern(second, space);
+      expect(getPatternIdentityRef(root!)?.identity).toBe(current);
+    });
   });
 });

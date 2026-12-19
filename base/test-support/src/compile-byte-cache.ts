@@ -5,8 +5,9 @@ import {
 } from "@commonfabric/js-values/types";
 
 // The compiled-module-byte cache, in full. The runtime defines only the
-// `ModuleByteCache` interface it consults during a compile; this module owns
-// the implementation and its disk persistence. A runtime holds one only where
+// `ModuleByteCache` interface it consults during a compile, and when it
+// creates a space root from a program compiled before; this module owns the
+// implementation and its disk persistence. A runtime holds one only where
 // something installs it: the test harnesses and `cf test` through
 // `createCompileByteCache`; the connections other `cf` commands open, through
 // a directory `openSharedCompileCache()` opens; and a toolshed's serving host,
@@ -31,6 +32,22 @@ export interface SerializedModuleBytes {
   builderSourceSites?: CachedBuilderSourceSitesV1;
   policyManifests?: readonly unknown[];
   importSpecs?: readonly string[];
+  filename?: string;
+  isData?: boolean;
+  imports?: readonly CachedModuleEdge[];
+  sourceImports?: readonly string[];
+  exportNames?: readonly string[];
+  starTargetSpecs?: readonly string[];
+  programModules?: readonly string[];
+}
+
+/**
+ * One edge of a module's content identity: an import, source root or data
+ * file the module names, with the identity of the module it reaches.
+ */
+export interface CachedModuleEdge {
+  specifier: string;
+  targetIdentity: string;
 }
 
 export interface CachedBuilderSourceSitesV1 {
@@ -51,6 +68,15 @@ export interface CachedPatternCoverageSpan {
   endColumn: number;
 }
 
+/**
+ * One module as a compile emitted it. `js` and the fields up to `importSpecs`
+ * are what a later compile of the module reuses. The fields from `filename`
+ * on describe the module the bytes were compiled from, and together with the
+ * program's source they let a runtime rebuild the module set a compile of the
+ * program returns without compiling it
+ * (`PatternManager.compilePatternFromModuleByteCache()`). A compile records
+ * them where it knows them, so any of them can be absent.
+ */
 export interface CompiledModuleArtifact {
   js: string;
   sourceMap?: unknown;
@@ -60,6 +86,36 @@ export interface CompiledModuleArtifact {
 
   /** Specifiers of the `require()` calls in `js`, as the runner lists them. */
   importSpecs?: readonly string[];
+
+  /** The name the module's source is stored under. */
+  filename?: string;
+
+  /** Whether the module is a data file, whose bytes `js` holds. */
+  isData?: boolean;
+
+  /** The edges of the module's content identity. */
+  imports?: readonly CachedModuleEdge[];
+
+  /**
+   * The specifiers the module's source imports, as the scan its identity was
+   * computed from read them.
+   */
+  sourceImports?: readonly string[];
+
+  /**
+   * The names `js` exports itself, and the specifiers of its `export *`
+   * statements. With `importSpecs` they are the record surface a compiled
+   * document stores.
+   */
+  exportNames?: readonly string[];
+  starTargetSpecs?: readonly string[];
+
+  /**
+   * For the entry module of a compiled program, the identity of every module
+   * the compile emitted, in the order it emitted them. Some of them, such as
+   * the helper module the compile injects, no edge reaches from the entry.
+   */
+  programModules?: readonly string[];
 }
 
 export interface ModuleByteCache {
@@ -78,12 +134,13 @@ const cacheFiles = new WeakMap<ProcessModuleByteCache, string>();
 
 /**
  * Process-level, content-addressed cache of compiled module bytes. An entry is
- * the emitted JavaScript for one module (plus its optional source map), keyed by
- * the module's content identity scoped by the compiled-set `runtimeVersion`. The
- * emitted bytes are a deterministic function of that key, so a hit always returns
- * the bytes the identity addresses. Holds emitted JS only, never live pattern
- * instances. A byte cap bounds the total retained artifacts, source maps and
- * the other companions included, and evicts oldest-first.
+ * the emitted JavaScript for one module, with its source map and the other
+ * fields of a {@link CompiledModuleArtifact}, keyed by the module's content
+ * identity scoped by the compiled-set `runtimeVersion`. The emitted bytes are a
+ * deterministic function of that key, so a hit always returns the bytes the
+ * identity addresses. Holds emitted JS only, never live pattern instances. A
+ * byte cap bounds the total retained artifacts, source maps and the other
+ * companions included, and evicts oldest-first.
  */
 export class ProcessModuleByteCache implements ModuleByteCache {
   /**
@@ -131,6 +188,18 @@ export class ProcessModuleByteCache implements ModuleByteCache {
     if (artifact.importSpecs !== undefined) {
       size += JSON.stringify(artifact.importSpecs).length;
     }
+    if (artifact.filename !== undefined) size += artifact.filename.length;
+    for (
+      const list of [
+        artifact.imports,
+        artifact.sourceImports,
+        artifact.exportNames,
+        artifact.starTargetSpecs,
+        artifact.programModules,
+      ]
+    ) {
+      if (list !== undefined) size += JSON.stringify(list).length;
+    }
     return size;
   }
 
@@ -159,14 +228,26 @@ export class ProcessModuleByteCache implements ModuleByteCache {
     return bodies;
   }
 
+  /**
+   * Stores `artifact` for `identity`, in place of any entry already stored.
+   * An entry listing the modules of the program the module is the entry of
+   * keeps that list where `artifact` has none, as when a later compile put
+   * the module as a dependency: the list is a function of the key, as the
+   * bytes are.
+   */
   put(
     runtimeVersion: string,
     identity: string,
     artifact: CompiledModuleArtifact,
   ): void {
+    const key = ProcessModuleByteCache.#key(runtimeVersion, identity);
+    const programModules = artifact.programModules ??
+      this.#entries.get(key)?.artifact.programModules;
     this.#insert(
-      ProcessModuleByteCache.#key(runtimeVersion, identity),
-      artifact,
+      key,
+      programModules === undefined || artifact.programModules !== undefined
+        ? artifact
+        : { ...artifact, programModules },
       { replaceExisting: true },
     );
   }
@@ -259,10 +340,13 @@ export class ProcessModuleByteCache implements ModuleByteCache {
         e.policyManifests !== undefined &&
         !Array.isArray(e.policyManifests)
       ) continue;
+      if (e.importSpecs !== undefined && !isStringList(e.importSpecs)) continue;
+      if (e.filename !== undefined && typeof e.filename !== "string") continue;
+      if (e.isData !== undefined && typeof e.isData !== "boolean") continue;
+      if (e.imports !== undefined && !isEdgeList(e.imports)) continue;
       if (
-        e.importSpecs !== undefined &&
-        !(Array.isArray(e.importSpecs) &&
-          e.importSpecs.every((spec) => typeof spec === "string"))
+        [e.sourceImports, e.exportNames, e.starTargetSpecs, e.programModules]
+          .some((list) => list !== undefined && !isStringList(list))
       ) continue;
       const artifact: CompiledModuleArtifact = { js: e.js };
       if (e.sourceMap !== undefined) artifact.sourceMap = e.sourceMap;
@@ -278,6 +362,7 @@ export class ProcessModuleByteCache implements ModuleByteCache {
       if (e.importSpecs !== undefined) {
         artifact.importSpecs = [...e.importSpecs];
       }
+      copyModuleDescription(e, artifact);
       this.#insert(
         e.key,
         artifact,
@@ -321,6 +406,7 @@ function serializedModuleBytes(
   if (artifact.importSpecs !== undefined) {
     serialized.importSpecs = artifact.importSpecs;
   }
+  copyModuleDescription(artifact, serialized);
   return serialized;
 }
 
@@ -345,7 +431,54 @@ function artifactFromModule(
   if (module.importSpecs !== undefined) {
     artifact.importSpecs = [...module.importSpecs];
   }
+  copyModuleDescription(module, artifact);
   return artifact;
+}
+
+/**
+ * Helper for `artifactFromModule()`, `serializedModuleBytes()` and
+ * `restore()`, which copies the fields from `filename` on of
+ * {@link CompiledModuleArtifact} that `from` holds onto `to`, each list a copy
+ * of its own.
+ */
+function copyModuleDescription(
+  from: Omit<CompiledModuleArtifact, "js">,
+  to: Omit<CompiledModuleArtifact, "js">,
+): void {
+  if (from.filename !== undefined) to.filename = from.filename;
+  if (from.isData !== undefined) to.isData = from.isData;
+  if (from.imports !== undefined) {
+    to.imports = from.imports.map(({ specifier, targetIdentity }) => ({
+      specifier,
+      targetIdentity,
+    }));
+  }
+  if (from.sourceImports !== undefined) {
+    to.sourceImports = [...from.sourceImports];
+  }
+  if (from.exportNames !== undefined) to.exportNames = [...from.exportNames];
+  if (from.starTargetSpecs !== undefined) {
+    to.starTargetSpecs = [...from.starTargetSpecs];
+  }
+  if (from.programModules !== undefined) {
+    to.programModules = [...from.programModules];
+  }
+}
+
+/** Whether `value` is an array of strings. */
+function isStringList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) &&
+    value.every((item) => typeof item === "string");
+}
+
+/** Whether `value` is an array of {@link CachedModuleEdge}s. */
+function isEdgeList(value: unknown): value is readonly CachedModuleEdge[] {
+  return Array.isArray(value) &&
+    value.every((edge) =>
+      isObjectNotArray(edge) &&
+      typeof (edge as Partial<CachedModuleEdge>).specifier === "string" &&
+      typeof (edge as Partial<CachedModuleEdge>).targetIdentity === "string"
+    );
 }
 
 function normalizePatternCoverageSpans(
