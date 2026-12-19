@@ -535,10 +535,7 @@ impl Client {
     ) -> Self {
         let mut g = genesis(n, 1, 7);
         g.genesis.root = Some(lineage);
-        g.genesis.signature = key(n)
-            .try_sign(&g.genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        g.genesis.sign(&key(n)).unwrap();
         create(&mut socket, &g).await;
         let space = g.genesis.space_id;
         let request = Resolve {
@@ -1010,9 +1007,10 @@ fn dormant_directory_startup() {
                             first_owner: owner.0,
                             created_at_ms: 7,
                             root: None,
+                            space_key: vec![],
                             signature: vec![],
                         };
-                        g.signature = key.try_sign(&g.signing_bytes()).unwrap().to_vec();
+                        g.sign(&key).unwrap();
                         assert!(matches!(
                             directory.create(owner, &g).unwrap(),
                             CreateResult::Created { .. }

@@ -1630,6 +1630,7 @@ fn parked(
             first_owner: genesis.first_owner.0,
             created_at_ms: genesis.created_at_ms as u64,
             root: None,
+            space_key: vec![],
             signature: vec![],
         };
         registration["Active"]["genesis"] = json!(content_hash(&public.signing_bytes()));

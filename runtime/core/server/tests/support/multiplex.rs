@@ -798,10 +798,7 @@ async fn t_ident_14_private_home() {
     g.genesis.root = Some(commonfabric_core_ir::plan::LineageId(
         hex::decode(known.lineage).unwrap().try_into().unwrap(),
     ));
-    g.genesis.signature = key(2)
-        .try_sign(&g.genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    g.genesis.sign(&key(2)).unwrap();
     let target = (id(2), create(&mut profile, &g).await);
     install_pattern(&mut profile, target, &source, Some(lock)).await;
     drop(profile);
@@ -823,10 +820,7 @@ async fn t_ident_14_private_home() {
     g.genesis.root = Some(commonfabric_core_ir::plan::LineageId(
         hex::decode(known.lineage).unwrap().try_into().unwrap(),
     ));
-    g.genesis.signature = key(1)
-        .try_sign(&g.genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    g.genesis.sign(&key(1)).unwrap();
     let target = (id(1), create(&mut owner, &g).await);
     let home = install_pattern(&mut owner, target, HOME, Some(lock)).await;
     assert_eq!(

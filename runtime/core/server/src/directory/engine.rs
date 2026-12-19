@@ -416,9 +416,10 @@ async fn a_busy_external_destination_is_observed_on_retry() -> HostResult<()> {
         first_owner: space,
         created_at_ms: 0,
         root: None,
+        space_key: vec![],
         signature: vec![],
     };
-    genesis.signature = key.try_sign(&genesis.signing_bytes())?.to_vec();
+    genesis.sign(&key)?;
     directory.create(PrincipalId(space), &genesis)?;
     let host = &directory.shared;
     let mut first = LinkReads::default();
@@ -1935,9 +1936,10 @@ fn directory_turn_reopens_after_an_engine_panic_at_the_last_commit() -> HostResu
             first_owner: id,
             root: None,
             created_at_ms: 0,
+            space_key: vec![],
             signature: vec![],
         };
-        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        genesis.sign(&key).unwrap();
         assert!(matches!(
             directory.create(PrincipalId(id), &genesis)?,
             CreateResult::Created { .. }
@@ -2602,9 +2604,10 @@ mod recovery {
             first_owner: id,
             root: Some(lineage),
             created_at_ms: 7,
+            space_key: vec![],
             signature: vec![],
         };
-        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        genesis.sign(&key).unwrap();
         assert!(matches!(
             directory.create(principal, &genesis)?,
             CreateResult::Created { .. }

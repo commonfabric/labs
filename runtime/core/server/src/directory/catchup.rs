@@ -1334,9 +1334,10 @@ mod tests {
                 first_owner: id,
                 root: None,
                 created_at_ms: 0,
+                space_key: vec![],
                 signature: vec![],
             };
-            g.signature = key.try_sign(&g.signing_bytes())?.to_vec();
+            g.sign(&key)?;
             directory.create(PrincipalId(id), &g)?;
             Ok(id)
         };

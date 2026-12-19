@@ -466,10 +466,7 @@ async fn list(s: &mut Socket, n: u8) -> (Space, Space, Described, Vec<u8>) {
     let lineage = commonfabric_core_ir::plan::LineageId([42; 32]);
     let mut g = genesis(n, 1, 7);
     g.genesis.root = Some(lineage);
-    g.genesis.signature = key(n)
-        .try_sign(&g.genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    g.genesis.sign(&key(n)).unwrap();
     let space = (id(n), create(s, &g).await);
     let lock = PlanLock::new(hex::encode(lineage.0))
         .unwrap()

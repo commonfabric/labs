@@ -207,10 +207,7 @@ async fn mount_source(
         let mut owner = server.connect(1).await;
         let mut space = genesis(10, 1, 7);
         space.genesis.root = Some(plan.header.lineage);
-        space.genesis.signature = key(10)
-            .try_sign(&space.genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        space.genesis.sign(&key(10)).unwrap();
         let target = (id(10), create(&mut owner, &space).await);
         (owner, target)
     } else {

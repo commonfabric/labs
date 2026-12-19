@@ -13,7 +13,7 @@ use std::{
 
 use commonfabric_core_abi::space::{CreateResult, Genesis, PROOF_BYTES};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
-use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
+use commonfabric_core_identity::PRINCIPAL_SIGNATURE_LEN;
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store};
 use serde::{Deserialize, Serialize};
@@ -1632,9 +1632,7 @@ impl Shared {
         use CreateResult::*;
         let id = g.space_id;
         let bytes = g.signing_bytes();
-        if g.first_owner != actor.0
-            || verify_principal_signature(&did(&id), &bytes, &g.signature).is_err()
-        {
+        if g.first_owner != actor.0 || g.verify().is_err() {
             return Ok(Refused);
         }
         let digest = content_hash(&bytes);

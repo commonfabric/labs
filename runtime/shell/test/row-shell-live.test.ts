@@ -514,7 +514,8 @@ async function createSpace(socket: WebSocket, owner: SigningKey) {
     requestId: 1,
     genesis: {
       ...genesis,
-      signature: key.sign(genesisSigningBytes(genesis)).toHex(),
+      spaceKey: key.publicKey.toHex(),
+      signature: key.signBare(genesisSigningBytes(genesis)).toHex(),
     },
   }));
   const reply = decodeSpaceMessage(await receive(socket));

@@ -726,12 +726,10 @@ async fn local_source_waits_for_busy_source_turn_without_blocking_self() {
         first_owner: owner.did().digest(),
         created_at_ms: 1,
         root: None,
+        space_key: vec![],
         signature: vec![],
     };
-    genesis.signature = source_key
-        .try_sign(&genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    genesis.sign(&source_key).unwrap();
     assert!(matches!(
         directory
             .create(PrincipalId(owner.did().digest()), &genesis)

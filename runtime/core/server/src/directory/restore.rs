@@ -1232,12 +1232,10 @@ pub(super) fn remember_genesis(
     root: &Path,
     genesis: &commonfabric_core_abi::space::Genesis,
 ) -> HostResult<()> {
-    let Some(public) = genesis.signature.first_chunk::<1952>() else {
+    let Ok(public) = genesis.verify() else {
         return Ok(());
     };
-    if commonfabric_core_identity::did_from_public_key(public).digest() != genesis.space_id {
-        return Ok(());
-    }
+    let public = &public;
     let path =
         super::layout::locate(&root.join("restore"), genesis.space_id)?.with_extension("pub");
     if path.with_extension("").is_file() && !path.try_exists()? {

@@ -832,20 +832,14 @@ async fn t_space_1_a_root_requires_a_matching_installed_plan() {
         let server = Server::start(dir.path(), 99).await;
         let mut s = server.connect(1).await;
         g.genesis.root = Some(LineageId([77; 32]));
-        g.genesis.signature = key(10)
-            .try_sign(&g.genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        g.genesis.sign(&key(10)).unwrap();
         let refused = exchange(&mut s, g.encode().unwrap()).await;
         assert_eq!(
             Created::decode(&refused).unwrap().result,
             CreateResult::Refused
         );
         g.genesis.root = Some(lineage);
-        g.genesis.signature = key(10)
-            .try_sign(&g.genesis.signing_bytes())
-            .unwrap()
-            .to_vec();
+        g.genesis.sign(&key(10)).unwrap();
         let instance = create(&mut s, &g).await;
         let first = subscribe(&mut s, (id(10), instance), 2).await;
         assert!(first.rows.windows(32).any(|w| w == lineage.0));

@@ -49,7 +49,8 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
   | First owner | The principal that holds the `owner` role when the space starts |
   | Root | The lineage of the pattern whose instance the space opens to, or none |
   | Created | The time the client made the statement |
-  | Signature | By the key that names the space |
+  | Space key | The public key that names the space: the space's identifier is derived from it. The signature does not cover it |
+  | Signature | By that key, alone, over the purpose `cf-space-genesis/v2` and the parts above the key |
 
   In a home space the first owner is the person the space is named for.
   The root is fixed for the life of the space. The plan that runs for it
@@ -100,7 +101,8 @@ struct Genesis {
     first_owner: PrincipalId,
     root: Option<LineageId>,
     created_at_ms: u64,
-    signature: Signature,
+    space_key: [u8; 1952],
+    signature: [u8; 3309], // made with it, with no key ahead of it
 }
 
 enum CreateResult {

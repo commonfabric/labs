@@ -616,12 +616,10 @@ async fn create_plan_root(
         first_owner: principal().0,
         created_at_ms: 7,
         root: Some(lineage),
+        space_key: vec![],
         signature: vec![],
     };
-    genesis.signature = key(signer)
-        .try_sign(&genesis.signing_bytes())
-        .unwrap()
-        .to_vec();
+    genesis.sign(&key(signer)).unwrap();
     let create = Create {
         request_id: 1,
         genesis,

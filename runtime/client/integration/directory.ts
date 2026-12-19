@@ -70,7 +70,8 @@ export async function createSpace(
         requestId: 1,
         genesis: {
           ...genesis,
-          signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
+          spaceKey: signer.publicKey.toHex(),
+          signature: signer.signBare(genesisSigningBytes(genesis)).toHex(),
         },
       }),
     );

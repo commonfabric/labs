@@ -1441,12 +1441,7 @@ impl Shared {
                 || !peer.permits(SpaceVerbId::Grant)
                 || g.first_owner != actor.0
                 || pending.len() >= self.policy.max_unspent_reviews.unwrap_or(128)
-                || commonfabric_core_identity::verify_principal_signature(
-                    &crate::auth::did(&g.space_id),
-                    &g.signing_bytes(),
-                    &g.signature,
-                )
-                .is_err()
+                || g.verify().is_err()
             {
                 peer.refuse(&request);
                 return Ok(());
@@ -4486,9 +4481,10 @@ pub(super) mod tests {
             first_owner: peer.session.principal.0,
             root: None,
             created_at_ms: 0,
+            space_key: vec![],
             signature: vec![],
         };
-        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        genesis.sign(&key).unwrap();
         let CreateResult::Created { space_instance, .. } =
             directory.create(peer.session.principal, &genesis)?
         else {
@@ -8655,9 +8651,10 @@ export const Work=pattern((s:PatternState<State>)=>{
                 first_owner: id,
                 root: None,
                 created_at_ms: 0,
+                space_key: vec![],
                 signature: vec![],
             };
-            g.signature = key.try_sign(&g.signing_bytes())?.to_vec();
+            g.sign(&key)?;
             directory.create(PrincipalId(id), &g)?;
             Ok(id)
         };
