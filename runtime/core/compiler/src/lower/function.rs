@@ -38,9 +38,25 @@ pub(super) enum Projection {
 #[derive(Clone, Default)]
 struct Allocation {
     contents: Map<Projection, Allocations>,
-    writes: Trace,
+    // A fork shares the write history until a nonempty trace arrives.
+    writes: Rc<Trace>,
     // A write of a constant can have an empty trace.
     last_write: usize,
+}
+
+impl Allocation {
+    fn merge_writes(&mut self, trace: &Trace, file: &str, budget: &mut Budget) -> Result<bool> {
+        if trace.is_empty() {
+            return Ok(false);
+        }
+        let before = self.writes.len();
+        if Rc::strong_count(&self.writes) > 1 {
+            budget.charge(file, flow::TRACE_ENTRY_WORK * before)?;
+        }
+        budget.charge(file, flow::TRACE_ENTRY_WORK * trace.len())?;
+        Rc::make_mut(&mut self.writes).extend(trace.iter().cloned());
+        Ok(before != self.writes.len())
+    }
 }
 
 #[derive(Clone)]
@@ -56,6 +72,17 @@ impl Value {
     /// on every target, including when copying a shared value for a write.
     pub(super) fn fact_work(&self) -> usize {
         flow::TRACE_ENTRY_WORK * (self.trace.len() + self.allocations.ids.len())
+    }
+
+    pub(super) fn make_mut<'a>(
+        value: &'a mut Rc<Self>,
+        file: &str,
+        budget: &mut Budget,
+    ) -> Result<&'a mut Self> {
+        if Rc::strong_count(value) > 1 {
+            budget.charge(file, value.fact_work())?;
+        }
+        Ok(Rc::make_mut(value))
     }
 
     pub(super) fn merge(&mut self, other: &Self) -> bool {
@@ -231,8 +258,7 @@ impl Frame {
                     flow::TRACE_ENTRY_WORK * (value.allocations.ids.len() + writes),
                 )?;
                 if writes != 0 {
-                    budget.charge(&self.file, value.fact_work())?;
-                    self.refresh(Rc::make_mut(value));
+                    self.refresh(Value::make_mut(value, &self.file, budget)?);
                 }
             }
         }
@@ -386,10 +412,6 @@ impl Frame {
             self.last_unknown_write = self.write_count;
         }
         collection.trace.extend(self.branch.iter().cloned());
-        let local = match self.definition(collection.id) {
-            Some(Operation::LocalGet { local }) => Some(*local),
-            _ => None,
-        };
         let mut parents = Map::<usize, Vec<usize>>::new();
         for (&id, site) in &self.heap {
             for &child in site.contents.values().flat_map(|v| &v.ids) {
@@ -403,13 +425,19 @@ impl Frame {
                 pending.extend(containers.iter().copied().filter(|&id| affected.insert(id)));
             }
         }
-        let work = flow::TRACE_ENTRY_WORK * collection.trace.len();
-        budget.charge(&self.file, work.saturating_mul(affected.len()))?;
         for &id in &affected {
             let site = self.heap.entry(id).or_default();
             site.last_write = self.write_count;
-            site.writes.extend(collection.trace.iter().cloned());
+            site.merge_writes(&collection.trace, &self.file, budget)?;
         }
+        if collection.trace.is_empty() {
+            return Ok(());
+        }
+        let local = match self.definition(collection.id) {
+            Some(Operation::LocalGet { local }) => Some(*local),
+            _ => None,
+        };
+        let work = flow::TRACE_ENTRY_WORK * collection.trace.len();
         for binding in self.env.values_mut() {
             // Parameters can have a local slot without a known allocation.
             let value = match binding {
@@ -422,8 +450,8 @@ impl Frame {
                 }
                 _ => continue,
             };
-            budget.charge(&self.file, value.fact_work() + work)?;
-            Rc::make_mut(value)
+            budget.charge(&self.file, work)?;
+            Value::make_mut(value, &self.file, budget)?
                 .trace
                 .extend(collection.trace.iter().cloned());
         }
@@ -461,6 +489,19 @@ impl Frame {
             .sum()
     }
 
+    // Charge one visit per heap key and projection, even for empty sets.
+    // Allocation IDs are copied. Shared write traces pay on mutation.
+    pub(super) fn charge_heap(&self, budget: &mut Budget) -> Result<()> {
+        budget.charge(&self.file, self.heap.len())?;
+        for site in self.heap.values() {
+            budget.charge(&self.file, site.contents.len())?;
+            for value in site.contents.values() {
+                budget.charge(&self.file, flow::TRACE_ENTRY_WORK * value.ids.len())?;
+            }
+        }
+        Ok(())
+    }
+
     // Join captured bindings without exporting child-local value slots.
     // Loops repeat the transfer while the entry facts grow.
     pub(super) fn merge_bindings(&mut self, inner: &Frame, budget: &mut Budget) -> Result<bool> {
@@ -473,15 +514,14 @@ impl Frame {
         self.last_unknown_write = self.last_unknown_write.max(inner.last_unknown_write);
         self.return_trace.extend(inner.return_trace.iter().cloned());
         let mut changed = self.return_allocations.merge(&inner.return_allocations);
+        inner.charge_heap(budget)?;
         for (&id, site) in &inner.heap {
-            budget.charge(&self.file, flow::TRACE_ENTRY_WORK * site.writes.len())?;
             let target = self.heap.entry(id).or_default();
             target.last_write = target.last_write.max(site.last_write);
-            let before = target.writes.len();
-            target.writes.extend(site.writes.iter().cloned());
-            changed |= before != target.writes.len();
+            if !Rc::ptr_eq(&target.writes, &site.writes) {
+                changed |= target.merge_writes(&site.writes, &self.file, budget)?;
+            }
             for (&at, value) in &site.contents {
-                budget.charge(&self.file, flow::TRACE_ENTRY_WORK * value.ids.len())?;
                 changed |= target
                     .contents
                     .entry(at)
@@ -503,8 +543,8 @@ impl Frame {
                 _ => continue,
             };
             if !Rc::ptr_eq(target, value) {
-                budget.charge(&self.file, value.fact_work() + target.fact_work())?;
-                changed |= Rc::make_mut(target).merge(value);
+                budget.charge(&self.file, value.fact_work())?;
+                changed |= Value::make_mut(target, &self.file, budget)?.merge(value);
             }
         }
         Ok(changed)
@@ -1862,6 +1902,7 @@ impl<'a> Lower<'a, '_> {
                 // Each forwarded value copies two type IDs and one arm argument.
                 + f.types.len() * (2 * size_of::<TypeId>() + size_of::<ValueId>()),
         )?;
+        f.charge_heap(self.graph.budget)?;
         let mut inner = Frame {
             file: f.file.clone(),
             id: f.id,

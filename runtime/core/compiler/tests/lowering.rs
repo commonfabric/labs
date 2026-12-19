@@ -7215,6 +7215,85 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
 }
 
 #[test]
+fn constant_pushes_leave_wide_parent_traces_unchanged() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { out: string };
+function one(): number { return 1; }
+const run = handler<{ text: string; count: number }, State>((e, s) => {
+  const items = [0];
+  const wide = WIDE;
+  PARENTS
+  PUSHES
+  s.out = parent0.wide;
+});
+export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
+    let parents = (0..40)
+        .map(|i| format!("const parent{i} = {{ items, wide }};\n"))
+        .collect::<String>();
+    let source = source
+        .replace("WIDE", &vec!["e.text"; 64].join(" + "))
+        .replace("PARENTS", &parents);
+    let pushes = "items.push(1);\n".repeat(205);
+    let (compiled, _) = accepted(&request(&source.replace("PUSHES", &pushes)));
+    let write = compiled
+        .flows
+        .iter()
+        .find(|f| f.sink == "write to out")
+        .unwrap();
+    assert_eq!(write.value.len(), 64);
+
+    // A prior write gives both helper restoration and subsequent pushes
+    // a nonempty trace to merge into each uniquely owned parent.
+    let calls = "items.push(one());\n".repeat(205);
+    accepted(&request(
+        &source.replace("PUSHES", &format!("items.push(e.count);\n{calls}")),
+    ));
+}
+
+#[test]
+fn sibling_loops_charge_heap_entries_independently_of_live_bindings() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { out: number };
+function fill(): number {
+  const x = 1;
+  const y = [1];
+  LOCALS
+  return 1;
+}
+const run = handler<void, State>((_, s) => {
+  const start = FIRST;
+  let result = 0;
+  for (const i of [1, 2]) {
+    LOOPS
+  }
+  s.out = start + result + LAST;
+});
+export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
+    let locals = (0..80)
+        .map(|i| format!("const row{i} = {{ a: x, b: 2, c: 3, d: 4 }};\n"))
+        .collect::<String>();
+    let source = source.replace("LOCALS", &locals).replace(
+        "LOOPS",
+        &"for (const j of [1, 2]) { result = j; }\n".repeat(12),
+    );
+    // The helper leaves its heap entries behind. Moving the call past the
+    // loops keeps the same source size, live bindings and forwarded slots.
+    let mut req = request(&source.replace("FIRST", "1").replace("LAST", "fill()"));
+    req.limits.work_budget = 105_000;
+    accepted(&req);
+    let before = source.replace("FIRST", "fill()").replace("LAST", "1");
+    req.modules.insert(req.entry.clone(), before.clone());
+    assert_eq!(refused(&req, "D16").message, "work budget exhausted");
+
+    // Keep the projections and give one field per row an allocation ID.
+    req.limits.work_budget = 140_000;
+    accepted(&req);
+    req.modules
+        .insert(req.entry.clone(), before.replace("a: x", "a: y"));
+    assert_eq!(refused(&req, "D16").message, "work budget exhausted");
+}
+
+#[test]
 fn sibling_loops_share_unchanged_bindings_and_charge_growing_traces() {
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
 type State = { out: string };
@@ -7240,10 +7319,9 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
         })
         .collect::<String>();
     let source = source
-        .replace("WIDE", &wide)
         .replace("BINDINGS", &bindings)
         .replace("LOOPS", &loops);
-    let mut req = request(&source);
+    let mut req = request(&source.replace("WIDE", &wide));
     req.limits.work_budget = 900_000;
     let (compiled, _) = accepted(&req);
     let write = compiled
@@ -7254,6 +7332,11 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
     assert_eq!(write.value.len(), 64);
     req.limits.work_budget = 700_000;
     assert_eq!(refused(&req, "D16").message, "work budget exhausted");
+    // Each literal occupies the same slot as an event read.
+    let narrow = format!("e.text{}", r#" + "text""#.repeat(63));
+    req.modules
+        .insert(req.entry.clone(), source.replace("WIDE", &narrow));
+    accepted(&req);
 }
 
 #[path = "lowering/nested.rs"]
@@ -7280,9 +7363,11 @@ fn nested_join_drops_conditional_influences_already_in_the_guard() {
 
 #[test]
 fn nested_helper_call_sites_keep_disjoint_value_influences() {
+    // Both loops have the same instruction path. Only scan assigns local
+    // zero, so only its result can acquire the outer guard as a value.
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
 type State = { first: { value: boolean }[]; second: { value: boolean }[] };
-type Event = { left: boolean; right: boolean };
+type Event = { left: boolean; right: boolean; guard: boolean };
 function scan(input: boolean): boolean {
   let found: boolean = false;
   let previous: boolean = false;
@@ -7292,17 +7377,28 @@ function scan(input: boolean): boolean {
   }
   return found;
 }
+function invert(input: boolean): boolean {
+  let found: boolean = !input;
+  let previous: boolean = false;
+  for (const j of [1, 2]) {
+    previous = input;
+  }
+  return found;
+}
 const run = handler<Event, State>((e, s) => {
   let seen: boolean = false;
-  for (const i of [1, 2]) {
+  for (const i of [e.guard]) {
     s.first.push({ value: scan(e.left) });
-    s.second.push({ value: scan(e.right) });
+    s.second.push({ value: invert(e.right) });
     seen = e.left;
   }
 });
 export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
     let (compiled, _) = accepted(&request(source));
-    for (sink, expected) in [("write to first", "left"), ("write to second", "right")] {
+    for (sink, expected) in [
+        ("write to first", vec![("guard", true), ("left", true)]),
+        ("write to second", vec![("right", true)]),
+    ] {
         let write = compiled.flows.iter().find(|f| f.sink == sink).unwrap();
         assert_eq!(
             write
@@ -7310,7 +7406,7 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
                 .iter()
                 .map(|i| (i.read.as_str(), i.dynamic))
                 .collect::<Vec<_>>(),
-            [(expected, true)]
+            expected
         );
         assert_eq!(write.decision, flow::Decision::DecidedAtRunTime);
     }

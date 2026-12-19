@@ -180,16 +180,18 @@ impl<'a> Lower<'a, '_> {
         // all other influences and allocation identities afresh.
         let nested = self.loop_assignments.is_some();
         let key = (inner.id, inner.path.clone());
-        if replay && let Some(entry) = self.loop_assignments.get_or_insert_default().get(&key) {
+        if replay
+            && let Some(entry) = self.loop_assignments.get_or_insert_default().get(&key)
+            && !inner.branch.is_empty()
+        {
             for binding in inner.env.values_mut() {
                 if let Binding::Mutable(id, value, _) = binding
                     && entry.contains(id)
                 {
-                    self.graph.budget.charge(
-                        &f.file,
-                        value.fact_work() + flow::TRACE_ENTRY_WORK * inner.branch.len(),
-                    )?;
-                    std::rc::Rc::make_mut(value)
+                    self.graph
+                        .budget
+                        .charge(&f.file, flow::TRACE_ENTRY_WORK * inner.branch.len())?;
+                    Value::make_mut(value, &f.file, self.graph.budget)?
                         .trace
                         .extend(inner.branch.iter().cloned());
                 }
@@ -204,6 +206,7 @@ impl<'a> Lower<'a, '_> {
                 &f.file,
                 flow::TRACE_ENTRY_WORK * (inner.branch.len() + inner.return_allocations.ids.len()),
             )?;
+            inner.charge_heap(self.graph.budget)?;
             let mut body = inner.clone();
             let mut item = item.clone();
             // Appended scalars carry their influences on the array itself.
