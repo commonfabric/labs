@@ -1176,7 +1176,7 @@ impl<'p> Machine<'p, '_, '_> {
                 .cloned()
                 .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
             self.check_field_integrity(&definition.ty, &value.label)?;
-            value.label = self.labels.join_ids(declared, &value.label)?;
+            value.label = self.labels.observe(&value.label, declared)?;
             fields.insert(field.0, value);
         }
         let label = self.operation_label()?;

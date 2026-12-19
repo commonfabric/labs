@@ -1022,7 +1022,7 @@ impl Subscription {
 }
 
 impl Browser {
-    pub(super) fn new(request: &SubscribeMessage) -> Self {
+    pub(super) fn new(request: &SubscribeMessage, detached: bool) -> Self {
         Self {
             unchanged: false,
             policy: None,
@@ -1032,7 +1032,7 @@ impl Browser {
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
-            detached: false,
+            detached,
             rows: Default::default(),
             window: None,
         }
@@ -1559,14 +1559,16 @@ impl Browser {
         self.held.extend(delivered);
         self.providers
             .retain(|key, _| rendered.providers.contains_key(key));
-        for (&key, &hash) in &rendered.providers {
-            let live = live?;
-            let mut mounts = live.application.mounts.borrow_mut();
-            let state = mounts.get(peer, 0, key, hash).unwrap_or_default();
-            mounts
-                .0
-                .insert((peer.id, 0, key, hash), Arc::downgrade(&state));
-            self.providers.insert(key, state);
+        if !self.detached {
+            for (&key, &hash) in &rendered.providers {
+                let live = live?;
+                let mut mounts = live.application.mounts.borrow_mut();
+                let state = mounts.get(peer, 0, key, hash).unwrap_or_default();
+                mounts
+                    .0
+                    .insert((peer.id, 0, key, hash), Arc::downgrade(&state));
+                self.providers.insert(key, state);
+            }
         }
         self.rows = current;
         self.window = Some(window);

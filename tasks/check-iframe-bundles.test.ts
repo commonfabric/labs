@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { parse as parseJsonc } from "@std/jsonc";
 import { dirname, fromFileUrl, join } from "@std/path";
 
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
@@ -134,9 +135,18 @@ describe("check-iframe-bundles", () => {
           "../base/pattern-language/guest/mod.ts",
           import.meta.url,
         );
+        const rootConfig = parseJsonc(
+          await Deno.readTextFile(join(REPO_ROOT, "deno.jsonc")),
+        ) as { compilerOptions?: Record<string, unknown> };
+        // Match the repository's transpile options so bundling the workspace
+        // guest SDK does not replace cached emits that coverage reports read.
         await Deno.writeTextFile(
           join(folder, "deno.json"),
-          JSON.stringify({ lock: false, imports: { [module]: sdk.href } }),
+          JSON.stringify({
+            lock: false,
+            compilerOptions: rootConfig.compilerOptions,
+            imports: { [module]: sdk.href },
+          }),
         );
         await Deno.writeTextFile(
           source,
