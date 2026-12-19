@@ -93,7 +93,7 @@ Each of these gates fails CI on its own, and none of them run as part of
   layer, or from a pattern to one in a later category
 - `deno task check-completion-slots` checks the Rust CLI's value-taking
   arguments against Clap's hints, enumerated values and the explicit
-  classifications in `runtime/core/cf/src/surface.rs`.
+  classifications in `runtime/core/cf/tests/support/surface.rs`.
 - `deno task check-command-docs` checks the public leaf commands in the
   same tree against their help and [manual](cf.md).
 - `deno task check-test-topology` checks each test surface against the lane

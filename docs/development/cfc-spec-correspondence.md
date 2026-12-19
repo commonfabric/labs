@@ -239,9 +239,10 @@ it. The procedure still applies; what changes is who completes which step.
   verify the classification rather than trust it.
 - **Use what is public.** The decision headers and
   `tasks/spec-snapshot.json` give the section numbers, the pseudocode
-  function names and their hashes; `docs/specs/cfc-conformance-statement.md`
-  says how this runtime answers §18.6.4; the `§` citations in the code and
-  the sentences they quote say what each decision rests on; the labs CFC
+  function names and their hashes. The
+  [runtime conformance statement](../specs/compiled-row-runtime/conformance-statement.md)
+  describes coverage and gaps under §18.6.4. The `§` citations in the code and
+  the sentences they quote say what each decision rests on. The labs CFC
   documents cite the sections they arrange. That is enough to classify most
   changes and to carry out any host arrangement.
 - **A conforming implementation** can be completed when the cited sentence in

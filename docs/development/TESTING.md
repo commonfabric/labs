@@ -326,13 +326,13 @@ to every `deno test` it builds whatever the task says.
 ### Browser windows
 
 `ShellIntegration` launches browsers headlessly when `HEADLESS` is unset or
-empty. `HEADLESS=1` and `HEADLESS=true` also select headless mode. To watch a
-shell integration test in a visible browser, explicitly set `HEADLESS=0` or
-`HEADLESS=false`:
+empty. `HEADLESS=1` and `HEADLESS=true` also select headless mode. Use
+`HEADLESS=0` or `HEADLESS=false` to watch a test that uses `ShellIntegration`.
 
-```bash
-HEADLESS=0 deno task integration shell
-```
+The shell reload test in `runtime/shell/test/row-shell-browser.test.ts` uses
+the Playwright `chrome()` helper in `runtime/client/integration/browser.ts`.
+That helper ignores `HEADLESS` and defaults to headless mode. Its third
+argument controls the mode. Pass `false` to show the browser.
 
 `Browser.launch()` defaults to headless mode independently of the environment;
 its `headless` option selects a different mode. `deno-web-test` also defaults

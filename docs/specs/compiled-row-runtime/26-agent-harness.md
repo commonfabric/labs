@@ -8,10 +8,8 @@ knowledge of the agent harness and of CFC.
 
 The behavior a caller may rely on is stated by
 [the agent harness specifications](../agent-harness/README.md), whose clauses
-are cited here as `AH-TOOL-4`. This module does not restate them. It says how
-one implementation is built so that each clause holds, and it adds
-requirements where the TypeScript harness has a gap that those clauses do not
-name.
+are cited here as `AH-TOOL-4`. This module maps those clauses to the Rust
+crates and specifies additional requirements.
 
 ## Scope
 
@@ -529,12 +527,8 @@ _durable_ when the sync that covers it has completed.
 
 ## What this asks of the engine
 
-The design relies on nine things that modules 00 to 25 do not provide. Each
-is proposed here and belongs to the module named. The harness lane lists
-them as changes to make, and a package that depends on one is built as
-proposed and marked, as
-[the plan](../../history/plans/compiled-row-runtime/README.md) says of a row with
-no ruling.
+The table maps the harness's requirements to the engine modules that
+govern them. The proposed arrangements are subject to the rulings below.
 
 | What is needed | Where it belongs | Proposed |
 | --- | --- | --- |
@@ -751,9 +745,9 @@ for itself (IDENT-17). It adds these:
 | What label does a destination outside the deployment have: the open internet, a model service, a search a model service runs, a tool endpoint, a site? May a list release a fact to a site? | The configuration gives each destination a label, the open internet has no confidentiality, and the kernel tests the flow (AGENT-56). The browsing policy defines sites and their lists (G-057, TOOL-37, TOOL-38). | The same. |
 | May a request from a pattern carry a direct command, and may a child act on its parent's? | A part of a request that carries the person's integrity is a direct command of that person, bound by the worker as a surface (RUN-15). A child acts under its parent turn's evidence within what its profile grants (AGENT-55). | AH-CFC-12 calls delegation a policy transition. What the transition grants is CFC's. |
 
-Each is built as proposed and marked, as
-[the plan](../../history/plans/compiled-row-runtime/README.md) says of a row with no
-ruling.
+See the [conformance statement](conformance-statement.md) for implementation
+coverage and the [correspondence procedure](../../development/cfc-spec-correspondence.md)
+for pending rulings.
 
 ## Open questions
 
@@ -764,17 +758,16 @@ ruling.
 - **A turn that does not wait.** A call that is `pending` on a person keeps
   its run `awaiting` (TOOL-12). Whether a profile may end the turn instead
   and give the next turn the settled outcome is open.
-- **Where the crates live.** This module names crates and not directories.
-  The harness lane proposes `runtime/core/harness/`, beside the command
-  line.
+- **Where the crates live.** The harness crates are in `runtime/core/harness/`.
+  The label kernel is shared with the engine in `runtime/core/kernel/`.
 - **The scope of the handle table.** EFFECT-41 gives a dialog inside the
   engine a table that belongs to the turn. AGENT-37 gives the harness a
   table that belongs to the session, because a model's earlier messages in
   a session name handles. Whether the two should agree is open.
-- **Running reads together.** AGENT-13 lets a tool provider mark a tool as
-  able to run beside others. Whether any built-in tool is marked so at first is
-  for H.3 to decide with the figures of H.0.
-- **Schema reduction for structured results.** Today's harness validates
-  and reduces a result's schema with 2,427 lines of the runner (G-052).
-  Whether the kernel, the engine's value library, or a crate of the harness
-  holds its replacement is open.
+- **Running reads together.** The web provider marks fetches as concurrent
+  reads (AGENT-13). Which other tools benefit from concurrent execution?
+- **Schema reduction for structured results.** The
+  [loop's schema checker](../../../runtime/core/harness/loop/src/schema_check.rs)
+  embeds result schemas in `submit_result` and validates results. Which
+  reductions preserve those checks for models with narrower schema support?
+  G-052 identifies the validation and reduction used by the control.

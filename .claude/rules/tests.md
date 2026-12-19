@@ -134,37 +134,12 @@ file in `ALLOWLIST` in `tasks/check-no-waitfor.ts`.
 The repository-wide ban on timeouts, retry loops, and sleeps applies here with
 no exceptions, including in setup and teardown.
 
-## A pattern that reads a data file
+## Test records
 
-A pattern calling `dataFile()` needs its data files attached to the program the
-test compiles, or it fails at the read. It compiles and type-checks either way,
-so nothing earlier reports the omission.
-
-A file the pattern names in a `dataFile()` call is attached by whichever
-command builds the program, so a test whose fixture sits where the call says it
-does needs to say nothing further. The path resolves against the module that
-reads it — `./data/cities.json` is the file beside the pattern — so it names
-the same file whichever root the runner assembles the program with. A file the
-source cannot name — one read by a computed path — is added where the test
-builds its program: `--datafile` on `cf test`, the `dataFiles` field of a
-`generated-patterns` scenario, or `dataFilePaths` on the `resolveLocalProgram`
-call a browser integration test makes. A browser test needs nothing beyond that
-— the data reaches the browser through the space, inside the compiled pattern,
-not from the filesystem. A name with no file behind it fails the build, saying
-which module read it; an unattached file the source could not name shows up as
-`No attached data file "<path>"` when the pattern runs, naming the path the
-read resolved to and what is attached. That one function is the only sanctioned
-way to build a program from local files, and
-`deno task check-local-program` fails a `FileSystemProgramResolver` constructed
-anywhere else — a program assembled by hand carries no data files and says
-nothing about it.
-
-## Every test's runs are recorded
-
-Each test execution produces a telemetry record named by what the runner
-reports — the describe chain, the `test()` name, the pattern file path.
-Nothing to instrument when adding a test to an existing suite; the runners
-record on their own. Four consequences worth knowing while writing one:
+The test module and browser harness record each test under its reported name
+when recording is enabled. The native `pattern-tests` integration suite
+returns the command outcome without per-file test records. For recorded
+tests, keep these constraints in mind.
 
 - The reported name is the test's identity across history. Prefer stable,
   content-derived wording over positional counters (`#${i}`) or

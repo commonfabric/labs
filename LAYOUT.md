@@ -28,10 +28,12 @@ the other way. The section of `AGENTS.md` titled "Pace Layers" says more.
   logging, UI handles, test support and CI infrastructure.
 - `runtime/core/` holds the Rust engine, server, compiler, native client, CLI
   and agent harness. The browser shell in `runtime/shell/` uses
-  `runtime/lib-shell/`, `runtime/navigation/` and `runtime/ui/`. The shell and
-  `runtime/fuse/` share the row client in `runtime/client/`.
-  `runtime/state-inspector/` and `runtime/harness-console/` provide inspection
-  tools. `runtime/integration/` and `runtime/deno-web-test/` support testing.
+  `runtime/lib-shell/` and `runtime/ui/`. Its
+  [location builder](runtime/shell/src/row/location.ts) uses `rowPath()` from
+  `@commonfabric/client/address`. The shell and `runtime/fuse/` share the row
+  client in `runtime/client/`. `runtime/state-inspector/` and
+  `runtime/harness-console/` provide inspection tools. `runtime/integration/`
+  and `runtime/deno-web-test/` support testing.
 - `dashboard/` is one package: the dashboard that reports on the state of
   development, such as continuous integration. It stands apart from the product,
   and uses only the libraries in `base/`.

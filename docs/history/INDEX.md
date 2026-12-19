@@ -611,6 +611,7 @@ One line per archived document; [`README.md`](README.md) has the rules for this 
 - [Verbs — implementation plan](plans/verbs-implementation.md) — 2026-08-07, implementation proposal tied to the retired Cell stack.
 - [View-scoped client replication and speculative execution](plans/view-scoped-client-replication.md) — 2026-09-13, implementation proposal tied to the retired Cell stack.
 - [Mentionable internals](runtime/ui/docs/mentionable-internals.md) — 2026-06-10, how the Cell editor resolved display names and mention references.
+- [CFC specification change list for the Cell runtime](specs/cfc-spec-changes-runner.md) — proposal history and implementation notes for SC-1 through SC-57.
 - [CFC conformance statement: the reactive-runtime profile](specs/cfc-conformance-statement.md) — 2026-10-06, superseded by the compiled row runtime and its authoring tools.
 - [CFC enforcement × propagation × write-floor × trigger gating — the deployment mode matrix](specs/cfc-enforcement-matrix.md) — 2026-07-02, superseded by the compiled row runtime and its authoring tools.
 - [Private versions keep data files on the person's machine](specs/pattern-index-private-data-files.md) — 2026-12-16, superseded by the compiled row runtime and its authoring tools.

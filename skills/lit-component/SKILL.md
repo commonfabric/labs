@@ -57,7 +57,7 @@ Create the component directory structure:
 ```
 runtime/ui/src/v2/components/cf-component-name/
 ├── cf-component-name.ts    # Component implementation
-├── index.ts                # Export and registration
+├── index.ts                # Optional re-exports
 └── styles.ts               # Optional: for complex components
 ```
 
@@ -101,28 +101,17 @@ export class CFComponentName extends BaseElement {
     `;
   }
 }
-
-globalThis.customElements.define("cf-component-name", CFComponentName);
 ```
 
-### 4. Create Index File
+### 4. Register the row control
 
-```typescript
-import { CFComponentName } from "./cf-component-name.ts";
-
-if (!customElements.get("cf-component-name")) {
-  customElements.define("cf-component-name", CFComponentName);
-}
-
-export { CFComponentName };
-export type {}; /* exported types */
-```
-
-Both registrations are the codebase convention, not a contradiction: the
-component file registers unconditionally when it is imported, and the index
-file's guarded define is a safe no-op in that case — it only registers when the
-component module didn't (and prevents duplicate-registration errors during hot
-module replacement). Keep both.
+Import the class directly from its implementation in
+`runtime/ui/src/v2/row-components.ts` and add the tag and class to the map in
+`registerRowComponents()`. The shell checks the first screen before calling it.
+A call to `customElements.define()` during import would upgrade the markup
+before that check. Keep the implementation and any new re-export files free of
+registration side effects. Some component indexes register on import, so keep
+those out of the row entry point's import graph.
 
 ### Never setAttribute in the constructor
 
@@ -243,35 +232,12 @@ return html`
 
 ## Testing
 
-Colocate tests with components:
-
-```typescript
-// cf-button.test.ts
-import { describe, it } from "@commonfabric/test-support/test";
-import { expect } from "@std/expect";
-import { CFButton } from "./cf-button.ts";
-
-describe("CFButton", () => {
-  it("should be defined", () => {
-    expect(CFButton).toBeDefined();
-  });
-
-  it("should have default properties", () => {
-    const element = new CFButton();
-    expect(element.variant).toBe("primary");
-  });
-});
-```
-
-Run with: `deno task test` (includes required flags)
-
-## Package Structure
-
-The components live in `runtime/ui/src/v2/components/`. Import each
-implementation in `runtime/ui/src/v2/row-components.ts` and add its tag to
-`registerRowComponents`. The shell calls this function after checking the first
-screen. Keep imports free of custom element registration side effects. Exercise
-the control in `runtime/ui/src/v2/row-components.browser.test.ts`.
+Colocate tests with components. For Deno tests, import
+`runtime/ui/src/v2/test-utils/dom.ts` before Lit and register the element in the
+test setup before constructing it. See `runtime/ui/src/index.test.ts` for the
+deferred registration contract and
+`runtime/ui/src/v2/row-components.browser.test.ts` for exercising a control in
+the browser. Run `deno task test` in `runtime/ui`.
 
 ## Reference Documentation
 

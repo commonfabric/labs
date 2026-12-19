@@ -1,6 +1,6 @@
 # Test-run records
 
-When recording is enabled, a top-level test run produces one record per test.
+When recording is enabled, participating runners produce one record per test.
 Each record contains the test's identity, outcome, and duration. The run ships
 those records with its context to a public store. A repository test that drives
 a harness as a library over fixture files produces its own record, not records
@@ -86,15 +86,12 @@ that is when none is named. The same rename applies to every variant.
   `deno task test` for each package, and `deno task integration` to the
   directory they run in, whichever directory the commands they run start in;
   for a task of the root manifest, that is the repository's root, whichever
-  member directory it was typed in. The test module,
-  `@commonfabric/test-support/test`, the pattern runner behind `cf test` and the
-  browser harness `deno-web-test` each name a test file relative to it, never by
-  climbing to a `.git`, so a repository that runs them from another checkout,
-  such as a vendored copy of this one, records its own files under their own
-  names. Each compares the paths as written, reading nothing of the root, and
-  each asked to record (or, for the test module, to skip) with no root, or given
-  a test file the root does not hold as written, refuses to run. Each package's
-  test task lets its tests read it, as it does the other two.
+  member directory it was typed in. The test module
+  `@commonfabric/test-support/test` and the browser harness `deno-web-test`
+  resolve test names relative to that root without searching for `.git`.
+  Both refuse to record a file when the root is missing or the path as
+  written falls outside it. The test module applies the same check when
+  skipping tests. Native `cf test` does not use this recording root.
 - `CF_TEST_RECORDS_KEY_FILE` — the path of a personal reporting key (see
   below). Unset, it defaults to the key `deno task test-records-key setup`
   installs, `~/.config/commonfabric/test-records-key.json` (or under
@@ -657,18 +654,23 @@ line.
 
 A harness a test drives as a child process takes it the other way round,
 since the child reads its own environment: the test hands the child an
-empty `CF_TEST_RECORDS_DIR`, which is recording off. `tasks/integration.ts`
-does that for the `cf` children whose files it times itself, and
+empty `CF_TEST_RECORDS_DIR`, which turns recording off. See
 `runtime/deno-web-test/test/utils.ts` for the fixture projects it runs the
 browser harness over. `runDenoCommandWithTemporaryLock` from
 `@commonfabric/test-support/isolated-deno`, which a test starting Deno uses,
 hands every child an empty `CF_TEST_RECORDS_DIR`, `CF_TEST_SKIP_LIST` and
 `CF_TEST_ROOT` unless the caller names them.
 
-Two narrower checks back the rule up. The test module, the pattern runner and
-the browser harness refuse to record a test file the run's root does not hold,
-which is what a fixture in a temporary directory is, whatever spool the run
-inherited. And the record parser every reader shares drops a record whose
+The native `pattern-tests` branch of `tasks/integration.ts` runs
+`bin/cf test <target> --seed <seed>` once from the repository root. The target
+defaults to `patterns/` and a filter selects a path within that tree. The
+command inherits standard I/O. Integration returns its success flag and exit
+code with an empty `tests` array. It neither times individual files nor
+overrides the child's recording environment.
+
+Two narrower checks protect fixture runs. The test module and browser harness
+refuse to record files outside the run's root, including fixtures in temporary
+directories. The record parser every reader shares drops a record whose
 `file`, or whose pattern test name, is absolute or climbs above the root.
 The parser cannot tell every fixture's record from a real one: a run given
 the fixture's own directory as its root names its files inside that root.

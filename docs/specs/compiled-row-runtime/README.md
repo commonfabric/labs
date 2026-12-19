@@ -17,7 +17,7 @@ carried at cutover. These are the entry points for work on the running system.
 | --- | --- |
 | Execution and storage | `runtime/core/` runs [events](04-core-execution.md), commits [rows](06-store-and-commit.md) and maintains [views](07-queries-views-and-rules.md). |
 | Policy | `runtime/core/kernel/` implements [label decisions](08-labels-and-policy.md). See [open rulings](08-labels-and-policy.md#rulings-needed). |
-| Browser | `runtime/client/` applies deltas and binds [templates](09-client-and-rendering.md) to controls. The shell, navigation and UI packages provide the application. |
+| Browser | `runtime/client/` applies deltas and binds [templates](09-client-and-rendering.md) to controls. The shell builds locations from client addresses and displays UI controls. |
 | Server and clients | `runtime/core/cf/` provides the CLI and [server host](11-server-host.md). [Surfaces](24-surfaces.md) covers the shell, mount and inspection tools. |
 | Identity and sharing | `base/identity/` supplies ML-DSA-65 identities. [Delegation](22-identity-and-delegation.md), [membership](21-spaces-and-membership.md) and [invitations](23-sharing-and-invitations.md) govern access. |
 | External actions | [Connectors](10-effects-and-agents.md) handle effects. The [agent harness](26-agent-harness.md) in `runtime/core/harness/` uses the native client and label kernel. |
@@ -102,7 +102,7 @@ These documents sit beside the specification:
   of its pattern and what fails there, which module 25 had to cover.
 - [Ledger
   G](../../history/development/2026-12-14-agent-harness-inventory/ledger-g-agent-harness.md)
-  records what the agent harness being replaced does, where its layers are
+  records what the TypeScript harness does, where its layers are
   crossed, and how CFS drives it, which modules 26 to 29 had to cover.
 
 ## Decisions
@@ -136,7 +136,7 @@ open to review.
 | D21 | Full-text search ranked by relevance, and nearest-neighbor search among embedding vectors, are part of the engine. Both are kept in the space's SQLite file, through FTS5 and the sqlite-vec extension compiled into the core, and both return exactly what their plain JavaScript definitions return.                                                                                                                                           | Ruled                                             |
 | D22 | A client and a server decide whether they can work together by named features, and by the format and execution profile a plan states. No protocol version number is compared, and a deployment retires a client by requiring a feature.                                                                                                                                                                                                          | Proposed                                          |
 | D23 | Every tool, agent, and service is a client of the one protocol a browser uses. A client with no core is sent rows and no plans. There is no second path to read or to write, and no message writes a field by its address.                                                                                                                                                                                                                       | Proposed                                          |
-| D24 | An address is one written form with one reader and one writer in each language. It designates and grants nothing. Its authority locates a space and is no part of any identity. No address of the runtime this replaces resolves.                                                                                                                                                                                                                | Proposed                                          |
+| D24 | An address is one written form with one reader and one writer in each language. It designates and grants nothing. Its authority locates a space and is no part of any identity. No Cell runtime address resolves.                                                                                                                                                                                                                | Proposed                                          |
 | D25 | A client finds things through what patterns export and through a space instance with a fixed interface. The server has no interface for queries a client composes, and no listing of spaces.                                                                                                                                                                                                                                                     | Proposed                                          |
 | D26 | A space is created by a genesis its creator signs. Its members are a relation in the monotone plane, its owners are equal and at least one, "the owner" in every module means any of them, and it is administered by verbs of its space instance. No principal has a role by configuration.                                                                                                                                                      | Proposed                                          |
 | D27 | A device represents its person, and its session acts as the person. An agent or a service acts for a principal under a delegation that narrows the issuer's access (D33). A profile acts as itself through its person.                                                                                                                                                                                                                           | Proposed                                          |
@@ -150,7 +150,7 @@ open to review.
 | D35 | One Rust binary, `cf`, provides the command line on the Rust client library, the server host (`serve`), and the isolated compiler (`compile-worker`). The shell and the mount use the TypeScript row client. Keeping the mount on Deno is proposed. | Ruled for the launch path, proposed for the mount |
 | D36 | One connection carries several sessions, each opened by its own proof and each one principal, so a client acts as a person and as the person's profiles on one connection.                                                                                                                                                                                                                                                                       | Proposed                                          |
 | D37 | A person may let a profile read as the person, by a delegation from the person to the profile. What is read keeps the person's label, and nothing is written as the person. It holds in every deployment, and a scope finer than a delegation's scope states is left open.                                                                                                                                                                       | Ruled                                             |
-| D38 | Data that the runtime this engine replaces wrote with no label is governed by its space when it is carried. Whoever may read the space reads it, and whoever may write the space writes it. The transition adds no label to it.                                                                                                                                                                                                                  | Ruled                                             |
+| D38 | Unlabeled data from the Cell runtime is governed by its space when it is carried. Whoever may read the space reads it, and whoever may write the space writes it. The transition adds no label to it.                                                                                                                                                                                                                  | Ruled                                             |
 | D39 | A pattern's later versions reach a space as releases that the pattern's publisher signs and a space's owner follows, per lineage and per space. Any session of an owner records a follow, an agent's included. The server installs a release on an occasion, with no session sending it. The upgrade acts as the owner who recorded the follow, with the publisher and the release in its record, and the follow goes on when that owner leaves. | Ruled                                             |
 | D40 | A release under a follow is installed whole, whatever it adds: a publisher that an owner follows is trusted for the lineage's code as an owner is. What each release adds is recorded and shown to owners.                                                                                                                                                                                                                                       | Ruled                                             |
 | D41 | A grant carries to a successor by the identifier it names or by a succession statement. A release statement is a succession statement, and a follow names the publisher for its owners' statements.                                                                                                                                                                                                                                              | Proposed                                          |
@@ -173,25 +173,22 @@ open to review.
 - **Evidence** is cited by ledger entry, as `B-076` or `C-012`. The ledgers are
   part of the lessons record: `A` holds what the prototype's own documents say,
   `B` what its reviewers found, and `C` what a further review measured. `D`
-  holds what reviewers of this specification found, `E` what the runtime being
-  replaced and its clients do that this specification had to cover, `F` how
-  that runtime updates the instances of a pattern, and `G` what the agent
-  harness being replaced does. A module's table of failure
+  holds what reviewers of this specification found, `E` the Cell runtime
+  and client contracts, `F` the Cell pattern update process, and `G` the
+  TypeScript harness inventory. A module's table of failure
   modes says, for each failure, which requirement prevents it, which test finds
   it, and which entries show it happening.
 - **CFC.** No module states a rule about what CFC decides on its own authority.
   Such a rule is cited from the specification by section, or it is a row in
   [Rulings needed](08-labels-and-policy.md#rulings-needed), which also records
-  what the owner has ruled. A row with no ruling does not hold up the build: it
-  is built as proposed, marked, and decided after the build with what was
-  learned.
+  what the owner has ruled. For pending rulings, follow the
+  [correspondence procedure](../../development/cfc-spec-correspondence.md).
 - **Examples** are invented, as
   [the documentation rules](../../README.md#examples-in-documentation) require:
   a bakery, its orders, flavors, and tasters. An existing pattern is named only
   where it is the thing being specified, such as a workload in a benchmark.
-- **Code.** Pattern source is shown in TypeScript blocks that are marked as
-  illustration, because the language they are written in does not exist yet.
-  Data layouts and interfaces of the core are shown in Rust or SQL blocks. Every
-  such block is a sketch of shape and not a final signature.
+- **Code.** TypeScript blocks marked as illustrations sketch pattern source.
+  See [Writing a compiled pattern](../../common/patterns/compiled.md) for a
+  working example. Rust and SQL blocks illustrate core interfaces and layouts.
 - **Open questions** are listed at the end of each module. An open question is
   something an implementer must not settle silently.

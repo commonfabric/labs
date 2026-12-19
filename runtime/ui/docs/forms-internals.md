@@ -1,8 +1,8 @@
 # Form System Internals
 
-Contributor documentation for the `cf-form` write-gate system. For the
-pattern-author-facing view (usage, create/edit modes, the copy trap), see
-[`docs/common/components/COMPONENTS.md`](../../../docs/common/components/COMPONENTS.md#cf-form).
+This document covers the `cf-form` write gate. For compiled views, see
+[registered controls and input events](../../../docs/common/components/COMPONENTS.md)
+and the [form example](../../../patterns/examples/form-demo/main.tsx).
 
 ## Architecture
 

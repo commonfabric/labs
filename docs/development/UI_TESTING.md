@@ -66,23 +66,22 @@ composite web component; use a flattened-tree tool or the pierce fallback below.
 
 3. **Use ShellIntegration for setup**
    ```typescript
-   // Shown inside a pattern body.
-   const shell = new ShellIntegration();
-   shell.bindLifecycle(); // Sets up beforeAll/afterAll hooks
+   // Shown at module scope.
+   describe("order form", () => {
+     const shell = new ShellIntegration();
+     shell.bindLifecycle();
 
-   // Open an installed instance in the space returned by createTestSpace.
-   await shell.goto({
-     frontendUrl: FRONTEND_URL,
-     view: { spaceDid: space, pieceId },
-     identity,
+     it("shows the order input", async () => {
+       await shell.goto({
+         frontendUrl: FRONTEND_URL,
+         view: { spaceDid: space, pieceId },
+         identity,
+       });
+       const page = shell.page();
+       await waitForCondition(page, (probe: ProbeApi) =>
+         probe.collect("cf-input[role='textbox']").length > 0);
+     });
    });
-
-   // Wait for state event-drivenly — never sleep, never poll. waitForCondition
-   // installs a waiter inside the page that resolves the instant the DOM
-   // reflects the condition, instead of re-checking from the test process on a
-   // fixed interval.
-   await waitForCondition(page, (probe: ProbeApi) =>
-     probe.collect("cf-input[role='textbox']").length > 0);
    ```
 
    `ShellIntegration.goto` links the visiting identity through the shell
@@ -202,7 +201,7 @@ harness run, set the environment before importing the test modules.
 | `CF_INTEGRATION_ENGINE=row` | Required for test spaces and row navigation |
 | `CF_TEST_PORT` | Dedicated loopback port, default 8270 |
 | `CF_SERVER` | Existing test server on 127.0.0.1 with an explicit port. The harness leaves it running. |
-| `HEADLESS` | Defaults to `1`. Set `0` to show the browser. |
+| `HEADLESS` | `ShellIntegration` defaults to `1`. Set `0` to show its browser. The Playwright reload test ignores this variable. |
 | `PIPE_CONSOLE` | Set to `1` to forward browser output. |
 
 [The environment module](../../runtime/integration/env.ts) rejects ports

@@ -145,7 +145,7 @@ Each component should follow this structure:
 ```
 cf-component-name/
 ├── cf-component-name.ts    # Component implementation
-├── index.ts                # Export and registration
+├── index.ts                # Optional re-exports
 └── styles.ts               # Optional: extracted styles (for complex components)
 ```
 
@@ -184,29 +184,17 @@ export class CFButton extends BaseElement {
     `;
   }
 }
-
-globalThis.customElements.define("cf-button", CFButton);
 ```
 
 ### Index File
 
 ```typescript
-// index.ts
-import { ButtonVariant, CFButton } from "./cf-button.ts";
-
-if (!customElements.get("cf-button")) {
-  customElements.define("cf-button", CFButton);
-}
-
-export { CFButton };
-export type { ButtonVariant };
+export { type ButtonVariant, CFButton } from "./cf-button.ts";
 ```
 
-Note: Both registrations are intentional. The component file registers
-unconditionally on import (the dominant convention in
-`runtime/ui/src/v2/components/`); the index file's conditional check is then a
-safe no-op, and prevents duplicate registration errors during hot module
-replacement or alternate import paths. Keep both.
+Register row controls in `registerRowComponents()` in
+`runtime/ui/src/v2/row-components.ts`. The implementation must be safe to import
+before the shell checks the first screen.
 
 ## Type Safety
 

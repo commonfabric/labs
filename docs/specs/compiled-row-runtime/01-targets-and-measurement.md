@@ -134,8 +134,8 @@ Conditions:
 ## Search targets
 
 A search runs on the server and is measured like the server targets, on
-the search workload. Today's runtime has no search on the server, so these
-targets have floors and no control (TGT-16).
+the search workload. The Cell runtime has no server-side search, so
+these targets have floors and no control (TGT-16).
 
 | Operation | Median | p95 |
 | --- | --- | --- |
@@ -158,9 +158,9 @@ Conditions:
 ## Mixed-kind targets
 
 A collection whose members are instances of plans its reader does not name
-is held to the targets of the same collection with one plan. These figures
-state that. Today's runtime has no such collection, so they have floors and
-no control (TGT-16).
+is held to the targets of the same collection with one plan. The Cell
+runtime has no mixed-kind counterpart, so these targets have floors and no
+control (TGT-16).
 
 | Operation | Median | p95 |
 | --- | --- | --- |
@@ -214,8 +214,8 @@ with 10 GB of text in one space. These targets state that the server targets
 hold at that size, and add what only a store of that size is held to: a bulk
 write, the memory the server holds, and the size on disk. They are taken on
 the "A mirrored store" workload and measured like the server targets.
-Today's runtime holds no such store, so they have floors and no control
-(TGT-16).
+The Cell runtime has no counterpart for this store, so these targets have
+floors and no control (TGT-16).
 
 Each row holds at 215,000 messages and at 1,000,000 messages.
 
@@ -505,8 +505,9 @@ five large-store sizes:
 
 ## Controls
 
-A control is the same scenario on the Cell runtime, under the conditions in
-this module, recorded at one commit before any engine figure is reported.
+A control is the same scenario on a checkout of the Cell runtime, under the
+conditions in this module. Record the control commit before reporting any
+engine figure.
 
 - **TGT-15.** Every end-to-end target has a control for each scenario
   the Cell runtime has a counterpart for (listing any row with no
@@ -525,9 +526,9 @@ this module, recorded at one commit before any engine figure is reported.
   changed first.
 - **TGT-40.** A control runs the Cell runtime. A model of the Cell runtime
   written for a benchmark is not a control, and a hand-written floor is
-  named a floor. A control is recorded at the current `main` under the
-  conditions in this module. A figure quoted from an older record, taken
-  under other conditions, is not a control.
+  named a floor. Use the recorded `main` commit for the Cell
+  control under the conditions in this module. A figure taken under other
+  conditions is not a control.
 
 ## Floors
 
@@ -542,9 +543,9 @@ transaction with one sync.
   its parts and of its injected round trips. A floor for a rate, for
   memory, or for a size on disk is one figure at each size it is stated at.
   A target that bounds a size or a count the engine accepts, such as what
-  one event carries, has no floor: a test asserts it. The implementation
-  plan holds the table that maps every target to its floors, and it names
-  each target that has none.
+  one event carries, has no floor. A test asserts it. The
+  [floor table](../../history/plans/compiled-row-runtime/m0-controls-and-floors.md)
+  maps targets to floors and identifies those with none.
 - **TGT-19.** Every engine figure is printed beside its floor.
 - **TGT-20.** An engine figure more than five times its floor is investigated
   before anything is built on it. A target missed while its counts of work
@@ -554,10 +555,9 @@ transaction with one sync.
 
 ### What hand-written code has measured
 
-These figures are context for the arithmetic in this module. They are not
-results for this engine, and the floors of the implementation plan's first
-milestone replace them. They were taken in December 2026 on an Apple M5 Max
-with 18 cores and 128 GiB, under Deno 2.9.8, while the machine was under
+These figures illustrate the arithmetic in this module. Engine comparisons
+use the floors defined above. These measurements used an Apple M5 Max with
+18 cores and 128 GiB in December 2026 under Deno 2.9.8. The machine was under
 load, so the absolute times are higher than an idle run gives. The source is
 "Measured floors and controls" in ledger C of
 [the lessons record](../../history/development/2026-12-09-compiled-relational-runtime-prototype/lessons.md).
@@ -628,7 +628,7 @@ same way a latency is.
 
 The durable targets depend on storage whose sync completes in about a
 millisecond and reaches stable media, which in practice is an NVMe drive
-with power-loss protection. The implementation plan names one server
+with power-loss protection. The benchmark report names one server
 machine and its sync call, and confirms by test that the call reaches
 stable media. Durable targets are judged on that machine only. A run on
 other hardware whose sync reaches stable media, such as macOS with
@@ -638,10 +638,9 @@ stable media is reported as not durable.
 
 ## The gate
 
-Work past Gate A of
-[the implementation plan](../../history/plans/compiled-row-runtime/README.md), which
-follows the milestone for many spaces, starts only if all of these hold. The
-plan says which milestone each condition closes.
+The gate checks correctness, latency and work under the same conditions.
+Gate A covers the single-server workloads. The cross-server, large-store
+and signed-interaction workloads have separate gates.
 
 - The recomputing evaluator and the incremental one agree on every workload,
   the paired-worlds test finds no observation that differs, a batch agrees
@@ -650,24 +649,14 @@ plan says which milestone each condition closes.
 - For every read target, the read after a write and another viewer's first
   read hold it as well as the repeated read does.
 - Every target in this module holds at median and at the 95th percentile,
-  under the stated conditions. The targets across servers need a second
-  server host, which is built later than the rest. They are decided at the
-  gate of the milestone that builds it, and nothing that depends on a
-  second server is built before that gate holds. The large-store targets
-  are decided at the gate of
-  [the large-store lane](../../history/plans/compiled-row-runtime/large-store-lane.md),
-  and the signed-interaction and speculative-burst targets and wire bounds
-  (D52) are decided at the gate of
-  [M8](../../history/plans/compiled-row-runtime/m8-client.md), which builds the
-  client and session-signing slice. Every other target (including the
-  single-server multi-hop wave, revocation, and zero-parked-wake targets of
-  D50 and D51) is decided at the plan's Gate A.
-- For every target decided at Gate A, each figure holds as unrelated history
-  grows by a factor of ten and of one hundred with the visible window fixed,
-  and every count of work for those operations holds under TGT-21 (while the
-  history-scaling and work-count checks for across-server, large-store, and
-  D52 signed-interaction and burst operations are decided at M10's, the
-  large-store lane's, and M8's gates respectively).
+  under the stated conditions. Cross-server targets require a second server.
+  The large-store gate covers both store sizes. The signed-interaction gate
+  covers signed interactions, speculative bursts and their wire bounds
+  (D52). Gate A includes the single-server multi-hop wave, revocation and
+  zero-parked-wake targets of D50 and D51.
+- At each gate, each figure holds as unrelated history grows by a factor of
+  ten and of one hundred with the visible window fixed. Every count of work
+  for those operations holds under TGT-21.
 - The workload patterns are written in the language with nothing encoded
   around it.
 
@@ -811,10 +800,8 @@ separately.
 
 ## Open questions
 
-- The reference hardware is the machine that
-  [M0.6](../../history/plans/compiled-row-runtime/m0-controls-and-floors.md)
-  records, with its measured sync. What it is on shared cloud storage is
-  the next question below.
+- Which shared cloud storage configurations meet the
+  [reference hardware](#reference-hardware) sync conditions?
 - Whether the 95th percentile of the durable event (4.0 ms) can hold on
   shared cloud storage is not known.
 - The size of the cap on machine-paced input, and the rate of the bound per

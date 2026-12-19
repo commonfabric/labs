@@ -1,7 +1,9 @@
 # @commonfabric/static
 
-The package loads static assets from disk in Deno and from the host's `/static/`
-route in a browser. Its type assets live in `assets/types/`.
+`StaticCache` resolves assets against a caller-supplied base URL. It reads
+`file:` URLs from disk and fetches other URLs over the network. The
+`createTestStaticCache()` helper uses the bundled assets in Deno and the page
+origin's `/static/` route in browser tests. Type assets live in `assets/types/`.
 
 - `jsx.d.ts` links to
   [the pattern language DOM declarations](../pattern-language/src/dom.d.ts).
