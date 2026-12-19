@@ -311,7 +311,7 @@ async function browserRuntime(
           device,
           session,
           connect,
-          async (root, sub, heading) => {
+          async (root, sub, showTitle) => {
             const active = await mountPattern(
               root,
               sub,
@@ -339,7 +339,7 @@ async function browserRuntime(
                 },
               {
                 onTitleChange(value) {
-                  heading.textContent = value || "";
+                  showTitle(value);
                   title = value;
                   document.title = value || current.address;
                 },

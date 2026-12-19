@@ -322,18 +322,21 @@ export class RowDriver {
     return result;
   }
 
-  /** Requests the structural interface at the selected branch. */
+  /** Requests the structural interface in a space on this deployment. */
   async describe(
     instance = this.root.instanceId,
-    { branch }: { branch?: bigint } = {},
+    { branch, space = this.#space }: { branch?: bigint; space?: string } = {},
   ) {
     const requestId = ++this.#request;
     const description = await this.#exchange(
-      { kind: "describe", requestId, instance, space: this.#space, branch },
+      { kind: "describe", requestId, instance, space, branch },
       (m) =>
         m.kind === "described" && m.requestId === requestId ? m : undefined,
     );
-    if (description.spaceKey) this.bindSpaceKey(description.spaceKey);
+    // A read in another space leaves this driver's signing target unchanged.
+    if (space === this.#space && description.spaceKey) {
+      this.bindSpaceKey(description.spaceKey);
+    }
     return description;
   }
 
@@ -343,7 +346,7 @@ export class RowDriver {
     options: Partial<
       Pick<
         SubscribeMessage,
-        "instance" | "branch" | "window" | "parameters" | "projection"
+        "space" | "instance" | "branch" | "window" | "parameters" | "projection"
       >
     > = {},
     description?: Described,
@@ -467,6 +470,7 @@ export class RowDriver {
   async subscribe(subId: number, positions?: Positions, options: Partial<
     Pick<
       SubscribeMessage,
+      | "space"
       | "instance"
       | "branch"
       | "once"
