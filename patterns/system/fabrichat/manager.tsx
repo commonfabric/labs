@@ -6,6 +6,7 @@
 import {
   type Default,
   handler,
+  type InstanceRef,
   isReady,
   isRefused,
   isUnavailable,
@@ -15,7 +16,6 @@ import {
   type PatternState,
   type PerUser,
   type Principal,
-  principalOf,
   type RequiresOwner,
   type TrustedActionWrite,
   UI,
@@ -24,6 +24,11 @@ import {
 } from "@commonfabric/pattern-language";
 
 import type { EditorSlot, LiveRoom } from "./adapter.tsx";
+import {
+  displayName,
+  type ProfileView,
+  viewDisplayName,
+} from "./profile-view.ts";
 import {
   beginStart,
   type Conversation,
@@ -47,7 +52,7 @@ interface Manager extends Starts {
     "home",
     "activeOffers"
   >;
-  profile?: Wish<{ principal: Principal; name: string }, "home", "chatProfile">;
+  profile?: Wish<InstanceRef<ProfileView>, "home", "profile">;
   prepared: PerUser<Default<boolean, false>>;
   proposals: PerUser<
     TrustedActionWrite<Default<Proposal[], []>, typeof prepare>
@@ -71,12 +76,9 @@ type Draft = Pick<
 const prepare: (s: Draft) => Verb<Start> = handler<RequiresOwner<Start>, Draft>(
   ({ direct }, s, { issuer }) => {
     if (s.prepared) throw new Error("Finish the pending room first.");
-    const profile = s.profile;
-    if (
-      profile === undefined ||
-      principalOf(profile.principal, "represents-principal") !== issuer ||
-      profile.principal !== issuer || profile.name.trim() === ""
-    ) throw new Error("Share a chat name from Home first.");
+    if (displayName(s.profile, issuer) === "") {
+      throw new Error("Set up a profile from Home first.");
+    }
     const title = direct ? "Direct chat" : s.name.trim();
     const recipient = direct ? s.recipient : undefined;
     if (
@@ -123,12 +125,9 @@ const selectRoom = handler<
 /** Personal room directory. Each creation uses the installed room's source. */
 export const FabriChatManager = pattern(
   (s: PatternState<Manager>, { viewer }) => {
-    const profile = s.profile;
-    const ready = profile !== undefined && profile.principal === viewer &&
-      principalOf(profile.principal, "represents-principal") === viewer &&
-      profile.name.trim() !== "";
+    const sender = viewDisplayName(s.profile, viewer);
+    const ready = sender !== "";
     const title = s.name;
-    const sender = profile?.name ?? "";
     const peer = s.recipient;
     const proposal = s.prepared ? s.proposals.at(0) : undefined;
     const move = moveShortcut(s);
@@ -304,7 +303,7 @@ export const FabriChatManager = pattern(
                 )
                 : (
                   <p>
-                    Open Home → Profile → Share name in chats to start a
+                    Open Home → Profile to set up your profile and start a
                     conversation.
                   </p>
                 )}

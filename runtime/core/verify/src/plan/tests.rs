@@ -6057,3 +6057,206 @@ fn t_lang_3_verifies_unicode_sets_and_only_numeric_predicates() {
         },
     );
 }
+
+#[test]
+fn instance_ref_exports_match_structurally_across_interface_ids() {
+    let add_contract = |plan: &mut ExecutablePlan,
+                        iface: InterfaceId,
+                        field: ExportFieldId,
+                        name: &str,
+                        ty: TypeId| {
+        plan.interface.requires.insert(
+            iface,
+            MinimumInterface {
+                inputs: PlanTable::new(),
+                outputs: PlanTable::from([(
+                    field,
+                    ContractField {
+                        name: ExportName {
+                            current: name.into(),
+                            former: BTreeSet::new(),
+                        },
+                        ty: FieldType {
+                            ty,
+                            optional: true,
+                            requires_integrity: None,
+                        },
+                    },
+                )]),
+                queries: PlanTable::new(),
+                verbs: PlanTable::new(),
+                allow_skip: false,
+            },
+        );
+        let id = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Instance { interface: iface },
+        });
+        id
+    };
+    let mut consumer = fixture();
+    let mut provider = fixture();
+    let local_ty = add_contract(
+        &mut consumer,
+        InterfaceId(1),
+        ExportFieldId(1),
+        "profile",
+        STRING,
+    );
+    let remote_ty = add_contract(
+        &mut provider,
+        InterfaceId(7),
+        ExportFieldId(9),
+        "profile",
+        STRING,
+    );
+    let local_opt = TypeId(consumer.types.len() as u32);
+    consumer.types.push(TypeDef::Optional { value: local_ty });
+    let remote_opt = TypeId(provider.types.len() as u32);
+    provider.types.push(TypeDef::Optional { value: remote_ty });
+
+    let consumer_verified = verify_plan(&consumer).unwrap();
+    let provider_verified = verify_plan(&provider).unwrap();
+    assert!(consumer_verified.accepts_export(local_ty, &provider_verified, remote_ty));
+    assert!(consumer_verified.accepts_export(local_opt, &provider_verified, remote_opt));
+
+    // A differently typed or missing field on the remote contract must fail.
+    let mut wrong_type = fixture();
+    let wrong_ty = add_contract(
+        &mut wrong_type,
+        InterfaceId(7),
+        ExportFieldId(9),
+        "profile",
+        NUMBER,
+    );
+    let wrong_verified = verify_plan(&wrong_type).unwrap();
+    assert!(!consumer_verified.accepts_export(local_ty, &wrong_verified, wrong_ty));
+
+    let mut empty = fixture();
+    empty.interface.requires.insert(
+        InterfaceId(7),
+        MinimumInterface {
+            inputs: PlanTable::new(),
+            outputs: PlanTable::new(),
+            queries: PlanTable::new(),
+            verbs: PlanTable::new(),
+            allow_skip: false,
+        },
+    );
+    let empty_ty = TypeId(empty.types.len() as u32);
+    empty.types.push(TypeDef::Reference {
+        kind: RefKind::Instance {
+            interface: InterfaceId(7),
+        },
+    });
+    let empty_verified = verify_plan(&empty).unwrap();
+    assert!(!consumer_verified.accepts_export(local_ty, &empty_verified, empty_ty));
+
+    // A contract declared under `provides` is also matched structurally across IDs.
+    let mut provided_consumer = fixture();
+    provided_consumer.interface.provides.insert(
+        InterfaceId(3),
+        MinimumInterface {
+            inputs: PlanTable::new(),
+            outputs: PlanTable::from([(
+                ExportFieldId(2),
+                ContractField {
+                    name: ExportName {
+                        current: "profile".into(),
+                        former: BTreeSet::new(),
+                    },
+                    ty: FieldType {
+                        ty: STRING,
+                        optional: true,
+                        requires_integrity: None,
+                    },
+                },
+            )]),
+            queries: PlanTable::new(),
+            verbs: PlanTable::new(),
+            allow_skip: false,
+        },
+    );
+    let provided_local = TypeId(provided_consumer.types.len() as u32);
+    provided_consumer.types.push(TypeDef::Reference {
+        kind: RefKind::Instance {
+            interface: InterfaceId(3),
+        },
+    });
+    let provided_verified = verify_plan(&provided_consumer).unwrap();
+    assert!(provided_verified.accepts_export(provided_local, &provider_verified, remote_ty));
+    assert!(!provided_verified.accepts_export(provided_local, &wrong_verified, wrong_ty));
+
+    // A field with an integrity policy matches only when the remote policy agrees.
+    let policy = PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: PlanKeys::new(),
+        },
+        integrity: IntegrityExpr::Atom {
+            atom: PolicyAtom {
+                kind: atom_kind::AUTHORED_BY,
+                parameters: vec![AtomParameter::Context {
+                    value: ContextValue::Principal,
+                }],
+                guards: PlanTable::new(),
+                evidence: PlanTable::new(),
+            },
+        },
+        authorship: None,
+        represented_principal: None,
+        authorized_writers: None,
+    };
+    let mut certified_consumer = fixture();
+    certified_consumer
+        .policies
+        .insert(PolicyId(1), policy.clone());
+    let certified_local = add_contract(
+        &mut certified_consumer,
+        InterfaceId(1),
+        ExportFieldId(1),
+        "profile",
+        STRING,
+    );
+    certified_consumer
+        .interface
+        .requires
+        .get_mut(&InterfaceId(1))
+        .unwrap()
+        .outputs
+        .get_mut(&ExportFieldId(1))
+        .unwrap()
+        .ty
+        .requires_integrity = Some(PolicyId(1));
+    let certified_consumer_verified = verify_plan(&certified_consumer).unwrap();
+    assert!(!certified_consumer_verified.accepts_export(
+        certified_local,
+        &provider_verified,
+        remote_ty
+    ));
+
+    let mut certified_provider = fixture();
+    certified_provider.policies.insert(PolicyId(9), policy);
+    let certified_remote = add_contract(
+        &mut certified_provider,
+        InterfaceId(7),
+        ExportFieldId(9),
+        "profile",
+        STRING,
+    );
+    certified_provider
+        .interface
+        .requires
+        .get_mut(&InterfaceId(7))
+        .unwrap()
+        .outputs
+        .get_mut(&ExportFieldId(9))
+        .unwrap()
+        .ty
+        .requires_integrity = Some(PolicyId(9));
+    let certified_provider_verified = verify_plan(&certified_provider).unwrap();
+    assert!(certified_consumer_verified.accepts_export(
+        certified_local,
+        &certified_provider_verified,
+        certified_remote
+    ));
+}

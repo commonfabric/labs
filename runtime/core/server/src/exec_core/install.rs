@@ -1085,18 +1085,43 @@ pub(crate) fn initial_state(
         }
     }
     let name = subject(actor);
+    let mut scalar_rows: BTreeMap<u32, (bool, BTreeMap<u32, serde_json::Value>)> = BTreeMap::new();
     for (id, binding) in bindings {
         let field = policy.inputs.get(id).ok_or("Unknown input")?;
         let Source::Value(value) = &binding.source else {
             return Err("Expected scalar input".into());
         };
-        if value.label != 0 || value.value != Stored::text(&Text::from(name.as_str())) {
-            return Err("Expected authenticated principal".into());
+        if value.label != 0 {
+            return Err("Expected public root binding".into());
         }
+        let ty = &plan.types[plan.inputs[id].ty.0 as usize];
+        let (is_principal, encoded) = match ty {
+            TypeDef::Principal => {
+                if value.value != Stored::text(&Text::from(name.as_str())) {
+                    return Err("Expected authenticated principal".into());
+                }
+                (true, serde_json::json!({"context":"principal"}))
+            }
+            TypeDef::String => {
+                let Stored::Text(bytes) = &value.value else {
+                    return Err("Expected text root binding".into());
+                };
+                let text = std::str::from_utf8(bytes)
+                    .map_err(|_| "Invalid text root binding")?
+                    .to_owned();
+                (false, serde_json::Value::String(text))
+            }
+            _ => return Err("Unsupported root binding".into()),
+        };
+        let entry = scalar_rows.entry(field.relation.0).or_default();
+        entry.0 |= is_principal;
+        entry.1.insert(field.field.0, encoded);
+    }
+    for (relation, (has_principal, fields)) in scalar_rows {
         seed.rows.push(SeedRow {
-            relation: field.relation.0,
-            subject: Some(name.clone()),
-            fields: [(field.field.0, serde_json::json!({"context":"principal"}))].into(),
+            relation,
+            subject: has_principal.then(|| name.clone()),
+            fields,
             each_principal: false,
             attest: Default::default(),
         });

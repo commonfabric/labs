@@ -616,14 +616,26 @@ impl Runner<'_> {
                 }
                 let input = InputId(names[&ScopeName::Export][&format!("input:{root}.{field}")]);
                 if let Some(binding) = inputs.get(&input) {
-                    let Source::Value(v) = &binding.source else {
-                        return Err("expected a literal input".into());
-                    };
-                    if v.label != self.public {
-                        return Err("input not available".into());
+                    match &binding.source {
+                        Source::Value(v) => {
+                            if v.label != self.public {
+                                return Err("input not available".into());
+                            }
+                            row.fields.insert(col, v.value.clone());
+                            row.field_labels.insert(col, v.label);
+                        }
+                        Source::Instance(edge) => {
+                            if edge.label != self.public {
+                                return Err("input not available".into());
+                            }
+                            row.fields.insert(
+                                col,
+                                commonfabric_core_store::schema::Value::Ref(edge.instance),
+                            );
+                            row.field_labels.insert(col, edge.label);
+                        }
+                        _ => return Err("expected a literal input".into()),
                     }
-                    row.fields.insert(col, v.value.clone());
-                    row.field_labels.insert(col, v.label);
                 } else if let Some(c) = data.default
                     && let Constant::Value { value, .. } = &plan.constants[c.0 as usize]
                 {

@@ -16,7 +16,7 @@ use commonfabric_core_identity::{
 use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_store::schema::outcome::Disposition;
 
-use super::{HOME_ROOT, PROPOSALS, Pattern};
+use super::{HOME_ROOT, PROFILE_ROOT, PROPOSALS, Pattern};
 use crate::{
     HostResult,
     directory::{Directory, create::checkpoint},
@@ -24,7 +24,7 @@ use crate::{
 };
 
 pub(crate) fn publish(directory: &Directory, key: &SigningKey) -> HostResult<()> {
-    publish_patterns(directory, key, &[&HOME_ROOT, &PROPOSALS])
+    publish_patterns(directory, key, &[&HOME_ROOT, &PROPOSALS, &PROFILE_ROOT])
 }
 
 fn publish_patterns(
@@ -183,8 +183,8 @@ async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
     turn.slot.wake(&dir.shared, id).unwrap();
     let core = &turn.slot.live.as_ref().unwrap().core;
     let heads = core.publications(PrincipalId(id)).unwrap();
-    assert_eq!(heads.len(), 2);
-    for (pattern, number) in [(&*HOME_ROOT, 2), (&*PROPOSALS, 1)] {
+    assert_eq!(heads.len(), 3);
+    for (pattern, number) in [(&*HOME_ROOT, 2), (&*PROPOSALS, 1), (&*PROFILE_ROOT, 1)] {
         let head = &heads
             .iter()
             .find(|h| h.publication.lineage == pattern.plan.header.lineage.0)

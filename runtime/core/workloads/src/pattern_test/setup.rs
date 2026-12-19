@@ -204,9 +204,11 @@ pub(super) fn open<'a>(
         if saved.insert(lineage) {
             save(&mut space, founder.session, source, &programs)?;
         }
+        let created_ids: Vec<[u8; 32]> = instances.iter().map(|i: &Instance| i.id).collect();
         let values = value::evaluate(
             inputs,
             &space_id,
+            &created_ids,
             &mut |_, _| Err("inputs cannot read exports".into()),
             &mut identities,
         )?;
@@ -247,6 +249,38 @@ pub(super) fn open<'a>(
                         v,
                         &labels.public(),
                     )?,
+                );
+                continue;
+            }
+            let inner = match root.types[slot.ty.0 as usize] {
+                TypeDef::Optional { value } => &root.types[value.0 as usize],
+                ref other => other,
+            };
+            if let TypeDef::Reference {
+                kind: commonfabric_core_ir::plan::RefKind::Instance { interface },
+            } = inner
+            {
+                let bytes: [u8; 32] = serde_json::from_value(v.clone()).map_err(debug)?;
+                let provider = instances
+                    .iter()
+                    .find(|i: &&Instance| i.id == bytes)
+                    .ok_or("missing instance binding")?;
+                bindings.insert(
+                    id,
+                    Binding {
+                        source: Source::Instance(
+                            commonfabric_core_store::instances::InstanceSource {
+                                instance: bytes,
+                                provider: provider.plan.verified().hash().0,
+                                consumer: executable_hash(root).map_err(debug)?.0,
+                                input: id.0,
+                                interface: interface.0,
+                                label: public,
+                            },
+                        ),
+                        fields: Map::new(),
+                        allow_skip: false,
+                    },
                 );
                 continue;
             }
@@ -303,6 +337,9 @@ pub(super) fn open<'a>(
                     )
                     .map_err(|e| format!("instantiate: {e:?}"))?;
                 for (&id, binding) in &bindings {
+                    if matches!(binding.source, Source::Instance(_)) {
+                        continue;
+                    }
                     space
                         .bind(founder.session, view.instance_id, id, binding, START)
                         .map_err(|e| format!("bind: {e:?}"))?;
@@ -525,6 +562,7 @@ fn creation_slots_bind_opaque_principals_in_nested_records() {
     let values = value::evaluate(
         &input,
         &[0; 32],
+        &[],
         &mut |_, _| unreachable!(),
         &mut identities,
     )

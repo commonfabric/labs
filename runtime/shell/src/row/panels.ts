@@ -1,6 +1,7 @@
 /** Routes canonical locations to the authenticated directory and space views. */
 
 import {
+  type DeviceConnection,
   type DeviceIdentity,
   didFromDigest,
   interfaceView,
@@ -127,6 +128,196 @@ async function empty(panel: HTMLElement, driver: RowDriver, instance: string) {
   }
 }
 
+/** Persona switching and creation callbacks supplied by the shell entry. */
+export interface IdentityControls {
+  listPersonas(): Promise<
+    {
+      principal: string;
+      label: string;
+      profileAddress: string;
+    }[]
+  >;
+  switchIdentity(principal?: string): Promise<void>;
+  createPersona(): Promise<void>;
+}
+
+/** Mounts one cross-space view inline inside a host container. */
+export type MountInline = (
+  root: HTMLElement,
+  sub: ViewSubscription,
+  address: string,
+) => Promise<(() => Promise<void>) | undefined>;
+
+/** Watches `.cf-inline-space[aria-label]` hosts and mounts their target spaces. */
+function watchInlineSpaces(
+  app: HTMLElement,
+  hostSpace: string,
+  personalSpace: string,
+  connect: Connect,
+  mountInline: MountInline,
+): () => Promise<void> {
+  const active = new Map<
+    Element,
+    {
+      address: string;
+      targetSpace: string;
+      container: HTMLElement;
+      close?: () => Promise<void>;
+      acquired?: boolean;
+      token: number;
+    }
+  >();
+  const spaceConnections = new Map<
+    string,
+    { connection: DeviceConnection; refs: number }
+  >();
+  let seq = 0;
+  let disposed = false;
+
+  const releaseConnection = (space: string) => {
+    const held = spaceConnections.get(space);
+    if (!held) return;
+    held.refs -= 1;
+    if (held.refs <= 0) {
+      spaceConnections.delete(space);
+      if (space !== hostSpace && space !== personalSpace) {
+        held.connection.socket.close();
+      }
+    }
+  };
+
+  const teardown = async (host: Element): Promise<void> => {
+    const state = active.get(host);
+    if (!state) return;
+    active.delete(host);
+    state.token = -1;
+    state.container.remove();
+    try {
+      await state.close?.();
+    } finally {
+      if (state.acquired) releaseConnection(state.targetSpace);
+    }
+  };
+
+  const showFailure = (
+    host: Element,
+    entry: { container: HTMLElement; token: number },
+    token: number,
+    message: string,
+  ) => {
+    if (disposed || active.get(host)?.token !== token) return;
+    const retry = element("button", "Retry");
+    retry.type = "button";
+    retry.addEventListener("click", () => {
+      if (active.get(host) === entry) {
+        void teardown(host).then(() => sync());
+      }
+    });
+    entry.container.replaceChildren(element("p", message), retry);
+  };
+
+  const sync = () => {
+    if (disposed) return;
+    const present = new Set(
+      app.querySelectorAll(".cf-inline-space[aria-label]"),
+    );
+    for (const host of [...active.keys()]) {
+      if (!present.has(host)) void teardown(host);
+    }
+    for (const host of present) {
+      const address = (host.getAttribute("aria-label") ?? "").trim();
+      let targetSpace = "";
+      try {
+        targetSpace = localSpace(address);
+      } catch {
+        targetSpace = "";
+      }
+      if (!targetSpace || targetSpace === hostSpace) {
+        void teardown(host);
+        continue;
+      }
+      const existing = active.get(host);
+      if (existing && existing.address === address) continue;
+      void teardown(host);
+      const container = document.createElement("div");
+      container.className = "row-inline-space";
+      host.append(container);
+      const token = ++seq;
+      const entry = { address, targetSpace, container, token } as {
+        address: string;
+        targetSpace: string;
+        container: HTMLElement;
+        close?: () => Promise<void>;
+        acquired?: boolean;
+        token: number;
+      };
+      active.set(host, entry);
+      void (async () => {
+        try {
+          const connection = await connect(targetSpace);
+          if (disposed || active.get(host)?.token !== token) {
+            if (
+              !spaceConnections.has(targetSpace) &&
+              targetSpace !== hostSpace && targetSpace !== personalSpace
+            ) {
+              connection.socket.close();
+            }
+            return;
+          }
+          const held = spaceConnections.get(targetSpace);
+          if (held) held.refs += 1;
+          else spaceConnections.set(targetSpace, { connection, refs: 1 });
+          entry.acquired = true;
+          const resolved = await connection.driver.resolve(address);
+          if (disposed || active.get(host)?.token !== token) return;
+          if (resolved.kind !== "found") {
+            showFailure(host, entry, token, "Inline space unavailable.");
+            return;
+          }
+          const instance = resolved.target.kind === "row" &&
+              resolved.target.instance || resolved.entity;
+          const description = await connection.driver.describe(instance);
+          if (disposed || active.get(host)?.token !== token) return;
+          const ui = interfaceView(resolved, description);
+          if (!ui) {
+            showFailure(host, entry, token, "Inline space view unavailable.");
+            return;
+          }
+          const close = await mountInline(container, ui, address);
+          if (disposed || active.get(host)?.token !== token) {
+            await close?.();
+            return;
+          }
+          entry.close = close;
+        } catch (error) {
+          showFailure(
+            host,
+            entry,
+            token,
+            error instanceof Error
+              ? error.message
+              : "Inline space unavailable.",
+          );
+        }
+      })();
+    }
+  };
+
+  const observer = new MutationObserver(() => sync());
+  observer.observe(app, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["aria-label", "class"],
+  });
+  sync();
+  return async () => {
+    disposed = true;
+    observer.disconnect();
+    await Promise.all([...active.keys()].map((host) => teardown(host)));
+  };
+}
+
 /** Mounts a fresh subscription, reusing the same event journal across reconnects. */
 export async function displayPanels(
   state: RowLocation,
@@ -138,6 +329,8 @@ export async function displayPanels(
     sub: ViewSubscription,
     showTitle: (value: string | undefined) => void,
   ) => Promise<void>,
+  identitiesControl?: IdentityControls,
+  mountInline?: MountInline,
 ) {
   const principal = device.principal;
   const did = localSpace(state.address);
@@ -167,13 +360,47 @@ export async function displayPanels(
       instance,
     );
   const connecting = connect(did);
-  const { nav, menu, list, title } = spaceNavigation(
+  const { nav, menu, list, title, identities } = spaceNavigation(
     state.panel,
     did === principal,
     url(root(principal)),
     create,
     (panel) => url(root(did), panel),
   );
+  if (identitiesControl) {
+    identities.append(element("h2", "Acting as"));
+    const primaryLabel = principal === device.rootPrincipal
+      ? "Primary identity (active)"
+      : "Primary identity";
+    action(identities, primaryLabel, () => identitiesControl.switchIdentity());
+    const personaList = element("div");
+    identities.append(personaList);
+    action(
+      identities,
+      "New persona profile",
+      () => identitiesControl.createPersona(),
+    );
+    identitiesControl.listPersonas().then((personas) => {
+      if (!personaList.isConnected) return;
+      for (const persona of personas) {
+        const tag = (persona.label || "Persona") +
+          (persona.principal === principal ? " (active)" : "");
+        action(
+          personaList,
+          tag,
+          () => identitiesControl.switchIdentity(persona.principal),
+        );
+      }
+    }).catch((error) => {
+      if (!notices.isConnected) return;
+      notices.append(
+        element(
+          "p",
+          error instanceof Error ? error.message : "Could not load personas.",
+        ),
+      );
+    });
+  }
   page.append(element("style", shellStyles), nav, menu);
   // Late invitations and pending actions must leave the pattern in place.
   if (directoryFirst) page.append(notices, app);
@@ -387,6 +614,9 @@ export async function displayPanels(
         title.textContent = value || "";
         if (liveRootTitle && currentLink) labelSpace(currentLink);
       });
+      if (mountInline) {
+        return watchInlineSpaces(app, did, principal, connect, mountInline);
+      }
       return;
     }
     const history = state.panel === "history";

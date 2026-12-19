@@ -13,6 +13,7 @@ import {
   type Default,
   handler,
   type MaxConfidentiality,
+  members,
   myRole,
   pattern,
   type PatternState,
@@ -207,6 +208,12 @@ const editDraft = handler<
   state.draft = detail.value;
 });
 
+/** Callback for the space visibility control (`CLIENT-93`). */
+const visibilityChanged = handler<
+  RequiresOwner<{ subject: string; role: string }>,
+  Records
+>(() => {});
+
 /**
  * Shows only identities published by the principal the profile names.
  * An unnamed profile exposes none. The UI lists identities read-only.
@@ -247,6 +254,7 @@ export const Profile = pattern(
       verifiedIdentities,
       publishVerifiedIdentity: publishVerifiedIdentity(state),
       revokeVerifiedIdentity: revokeVerifiedIdentity(state),
+      visibilityChanged: visibilityChanged(state),
       [UI]: (
         <section>
           {record === undefined
@@ -284,6 +292,33 @@ export const Profile = pattern(
                 Save name
               </button>
               <cf-file oncf-files={setPicture(state)} />
+              <div>
+                {members().some((m) =>
+                    m.subject === undefined &&
+                    (m.role === "reader" || m.role === "writer")
+                  )
+                  ? (
+                    <div>
+                      <span>Public profile</span>{" "}
+                      <cf-space-act
+                        act="revoke"
+                        subject="everyone"
+                        verb="visibilityChanged"
+                      />
+                    </div>
+                  )
+                  : (
+                    <div>
+                      <span>Private profile</span>{" "}
+                      <cf-space-act
+                        act="grant"
+                        subject="everyone"
+                        role="reader"
+                        verb="visibilityChanged"
+                      />
+                    </div>
+                  )}
+              </div>
             </div>
           )}
         </section>

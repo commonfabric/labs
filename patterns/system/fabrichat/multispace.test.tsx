@@ -1,5 +1,6 @@
 import { mockFile, test } from "@commonfabric/pattern-language/test";
 
+import { ProfileFixture as Profile } from "./profile.fixture.tsx";
 import { FabriChat } from "./main.tsx";
 
 export const moderation =
@@ -76,14 +77,19 @@ export const review =
     ];
   });
 
-/** LABEL-104 requires the attestation as well as a matching DID. */
+/** LABEL-104 requires the attestation to match the viewer's own principal. */
 export const profile =
-  test("a principal value alone cannot attest a supplied name", (t) => {
+  test("a profile attested for one owner never names another viewer", (t) => {
     const ada = t.owner("Ada");
     const bea = t.writer("Bea");
+    const adaProfile = Profile({});
     const room = FabriChat({
       attachments: [],
-      profile: { principal: bea, name: "Impostor" },
+      profile: adaProfile,
     });
-    return [ada.sees(room.profileName, ""), bea.sees(room.profileName, "")];
+    return [
+      ada.sends(adaProfile.rename, { displayName: "Ada" }),
+      ada.sees(room.profileName, "Ada"),
+      bea.sees(room.profileName, ""),
+    ];
   });

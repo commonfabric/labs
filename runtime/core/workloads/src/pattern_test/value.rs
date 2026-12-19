@@ -5,11 +5,12 @@ use super::*;
 pub(super) fn evaluate(
     e: &Expr,
     space: &[u8; 32],
+    instances: &[[u8; 32]],
     read: &mut impl FnMut(&Export, Option<Json>) -> Result<Json>,
     slots: &mut Vec<Json>,
 ) -> Result<Json> {
     use Expr::*;
-    let mut eval = |e| evaluate(e, space, read, slots);
+    let mut eval = |e| evaluate(e, space, instances, read, slots);
     let number = |x: &Json| x.as_f64().ok_or("expected a number");
     let boolean = |x: &Json| x.as_bool().ok_or("expected a boolean");
     Ok(match e {
@@ -23,7 +24,7 @@ pub(super) fn evaluate(
             "type": media,
             "size": bytes.len() as f64,
         }),
-        Instance(_) => return Err("expected an instance argument field".into()),
+        Instance(i) => json!(instances.get(*i).ok_or("missing instance")?),
         Slot(i) => slots.get(*i).ok_or("missing expression binding")?.clone(),
         Record(fields) => Json::Object(
             fields
@@ -103,7 +104,7 @@ pub(super) fn evaluate(
             let mut out = vec![];
             for item in eval(list)?.as_array().ok_or("expected list")? {
                 slots.push(item.clone());
-                let x = evaluate(body, space, read, slots)?;
+                let x = evaluate(body, space, instances, read, slots)?;
                 slots.pop();
                 match op.as_str() {
                     "map" => out.push(x),
@@ -185,6 +186,14 @@ pub(super) fn input_datum(
             label,
             shape,
         )?,
+        TypeDef::Reference {
+            kind: RefKind::Instance { .. },
+        } => {
+            let bytes: [u8; 32] = serde_json::from_value(v.clone()).map_err(debug)?;
+            Value::Reference(commonfabric_core_exec::Reference::Handle(
+                commonfabric_core_ir::identity::Id::from_bytes(bytes),
+            ))
+        }
         TypeDef::Record { fields } => {
             record(plan, fields.iter().map(|(&id, f)| (id, f)), v, label, shape)?
         }
