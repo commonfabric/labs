@@ -496,70 +496,83 @@ export async function mountHistoryScrubber(
       ? `${index + 1} of ${ticks.length}`
       : "";
   };
+  const page = parent.parentElement;
+  const syncSize = () => {
+    if (page && host.isConnected) {
+      page.style.setProperty("--history-space", parent.offsetHeight + "px");
+    }
+  };
   /** Updates controls in place so keyboard focus stays on the timeline. */
   function render() {
-    const { owner, active, branches, ticks, outcomes, busy, error } =
-      controller.state;
-    host.hidden = false;
-    panel.toggleAttribute("data-unavailable", !owner);
-    alert.textContent = error;
-    panel.disabled = busy;
-    panel.setAttribute("aria-busy", String(busy));
-    if (!owner) {
-      badge.textContent = busy ? "Loading…" : "History unavailable";
-      return;
-    }
-    const last = ticks.length - 1;
-    const index = active
-      ? ticks.findIndex((t) => t.position === active.basePosition)
-      : last;
-    slider.max = String(Math.max(0, last));
-    slider.value = String(Math.max(0, index));
-    slider.disabled = last < 1;
-    button("back").disabled = index <= 0;
-    button("forward").disabled = index >= last;
-    selection();
-    if (active && index < 0) {
-      const text = `#${active.basePosition} · Outside retained history`;
-      root.querySelector("time")!.textContent = text;
-      slider.setAttribute("aria-valuetext", text);
-    }
-    badge.toggleAttribute("data-branch", !!active);
-    badge.textContent = !active
-      ? "Live (head)"
-      : active.preview
-      ? `Preview #${active.basePosition} · effects paused`
-      : `Branched from #${active.basePosition} · ${active.events} local change${
-        active.events === 1n ? "" : "s"
-      } · effects paused`;
-    root.querySelector("footer")!.hidden = !active;
-    button("merge").hidden = !!active?.preview;
-    button("recover").disabled = index < 0;
-    picker.replaceChildren(new Option("Saved branches", ""));
-    for (const b of branches) {
-      if (b.id !== active?.id) {
-        picker.add(
-          new Option(`Branch #${b.id} · from #${b.basePosition}`, String(b.id)),
-        );
+    try {
+      const { owner, active, branches, ticks, outcomes, busy, error } =
+        controller.state;
+      host.hidden = false;
+      panel.toggleAttribute("data-unavailable", !owner);
+      alert.textContent = error;
+      panel.disabled = busy;
+      panel.setAttribute("aria-busy", String(busy));
+      if (!owner) {
+        badge.textContent = busy ? "Loading…" : "History unavailable";
+        return;
       }
-    }
-    picker.hidden = picker.length === 1;
-    const summary = root.querySelector("output")!;
-    const list = root.querySelector("ol")!;
-    list.replaceChildren();
-    summary.textContent = "";
-    if (outcomes) {
-      const counts = { committed: 0, refused: 0, undisclosed: 0 };
-      for (const { ingress, status, reason } of outcomes) {
-        counts[status]++;
-        const row = document.createElement("li");
-        row.textContent = `Event #${ingress} · ${status}` +
-          (reason === undefined ? "" : ` (reason ${reason})`);
-        list.append(row);
+      const last = ticks.length - 1;
+      const index = active
+        ? ticks.findIndex((t) => t.position === active.basePosition)
+        : last;
+      slider.max = String(Math.max(0, last));
+      slider.value = String(Math.max(0, index));
+      slider.disabled = last < 1;
+      button("back").disabled = index <= 0;
+      button("forward").disabled = index >= last;
+      selection();
+      if (active && index < 0) {
+        const text = `#${active.basePosition} · Outside retained history`;
+        root.querySelector("time")!.textContent = text;
+        slider.setAttribute("aria-valuetext", text);
       }
-      summary.textContent =
-        `Merge · ${counts.committed} committed · ${counts.refused} refused` +
-        (counts.undisclosed ? ` · ${counts.undisclosed} undisclosed` : "");
+      badge.toggleAttribute("data-branch", !!active);
+      badge.textContent = !active
+        ? "Live (head)"
+        : active.preview
+        ? `Preview #${active.basePosition} · effects paused`
+        : `Branched from #${active.basePosition} · ${active.events} local change${
+          active.events === 1n ? "" : "s"
+        } · effects paused`;
+      root.querySelector("footer")!.hidden = !active;
+      button("merge").hidden = !!active?.preview;
+      button("recover").disabled = index < 0;
+      picker.replaceChildren(new Option("Saved branches", ""));
+      for (const b of branches) {
+        if (b.id !== active?.id) {
+          picker.add(
+            new Option(
+              `Branch #${b.id} · from #${b.basePosition}`,
+              String(b.id),
+            ),
+          );
+        }
+      }
+      picker.hidden = picker.length === 1;
+      const summary = root.querySelector("output")!;
+      const list = root.querySelector("ol")!;
+      list.replaceChildren();
+      summary.textContent = "";
+      if (outcomes) {
+        const counts = { committed: 0, refused: 0, undisclosed: 0 };
+        for (const { ingress, status, reason } of outcomes) {
+          counts[status]++;
+          const row = document.createElement("li");
+          row.textContent = `Event #${ingress} · ${status}` +
+            (reason === undefined ? "" : ` (reason ${reason})`);
+          list.append(row);
+        }
+        summary.textContent =
+          `Merge · ${counts.committed} committed · ${counts.refused} refused` +
+          (counts.undisclosed ? ` · ${counts.undisclosed} undisclosed` : "");
+      }
+    } finally {
+      syncSize();
     }
   }
   const run = (action: Promise<void>) =>
@@ -567,6 +580,7 @@ export async function mountHistoryScrubber(
       alert.textContent = error instanceof Error
         ? error.message
         : String(error);
+      syncSize();
     });
   const seek = (index: number) => {
     const tick = controller.state.ticks[index];
@@ -597,10 +611,8 @@ export async function mountHistoryScrubber(
   };
   parent.append(host);
   // The last pattern control must scroll clear of the overlay at every width.
-  const page = parent.parentElement!;
-  const size = new ResizeObserver(() => {
-    page.style.setProperty("--history-space", parent.offsetHeight + "px");
-  });
+  syncSize();
+  const size = new ResizeObserver(syncSize);
   size.observe(parent);
   controller.addEventListener("change", render);
   async function unmount() {
@@ -609,6 +621,7 @@ export async function mountHistoryScrubber(
     size.disconnect();
     review.abort();
     host.remove();
+    page?.style.removeProperty("--history-space");
     await controller.disconnect();
   }
   const leave = () => run(unmount());
