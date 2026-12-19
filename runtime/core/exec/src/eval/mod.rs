@@ -105,17 +105,7 @@ pub type Audit<'a> = dyn Fn(&RowKey) -> Result<(), Refusal> + 'a;
 #[derive(Default)]
 pub struct EventAllocations(pub(crate) std::cell::Cell<(PlanTable<SiteId, u64>, u64)>);
 
-/// Whether a session sent the event a handler runs for. Only a session's
-/// own event states something new in its principal's name (LABEL-108).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EventOrigin {
-    /// No session sent it (LABEL-99). A rule's firing, a connector's response
-    /// and a model's tool call run as a principal who did not write their data.
-    #[default]
-    Engine,
-    /// An authenticated session sent it, or the host replays one it sent.
-    Session,
-}
+pub use commonfabric_core_ir::plan::EventOrigin;
 
 /// Snapshot inputs resolved by the authenticated execution host.
 pub struct Evaluator<'a> {
@@ -504,6 +494,21 @@ impl<'a> Evaluator<'a> {
             }
         }
         self.check_arguments(definition.function, &args)?;
+        // Every dispatch path observes the event floor on the unchanged field.
+        let mut args = args;
+        if let Some(floors) = self.plan().interface.event_floors.get(&handler) {
+            let event = args.first_mut().ok_or(Refusal::InvalidInput)?;
+            let Value::Record(fields) = std::rc::Rc::make_mut(&mut event.value) else {
+                return Err(Refusal::InvalidInput);
+            };
+            for (field, policy) in floors {
+                let value = fields.get_mut(&field.0).ok_or(Refusal::InvalidInput)?;
+                let floor = self.world.policies.get(policy).ok_or(Refusal::Refused)?;
+                value.label = labels
+                    .observe(&value.label, floor)
+                    .map_err(|_| Refusal::Refused)?;
+            }
+        }
         let mut world = self.world.clone();
         if let Some(inputs) = self.session_inputs {
             for ((key, field), value) in inputs {

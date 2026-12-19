@@ -627,7 +627,7 @@ impl Frame {
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
         handler: HandlerId,
-        mut event: Datum,
+        event: Datum,
         ingress: u64,
     ) -> HostResult<Run> {
         if self.read_only || self.hash != decl.plan.hash() {
@@ -635,15 +635,6 @@ impl Frame {
         }
         let plan = decl.plan.executable();
         let def = plan.handlers.get(&handler).ok_or("Missing handler")?;
-        if let Some(floors) = plan.interface.event_floors.get(&handler) {
-            let Value::Record(fields) = std::rc::Rc::make_mut(&mut event.value) else {
-                return Err("Invalid event".into());
-            };
-            for (field, policy) in floors {
-                let value = fields.get_mut(&field.0).ok_or("Missing event field")?;
-                value.label = labels.join_ids(&value.label, &self.world.policies[policy])?;
-            }
-        }
         let bindings = Default::default();
         let authority = Default::default();
         let mut eval = Evaluator::new(

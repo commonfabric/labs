@@ -21,6 +21,11 @@ use commonfabric_core_reference::plan_exec::{self as oracle, Environment, interp
 fn oracle_world(world: &World) -> oracle::World {
     let mut result = oracle::World {
         existence: BTreeMap::clone(&world.existence),
+        policies: world
+            .policies
+            .iter()
+            .map(|(&id, label)| (id, label.clone()))
+            .collect(),
         field_labels: BTreeMap::clone(&world.field_labels),
         integrity: BTreeMap::clone(&world.integrity),
         query_parameters: world
@@ -137,6 +142,7 @@ fn recomputation_matches_reference_for_generated_groups_and_exact_read_counts() 
             FunctionId(2),
             Vec::new(),
             &Environment {
+                origin: Default::default(),
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
                 reader: None,
@@ -1012,6 +1018,7 @@ fn ordered_windows_match_reference_with_ties_and_offset() {
             FunctionId(2),
             Vec::new(),
             &Environment {
+                origin: Default::default(),
                 world: &oracle_world(&world),
                 clearance: viewer.clearance(),
                 reader: None,
@@ -1479,6 +1486,7 @@ fn only_value_producing_instructions_extend_the_block_slots() {
     .unwrap();
     assert_eq!(*run.result.unwrap().value, Value::Int(7));
     let env = Environment {
+        origin: Default::default(),
         world: &oracle_world(&world),
         clearance: viewer.clearance(),
         reader: None,
@@ -1567,6 +1575,7 @@ fn generated_integer_functions_and_staged_identity_match_the_oracle() {
     let writers = Default::default();
     let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
     let mut env = Environment {
+        origin: Default::default(),
         world: &reference,
         clearance: viewer.clearance(),
         reader: None,
@@ -3450,6 +3459,31 @@ fn reconnect_baseline_for_the_same_view_keeps_mounted_elements() {
 }
 
 #[test]
+fn retained_mounts_accept_gestures_only_after_the_replacement_is_published() {
+    let mut core = BrowserCore::default();
+    let mut first = baseline(&fixture());
+    core.first(first.clone()).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 1);
+    first.sequence = 2;
+    core.first(first).unwrap();
+    assert!(matches!(
+        core.submit(click(instance), 0.),
+        Err(Refusal::Refused)
+    ));
+    assert_eq!(
+        core.tick_with(0., |_| Err::<(), _>(Refusal::Limit)),
+        Err(Refusal::Limit)
+    );
+    assert!(matches!(
+        core.submit(click(instance), 0.),
+        Err(Refusal::Refused)
+    ));
+    core.tick(0.).unwrap();
+    let event = core.submit(click(instance), 0.).unwrap().event.unwrap();
+    assert!(event.id.ends_with(&1u64.to_le_bytes()));
+}
+
+#[test]
 fn a_waiting_sibling_can_start_a_new_session_before_recovery_finishes() {
     let (mut core, mut first, mut sibling) = mounted_siblings();
     core.reconnect();
@@ -4320,6 +4354,7 @@ fn oracle_run(
         function,
         args.iter().map(oracle_value).collect(),
         &Environment {
+            origin: Default::default(),
             world: &oracle_world(evaluator.world),
             clearance: evaluator.session.clearance(),
             reader: None,
@@ -7299,6 +7334,7 @@ fn t_core_18_keyed_handler_charges_matches_and_observes_nonmatching_classes() {
             labels.public(),
         ))],
         &Environment {
+            origin: Default::default(),
             world: &oracle_world(&small),
             clearance: viewer.clearance(),
             reader: None,
@@ -7396,6 +7432,7 @@ fn keyed_filter_labels_each_match_and_bounds_only_the_result() {
             HANDLER,
             vec![oracle_value(&arg)],
             &Environment {
+                origin: Default::default(),
                 world: &oracle_world(&w),
                 clearance: viewer.clearance(),
                 reader: None,

@@ -159,7 +159,7 @@ impl From<FunctionId> for Entry {
 pub(super) fn execute(
     plan: &ExecutablePlan,
     function: impl Into<Entry>,
-    arguments: Vec<Datum>,
+    mut arguments: Vec<Datum>,
     environment: &Environment<'_>,
     labels: &mut LabelDictionary,
     budget: u64,
@@ -191,7 +191,7 @@ pub(super) fn execute(
     let result = match entry {
         Entry::Handler(id) => match plan.handlers.get(&id) {
             Some(handler) => machine
-                .check_event(handler, arguments.first())
+                .check_event(id, handler, arguments.first_mut())
                 .and_then(|()| {
                     machine.evaluate(
                         handler.function,

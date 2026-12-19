@@ -2605,18 +2605,6 @@ impl Execution<'_> {
                 )
             }
         };
-        let mut argument = argument;
-        if let Some(floors) = plan.interface.event_floors.get(&handler) {
-            let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
-                return Err(ReasonClass::Invalid);
-            };
-            for (id, policy) in floors {
-                let v = fields.get_mut(&id.0).ok_or(ReasonClass::Invalid)?;
-                v.label = labels
-                    .join_ids(&v.label, &world.policies[policy])
-                    .map_err(|_| ReasonClass::Policy)?;
-            }
-        }
         let mut args = vec![argument];
         for &input in definition.state.values() {
             args.push(match home_inputs.get(&input) {
@@ -2779,9 +2767,7 @@ impl Execution<'_> {
             frame
                 .session
                 .bind_session_key(peer.verified.signer().as_str().into());
-            if matches!(input, Input::Verb(..)) {
-                frame.origin = EventOrigin::Session;
-            }
+            frame.origin = EventOrigin::Engine;
             labels = recipient.labels;
             external_fields = recipient.external_fields;
             borrowed = recipient.borrowed;

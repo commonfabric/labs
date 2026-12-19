@@ -21,6 +21,7 @@ pub struct Pattern {
     pub plans: Vec<Artifact>,
     pub inputs: Shape,
     pub outputs: Map<String, Shape>,
+    pub rows: Map<usize, Shape>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -55,6 +56,7 @@ pub enum Shape {
     Optional(Box<Self>),
     Array(Box<Self>),
     Record(Map<String, Self>),
+    RowRef { pattern: String, index: usize },
     Verb(Box<Self>),
     Query(Box<Self>, Box<Self>),
     Union(Vec<Self>),

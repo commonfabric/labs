@@ -107,8 +107,18 @@ impl RowProjection<'_> {
         &mut self,
         key: &RowKey,
         row_type: TypeId,
-        names: &Map<String, Shape>,
+        shape: &Shape,
+        budget: &mut value::Budget,
     ) -> Result<Json> {
+        let shape = match shape {
+            Shape::RowRef { pattern, index } if pattern == &self.source.entry => {
+                self.source.rows.get(index).ok_or("missing row shape")?
+            }
+            other => other,
+        };
+        let Shape::Record(names) = shape else {
+            return Err("expected a row export".into());
+        };
         // Only ancestors count. Siblings can name the same row independently.
         if self.path.contains(key) || self.path.len() >= 32 {
             return Err("cyclic or too deeply nested row reference".into());
@@ -158,10 +168,15 @@ impl RowProjection<'_> {
             values.insert(id, field.restore(plan, ty, self.labels).map_err(debug)?);
         }
         self.path.push(key.clone());
-        let result =
-            value::project_columns(plan, row_type, names, ids, &values, &mut |k, ty, fields| {
-                self.resolve(k, ty, fields)
-            });
+        let result = value::project_columns(
+            plan,
+            row_type,
+            names,
+            ids,
+            &values,
+            budget,
+            &mut |k, ty, shape, budget| self.resolve(k, ty, shape, budget),
+        );
         self.path.pop();
         result
     }
@@ -844,9 +859,11 @@ impl Runner<'_> {
             labels: &mut self.labels,
             path: vec![],
         };
+        let mut budget = value::Budget::new();
         let mut project = |row: &OutputRow| {
-            let mut resolve =
-                |key: &RowKey, ty, names: &Map<String, Shape>| rows.resolve(key, ty, names);
+            let mut resolve = |key: &RowKey, ty, shape: &Shape, budget: &mut value::Budget| {
+                rows.resolve(key, ty, shape, budget)
+            };
             if !whole_item && let Shape::Record(names) = item {
                 return value::project_columns(
                     &plan,
@@ -854,13 +871,14 @@ impl Runner<'_> {
                     names,
                     &ids,
                     row.fields().map_err(debug)?,
+                    &mut budget,
                     &mut resolve,
                 );
             }
             let column = column.ok_or("missing output field")?;
             let ty = column.ty.ty;
             let datum = row.field(column.field).map_err(debug)?;
-            value::project_with(&plan, ty, datum, item, &mut resolve)
+            value::project_with(&plan, ty, datum, item, &mut budget, &mut resolve)
         };
         if many {
             return Ok(Json::Array(
@@ -1807,6 +1825,7 @@ export const add = test("create a row", t => {
         handler,
         vec![input],
         &reference::Environment {
+            origin: Default::default(),
             world: &oracle,
             clearance: snap.session.clearance(),
             reader: None,
@@ -2539,7 +2558,12 @@ export const notes = test("personal notes", t => {
                 labels,
                 path: vec![],
             }
-            .resolve(key, decl.plan.relations[&relation].row_type, &names)
+            .resolve(
+                key,
+                decl.plan.relations[&relation].row_type,
+                &Shape::Record(names.clone()),
+                &mut value::Budget::new(),
+            )
         };
         assert_eq!(project(&snap).unwrap(), expected[0]);
         for name in ["note", "draft", "tag"] {
@@ -2610,4 +2634,75 @@ export const check = test("read stored check-ins", t => {
         runner.step(&step.action).unwrap();
     }
     assert_eq!(runner.step(&private_read.action).unwrap_err(), "Refused");
+}
+
+#[cfg(test)]
+fn recursive_entries(body: &str, steps: &str) -> Result<()> {
+    let plan = compile_scenario(
+        &r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+interface Entry { text: string; parent?: Entry; links?: Entry[] }
+type State = { entries: Entry[] };
+const root = handler<{}, State>((_, s) => { s.entries.push({ text: "root" }); });
+const add = handler<{text: string}, State>((event, s) => {
+  const parent = s.entries.at(-1);
+  if (parent !== undefined) {
+    BODY
+  }
+});
+export default pattern((s: PatternState<State>) => ({
+  root: root(s), add: add(s), entries: s.entries
+}));"#
+            .replace("BODY", body),
+        &r#"import { test } from "@commonfabric/pattern-language/test";
+import Tree from "./main.tsx";
+export const check = test("read recursive rows", t => {
+  const ada = t.owner("Ada");
+  const app = Tree({ entries: [] });
+  return [
+    ada.sends(app.root, {}),
+    ada.sends(app.add, {text: "parent"}),
+    STEPS
+  ];
+});"#
+            .replace("STEPS", steps),
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn recursive_rows_expand_a_parent_chain() {
+    recursive_entries(
+        "s.entries.push({ text: event.text, parent });",
+        r#"ada.sends(app.add, {text: "child"}),
+           ada.sees(app.entries, [
+             {text: "root"},
+             {text: "parent", parent: {text: "root"}},
+             {text: "child", parent: {text: "parent", parent: {text: "root"}}}
+           ])"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn recursive_rows_refuse_an_actual_cycle() {
+    assert_eq!(
+        recursive_entries("parent.parent = parent;", "ada.sees(app.entries, [])").unwrap_err(),
+        "cyclic or too deeply nested row reference"
+    );
+}
+
+#[test]
+fn repeated_sibling_references_share_one_projection_budget() {
+    let links = ["parent"; 32].join(", ");
+    let body = format!("s.entries.push({{ text: event.text, links: [{links}] }});");
+    let steps = r#"ada.sends(app.add, {text: "child"}),"#.repeat(2);
+    assert_eq!(
+        recursive_entries(&body, &format!("{steps} ada.sees(app.entries, [])")).unwrap_err(),
+        "projection node limit exceeded"
+    );
 }

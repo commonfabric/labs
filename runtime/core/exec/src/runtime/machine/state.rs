@@ -786,7 +786,7 @@ impl Machine<'_, '_, '_> {
         self.add_evidence(datum, evidence)
     }
 
-    /// Records the source of an unchanged event input for both write
+    /// Records the label of an unchanged input or stored field for both write
     /// checks. A firing can pass on that input's authorship (LABEL-108).
     fn remember_input(
         &mut self,
@@ -796,6 +796,7 @@ impl Machine<'_, '_, '_> {
         value: &Datum,
     ) -> Step<()> {
         if self.environment.origin == EventOrigin::Session
+            || matches!(*value.value, Value::Undefined)
             || !self.in_entry_block(frame)
             || column
                 .floor
@@ -803,18 +804,11 @@ impl Machine<'_, '_, '_> {
         {
             return Ok(());
         }
-        let input = if let Operation::RowCreate {
-            record: ValueId(0), ..
-        } = frame.block.instructions[frame.next - 1].operation
-        {
-            // The event itself is the new row's record.
-            Self::event_field(frame, field, value)?
-        } else {
-            self.copied_input(frame, field, value)?.map(|(_, v)| v)
-        };
-        if let Some(input) = input {
+        let pc = frame.next - 1;
+        self.charge(pc as u64)?;
+        if frame.block.copies_field(pc, field, frame.slots.len()) {
             self.passed_on
-                .insert((self.overlay.staged.len(), field), input.label);
+                .insert((self.overlay.staged.len(), field), value.label.clone());
         }
         Ok(())
     }
@@ -1256,12 +1250,6 @@ impl Machine<'_, '_, '_> {
         let body = frame.block;
         let prefix = &body.instructions[..frame.next - 1];
         self.charge(prefix.len() as u64)?;
-        if prefix
-            .iter()
-            .any(|i| matches!(i.operation, Operation::If { .. } | Operation::Loop { .. }))
-        {
-            return Ok(None);
-        }
         let producer = |id: ValueId| {
             let index = (id.0 as usize).checked_sub(body.parameters.len())?;
             prefix
@@ -1558,7 +1546,9 @@ impl Machine<'_, '_, '_> {
             }
             Self::storable(&value)?;
             let marker = self.direct_author(frame, *field, &value, branched)?;
-            self.remember_input(frame, definition, *field, &value)?;
+            if initial.is_some() && issuer != Some(*field) {
+                self.remember_input(frame, definition, *field, &value)?;
+            }
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
             if let Some(marker) = marker {
                 self.add_evidence(&mut value, vec![marker])?;

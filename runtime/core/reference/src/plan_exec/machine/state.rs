@@ -139,7 +139,30 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks the event before any user code can ignore or project away a requirement.
-    pub(super) fn check_event(&mut self, handler: &HandlerDef, event: Option<&Datum>) -> Step<()> {
+    pub(super) fn check_event(
+        &mut self,
+        id: HandlerId,
+        handler: &HandlerDef,
+        mut event: Option<&mut Datum>,
+    ) -> Step<()> {
+        if let Some(floors) = self.plan.interface.event_floors.get(&id) {
+            let event = event.as_deref_mut().ok_or(RunFault::InvalidValue)?;
+            let Value::Record(fields) = std::rc::Rc::make_mut(&mut event.value) else {
+                return Err(RunFault::InvalidValue.into());
+            };
+            for (field, policy) in floors {
+                let floor = self
+                    .environment
+                    .world
+                    .policies
+                    .get(policy)
+                    .ok_or(RunFault::PolicyUnavailable)?;
+                let value = fields.get_mut(&field.0).ok_or(RunFault::InvalidValue)?;
+                value.label = self.labels.observe(&value.label, floor)?;
+                self.use_read_label(floor)?;
+            }
+        }
+        let event = event.as_deref();
         let requirement = handler
             .exported_verb
             .map(|id| {
@@ -322,14 +345,33 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    fn copies_field(&mut self, frame: &Frame<'_>, field: FieldId, column: &FieldDef) -> Step<bool> {
+        if self.environment.origin != EventOrigin::Engine
+            || !frame.path.is_empty()
+            || self
+                .handler
+                .is_none_or(|id| self.plan.handlers[&id].function != frame.function)
+            || column
+                .floor
+                .and_then(|id| self.plan.policies.get(&id))
+                .is_none_or(|policy| policy.authorship.is_none())
+        {
+            return Ok(false);
+        }
+        let pc = frame.next - 1;
+        self.charge(pc as u64)?;
+        Ok(frame.block.copies_field(pc, field, frame.slots.len()))
+    }
+
     /// Resolves declared current-principal claims for this exact write.
     fn attest(
         &mut self,
         key: &RowKey,
         field: FieldId,
-        value: &Value,
+        value: &Datum,
         label: TimedLabel,
         creating: bool,
+        copied: bool,
     ) -> Step<TimedLabel> {
         let column = self
             .plan
@@ -394,7 +436,7 @@ impl Machine<'_, '_, '_> {
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
-                match value {
+                match &*value.value {
                     Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
                     Value::Reference(Reference::Row(row))
                         if self.represented_rows.get(row) == Some(&subject) => {}
@@ -412,7 +454,20 @@ impl Machine<'_, '_, '_> {
             {
                 return Err(RunFault::PolicyUnavailable.into());
             }
-            evidence.push(claim);
+            if kind == atom_kind::AUTHORED_BY && self.environment.origin == EventOrigin::Engine {
+                if copied {
+                    evidence.extend(
+                        self.labels
+                            .resolve(&value.label)?
+                            .integrity()
+                            .iter()
+                            .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                            .cloned(),
+                    );
+                }
+            } else {
+                evidence.push(claim);
+            }
         }
         if evidence.is_empty() {
             return Ok(label);
@@ -649,7 +704,7 @@ impl Machine<'_, '_, '_> {
             self.charge(1)?;
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
-                let label = self.attest(key, *field, &value.value, label, false)?;
+                let label = self.attest(key, *field, value, label, false, true)?;
                 let has_integrity_floor = self.admit(&entry.destination, &label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
@@ -673,9 +728,8 @@ impl Machine<'_, '_, '_> {
             if let Change::Create(key, row) = &mut entry.change {
                 row.existence = self.joined(admission.as_ref(), &row.existence)?;
                 for (field, value) in &mut row.fields {
-                    *value = self.with_branch(value.clone())?;
-                    value.label =
-                        self.attest(key, *field, &value.value, value.label.clone(), true)?;
+                    let label = self.with_branch(value.clone())?.label;
+                    value.label = self.attest(key, *field, value, label, true, true)?;
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -774,7 +828,9 @@ impl Machine<'_, '_, '_> {
             return Err(RunFault::InvalidValue.into());
         }
         let attempted = self.operation_label()?;
-        value.label = self.attest(key, field, &value.value, attempted, false)?;
+        let copied = !matches!(*value.value, Value::Undefined)
+            && self.copies_field(frame, field, field_info)?;
+        value.label = self.attest(key, field, &value, attempted, false, copied)?;
         row.fields.insert(field, value.clone());
         self.stage(
             frame,
@@ -841,7 +897,10 @@ impl Machine<'_, '_, '_> {
             }
             Self::storable(&value)?;
             let attempted = self.labels.join_ids(&existence, &value.label)?;
-            value.label = self.attest(&key, *field, &value.value, attempted, true)?;
+            let copied = initial.is_some()
+                && owner != Some(*field)
+                && self.copies_field(frame, *field, definition)?;
+            value.label = self.attest(&key, *field, &value, attempted, true, copied)?;
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {

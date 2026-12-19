@@ -57,7 +57,70 @@ pub fn viewer_role_type() -> TypeDef {
     }
 }
 
+/// Whether a session sent the event a handler runs for. Only a session's
+/// own event states something new in its principal's name (LABEL-108).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EventOrigin {
+    /// No session sent it (LABEL-99). A rule's firing, a connector's response
+    /// and a model's tool call run as a principal who did not write their data.
+    #[default]
+    Engine,
+    /// An authenticated session sent it, or the host replays one it sent.
+    Session,
+}
+
 impl Block {
+    /// Traces the field written at `pc` to a parameter through fixed projections.
+    /// A branch or loop matters only when its result supplies the value or
+    /// selects a reference along the path. Callers charge for the prefix.
+    pub fn copies_field(&self, pc: usize, field: FieldId, slots: usize) -> bool {
+        use Operation::*;
+        let mut path = Vec::new();
+        let mut source = match self.instructions[pc].operation {
+            RowSet { value, .. } | FieldSet { value, .. } => value,
+            RowCreate { record, .. } => {
+                path.push(field.0);
+                record
+            }
+            _ => return false,
+        };
+        let results = self.instructions[..pc]
+            .iter()
+            .rev()
+            .filter(|i| i.result.is_some());
+        for (index, instruction) in (self.parameters.len()..slots).rev().zip(results) {
+            if source.0 as usize != index {
+                continue;
+            }
+            source = match &instruction.operation {
+                RowGet { row, field } => {
+                    path.push(field.0);
+                    *row
+                }
+                RecordGet { record, field } => {
+                    path.push(*field);
+                    *record
+                }
+                FieldGet { reference } => *reference,
+                RecordNew { fields } | RecordWith { fields, .. } => {
+                    let Some(&next) = path.last() else {
+                        return false;
+                    };
+                    if let Some(entry) = fields.iter().rev().find(|entry| entry.field == next) {
+                        path.pop();
+                        entry.value
+                    } else if let RecordWith { record, .. } = instruction.operation {
+                        record
+                    } else {
+                        return false;
+                    }
+                }
+                _ => return false,
+            };
+        }
+        (source.0 as usize) < self.parameters.len()
+    }
+
     /// Whether a viewer's membership is read anywhere in this structured body.
     pub fn reads_viewer_role(&self) -> bool {
         self.reads_membership(true)
