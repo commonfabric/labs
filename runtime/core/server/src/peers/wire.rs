@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use super::{PeerError, PeerResult, disconnected, invalid};
 use commonfabric_core_exec::remote::{Failure::Refusal, Key, Missing, Outcome};
 use commonfabric_core_identity::{
-    MlDsa65Did, PRINCIPAL_SIGNATURE_LEN, SigningKey, verify_principal_signature,
+    MlDsa65Did, PUBLIC_KEY_LEN, PublicKey, SIGNATURE_LEN, SigningKey, verify_signature,
 };
 use commonfabric_core_ir::plan::{LineageId, RelationId};
 use commonfabric_core_store::{
@@ -296,16 +296,21 @@ impl Frame {
 }
 
 fn statement(session: &Key, bytes: &[u8]) -> Vec<u8> {
-    [b"cf-row-peer/handshake/v4\0".as_slice(), session, bytes].concat()
+    [b"cf-row-peer/handshake/v5\0".as_slice(), session, bytes].concat()
 }
 
 /// Both ends prove possession over the same transcript in canonical DID order.
+/// Returns the peer's public key beside the traffic keys.
+///
+/// A signature follows each frame, alone. The hello frame carries the
+/// sender's public key after its signature, and the proof frame's signature
+/// is verified with that key.
 pub fn authenticate(
     stream: &mut TcpStream,
     key: &SigningKey,
     peer: &MlDsa65Did,
     shared_secret: &Key,
-) -> Outcome<(Traffic, Traffic)> {
+) -> Outcome<(Traffic, Traffic, PublicKey)> {
     let local = key.did().digest();
     let remote = peer.digest();
     if local == remote {
@@ -313,7 +318,10 @@ pub fn authenticate(
     }
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).map_err(invalid)?;
+    let mut held: Option<PublicKey> = None;
     let mut exchange = |kind, body, session: &Key| {
+        let presents = kind == Kind::Hello;
+        let trailing = SIGNATURE_LEN + if presents { PUBLIC_KEY_LEN } else { 0 };
         let frame = Frame {
             kind,
             reply: false,
@@ -321,15 +329,30 @@ pub fn authenticate(
             body,
         };
         let mut bytes = Vec::new();
-        frame.encode(&mut bytes, PRINCIPAL_SIGNATURE_LEN)?;
-        bytes.extend(key.try_sign(&statement(session, &bytes)).map_err(invalid)?);
+        frame.encode(&mut bytes, trailing)?;
+        bytes.extend(
+            key.try_sign_bare(&statement(session, &bytes))
+                .map_err(invalid)?,
+        );
+        if presents {
+            bytes.extend(key.public_key());
+        }
         stream.write_all(&bytes).map_err(disconnected)?;
         let mut prefix = [0; 4];
         stream.read_exact(&mut prefix).map_err(disconnected)?;
-        let data = read(stream, prefix, PRINCIPAL_SIGNATURE_LEN, 8192)?;
-        let (bytes, signature) = data.split_at(data.len() - PRINCIPAL_SIGNATURE_LEN);
-        verify_principal_signature(peer.as_str(), &statement(session, bytes), signature)
-            .map_err(invalid)?;
+        let data = read(stream, prefix, trailing, 8192)?;
+        let (bytes, tail) = data.split_at(data.len() - trailing);
+        let (signature, presented) = tail.split_at(SIGNATURE_LEN);
+        let remote_key: PublicKey = match held {
+            Some(key) => key,
+            None => presented.try_into().map_err(invalid)?,
+        };
+        if verify_signature(&remote_key, &statement(session, bytes), signature).map_err(invalid)?
+            != *peer
+        {
+            return Err(Refusal);
+        }
+        held = Some(remote_key);
         let received = Frame::decode(bytes)?;
         if received.reply || received.kind != kind || received.id != 0 {
             return Err(Refusal);
@@ -360,6 +383,7 @@ pub fn authenticate(
     Ok((
         Traffic::new(&secret, &local),
         Traffic::new(&secret, &remote),
+        held.ok_or(Refusal)?,
     ))
 }
 
@@ -478,10 +502,11 @@ pub fn confirmation(c: &FenceConfirmation) -> Outcome<Vec<u8>> {
         &c.request_digest,
         &c.valid_until_ms.to_le_bytes(),
         &c.signature,
+        &c.key,
     ])
 }
 pub fn parse_confirmation(data: &[u8]) -> Outcome<FenceConfirmation> {
-    let [space, generation, pos, head, digest, until, signature] = fields(data)?;
+    let [space, generation, pos, head, digest, until, signature, key] = fields(data)?;
     Ok(FenceConfirmation {
         space_id: fixed(space)?,
         generation: number(generation)?,
@@ -489,6 +514,7 @@ pub fn parse_confirmation(data: &[u8]) -> Outcome<FenceConfirmation> {
         space_position: number(head)?,
         request_digest: fixed(digest)?,
         valid_until_ms: number(until)?,
+        key: key.into(),
         signature: signature.into(),
     })
 }
@@ -521,10 +547,15 @@ pub fn receipt(s: &SpendReceipt) -> Outcome<Vec<u8>> {
         claim: s.claim,
         request_id: s.request_id,
     };
-    pack(&[&spend(&req)?, &s.position.to_le_bytes(), &s.signature])
+    pack(&[
+        &spend(&req)?,
+        &s.position.to_le_bytes(),
+        &s.signature,
+        &s.key,
+    ])
 }
 pub fn parse_receipt(data: &[u8]) -> Outcome<SpendReceipt> {
-    let [request, pos, sig] = fields(data)?;
+    let [request, pos, sig, key] = fields(data)?;
     let s = parse_spend(request)?;
     Ok(SpendReceipt {
         space_id: s.space_id,
@@ -532,6 +563,7 @@ pub fn parse_receipt(data: &[u8]) -> Outcome<SpendReceipt> {
         position: number(pos)?,
         claim: s.claim,
         request_id: s.request_id,
+        key: key.into(),
         signature: sig.into(),
     })
 }

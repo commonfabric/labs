@@ -17,7 +17,7 @@ use commonfabric_core_exec::{
     roles::{Role, SpaceRoles, role},
 };
 use commonfabric_core_identity::{
-    DelegationId, MlDsa65Did, SigningKey, Target, verify_principal_signature,
+    DelegationId, MlDsa65Did, PublicKey, SigningKey, Target, did_from_public_key, verify_signature,
 };
 use commonfabric_core_ir::plan::FieldId;
 use commonfabric_core_kernel::{Atom, IntegrityPattern};
@@ -57,6 +57,10 @@ pub struct Query {
     source: Key,
     consumer: Key,
     viewer: MlDsa65Did,
+    /// The viewer's public key, which a query the viewer signs carries in
+    /// place of the viewer's digest.
+    viewer_key: Option<Box<PublicKey>>,
+    /// The signature alone.
     signature: Vec<u8>,
 }
 
@@ -78,9 +82,13 @@ impl Query {
             resource,
             until_ms,
             viewer: viewer.did().clone(),
+            viewer_key: Some(Box::new(*viewer.public_key())),
             signature: vec![],
         };
-        q.signature = viewer.try_sign(&q.statement()?).map_err(invalid)?.to_vec();
+        q.signature = viewer
+            .try_sign_bare(&q.statement()?)
+            .map_err(invalid)?
+            .to_vec();
         Ok(q)
     }
     pub fn visited_path(&self) -> &[Key] {
@@ -109,7 +117,7 @@ impl Query {
     fn statement(&self) -> Outcome<Vec<u8>> {
         if self.attested {
             return pack(&[
-                b"cf-row-peer/session/v1",
+                b"cf-row-peer/session/v2",
                 &self.source,
                 &self.consumer,
                 &self.viewer.digest(),
@@ -119,7 +127,7 @@ impl Query {
             ]);
         }
         pack(&[
-            b"cf-row-peer/viewer/v1",
+            b"cf-row-peer/viewer/v2",
             &self.source,
             &self.consumer,
             &self.resource,
@@ -130,12 +138,16 @@ impl Query {
     pub(super) fn encode(&self) -> Outcome<Vec<u8>> {
         let stage = self.stage.encode()?;
         let until = self.until_ms.to_le_bytes();
-        let viewer = self.viewer.digest();
+        let digest = self.viewer.digest();
+        let viewer: &[u8] = match &self.viewer_key {
+            Some(key) if !self.attested => &key[..],
+            _ => &digest,
+        };
         let parts: [&[u8]; 6] = [
             &stage,
             &self.resource,
             &until,
-            &viewer,
+            viewer,
             &self.signature,
             b"session",
         ];
@@ -155,6 +167,11 @@ impl Query {
                 (true, [a, b, c, d, e])
             }
         };
+        let viewer_key = if attested {
+            None
+        } else {
+            Some(Box::new(PublicKey::try_from(viewer).map_err(invalid)?))
+        };
         let q = Self {
             attested,
             visited_path: decode(path)?,
@@ -163,21 +180,28 @@ impl Query {
             stage: RemoteStageRequest::decode(request)?,
             resource: fixed(resource)?,
             until_ms: number(until)?,
-            viewer: MlDsa65Did::from_digest(fixed(viewer)?),
+            viewer: match viewer_key.as_deref() {
+                Some(key) => did_from_public_key(key),
+                None => MlDsa65Did::from_digest(fixed(viewer)?),
+            },
+            viewer_key,
             signature: signature.into(),
         };
 
         Ok(q)
     }
-    pub(super) fn verify(&self) -> Outcome<()> {
-        let signer = if self.attested {
-            MlDsa65Did::from_digest(self.consumer)
-        } else {
-            self.viewer.clone()
+    /// Verifies the signature with the viewer's key that the query carries,
+    /// or for an attested query with the key of the server that sent it.
+    pub(super) fn verify(&self, remote_key: &PublicKey) -> Outcome<()> {
+        let (key, signer) = match &self.viewer_key {
+            Some(key) if !self.attested => (&**key, self.viewer.clone()),
+            None if self.attested => (remote_key, MlDsa65Did::from_digest(self.consumer)),
+            _ => return Err(Refusal),
         };
-        verify_principal_signature(signer.as_str(), &self.statement()?, &self.signature)
-            .map(|_| ())
-            .map_err(invalid)
+        match verify_signature(key, &self.statement()?, &self.signature) {
+            Ok(did) if did == signer => Ok(()),
+            _ => Err(Refusal),
+        }
     }
 
     pub(super) fn image(&self, data: Vec<u8>) -> Outcome<RemoteStageResponse> {
@@ -300,7 +324,7 @@ impl Publication<'_> {
 }
 
 fn lease_statement(lease: &Lease, header: &[u8]) -> Outcome<Vec<u8>> {
-    pack(&[b"cf-row-peer/lease/v2", &lease.encode()?, header])
+    pack(&[b"cf-row-peer/lease/v3", &lease.encode()?, header])
 }
 
 pub(super) fn sign_lease(peer: &Peer, lease: &Lease, header: &[u8]) -> Outcome<Vec<u8>> {
@@ -309,18 +333,18 @@ pub(super) fn sign_lease(peer: &Peer, lease: &Lease, header: &[u8]) -> Outcome<V
     }
     Ok(peer
         .key()
-        .try_sign(&lease_statement(lease, header)?)
+        .try_sign_bare(&lease_statement(lease, header)?)
         .map_err(invalid)?
         .to_vec())
 }
 
-fn authentic(peer: &MlDsa65Did, lease: &Lease, sig: &[u8], header: &[u8]) -> bool {
-    lease_statement(lease, header)
-        .is_ok_and(|data| verify_principal_signature(peer.as_str(), &data, sig).is_ok())
+/// `peer` is the key of the server on the other end of the link.
+fn authentic(peer: &PublicKey, lease: &Lease, sig: &[u8], header: &[u8]) -> bool {
+    lease_statement(lease, header).is_ok_and(|data| verify_signature(peer, &data, sig).is_ok())
 }
 
 pub(super) fn verify_lease(
-    peer: &MlDsa65Did,
+    peer: &PublicKey,
     lease: Lease,
     sig: &[u8],
     header: &[u8],
@@ -343,7 +367,7 @@ pub(super) fn delta_frame(
 }
 
 pub(super) fn verify_delta(
-    peer: &MlDsa65Did,
+    peer: &PublicKey,
     data: &[u8],
 ) -> Outcome<(Key, Delta, Topology, Option<Origin>)> {
     let [bytes, sig, header] = fields(data)?;
@@ -421,7 +445,7 @@ impl Request {
             Kind::Stage => Self::Stage(Query::decode(peer, data)?),
             Kind::Subscribe => Self::Subscribe(Query::decode(peer, data)?),
             Kind::Push => {
-                let (id, delta, t, o) = verify_delta(peer.remote(), data)?;
+                let (id, delta, t, o) = verify_delta(peer.remote_key(), data)?;
                 Self::Notice(Notice::Push(id, delta, t, o))
             }
             Kind::Heartbeat => {
@@ -429,7 +453,7 @@ impl Request {
                 let l = Lease::decode(terms)?;
                 Self::Notice(Notice::Heartbeat(
                     l.id,
-                    verify_lease(peer.remote(), l, sig, header)?,
+                    verify_lease(peer.remote_key(), l, sig, header)?,
                     decode(header)?,
                 ))
             }

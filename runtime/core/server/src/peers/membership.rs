@@ -3,7 +3,7 @@
 
 use super::{Peer, federation::encode, invalid};
 use commonfabric_core_exec::remote::{Failure::Refusal, Key, Outcome};
-use commonfabric_core_identity::{MlDsa65Did, SigningKey, verify_principal_signature};
+use commonfabric_core_identity::{SigningKey, verify_signature};
 use commonfabric_core_store::{binding::Store, events::PrincipalId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -26,6 +26,10 @@ struct Proof {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RoleCheck {
     proof: Proof,
+    /// The viewer's public key, which the principal of the proof is the
+    /// digest of.
+    key: Vec<u8>,
+    /// The signature alone.
     signature: Vec<u8>,
 }
 
@@ -42,10 +46,14 @@ impl RoleCheck {
             nonce: crate::auth::random_key().map_err(invalid)?.to_bytes(),
         };
         let signature = viewer
-            .try_sign(&encode(&("cf-row-peer/RoleCheck", proof))?)
+            .try_sign_bare(&encode(&("cf-row-peer/RoleCheck/v2", proof))?)
             .map_err(invalid)?
             .to_vec();
-        Ok(Self { proof, signature })
+        Ok(Self {
+            proof,
+            key: viewer.public_key().to_vec(),
+            signature,
+        })
     }
     pub fn point(&self) -> Point {
         self.proof.point
@@ -68,12 +76,16 @@ impl RoleCheck {
         {
             return Err(Refusal);
         }
-        verify_principal_signature(
-            MlDsa65Did::from_digest(p.principal).as_str(),
-            &encode(&("cf-row-peer/RoleCheck", self.proof))?,
+        let key = self.key.as_slice().try_into().map_err(invalid)?;
+        let signer = verify_signature(
+            key,
+            &encode(&("cf-row-peer/RoleCheck/v2", self.proof))?,
             &self.signature,
         )
         .map_err(invalid)?;
+        if signer.digest() != p.principal {
+            return Err(Refusal);
+        }
         let fact = store
             .read(|s| {
                 let head = s.image_positions()?;
@@ -95,7 +107,7 @@ impl RoleCheck {
             .map_err(invalid)?;
         let signature = peer
             .key()
-            .try_sign(&encode(&("cf-row-peer/RoleLease", fact))?)
+            .try_sign_bare(&encode(&("cf-row-peer/RoleLease/v2", fact))?)
             .map_err(invalid)?
             .to_vec();
         Ok(RoleLease { fact, signature })
@@ -130,9 +142,9 @@ impl RoleLease {
         {
             return Err(Refusal);
         }
-        verify_principal_signature(
-            peer.remote().as_str(),
-            &encode(&("cf-row-peer/RoleLease", f))?,
+        verify_signature(
+            peer.remote_key(),
+            &encode(&("cf-row-peer/RoleLease/v2", f))?,
             &self.signature,
         )
         .map_err(invalid)?;
