@@ -244,6 +244,15 @@ impl Revocation {
         Ok(())
     }
 
+    /// Reports whether this revocation's signature is an old-style one that
+    /// verifies: one an earlier build made in the ML-DSA context of the
+    /// signer's DID. [`Revocation::verify`] refuses such a revocation.
+    pub fn signed_old_style(&self, chain: &[Delegation]) -> bool {
+        let signer = chain.last().map_or(&self.issuer, |link| &link.delegate);
+        crate::verify_hybrid_signature(signer.as_str(), &self.signing_bytes(), &self.signature)
+            .is_ok()
+    }
+
     fn check_signer(
         issuer: &MlDsa65Did,
         signer: &MlDsa65Did,

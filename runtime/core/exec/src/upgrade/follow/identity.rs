@@ -19,7 +19,12 @@ macro_rules! verify_publication {
                     return None;
                 };
                 let time = u64::try_from(record.recorded_at_ms).ok()?;
-                verify_statement(&signed, previous.as_ref(), &p.publisher, time).ok()?;
+                if verify_statement(&signed, previous.as_ref(), &p.publisher, time).is_err() {
+                    if commonfabric_core_identity::releases::signed_old_style(&signed) {
+                        commonfabric_core_identity::warn_old_style("a stored release statement");
+                    }
+                    return None;
+                }
                 let declaration = match &p.action {
                     Action::Release {
                         plan,
@@ -115,6 +120,9 @@ macro_rules! verified_follow_record {
                 .ok()
                 .map(|digest| $crate::upgrade::follow::VerifiedRecord::from_verified(event, digest))
         } else {
+            if commonfabric_core_identity::releases::signed_old_style(signed) {
+                commonfabric_core_identity::warn_old_style("a stored upgrade record");
+            }
             None
         }
     }};

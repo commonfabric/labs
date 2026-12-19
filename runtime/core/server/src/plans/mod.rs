@@ -3,7 +3,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use commonfabric_core_exec::{label_test::Authenticate, members::Plans};
-use commonfabric_core_identity::{MlDsa65Did, verify_principal_signature};
+use commonfabric_core_identity::{
+    MlDsa65Did, verify_hybrid_signature, verify_principal_signature, warn_old_style,
+};
 use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
 use commonfabric_core_store::binding::{Result, Store};
@@ -21,12 +23,29 @@ pub fn open(store: &Store, capacity: usize) -> Result<ReaderPlans> {
     ))
 }
 
+/// The purposes of the signed statements that the host keeps in storage.
+const STORED: [&[u8]; 3] = [
+    b"cf-succession\n",
+    b"cf-plan-endorsement\n",
+    b"cf-revoke-endorsement\n",
+];
+
 /// Native services for the portable gesture and succession checks.
 pub struct ReviewCrypto;
 
 impl SessionCrypto for ReviewCrypto {
     fn verify_principal(&self, digest: &[u8; 32], payload: &[u8], proof: &[u8]) -> bool {
-        ReviewedSurface(MlDsa65Did::from_digest(*digest)).verify(payload, proof)
+        let signer = MlDsa65Did::from_digest(*digest);
+        let verified = ReviewedSurface(signer.clone()).verify(payload, proof);
+        // A succession statement or an endorsement is read from storage,
+        // where an earlier build may have signed it in the old style.
+        if !verified
+            && STORED.iter().any(|purpose| payload.starts_with(purpose))
+            && verify_hybrid_signature(signer.as_str(), payload, proof).is_ok()
+        {
+            warn_old_style("a stored succession statement or endorsement");
+        }
+        verified
     }
 
     fn decode(&self, payload: &str) -> Option<Evidence> {

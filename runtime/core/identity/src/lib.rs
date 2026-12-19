@@ -348,13 +348,22 @@ pub fn verify_principal_signature(
 
 /// Verifies an old-style proof: one signed in the ML-DSA context of the
 /// signer's DID, as [`SigningKey::try_sign_hybrid`] makes it. No statement
-/// of this runtime is signed that way, and nothing in it calls this.
+/// of this runtime is signed that way. A reader of stored records calls
+/// this to find out whether one it refused was signed by an earlier build.
 pub fn verify_hybrid_signature(
     did: &str,
     payload: &[u8],
     signature_bytes: &[u8],
 ) -> Result<PublicKey, IdentityError> {
     verify_proof(did, payload, signature_bytes, did.as_bytes())
+}
+
+/// Reports why a stored record was refused, where the reason is that an
+/// earlier build signed it in the old style. The record stays refused.
+pub fn warn_old_style(record: &str) {
+    eprintln!(
+        "Refused {record}: an earlier build signed it in the ML-DSA context of its signer's identifier"
+    );
 }
 
 fn verify_proof(

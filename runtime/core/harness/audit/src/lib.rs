@@ -62,6 +62,11 @@ pub fn audit(directory: &Path, signer: Option<&str>) -> Result<Verified> {
         "RUN-19: broken export hash chain",
     )?;
     let proof = hex::decode(&seal.proof).map_err(|_| "RUN-19: malformed proof")?;
+    if commonfabric_core_identity::verify_hybrid_signature(&seal.signer, &seal.statement(), &proof)
+        .is_ok()
+    {
+        commonfabric_core_identity::warn_old_style("an export seal");
+    }
     require(
         signer.is_none_or(|pin| pin == seal.signer)
             && verify_principal_signature(&seal.signer, &seal.statement(), &proof).is_ok(),

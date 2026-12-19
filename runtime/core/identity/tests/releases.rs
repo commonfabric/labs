@@ -2,7 +2,7 @@
 
 use commonfabric_core_identity::{
     PRINCIPAL_SIGNATURE_LEN, SigningKey,
-    releases::{Action, SignedStatement, Statement, verify_statement},
+    releases::{Action, SignedStatement, Statement, signed_old_style, verify_statement},
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -30,6 +30,41 @@ struct Case {
     time: u64,
     change: String,
     ok: bool,
+}
+
+/// A stored statement that an earlier build signed in the ML-DSA context of
+/// its signer's DID is refused, and a reader can tell that this is why.
+#[test]
+fn an_old_style_statement_is_refused_and_recognized() {
+    let corpus: Corpus = serde_json::from_str(include_str!("vectors/releases.json")).unwrap();
+    for id in ["first", "upgrade"] {
+        let record = &corpus.records[id];
+        let mut signed = SignedStatement::decode(&hex::decode(&record.bytes).unwrap()).unwrap();
+        let expected = match &signed.statement {
+            Statement::Upgrade(u) => u.server.clone(),
+            Statement::Publication(p) => p.publisher.clone(),
+        };
+        verify_statement(&signed, None, &expected, 10).unwrap();
+        assert!(!signed_old_style(&signed), "{id}");
+
+        let key = SigningKey::from_seed(&[record.seed; 32]);
+        signed.signature = key
+            .try_sign_hybrid_deterministic(&signed.statement.signing_bytes().unwrap())
+            .unwrap()
+            .to_vec();
+        assert!(
+            verify_statement(&signed, None, &expected, 10).is_err(),
+            "{id}"
+        );
+        assert!(signed_old_style(&signed), "{id}");
+
+        *signed.signature.last_mut().unwrap() ^= 1;
+        assert!(
+            verify_statement(&signed, None, &expected, 10).is_err(),
+            "{id}"
+        );
+        assert!(!signed_old_style(&signed), "{id}");
+    }
 }
 
 #[test]
