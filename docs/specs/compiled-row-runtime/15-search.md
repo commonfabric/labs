@@ -644,7 +644,7 @@ design is known to risk, and the evidence column is empty.
   and the connector's record shows no request was answered from the old
   model's vectors. A vector that a handler stored in a field under the old
   binding is left out of a search whose target comes from the new one.
-- **T-SEARCH-9. Embeddings when rows are written.** Writing 1,000 rows
+- **T-SEARCH-9. Embeddings when rows are written.** Writing a batch of rows
   enqueues their requests in one firing and within the budget, with no
   viewer present. Changing a row's text requests again, and opening a view
   requests nothing. A row whose text is above the sink's ceiling reads as
