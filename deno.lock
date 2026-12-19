@@ -13,7 +13,6 @@
     "jsr:@deno/graph@0.86": "0.86.9",
     "jsr:@deno/loader@~0.3.10": "0.3.14",
     "jsr:@denosaurs/plug@1": "1.1.0",
-    "jsr:@denosaurs/plug@^1.1.0": "1.1.0",
     "jsr:@std/assert@^1.0.19": "1.0.19",
     "jsr:@std/async@1": "1.5.1",
     "jsr:@std/async@^1.5.0": "1.5.1",
@@ -58,35 +57,24 @@
     "jsr:@std/yaml@^1.0.12": "1.0.12",
     "jsr:@zip-js/zip-js@^2.7.52": "2.25.1",
     "npm:@babylonjs/core@9.23.0": "9.23.0",
-    "npm:@codemirror/collab@^6.1.1": "6.1.1",
-    "npm:@codemirror/state@6.7.1": "6.7.1",
-    "npm:@codemirror/state@^6.7.1": "6.7.1",
     "npm:@lit/context@^1.1.6": "1.1.6",
     "npm:@noble/curves@^2.5.0": "2.5.0",
     "npm:@noble/ed25519@^3.1.0": "3.1.0",
     "npm:@noble/hashes@^2.2.0": "2.5.0",
     "npm:@noble/post-quantum@0.8": "0.8.0",
-    "npm:@opentelemetry/api@^1.9.1": "1.9.1",
-    "npm:@opentelemetry/sdk-trace-base@^2.9.0": "2.9.0_@opentelemetry+api@1.9.1",
     "npm:@resvg/resvg-js@2.6.2": "2.6.2",
     "npm:@scure/bip39@^2.2.0": "2.2.0",
     "npm:@types/leaflet@^1.9.21": "1.9.23",
     "npm:@types/react-dom@19.2.5": "19.2.5_@types+react@19.2.18",
     "npm:@types/react@19.2.18": "19.2.18",
-    "npm:@types/ws@8.18.1": "8.18.1",
-    "npm:@types/ws@^8.18.1": "8.18.1",
     "npm:@viz-js/viz@3.26.0": "3.26.0",
     "npm:@xyflow/react@12.11.5": "12.11.5_@types+react@19.2.18_@types+react-dom@19.2.5_react@19.2.8_react-dom@19.2.8",
     "npm:d3@7.9.0": "7.9.0",
-    "npm:dom-serializer@3.1.1": "3.1.1",
-    "npm:domhandler@6.0.1": "6.0.1",
     "npm:esbuild@~0.25.12": "0.25.12",
     "npm:esbuild@~0.25.5": "0.25.12",
-    "npm:fflate@0.8.3": "0.8.3",
     "npm:happy-dom@^20.14.6": "20.14.6",
     "npm:hash-wasm@^4.12.0": "4.12.0",
     "npm:htmlparser2@12": "12.0.0",
-    "npm:htmlparser2@12.0.0": "12.0.0",
     "npm:leaflet@^1.9.4": "1.9.4",
     "npm:lit@^3.3.3": "3.3.3",
     "npm:marked@^18.0.6": "18.0.6",
@@ -95,12 +83,7 @@
     "npm:playwright-core@1.56.1": "1.56.1",
     "npm:react-dom@19.2.8": "19.2.8_react@19.2.8",
     "npm:react@19.2.8": "19.2.8",
-    "npm:ses@2.2.0": "2.2.0",
-    "npm:source-map-js@^1.2.1": "1.2.1",
-    "npm:turndown@^7.2.4": "7.2.4",
     "npm:typescript@6.0.3": "6.0.3",
-    "npm:ws@8.22.0": "8.22.0",
-    "npm:ws@^8.21.3": "8.22.0",
     "npm:zod@^4.4.3": "4.4.3"
   },
   "jsr": {
@@ -144,7 +127,7 @@
     "@db/sqlite@0.13.0": {
       "integrity": "4545c635e0b3d4ddfdc0f2240f932f24b8ad0178e9c2e3a0f9403e7b18ae2fb5",
       "dependencies": [
-        "jsr:@denosaurs/plug@1",
+        "jsr:@denosaurs/plug",
         "jsr:@std/path@1.0"
       ]
     },
@@ -318,27 +301,6 @@
     "@babylonjs/core@9.23.0": {
       "integrity": "sha512-FpDaTPx485J1H0AEJpoJ785Z1CwCkEPNnZFu7WzHTy0ByGCy75bkZZILh4QFU4LLnzK1iuHwUfecCguATIeKSA=="
     },
-    "@codemirror/collab@6.1.1": {
-      "integrity": "sha512-tkIn9Jguh98ie12dbBuba3lE8LHUkaMrIFuCVeVGhncSczFdKmX25vC12+58+yqQW5AXi3py6jWY0W+jelyglA==",
-      "dependencies": [
-        "@codemirror/state"
-      ]
-    },
-    "@codemirror/state@6.7.1": {
-      "integrity": "sha512-9QzNDgE4EYDnAHfrTlR2lwiPciiOymLtwKK+8yHQzCc7GXhAP9xdEbEJFy2IWB1j9UGUl9BsgMmTo/ImA02T7A==",
-      "dependencies": [
-        "@marijn/find-cluster-break"
-      ]
-    },
-    "@endo/cache-map@1.1.0": {
-      "integrity": "sha512-owFGshs/97PDw9oguZqU/px8Lv1d0KjAUtDUiPwKHNXRVUE/jyettEbRoTbNJR1OaI8biMn6bHr9kVJsOh6dXw=="
-    },
-    "@endo/env-options@1.1.11": {
-      "integrity": "sha512-p9OnAPsdqoX4YJsE98e3NBVhIr2iW9gNZxHhAI2/Ul5TdRfoOViItzHzTqrgUVopw6XxA1u1uS6CykLMDUxarA=="
-    },
-    "@endo/immutable-arraybuffer@1.1.2": {
-      "integrity": "sha512-u+NaYB2aqEugQ3u7w3c5QNkPogf8q/xGgsPaqdY6pUiGWtYiTiFspKFcha6+oeZhWXWQ23rf0KrUq0kfuzqYyQ=="
-    },
     "@esbuild/aix-ppc64@0.25.12": {
       "integrity": "sha512-Hhmwd6CInZ3dwpuGTF8fJG6yoWmsToE+vYgD4nytZVxcu1ulHpUQRAB1UJ8+N1Am3Mz4+xOByoQoSZf4D+CpkA==",
       "os": ["aix"],
@@ -484,12 +446,6 @@
         "@lit-labs/ssr-dom-shim"
       ]
     },
-    "@marijn/find-cluster-break@1.0.2": {
-      "integrity": "sha512-l0h88YhZFyKdXIFNfSWpyjStDjGHwZ/U7iobcK1cQQD8sejsONdQtTVU+1wVN1PBw40PiiHB1vA5S7VTfQiP9g=="
-    },
-    "@mixmark-io/domino@2.2.0": {
-      "integrity": "sha512-Y28PR25bHXUg88kCV7nivXrP2Nj2RueZ3/l/jdx6J9f8J4nsEGcgX0Qe6lt7Pa+J79+kPiJU3LguR6O/6zrLOw=="
-    },
     "@noble/curves@2.5.0": {
       "integrity": "sha512-5PmvPl+TYtKIANX9oGbLxmwjRI2LDwO4jtu5KdHZxm+jVKpRcs8BGlBj3kZjIPkYnVMyEzEzdSXHtsuhcMuidQ==",
       "dependencies": [
@@ -511,47 +467,6 @@
         "@noble/curves",
         "@noble/hashes@2.5.0"
       ]
-    },
-    "@opentelemetry/api@1.9.1": {
-      "integrity": "sha512-gLyJlPHPZYdAk1JENA9LeHejZe1Ti77/pTeFm/nMXmQH/HFZlcS/O2XJB+L8fkbrNSqhdtlvjBVjxwUYanNH5Q=="
-    },
-    "@opentelemetry/core@2.9.0_@opentelemetry+api@1.9.1": {
-      "integrity": "sha512-m2nckMT80NnmjTYSPjJQObBJ+8dgkoajEOUbznL8AHZ3T3yHRk2P7gI1PhEBc1+lOnrYE9UWrWHqJDsmqjmNbw==",
-      "dependencies": [
-        "@opentelemetry/api",
-        "@opentelemetry/semantic-conventions"
-      ]
-    },
-    "@opentelemetry/resources@2.9.0_@opentelemetry+api@1.9.1": {
-      "integrity": "sha512-jyA5MBLQ+Dkl3+JsZkUoUvL7yHvU64kLsvpXKarWm6347Sl1t1bXFTFykUePNpT5WH5pm9a2Qtt03iIYQhZ1Fg==",
-      "dependencies": [
-        "@opentelemetry/api",
-        "@opentelemetry/core",
-        "@opentelemetry/semantic-conventions"
-      ]
-    },
-    "@opentelemetry/sdk-trace-base@2.9.0_@opentelemetry+api@1.9.1": {
-      "integrity": "sha512-cp9zmTl62R8PJrpvFcmc8N2JQU/xfa0S+61q511Nji+QxCfZ8Ifvg7H27G8cANe4crg4RTrWsVvanHiXjSp6ag==",
-      "dependencies": [
-        "@opentelemetry/api",
-        "@opentelemetry/core",
-        "@opentelemetry/resources",
-        "@opentelemetry/sdk-trace",
-        "@opentelemetry/semantic-conventions"
-      ],
-      "deprecated": true
-    },
-    "@opentelemetry/sdk-trace@2.9.0_@opentelemetry+api@1.9.1": {
-      "integrity": "sha512-sGA19HvtrrSKYsseHphluH6j3p6Xa3fqc7c7y8f/7mYWejc1lyDFcpSdD1kYa50HCLUeEo4zA5bW0pniaPszuw==",
-      "dependencies": [
-        "@opentelemetry/api",
-        "@opentelemetry/core",
-        "@opentelemetry/resources",
-        "@opentelemetry/semantic-conventions"
-      ]
-    },
-    "@opentelemetry/semantic-conventions@1.43.0": {
-      "integrity": "sha512-eSYWTm620tTk45EKSedaUL8MFYI8hW164hIXsgIHyxu3VobUB3fFCu5t0hQby6OoWRPsG1KkKUG2M5UadiLiVg=="
     },
     "@resvg/resvg-js-android-arm-eabi@2.6.2": {
       "integrity": "sha512-FrJibrAk6v29eabIPgcTUMPXiEz8ssrAk7TXxsiZzww9UTQ1Z5KAbFJs+Z0Ez+VZTYgnE5IQJqBcoSiMebtPHA==",
@@ -967,12 +882,12 @@
         "robust-predicates"
       ]
     },
-    "dom-serializer@3.1.1": {
-      "integrity": "sha512-4MEa38/QexBob6gFNwu+EGdWvhJ1OKuNwdYY3Y3NyeWDQfnGeDYQUDfIRzWu5B5gsv03so2Uxd28YC6zrsx3Lw==",
+    "dom-serializer@3.2.0": {
+      "integrity": "sha512-qSwy2wBIDAEcElArdIvo2TIarfWJuyKrtmNFPQ43l3ADeEdvXxTcmjFKb+Xw+1ryolATMQLCsecVnypTnFeHKg==",
       "dependencies": [
         "domelementtype",
         "domhandler",
-        "entities@8.1.0"
+        "entities@9.0.0"
       ]
     },
     "domelementtype@3.0.0": {
@@ -984,8 +899,8 @@
         "domelementtype"
       ]
     },
-    "domutils@4.0.2": {
-      "integrity": "sha512-qI4JLRKnSzqFqr7hAlS5xQDusBCjKSEG4t4+7aNrIQMHBcsC2TGEhuyABJdYkgSewL57PNLYEiibY2iPKhKpaA==",
+    "domutils@4.1.2": {
+      "integrity": "sha512-oSgrKh9KaGyxAsJSThQksmgAExC1H+pns6jiR63KYshmOIO96L5mt77RwcjsVT9SyRH/AyjLOVqORK49HQ+XAg==",
       "dependencies": [
         "dom-serializer",
         "domelementtype",
@@ -997,6 +912,9 @@
     },
     "entities@8.1.0": {
       "integrity": "sha512-kxL7msIffSuh9aaFAMD7rxAIuTRMAHMeBtgHW2yUdWw732ZNh4MehkF2gdjvtdmikkaIP9bFDDJOPlsvm7avrA=="
+    },
+    "entities@9.0.0": {
+      "integrity": "sha512-oJFNDJg3kTPwAD1cNn2+WmUq4wFoo09npc3Ydf1D7ED4smRiWrsKnaLxykrTWgyGEcusc87P5dxlAleol9kpkg=="
     },
     "esbuild@0.25.12": {
       "integrity": "sha512-bbPBYYrtZbkt6Os6FiTLCTFxvq4tt3JKall1vRwshA3fdVztsLAatFaZobhkBC8/BrPetoa0oksYoKXoG4ryJg==",
@@ -1033,9 +951,6 @@
     },
     "eventemitter3@5.0.4": {
       "integrity": "sha512-mlsTRyGaPBjPedk6Bvw+aqbsXDtoAyAzm5MO7JgU+yVRyMQ5O8bD4Kcci7BS85f93veegeCPkL8R4GLClnjLFw=="
-    },
-    "fflate@0.8.3": {
-      "integrity": "sha512-tbZNuJrLwGUp3zshBtdy4W+ORxZuIh8a5ilyIEQDC5rY1f3U20JMry0Ll3WBzU58EZKsEuJFXhb5gwv8CsPvgA=="
     },
     "happy-dom@20.14.6": {
       "integrity": "sha512-5DDsf4QmEIlRL6NkCv/fxSjYHHkZceL/IaYQdJc2h3G7DRTEai++VTjbfL0LB9geW2VrA3+vrjF3Efx+OTtX0Q==",
@@ -1134,24 +1049,6 @@
     "scheduler@0.27.0": {
       "integrity": "sha512-eNv+WrVbKu1f3vbYJT/xtiF5syA5HPIMtf9IgY/nKg0sWqzAUEvqY/xm7OcZc/qafLx/iO9FgOmeSAp4v5ti/Q=="
     },
-    "ses@2.2.0": {
-      "integrity": "sha512-mXZfO9O2bhE9E3INX5Dbqq+eo1Dj6Yeo+r7jas7GYTXRS6fzcZFYf0UbSHcXO7xJuPbhztBskSuSqJLMMoYMVQ==",
-      "dependencies": [
-        "@endo/cache-map",
-        "@endo/env-options",
-        "@endo/immutable-arraybuffer"
-      ],
-      "deprecated": true
-    },
-    "source-map-js@1.2.1": {
-      "integrity": "sha512-UXWMKhLOwVKb728IUtQPXxfYU+usdybtUrK/8uGE8CQMvrhOpwvzDBwj0QhSL7MQc7vIsISBG8VQ8+IDQxpfQA=="
-    },
-    "turndown@7.2.4": {
-      "integrity": "sha512-I8yFsfRzmzK0WV1pNNOA4A7y4RDfFxPRxb3t+e3ui14qSGOxGtiSP6GjeX+Y6CHb7HYaFj7ECUD7VE5kQMZWGQ==",
-      "dependencies": [
-        "@mixmark-io/domino"
-      ]
-    },
     "typescript@6.0.3": {
       "integrity": "sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw==",
       "bin": true
@@ -1235,7 +1132,6 @@
       "npm:hash-wasm@^4.12.0",
       "npm:lit@^3.3.3",
       "npm:multiformats@^14.0.4",
-      "npm:turndown@^7.2.4",
       "npm:zod@^4.4.3"
     ],
     "members": {
@@ -1269,33 +1165,12 @@
           "npm:react@19.2.8"
         ]
       },
-      "base/js-compiler": {
-        "dependencies": [
-          "npm:source-map-js@^1.2.1",
-          "npm:typescript@6.0.3"
-        ]
-      },
       "base/pattern-compiler": {
         "dependencies": [
           "npm:typescript@6.0.3"
         ]
       },
-      "base/schema-generator": {
-        "dependencies": [
-          "npm:typescript@6.0.3"
-        ]
-      },
-      "base/spec-model": {
-        "dependencies": [
-          "jsr:@std/assert@^1.0.19"
-        ]
-      },
       "base/static": {
-        "dependencies": [
-          "npm:typescript@6.0.3"
-        ]
-      },
-      "base/ts-transformers": {
         "dependencies": [
           "npm:typescript@6.0.3"
         ]
@@ -1322,45 +1197,9 @@
           "npm:playwright-core@1.56.1"
         ]
       },
-      "runtime/html": {
-        "dependencies": [
-          "npm:dom-serializer@3.1.1",
-          "npm:domhandler@6.0.1",
-          "npm:htmlparser2@12.0.0"
-        ]
-      },
-      "runtime/memory": {
-        "dependencies": [
-          "jsr:@db/sqlite@0.13.0",
-          "jsr:@denosaurs/plug@^1.1.0",
-          "npm:@codemirror/collab@^6.1.1",
-          "npm:@codemirror/state@^6.7.1",
-          "npm:@opentelemetry/api@^1.9.1",
-          "npm:@opentelemetry/sdk-trace-base@^2.9.0",
-          "npm:@types/ws@8.18.1",
-          "npm:fflate@0.8.3",
-          "npm:ws@8.22.0"
-        ]
-      },
-      "runtime/piece": {
-        "dependencies": [
-          "jsr:@db/sqlite@0.13.0"
-        ]
-      },
-      "runtime/runner": {
-        "dependencies": [
-          "jsr:@db/sqlite@0.13.0",
-          "npm:@opentelemetry/api@^1.9.1",
-          "npm:@types/ws@^8.18.1",
-          "npm:ses@2.2.0",
-          "npm:typescript@6.0.3",
-          "npm:ws@^8.21.3"
-        ]
-      },
       "runtime/state-inspector": {
         "dependencies": [
-          "jsr:@db/sqlite@0.13.0",
-          "jsr:@std/assert@^1.0.19"
+          "jsr:@db/sqlite@0.13.0"
         ]
       },
       "runtime/ui": {
@@ -1374,7 +1213,6 @@
       },
       "scripts": {
         "dependencies": [
-          "jsr:@db/sqlite@0.13.0",
           "npm:@viz-js/viz@3.26.0",
           "npm:htmlparser2@12",
           "npm:marked@^18.0.6"

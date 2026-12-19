@@ -9,13 +9,6 @@ import { assertEquals } from "@std/assert";
 import { expect } from "@std/expect";
 import * as path from "@std/path";
 import {
-  PATTERN_COVERAGE_INTEGRATION_TEST_NAME,
-  PATTERN_COVERAGE_MULTI_RUNTIME_TEST_NAME,
-  PATTERN_COVERAGE_TEST_NAME,
-  PatternCoverageCollector,
-  patternCoverageReportToLcov,
-} from "@commonfabric/runner";
-import {
   collectGroupDebt,
   collectSourceFiles,
 } from "@commonfabric/ci/coverage-metrics";
@@ -23,7 +16,6 @@ import {
   COVERAGE_REPORT_DIR,
   COVERAGE_REPORT_FILE,
 } from "@commonfabric/ci/lane";
-import { parseLcovReports } from "@commonfabric/ci/lcov";
 import {
   measuredSetDirectory,
   measuredSets,
@@ -34,11 +26,7 @@ import {
   readSpool,
 } from "@commonfabric/test-support/records";
 import { describe, it, test } from "@commonfabric/test-support/test";
-import {
-  coverageGroup,
-  isPatternCoverageTestName,
-  isTrackedSourcePath,
-} from "./coverage-paths.ts";
+import { coverageGroup, isTrackedSourcePath } from "./coverage-paths.ts";
 import { LABS } from "./ci-repository.ts";
 import { loadTopology } from "./test-topology.ts";
 
@@ -46,14 +34,14 @@ import { loadTopology } from "./test-topology.ts";
 const ROOT = path.join(import.meta.dirname!, "..");
 
 test("source inventory helpers group tracked files by package", () => {
-  assertEquals(isTrackedSourcePath("runtime/runner/src/cell.ts"), true);
+  assertEquals(isTrackedSourcePath("runtime/client/src/mod.ts"), true);
   assertEquals(
-    isTrackedSourcePath("runtime/runner/test/cell.test.ts"),
+    isTrackedSourcePath("runtime/client/test/cell.test.ts"),
     false,
   );
   assertEquals(isTrackedSourcePath("scripts/start-local-dev.sh"), false);
   assertEquals(isTrackedSourcePath("scripts/build.ts"), false);
-  assertEquals(isTrackedSourcePath("runtime/runner/README.md"), false);
+  assertEquals(isTrackedSourcePath("runtime/client/README.md"), false);
   assertEquals(isTrackedSourcePath("base/static/assets/app.js"), false);
   assertEquals(isTrackedSourcePath("base/static/src/app.js"), true);
   assertEquals(
@@ -86,15 +74,15 @@ test("source inventory helpers group tracked files by package", () => {
     true,
   );
   assertEquals(
-    coverageGroup("runtime/runner/src/cell.ts"),
-    "runtime/runner",
+    coverageGroup("runtime/client/src/mod.ts"),
+    "runtime/client",
   );
   assertEquals(
-    coverageGroup("runtime/runner/test/cell.test.ts"),
-    "runtime/runner",
+    coverageGroup("runtime/client/test/cell.test.ts"),
+    "runtime/client",
   );
   assertEquals(coverageGroup("tasks/coverage-check.ts"), "tasks");
-  assertEquals(coverageGroup("runtime/runner/README.md"), undefined);
+  assertEquals(coverageGroup("runtime/client/README.md"), undefined);
   assertEquals(coverageGroup("scripts/build.ts"), undefined);
 });
 
@@ -127,7 +115,7 @@ test("isTrackedSourcePath counts source under a package or `tasks`, outside test
     "runtime/a/coverage/x.ts",
     "runtime/a/.cache/x.ts",
     "runtime/a/node_modules/x/index.js",
-    "runtime/generated-patterns/integration/x.ts",
+    "runtime/client/integration/x.ts",
     "patterns/dev/factory-outputs/x.ts",
     "base/static/assets/x.ts",
   ];
@@ -371,61 +359,6 @@ test("the write-coverage-lcov tool fails when a file under `tasks` is left out o
     });
     await Deno.remove(root, { recursive: true });
   }
-});
-
-describe("lcov", () => {
-  describe("parseLcovReports()", () => {
-    /**
-     * A record from Deno's coverage of a statement on lines 3 to 5 that
-     * ends with a closing `);` on line 5, which Deno's coverage does not
-     * name.
-     */
-    function denoRecord(hits: number): string {
-      return ["SF:/repo/a.ts", `DA:3,${hits}`, `DA:4,${hits}`, "end_of_record"]
-        .join("\n");
-    }
-
-    it("reads the records the runner's pattern-coverage writer produces as the instrumentation's", () => {
-      // The writer and this reader live in different packages, so this
-      // drives one with the other, under every test name the runner writes.
-
-      const collector = new PatternCoverageCollector();
-      collector.registerSpan({
-        fileName: "/repo/a.ts",
-        id: 1,
-        kind: "runtime",
-        startLine: 3,
-        endLine: 5,
-        startColumn: 5,
-        endColumn: 7,
-      });
-      for (
-        const testName of [
-          PATTERN_COVERAGE_TEST_NAME,
-          PATTERN_COVERAGE_INTEGRATION_TEST_NAME,
-          PATTERN_COVERAGE_MULTI_RUNTIME_TEST_NAME,
-        ] as const
-      ) {
-        const pattern = patternCoverageReportToLcov(
-          collector.report(),
-          testName,
-        );
-        expect(pattern).toContain("DA:5,0");
-        expect(isPatternCoverageTestName(testName)).toBe(true);
-
-        const files = parseLcovReports([pattern, denoRecord(1)], {
-          instrumented: isPatternCoverageTestName,
-        });
-
-        expect([...files.get("/repo/a.ts")!.lineHits]).toEqual([
-          [3, 1],
-          [4, 1],
-        ]);
-      }
-      expect(isPatternCoverageTestName("pattern-runtimes")).toBe(false);
-      expect(isPatternCoverageTestName("")).toBe(false);
-    });
-  });
 });
 
 describe("coverage-gate", () => {

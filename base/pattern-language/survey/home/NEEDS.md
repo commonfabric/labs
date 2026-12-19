@@ -1,9 +1,10 @@
 # Home
 
-The [Home source](../../../../patterns/system/home/home.tsx) composes favorites,
-managed spaces, the shared catalog, profiles, an agent queue, chat and a private
-inbox. The
-[host's setup](../../../../docs/features/home-space-internals.md#acl-initialization)
+The
+[Home source surveyed for the port](https://github.com/commonfabric/labs/blob/5e8bce9c85831e663bc99cd9f3344c19f926c198/patterns/system/home/home.tsx)
+composes favorites, managed spaces, the shared catalog, profiles, an agent
+queue, chat and a private inbox. The
+[host's setup](../../../../docs/history/features/home-space-internals.md#acl-initialization)
 establishes the private space and its initial ACL.
 
 ## Constructs used

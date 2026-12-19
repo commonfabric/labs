@@ -28,8 +28,8 @@
  * `patterns` keep a test beside its subject.
  *
  * An edge is one file naming another package, either by package name
- * (`@commonfabric/runner`, or a subpath export of it) or by a relative path
- * that climbs out of its own package (`../../runner/src/cell.ts`). Both spell
+ * (`@commonfabric/client`, or a subpath export of it) or by a relative path
+ * that climbs out of its own package (`../../client/src/address.ts`). Both spell
  * the same dependency, and the second is common enough here that ignoring it
  * would leave a hole. Which package a file or a specifier belongs to is decided
  * by the workspace member list rather than by the shape of the path, because
@@ -73,20 +73,8 @@ export interface AllowedCycle {
   readonly reason: string;
 }
 
-// The cycles this check found in the tree when it was written. Each is a real
-// layering defect. Removing one is the point of the entry: break the cycle,
-// delete the line, and this check confirms it is gone.
-export const ALLOWLIST: readonly AllowedCycle[] = [
-  {
-    packages: ["memory", "runner"],
-    reason:
-      "memory's v2 query planner drives runner's schema traversal through " +
-      "@commonfabric/runner/graph-query, and reaches runner's schema-document " +
-      "registry, while runner's storage and ACL layers are written against " +
-      "memory's interfaces and runner's traversal takes the shared scope_key " +
-      "vocabulary (resolveScopeKey) from @commonfabric/memory/v2.",
-  },
-];
+/** Mutual dependencies allowed between workspace packages. */
+export const ALLOWLIST: readonly AllowedCycle[] = [];
 
 const CODE_EXTENSIONS = new Set([".ts", ".tsx", ".mts"]);
 

@@ -1,6 +1,6 @@
 # Test-run records
 
-When recording is enabled, a top-level test run produces one record per test.
+When recording is enabled, participating runners produce one record per test.
 Each record contains the test's identity, outcome, and duration. The run ships
 those records with its context to a public store. A repository test that drives
 a harness as a library over fixture files produces its own record, not records
@@ -36,8 +36,8 @@ Renaming a test renames its identity and splits its history. When the
 continuity matters, append a line mapping the old identity to the new one
 with the date. The line goes in `tasks/test-identity-aliases/`, in the file
 named after the test file that holds the test: a rename in
-`runtime/runner/test/link-utils.test.ts` is a line in
-`link-utils.test.ts.jsonl`, and a test file with no alias file yet gets a
+`runtime/navigation/test/view.test.ts` is a line in
+`view.test.ts.jsonl`, and a test file with no alias file yet gets a
 new one. Only the last path segment names the file,
 so test files of one name share one, and a test file that moves keeps the
 one it has. An identity no test file holds, such as a gate, takes the name of
@@ -46,13 +46,13 @@ after the module that builds the gates' identities. A line mapping a whole
 scope, for a package rename, goes in
 `whole-scope.jsonl`. A line mapping a moved directory or file to its new path
 goes in `moved-paths.jsonl`. It renames every identity whose name holds that
-path, such as a pattern test's file or an item that `deno task cfcheck` reports.
+path, such as a test file.
 It also moves the file a record names, so a unit test whose name holds no path
 is still found in the file it moved to. Date a path line later than the day the
 move lands, so that it applies to every record made before the move:
 
 ```json
-{"date": "2026-12-01", "from": {"p": "packages/runner"}, "to": {"p": "runtime/runner"}}
+{"date": "2026-12-01", "from": {"p": "packages/navigation"}, "to": {"p": "runtime/navigation"}}
 ```
 
 Every reader takes the directory as a single set of
@@ -86,15 +86,12 @@ that is when none is named. The same rename applies to every variant.
   `deno task test` for each package, and `deno task integration` to the
   directory they run in, whichever directory the commands they run start in;
   for a task of the root manifest, that is the repository's root, whichever
-  member directory it was typed in. The test module,
-  `@commonfabric/test-support/test`, the pattern runner behind `cf test` and the
-  browser harness `deno-web-test` each name a test file relative to it, never by
-  climbing to a `.git`, so a repository that runs them from another checkout,
-  such as a vendored copy of this one, records its own files under their own
-  names. Each compares the paths as written, reading nothing of the root, and
-  each asked to record (or, for the test module, to skip) with no root, or given
-  a test file the root does not hold as written, refuses to run. Each package's
-  test task lets its tests read it, as it does the other two.
+  member directory it was typed in. The test module
+  `@commonfabric/test-support/test` and the browser harness `deno-web-test`
+  resolve test names relative to that root without searching for `.git`.
+  Both refuse to record a file when the root is missing or the path as
+  written falls outside it. The test module applies the same check when
+  skipping tests. Native `cf test` does not use this recording root.
 - `CF_TEST_RECORDS_KEY_FILE` — the path of a personal reporting key (see
   below). Unset, it defaults to the key `deno task test-records-key setup`
   installs, `~/.config/commonfabric/test-records-key.json` (or under
@@ -617,7 +614,7 @@ spool that holds results.
 
 A harness with per-result callbacks
 appends records through `FragmentWriter` (see the hooks in
-`runtime/cli/lib/test-runner.ts` and `runtime/deno-web-test/runner.ts`).
+`runtime/deno-web-test/runner.ts`).
 A command that is itself the check, such as a formatter, a linter, a
 repository gate or a binary's build, is recorded from its exit status, and that
 is the one way a lane records a command's exit: the suite that runs it names the
@@ -657,23 +654,28 @@ line.
 
 A harness a test drives as a child process takes it the other way round,
 since the child reads its own environment: the test hands the child an
-empty `CF_TEST_RECORDS_DIR`, which is recording off. `tasks/integration.ts`
-does that for the `cf` children whose files it times itself, and
+empty `CF_TEST_RECORDS_DIR`, which turns recording off. See
 `runtime/deno-web-test/test/utils.ts` for the fixture projects it runs the
 browser harness over. `runDenoCommandWithTemporaryLock` from
 `@commonfabric/test-support/isolated-deno`, which a test starting Deno uses,
 hands every child an empty `CF_TEST_RECORDS_DIR`, `CF_TEST_SKIP_LIST` and
 `CF_TEST_ROOT` unless the caller names them.
 
-Two narrower checks back the rule up. The test module, the pattern runner and
-the browser harness refuse to record a test file the run's root does not hold,
-which is what a fixture in a temporary directory is, whatever spool the run
-inherited. And the record parser every reader shares drops a record whose
+The native `pattern-tests` branch of `tasks/integration.ts` runs
+`bin/cf test <target> --seed <seed>` once from the repository root. The target
+defaults to `patterns/` and a filter selects a path within that tree. The
+command inherits standard I/O. Integration returns its success flag and exit
+code with an empty `tests` array. It neither times individual files nor
+overrides the child's recording environment.
+
+Two narrower checks protect fixture runs. The test module and browser harness
+refuse to record files outside the run's root, including fixtures in temporary
+directories. The record parser every reader shares drops a record whose
 `file`, or whose pattern test name, is absolute or climbs above the root.
 The parser cannot tell every fixture's record from a real one: a run given
 the fixture's own directory as its root names its files inside that root.
 Neither check reaches a fixture kept inside
-the repository, such as those under `runtime/cli/test/fixtures`. For those,
+the repository, such as those under `runtime/core/cf/tests/fixtures`. For those,
 the caller's decision not to record is the only thing that keeps them out of
 the store.
 
@@ -698,25 +700,6 @@ A suite names the setup it needs in `needs`, from the capabilities of its
 repository. This repository's are `CAPABILITIES` in `tasks/ci-capabilities.ts`,
 which joins the common capabilities `@commonfabric/ci/capabilities` exports,
 such as `deno` and `browser`, to this repository's own. A lane opens the union of what its batches need,
-each capability once, and every capability is idempotent. Several ways of
-providing one thing are separate capabilities, and a suite names the one it
-needs. `toolshed` runs a server from source, which serves the API and no shell,
-so it suits a suite that only talks to the server. A suite that drives the
-browser shell against a lane's server needs `toolshed-baked`, or
-`toolshed-baked-opposite` for the other server-execution posture, which run a
-compiled binary the lane restores from the Actions cache or builds. A suite
-whose own task brings up the whole local development stack names
-`local-dev-servers` instead. A capability that needs a GitHub Action is a fixed
-step of the lane job in `.github/workflows/deno.yml` that runs in every lane
-whatever the lane holds, as the cache restores are, because the steps of the
-lane job do not vary with what a lane runs.
-
-Test selection charges a lane from the times its units record, so a unit's
-recorded time has to be close to what it takes in whichever lane holds it. The
-pattern test runner in `tasks/integration.ts` therefore runs its files one at a
-time. A pattern test with several participants runs each of them in a worker of
-its own, so it keeps several processors busy, and files run beside it slow it
-down. Over the week to 2026-11-10,
-`patterns/system/fabrichat/add-member-offers.test.tsx` took 30 seconds in the
-lanes where it ran alone, and 280 seconds at the median beside four other files
-on a four-processor runner.
+each capability once, and every capability is idempotent. See
+[test selection](test-selection.md) for lane packing and the treatment
+of measured sets.

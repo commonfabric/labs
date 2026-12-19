@@ -3,8 +3,8 @@
 The runtime implements a subset of the CFC decisions in
 `commonfabric/specs`. It makes **no deployment claim** for the trusted render,
 runtime propagation or precise reference profiles. This statement covers the
-Rust engine, its row client and the Rust harness. The cell runtime has separate enforcement
-points. The checklists below follow §§18.4.4 and 18.6.4 of
+Rust engine, its row client and the Rust harness. The checklists
+below follow §§18.4.4 and 18.6.4 of
 `cfc/18-runtime-implementation-profiles.md`.
 
 ## Kernel correspondence

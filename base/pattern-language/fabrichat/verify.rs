@@ -38,11 +38,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or("Missing member view")?;
                     assert!(provider.executable().views[&view].template.is_some());
                     eprintln!("{name} member_view {view:?}");
-                    for v in contract.verbs.keys() {
-                        let handler = verified.member_verb(id, *v, &provider)?;
-                        eprintln!("{name} member_verb {handler:?}");
-                        matched.insert(name.as_str());
-                    }
+                }
+                for v in contract.verbs.keys() {
+                    let handler = verified.member_verb(id, *v, &provider)?;
+                    eprintln!("{name} member_verb {handler:?}");
+                    matched.insert(name.as_str());
                 }
             }
         }

@@ -25,5 +25,5 @@ export {
   seedRowTopicChildren,
 } from "./row-harness.ts";
 export * as env from "./env.ts";
-export { createLegacyTestSpace, createTestSpace } from "./test-space.ts";
+export { createTestSpace } from "./test-space.ts";
 export * from "./utils.ts";

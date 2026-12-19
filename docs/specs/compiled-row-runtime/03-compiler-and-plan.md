@@ -806,7 +806,7 @@ know about a plan without reading its body.
 - **PLAN-54.** Two versions of a plan are compared by their interfaces.
   Whether an upgrade keeps the promises of the earlier version is computed
   from the two, as
-  [Designing verbs so they can change](../../plans/verb-evolution.md) asks.
+  [Designing verbs so they can change](../../history/plans/verb-evolution.md) asks.
 
 ### Plan identity
 
@@ -988,7 +988,7 @@ the language and counts which ones compile to a plan that runs.
 - **T-PLAN-2. The corpus.** Every pattern in the tree that is written in
   the language is given to the compiler. Each is rejected with errors, or
   its plan passes the verifier and plain evaluation. No pattern compiles to
-  a plan that does not run. A pattern of today's runtime given to the
+  a plan that does not run. A pattern of the Cell runtime given to the
   compiler is rejected with an error at its first import that is neither a
   module of its bundle nor the authoring module.
 - **T-PLAN-3. Shapes equal recomputation.** For each row of the lowering

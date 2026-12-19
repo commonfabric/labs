@@ -127,7 +127,7 @@ server, store, search, and executor scaling without browser variance
   --work DIR --sizes ... --floor`, plus
   `mail-floors`), comparing server timings against a hand-written SQLite floor
   and tracking memory and disk amplification
-  (`docs/plans/compiled-row-runtime/large-store-lane.md`).
+  (`docs/history/plans/compiled-row-runtime/large-store-lane.md`).
 - **Multi-user capacity**: the pinned Watershed `c4-highcpu-32` baseline in
   `docs/history/development/performance/2026-12-15-watershed-load-test/README.md`
   budgeted about 120 edits/s across ten-person Shared Note spaces. One hot room
@@ -290,8 +290,8 @@ row stack:
   hardware") assume ~1 ms stable-media syncs. Calibrate native syncs with
   `cargo run --locked --release -p commonfabric-core-floors` (`F1-sqlite`). See
   `docs/development/compiled-row-reference-machine.md` for reference runs.
-  `runtime/runner/bench/server-controls/sync-check.ts` covers the Cell runtime.
-  Measure multi-user capacity on target Linux hardware.
+  `runtime/client/bench/server-controls/sync-check.ts` measures filesystem
+  flushes. Measure multi-user capacity on target Linux hardware.
 - **Never sleep to stabilize a measurement.** Wait on explicit protocol
   outcomes, frame deliveries, or DOM state
   (`docs/development/waiting-in-tests.md`).

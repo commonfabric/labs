@@ -85,13 +85,6 @@ const IFRAME_BUNDLE_PACKAGES: readonly string[] = [
   "base/text",
 ];
 
-/** Data fixtures outside the source scans of the ruling and CFC gates. */
-const HARNESS_FIXTURE_EXCLUSIONS = [
-  "!runtime/core/harness/kit/scenarios/",
-  "!runtime/core/harness/model/recordings/",
-  "!runtime/core/harness/records/examples/",
-];
-
 /** The gates that read nothing but the working tree. */
 export const WORKING_TREE_GATES: readonly Gate[] = [
   {
@@ -140,14 +133,19 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     kind: "gate",
     run: denoTask("check-ruling-markers"),
     reachedBy: [
+      // The native workflow scans all roots on every pull request. Select
+      // the source trees and tests carrying rulings here as well.
       "tasks/check-ruling-markers.ts",
-      "runtime/core/",
-      ...HARNESS_FIXTURE_EXCLUSIONS,
-      "runtime/client/",
+      "runtime/core/*/src/",
+      "runtime/core/harness/*/src/",
+      "runtime/core/cf/tests/",
+      "runtime/core/verify/tests/",
+      "runtime/client/src/",
       "runtime/lib-shell/src/row/",
       "runtime/shell/src/row/",
-      "base/pattern-language/",
-      "base/pattern-compiler/",
+      "base/pattern-language/src/",
+      "base/pattern-language/survey/",
+      "base/pattern-compiler/src/",
     ],
   },
   {
@@ -156,7 +154,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     run: denoTask("check-host-boundary"),
     reachedBy: [
       "tasks/check-host-boundary.ts",
-      "runtime/core/",
+      "runtime/core/*/src/",
       "runtime/client/src/",
       "runtime/lib-shell/src/row/",
       "runtime/shell/src/row/",
@@ -167,27 +165,24 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     kind: "gate",
     run: denoTask("check-cfc-correspondence"),
     // The CFC sources whose citations and kernel headers it reads, the
-    // snapshot and the runner kernel manifest, the other files
+    // snapshot and the header parser, the other files
     // the CFC rule governs, which its `SPEC-PENDING` scan reads, the task
     // holding the exemptions, and the two modules it reads the tree and
     // the snapshot's shape through.
     reachedBy: [
-      "runtime/core/",
-      "!runtime/core/cf/",
-      ...HARNESS_FIXTURE_EXCLUSIONS,
+      "runtime/core/harness/*/src/",
+      "runtime/core/harness/*/tests/",
+      "runtime/core/kernel/src/",
+      "runtime/core/server/src/",
+      "runtime/core/compiler/src/",
+      "runtime/core/verify/src/",
+      "runtime/core/store/src/labels/",
+      "runtime/core/reference/",
+      "runtime/core/exec/",
+      "runtime/core/abi/",
       "runtime/client/src/",
       "base/pattern-compiler/src/",
-      "runtime/html/src/worker/display-fit.ts",
-      "runtime/html/src/worker/display-fit-atoms.ts",
-      "runtime/html/src/worker/reconciler.ts",
-      "runtime/memory/test/v2-cfc-*.test.ts",
-      "runtime/memory/test/v2-envelope-admission.test.ts",
-      "runtime/memory/v2/cfc-*.ts",
-      "runtime/memory/v2/envelope-admission.ts",
-      "runtime/runner/src/cfc.ts",
-      "runtime/runner/src/cfc/",
-      "runtime/runner/test/cfc*.test.ts",
-      "runtime/runner/test/cfc/",
+      "tasks/cfc-spec-header.ts",
       "tasks/cfc-spec-snapshot.ts",
       "tasks/check-cfc-correspondence.ts",
       "tasks/spec-snapshot.json",
@@ -226,7 +221,13 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     name: "check-docs-history-index",
     kind: "gate",
     run: denoTask("check-docs-history-index"),
-    reachedBy: ["docs/history/", "tasks/check-docs-history-index.ts"],
+    // The index covers every Markdown document and names individual
+    // measurement files in the performance directory.
+    reachedBy: [
+      "docs/history/**/*.md",
+      "docs/history/development/performance/*",
+      "tasks/check-docs-history-index.ts",
+    ],
   },
   {
     name: "check-no-waitfor",

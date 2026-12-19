@@ -976,6 +976,133 @@ export const List = pattern((s:PatternState<State>)=>({
     server.stop().await;
 }
 
+// LIFE-15 and the `instantiate` verb let a space hold many unowned instances
+// of one lineage. Each one keeps its own rows, takes its own events, and
+// serves its own UI view to a browser. A write to one sends nothing to a held
+// view of the other, although both share the lineage's relation tables.
+#[tokio::test]
+async fn two_instances_of_one_lineage_are_independent() {
+    const LIST: &str = r#"
+import {pattern,handler,UI,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string}[],[]>};
+const add = handler<{},State>((_,s)=>{s.items.push({title:"added"});});
+export const List = pattern((s:PatternState<State>)=>({
+  add:add(s),count:s.items.length,[UI]:<div>{s.items.length}</div>
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (saved, _) = save(&mut owner, target, LIST, None, options(1, Condition::First)).await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let mut apps = Vec::new();
+    for n in [2, 3] {
+        let mut m = instantiate(target, &lock, Default::default());
+        m.client_event_id = vec![n; 32];
+        let created = invoke(&mut owner, m).await;
+        let Value::Bytes(id) = result(&created) else {
+            panic!("{created:?}")
+        };
+        apps.push((target.0, <[u8; 32]>::try_from(id.as_slice()).unwrap()));
+    }
+    assert_ne!(apps[0].1, apps[1].1);
+    let describe = Describe {
+        space: apps[0].0,
+        instance: apps[0].1,
+        request_id: 10,
+    }
+    .encode()
+    .unwrap();
+    let described = Described::decode(&exchange(&mut owner, describe).await).unwrap();
+    let export = |name: &str| {
+        described
+            .exports
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .id
+    };
+    let (add, count) = (export("add"), export("count"));
+
+    let before = [
+        rows(&mut owner, apps[0], count, None).await,
+        rows(&mut owner, apps[1], count, None).await,
+    ];
+    let mut m = event(apps[0], 20, SpaceVerbId::Leave, vec![0; 4], None);
+    m.plan = Some(plan_hash);
+    m.handler = add;
+    let frame = invoke(&mut owner, m).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    let after = [
+        rows(&mut owner, apps[0], count, None).await,
+        rows(&mut owner, apps[1], count, None).await,
+    ];
+    assert_ne!(before[0], after[0], "the written instance changed");
+    assert_eq!(before[1], after[1], "the other instance did not");
+
+    let ui = *lock
+        .views
+        .active
+        .iter()
+        .find(|(name, _)| name.ends_with(".[UI]"))
+        .unwrap()
+        .1;
+    let mut browsers = Vec::new();
+    for app in &apps {
+        let browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let (browser, _) =
+            socket::subscription(browser, app.0.to_vec(), app.1.to_vec(), false, ui).await;
+        browsers.push(browser);
+    }
+
+    // A write to one instance sends nothing to a held view of the other.
+    let add_to = |app: Space, n: u8| {
+        let mut m = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        m.plan = Some(plan_hash);
+        m.handler = add;
+        m
+    };
+    invoke(&mut owner, add_to(apps[0], 21)).await;
+    let delivered = timeout(
+        std::time::Duration::from_millis(300),
+        socket::receive(&mut browsers[0]),
+    )
+    .await;
+    assert!(
+        matches!(&delivered, Ok(ServerMessage::Frame(f)) if !f.deltas.is_empty()),
+        "{delivered:?}"
+    );
+    let quiet = timeout(
+        std::time::Duration::from_millis(300),
+        socket::receive(&mut browsers[1]),
+    )
+    .await;
+    assert!(quiet.is_err(), "the other instance's view woke: {quiet:?}");
+
+    // The same view does hear a write to its own instance.
+    invoke(&mut owner, add_to(apps[1], 22)).await;
+    let delivered = timeout(
+        std::time::Duration::from_secs(5),
+        socket::receive(&mut browsers[1]),
+    )
+    .await;
+    assert!(
+        matches!(&delivered, Ok(ServerMessage::Frame(f)) if !f.deltas.is_empty()),
+        "{delivered:?}"
+    );
+    server.stop().await;
+}
+
 fn instantiate(
     target: Space,
     lock: &commonfabric_core_compiler::PlanLock,

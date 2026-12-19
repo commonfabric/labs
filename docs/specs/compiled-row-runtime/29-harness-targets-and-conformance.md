@@ -42,7 +42,7 @@ and the next request, around each tool call, and before the first request.
 
 ### Targets
 
-The [harness lane](../../plans/compiled-row-runtime/harness-lane.md)
+The [harness lane](../../history/plans/compiled-row-runtime/harness-lane.md)
 measures these targets on the reference machine.
 
 - **HTEST-2.** Each figure is harness time unless it says elapsed. A
@@ -120,7 +120,7 @@ measures these targets on the reference machine.
     reported as taken on other hardware
     ([Reference hardware](01-targets-and-measurement.md#reference-hardware)).
 
-- **HTEST-6.** A control is today's harness, at one commit, in the same
+- **HTEST-6.** A control is the TypeScript harness, at one commit, in the same
   scenario and against the same scripted gateway, under the conditions of
   HTEST-5, for each operation it has a counterpart for
   ([TGT-40](01-targets-and-measurement.md#controls)). The record lists the
@@ -134,14 +134,14 @@ measures these targets on the reference machine.
   floor is investigated before anything is built on it (TGT-19, TGT-20).
 
 Two figures were taken before this module was written (G-081): starting
-today's harness and printing its capabilities took 0.43 to 0.49 s and 190
+the TypeScript harness and printing its capabilities took 0.43 to 0.49 s and 190
 to 196 MiB on four runs after the first, on a developer's machine. They
 are not controls under HTEST-6, and they show only roughly how large the
 controls will be.
 
 ### The conformance kit
 
-Of the 296 test files of today's harness, 12 start a process (G-091). The
+Of the 296 test files of the TypeScript harness, 12 start a process (G-091). The
 others import the implementation, so they cannot check another one. The
 kit is the set of tests that can.
 
@@ -305,8 +305,7 @@ checks it. The script of HTEST-11 checks this table against the scenarios.
 
 ### The gate
 
-The harness replaces today's at the cutover only if all of these hold, and
-a person decides:
+Cutover requires a person's decision and all of the following conditions.
 
 - Every scenario of the three tiers passes, the script of HTEST-11
   finds no clause and no requirement without a check, and its list of
@@ -386,7 +385,7 @@ behavior are in modules 26 to 28.
 - **To [The agent harness specifications](../agent-harness/03-conformance.md).**
   The kit is the evidence a conformance statement cites.
 - **To the contracts lane's
-  [conformance kit](../../plans/compiled-row-runtime/contracts-lane.md).**
+  [conformance kit](../../history/plans/compiled-row-runtime/contracts-lane.md).**
   That kit is for clients of the engine. This one is for harnesses. They
   share the row server's fixtures and nothing else.
 

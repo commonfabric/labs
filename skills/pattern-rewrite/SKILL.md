@@ -62,6 +62,5 @@ unchecked escape.
   in `docs/specs/compiled-row-runtime/13-lifecycle-and-migration.md` and
   T-LANG-16 in the language spec.
 
-Before finishing, run `bin/cf test patterns/`, `deno task check-row-patterns`,
-`deno task check-host-boundary`, `deno task check-pattern-tiers` and
-`deno task check-baselines-append-only`. Report parity per whole pattern.
+Before finishing, run `bin/cf test patterns/`, `deno task check-row-patterns`
+and `deno task check-host-boundary`. Report parity per whole pattern.

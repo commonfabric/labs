@@ -1,8 +1,8 @@
 # Compiled row authoring types
 
 Import declarations from `@commonfabric/pattern-language`. TypeScript checks
-assignability and the data types visible at these declarations. The planned
-[L.3 strict checker](../../docs/plans/compiled-row-runtime/language-lane.md#l3-the-strict-checker)
+assignability and the data types visible at these declarations. The
+[Rust compiler](../../docs/specs/compiled-row-runtime/03-compiler-and-plan.md)
 checks the source against the compiled-row language rules, including
 restrictions on stored values, symbol resolution, and reference provenance.
 Those rules disallow `any` and reserve `unknown` for opaque values. The package

@@ -1,4 +1,4 @@
-# Test IDs implicit in the work packages of docs/plans/compiled-row-runtime.
+# Test IDs implicit in the work packages of docs/history/plans/compiled-row-runtime.
 # Each row names a test followed by the packages that cover its cases.
 
 T-TGT-2 M0.3 M4.8

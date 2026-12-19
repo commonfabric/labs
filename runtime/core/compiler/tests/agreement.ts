@@ -17,7 +17,7 @@ import { syntaxMatrix } from "../../../../base/pattern-compiler/test/harness/syn
 import typing from "./fixtures/typing.json" with { type: "json" };
 
 const jsx = Deno.readTextFileSync(
-  new URL("../../../html/src/jsx.d.ts", import.meta.url),
+  new URL("../../../../base/pattern-language/src/dom.d.ts", import.meta.url),
 );
 function planKind(c: ts.TypeChecker, t: ts.Type): string {
   const f = ts.TypeFlags;

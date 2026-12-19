@@ -34,11 +34,7 @@ let earlierDrops: Promise<void> = Promise.resolve();
  * @fires cf-drop - When a valid drop occurs (drag ends while over this zone)
  *
  * A detail's `sourceCell` is the dragged cell's link rather than its
- * `CellHandle`. A detail crosses to the worker as a `FabricValue`, which a
- * handle is not, and the crossing converts only a detail that is a handle
- * outright (`toSerializableValue()` in `@commonfabric/html`'s
- * `src/main/events.ts`). A handler that declares `sourceCell` a `Writable<T>`
- * receives the link as that cell. `sourceCellRef` names the same cell as plain
+ * `CellHandle`. `sourceCellRef` names the same cell as plain
  * id, space and path, leaving out the main thread's display copy of its label.
  *
  * A drop delivers the drag's `droppedCell` where it has one, once that has

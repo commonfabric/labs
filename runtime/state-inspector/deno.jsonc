@@ -12,7 +12,6 @@
   },
   "imports": {
     // Dependency guide: ../../docs/development/DEPENDENCIES.md
-    "@db/sqlite": "jsr:@db/sqlite@0.13.0",
-    "@std/assert": "jsr:@std/assert@^1.0.19"
+    "@db/sqlite": "jsr:@db/sqlite@0.13.0"
   }
 }

@@ -70,13 +70,6 @@ test("selectIntegrationTestFiles sorts the results", () => {
   );
 });
 
-test("integrationTestDir points generated-patterns at its patterns subdir", () => {
-  assertEquals(
-    integrationTestDir("generated-patterns"),
-    "integration/patterns",
-  );
-});
-
 test("integrationTestDir defaults to the integration directory", () => {
   assertEquals(integrationTestDir("patterns"), "integration");
   assertEquals(integrationTestDir("client"), "integration");
@@ -128,7 +121,6 @@ test("findIntegrationTestFiles rethrows errors other than a missing directory", 
 test("filteredTestCommand passes files as explicit paths under relDir", () => {
   assertEquals(
     filteredTestCommand(
-      "client",
       "integration",
       ["a.test.ts", "b.test.ts"],
       20260922,
@@ -141,27 +133,6 @@ test("filteredTestCommand passes files as explicit paths under relDir", () => {
       "--shuffle=20260922",
       "./integration/a.test.ts",
       "./integration/b.test.ts",
-    ],
-  );
-});
-
-test("filteredTestCommand uses the generated-patterns subdir and flags", () => {
-  assertEquals(
-    filteredTestCommand(
-      "generated-patterns",
-      "integration/patterns",
-      ["simple-counter.test.ts"],
-      20260922,
-    ),
-    [
-      "deno",
-      "test",
-      "--no-check",
-      "-A",
-      "--shuffle=20260922",
-      "--trace-leaks",
-      "--parallel",
-      "./integration/patterns/simple-counter.test.ts",
     ],
   );
 });
@@ -217,41 +188,6 @@ test("runFilteredIntegration runs deno test with the matching explicit paths", a
       "-A",
       "--shuffle=20260922",
       "./integration/home-profile.test.ts",
-    ]);
-  } finally {
-    await Deno.remove(pkgDir, { recursive: true });
-  }
-});
-
-test("runFilteredIntegration uses the generated-patterns subdir", async () => {
-  const pkgDir = await Deno.makeTempDir();
-  try {
-    await Deno.mkdir(`${pkgDir}/integration/patterns`, { recursive: true });
-    await Deno.writeTextFile(
-      `${pkgDir}/integration/patterns/simple-counter.test.ts`,
-      "",
-    );
-    let captured: string[] | undefined;
-    await runFilteredIntegration(
-      "generated-patterns",
-      pkgDir,
-      {},
-      "simple-counter",
-      42,
-      (cmd) => {
-        captured = cmd;
-        return Promise.resolve({ success: true, code: 0 });
-      },
-    );
-    assertEquals(captured, [
-      "deno",
-      "test",
-      "--no-check",
-      "-A",
-      "--shuffle=42",
-      "--trace-leaks",
-      "--parallel",
-      "./integration/patterns/simple-counter.test.ts",
     ]);
   } finally {
     await Deno.remove(pkgDir, { recursive: true });
@@ -452,12 +388,23 @@ function counterResult(
 ): ResultLine {
   return {
     line: "result",
-    file: "runtime/generated-patterns/integration/counter.test.ts",
+    file: "runtime/client/integration/counter.test.ts",
     name: [name],
     outcome: "pass",
     durationMs: 1,
     ...fields,
   };
+}
+
+/** Makes a client suite for the fake host to discover. */
+async function counterRoot() {
+  const root = await makeRoot(["client"]);
+  await Deno.mkdir(`${root}/runtime/client/integration`);
+  await Deno.writeTextFile(
+    `${root}/runtime/client/integration/counter.test.ts`,
+    "",
+  );
+  return root;
 }
 
 /** A counter test that passes and one that fails. */
@@ -467,21 +414,28 @@ const COUNTER_RESULTS = [
 ];
 
 test("runPackageIntegration reads each test, and how to rerun a failing one, from the results its tests wrote", async () => {
-  const rootDir = await makeRoot(["generated-patterns"]);
+  const rootDir = await counterRoot();
   const spool = await Deno.makeTempDir();
   try {
     const fake = reportingHost(COUNTER_RESULTS, { CF_TEST_RECORDS_DIR: spool });
     const { result: outcome, lines } = await capturing(() =>
-      runPackage("generated-patterns", rootDir, fake)
+      runPackage("client", rootDir, fake)
     );
     expect(fake.ran.map(({ cmd, options }) => [cmd, options.cwd])).toEqual([
       [
-        ["deno", "task", "integration"],
-        `${rootDir}/runtime/generated-patterns`,
+        [
+          "deno",
+          "test",
+          "--no-check",
+          "-A",
+          "--shuffle=7",
+          "./integration/counter.test.ts",
+        ],
+        `${rootDir}/runtime/client`,
       ],
     ]);
     expect(lines).toContain(
-      "❌ generated-patterns integration tests failed (exit code: 1)",
+      "❌ client integration tests failed (exit code: 1)",
     );
     expect(outcome.success).toBe(false);
     expect(
@@ -495,15 +449,15 @@ test("runPackageIntegration reads each test, and how to rerun a failing one, fro
     ).toEqual([{
       name: "counts",
       outcome: "pass",
-      file: "runtime/generated-patterns/integration/counter.test.ts",
+      file: "runtime/client/integration/counter.test.ts",
       message: undefined,
       rerun: undefined,
     }, {
       name: "resets",
       outcome: "fail",
-      file: "runtime/generated-patterns/integration/counter.test.ts",
+      file: "runtime/client/integration/counter.test.ts",
       message: "Error: still 3",
-      rerun: "deno task integration generated-patterns counter",
+      rerun: "deno task integration client counter",
     }]);
     expect(lines.filter((line) => line.startsWith("test records:")))
       .toEqual([]);
@@ -514,7 +468,7 @@ test("runPackageIntegration reads each test, and how to rerun a failing one, fro
 });
 
 test("runPackageIntegration warns of the results it could not read and keeps the rest", async () => {
-  const rootDir = await makeRoot(["generated-patterns"]);
+  const rootDir = await counterRoot();
   const spool = await Deno.makeTempDir();
   try {
     const fake = reportingHost(
@@ -522,7 +476,7 @@ test("runPackageIntegration warns of the results it could not read and keeps the
       { CF_TEST_RECORDS_DIR: spool },
     );
     const { result: outcome, lines } = await capturing(() =>
-      runPackage("generated-patterns", rootDir, fake)
+      runPackage("client", rootDir, fake)
     );
     expect(lines.filter((line) => line.startsWith("test records:")))
       .toEqual([
@@ -538,11 +492,11 @@ test("runPackageIntegration warns of the results it could not read and keeps the
 });
 
 test("runPackageIntegration has the package's tests write into the run's spool", async () => {
-  const rootDir = await makeRoot(["generated-patterns"]);
+  const rootDir = await counterRoot();
   const spool = await Deno.makeTempDir();
   try {
     const fake = reportingHost(COUNTER_RESULTS, { CF_TEST_RECORDS_DIR: spool });
-    await capturing(() => runPackage("generated-patterns", rootDir, fake));
+    await capturing(() => runPackage("client", rootDir, fake));
     expect(spoolOf(fake.ran[0]!)).toBe(spool);
     expect(await entriesOf(spool)).toEqual(["results-counter.ndjson"]);
     expect(await Deno.readTextFile(`${spool}/results-counter.ndjson`))
@@ -555,11 +509,11 @@ test("runPackageIntegration has the package's tests write into the run's spool",
 });
 
 test("runPackageIntegration has the package's tests write into its scratch directory where the run has no spool", async () => {
-  const rootDir = await makeRoot(["generated-patterns"]);
+  const rootDir = await counterRoot();
   try {
     const fake = reportingHost(COUNTER_RESULTS);
     const { result: outcome } = await capturing(() =>
-      runPackage("generated-patterns", rootDir, fake)
+      runPackage("client", rootDir, fake)
     );
     expect(outcome.tests.map(({ record }) => record.test.n)).toEqual([
       "counts",
@@ -572,7 +526,7 @@ test("runPackageIntegration has the package's tests write into its scratch direc
 });
 
 test("runPackageIntegration does not read results an earlier package left in the run's spool", async () => {
-  const rootDir = await makeRoot(["generated-patterns"]);
+  const rootDir = await counterRoot();
   const spool = await Deno.makeTempDir();
   try {
     await Deno.writeTextFile(
@@ -581,7 +535,7 @@ test("runPackageIntegration does not read results an earlier package left in the
     );
     const { result: outcome } = await capturing(() =>
       runPackage(
-        "generated-patterns",
+        "client",
         rootDir,
         reportingHost(undefined, { CF_TEST_RECORDS_DIR: spool }),
       )
@@ -599,6 +553,7 @@ test("integration omits retired Deno suites", () => {
     const pkg of [
       "cli",
       "runner",
+      "generated-patterns",
       "runtime-client",
       "patterns",
       "patterns-reload",

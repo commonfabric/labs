@@ -887,9 +887,9 @@ The tests of the modules those requirements belong to cover them.
 
 | Run | What it has | Scenarios | Milestone |
 | --- | --- | --- | --- |
-| On the server, from plans written by hand | Verbs sent as events for each person, no view mounted | K1 to K4 and R1 to R5 without the conditions on views and reloads, W1 to W6, and the stored results of S2 to S4 | [M5](../../plans/compiled-row-runtime/m5-rows-and-composition.md) |
-| Compiled from source | The same scenarios, with each compiled plan's counts beside the hand-written plan's | The same | [M7](../../plans/compiled-row-runtime/m7-compiler.md) |
-| In browsers, compiled from source | A browser per person, through the proxy, with Bea's connection delayed | Every scenario and every condition | [M8](../../plans/compiled-row-runtime/m8-client.md) |
+| On the server, from plans written by hand | Verbs sent as events for each person, no view mounted | K1 to K4 and R1 to R5 without the conditions on views and reloads, W1 to W6, and the stored results of S2 to S4 | [M5](../../history/plans/compiled-row-runtime/m5-rows-and-composition.md) |
+| Compiled from source | The same scenarios, with each compiled plan's counts beside the hand-written plan's | The same | [M7](../../history/plans/compiled-row-runtime/m7-compiler.md) |
+| In browsers, compiled from source | A browser per person, through the proxy, with Bea's connection delayed | Every scenario and every condition | [M8](../../history/plans/compiled-row-runtime/m8-client.md) |
 
 T-VERIFY-5 in [Verification](14-verification.md#tests) is the suite. The
 six tests of that module that run for every workload run for this one.

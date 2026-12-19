@@ -13,7 +13,7 @@ the [server targets](../specs/compiled-row-runtime/01-targets-and-measurement.md
 
 ## Sync probe
 
-On December 11, 2026, the [sync probe](../../runtime/runner/bench/server-controls/sync-check.ts)
+On December 11, 2026, the [sync probe](../../runtime/client/bench/server-controls/sync-check.ts)
 recorded 300 successful `fcntl(fd, F_FULLFSYNC)` calls. The median was
 **3.786 ms** and the p95 was **4.101 ms**. The probe ran on AC power with Deno
 2.9.8 and system load averages of 17.89, 24.58, and 41.10. The measured median
@@ -24,7 +24,7 @@ the APFS Data volume that will hold the benchmark databases.
 
 ```sh
 CF_SYNC_CHECK_DIR="$PWD" deno run -A \
-  runtime/runner/bench/server-controls/sync-check.ts --samples=300
+  runtime/client/bench/server-controls/sync-check.ts --samples=300
 ```
 
 The probe writes a fresh 4 KiB record with a sequence number before each timed

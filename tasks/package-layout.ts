@@ -46,7 +46,7 @@ export function packageDirOf(path: string): string | undefined {
 
 /**
  * A path with its package's parent directory removed. Test records name a
- * workspace member this way: `runtime/runner` is `runner`. A path below no
+ * workspace member this way: `runtime/client` is `client`. A path below no
  * parent directory, such as `dashboard`, is returned unchanged.
  */
 export function withoutPackageParent(path: string): string {

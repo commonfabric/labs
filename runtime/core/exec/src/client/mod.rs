@@ -601,10 +601,17 @@ impl BrowserCore {
         }
         self.presence.retain(|(sub, _), _| *sub != id);
         let replaced = self.snapshots.insert(id, snapshot);
-        if replaced.is_some() {
+        if replaced.as_ref().is_some_and(|old| {
+            let next = &self.snapshots[&id];
+            old.request.space != next.request.space
+                || old.request.instance != next.request.instance
+                || old.request.plan != next.request.plan
+                || old.request.view != next.request.view
+        }) {
             self.trees.remove(id);
             self.subscriptions.unsubscribe(id, &mut self.staged);
         }
+        self.painted = None;
         self.session = Some(first.session);
         self.session_id_pending = false;
         self.plans = plans;

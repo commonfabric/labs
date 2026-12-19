@@ -3,7 +3,7 @@
 This is a companion to
 [Skills and MCP servers in the fabric](skills-and-mcp-bridges.md), called _the
 bridge plan_ below. It uses the bridge plan's terms and those of
-[What patterns and agents are made of, in the spec's terms](spec-surface-alignment.md),
+[What patterns and agents are made of, in the spec's terms](../history/plans/spec-surface-alignment.md),
 called _primitives_. Question numbers refer to the primitives appendix. Spec
 citations are to `commonfabric/specs` `cfc/` at `aab6afa4`.
 
@@ -132,12 +132,10 @@ code" (§15), and its name does not say "skill".
 A person accepts a set with a §4.8.3 verifier delegation to the organization
 that keeps it, and each later snapshot of the set is then accepted while it is
 unexpired and unrevoked (§18.3.2). This is the trust
-closure (§4.8.9) that also trusts a connector, and `runtime/runner/src/cfc/trust.ts`
-already implements it as deployment config. A reviewed set is a list of such
+closure (§4.8.9) to verify against the connector policy. A reviewed set is a list of such
 statements, kept wherever connectors live: a default set, plus organizations a
 person adds. Adding one is a potentially dangerous action, and the UI treats it
-as one (question 3). The runtime checks no signatures, so in practice the
-organization's branch protection is the signing key.
+as one (question 3). Verify the review signature before accepting a statement.
 
 Revocation and expiry belong to the set, not to new fields on the entry.
 Revoking an entry is a new commit of the set that drops it or lists it in the
@@ -489,7 +487,7 @@ These are provisional until Berni reviews the package, like the bridge plan's.
 
 ## For Berni
 
-These go with the [primitives appendix](spec-surface-alignment.md#appendix-provisional-answers-for-berni-to-confirm)
+These go with the [primitives appendix](../history/plans/spec-surface-alignment.md#appendix-provisional-answers-for-berni-to-confirm)
 as one package. Each has a provisional answer to confirm or correct.
 
 1. **Authority per invocation.** _Provisional, a reading:_ `direct-command`

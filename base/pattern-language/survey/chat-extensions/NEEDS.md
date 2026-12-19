@@ -1,7 +1,7 @@
 # Chat extensions
 
 These are
-[L.10](../../../../docs/plans/compiled-row-runtime/language-lane.md#l10-the-chat-extensions-written-in-the-language)
+[L.10](../../../../docs/history/plans/compiled-row-runtime/language-lane.md#l10-the-chat-extensions-written-in-the-language)
 source fixtures for
 [Module 16](../../../../docs/specs/compiled-row-runtime/16-chat-extensions-workload.md).
 The 20 entry points include the separate open-task projection of W5.
