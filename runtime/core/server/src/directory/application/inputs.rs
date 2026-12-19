@@ -5,6 +5,7 @@ use super::*;
 use crate::{exec_core, protocol::ReasonClass};
 use commonfabric_core_exec::space_instance::{AdminError, InitialState, PrincipalId};
 use commonfabric_core_ir::identity::{Cause, mint};
+use commonfabric_core_kernel::{Clearance, FactoredLabel};
 use commonfabric_core_store::{
     instances::{Instance, InstanceSource},
     schema::Value,
@@ -13,7 +14,7 @@ use std::collections::BTreeSet;
 
 type Result<T> = std::result::Result<T, AdminError>;
 
-pub(in crate::directory) fn has_reference(v: &Value) -> bool {
+pub(crate) fn has_reference(v: &Value) -> bool {
     match v {
         Value::Ref(_) => true,
         Value::Blob(file) => file.upload.is_none(),
@@ -328,7 +329,7 @@ impl Inputs {
             for class in policy.bindings.values().copied().chain([0]) {
                 let shape = classes
                     .class_shape(class)
-                    .and_then(ui::portable)
+                    .and_then(bindings::portable)
                     .ok_or_else(invalid)?;
                 let mut label = floor.clone();
                 label.confidentiality.extend(shape.confidentiality);
@@ -389,7 +390,7 @@ impl Inputs {
         for &class in policy.bindings.values().chain(raised.values()) {
             let shape = classes
                 .class_shape(class)
-                .and_then(ui::portable)
+                .and_then(bindings::portable)
                 .ok_or_else(invalid)?;
             map.insert(class, labels.intern(shape).map_err(|_| invalid())?);
         }
@@ -451,13 +452,21 @@ pub(super) fn uses_principal(plan: &ExecutablePlan) -> bool {
     })
 }
 
-pub(in crate::directory) fn uses_roles(plan: &ExecutablePlan) -> bool {
+pub(crate) fn uses_roles(plan: &ExecutablePlan) -> bool {
     parameters(plan).any(|p| matches!(p, AtomParameter::Input { .. }))
 }
 
-pub(super) fn roles(
+pub(crate) fn roles(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
+) -> Option<BTreeMap<InputId, Vec<String>>> {
+    roles_with_references(plan, bindings, &References::new())
+}
+
+pub(crate) fn roles_with_references(
+    plan: &ExecutablePlan,
+    bindings: &BTreeMap<InputId, Binding>,
+    references: &References,
 ) -> Option<BTreeMap<InputId, Vec<String>>> {
     let mut roles = BTreeMap::new();
     let principal = |v: &Value| {
@@ -467,13 +476,21 @@ pub(super) fn roles(
         let AtomParameter::Input { input } = p else {
             continue;
         };
-        let Source::Value(v) = &bindings.get(input)?.source else {
-            return None;
+        let value = match &bindings.get(input)?.source {
+            Source::Value(v) if v.label == 0 => &v.value,
+            Source::Reference(_) => {
+                let reference = references.get(input)?;
+                if reference.label != FactoredLabel::default() {
+                    return None;
+                }
+                &reference.value
+            }
+            _ => return None,
         };
-        if v.label != 0 {
-            return None;
-        }
-        let names = match &v.value {
+        let names = match value {
+            // An empty roster is a valid binding, but the instance has no
+            // resolvable audience until the role has a member again.
+            Value::Array(items) if items.is_empty() => return None,
             Value::Array(items) => items
                 .iter()
                 .map(|v| principal(v.as_ref()?))
@@ -485,6 +502,117 @@ pub(super) fn roles(
     Some(roles)
 }
 
+pub(crate) type References = BTreeMap<InputId, Reference>;
+
+/// The resolved label includes bound deadlines and can cross dictionaries.
+#[derive(Clone)]
+pub(crate) struct Reference {
+    value: Value,
+    pub label: FactoredLabel,
+    pub expiry: Option<i64>,
+}
+
+impl Reference {
+    pub fn readable(&self, clearance: &Clearance, time: u64) -> bool {
+        self.expiry.is_none_or(|t| t >= time as i64) && clearance.allows(&self.label)
+    }
+}
+
+/// Resolves the source at the reader's snapshot.
+pub(crate) fn reference(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    labels: &mut LabelStore,
+    binding: &Binding,
+    live: impl Fn(Id) -> bool,
+) -> commonfabric_core_store::binding::Result<Option<Reference>> {
+    use commonfabric_core_store::labels::LabelPosition;
+    let Source::Reference(edge) = &binding.source else {
+        return Ok(None);
+    };
+    let source = Id::from_bytes(edge.instance);
+    if edge.writable || !live(source) || binding.fields.values().any(|f| *f != edge.field) {
+        return Ok(None);
+    }
+    let Some(src) = snapshot.instance(source)? else {
+        return Ok(None);
+    };
+    let key = RelationKey {
+        lineage: src.lineage,
+        relation: RelationId(edge.relation),
+    };
+    let Some(stored) = snapshot.get(key, &edge.row)? else {
+        return Ok(None);
+    };
+    if stored.owner != edge.instance
+        || stored.partition != 0
+        || stored.reference_labels.contains_key(&edge.field)
+    {
+        return Ok(None);
+    }
+    Ok((|| {
+        let value = stored.fields.get(&edge.field)?;
+        if has_reference(value) {
+            return None;
+        }
+        let mut label = labels.label(edge.label)?.clone();
+        for position in [
+            LabelPosition::RowExistence,
+            LabelPosition::RowLink,
+            if stored.field_labels.contains_key(&edge.field) {
+                LabelPosition::Field(edge.field)
+            } else {
+                LabelPosition::RowDerived
+            },
+        ] {
+            let next = labels.row_label(snapshot, key, &stored, position).ok()?;
+            label = labels.join(&label, &next).ok()?;
+        }
+        let label = labels.dictionary().resolve(&label).ok()?.clone();
+        if !label.exchange_units().is_empty() {
+            return None;
+        }
+        Some(Reference {
+            value: value.clone(),
+            label,
+            expiry: stored.expiry.map(|t| t.0),
+        })
+    })())
+}
+
+/// An external field supersedes the singleton value in the reader's world.
+/// Its joined label belongs to this snapshot and may have no durable class.
+pub(crate) fn apply_references(
+    plan: &ExecutablePlan,
+    references: &References,
+    world: &mut World,
+    labels: &mut LabelDictionary,
+) -> Option<()> {
+    for (input, reference) in references {
+        let (row, field) = world.inputs.get(input)?;
+        let ty = plan.relations.get(&row.relation)?.fields.get(field)?.ty.ty;
+        let label = labels.intern(reference.label.clone()).ok()?;
+        let value = client::decode_field(plan, ty, reference.value.clone(), &label).ok()?;
+        world.rows.get_mut(row)?.fields.insert(*field, value);
+    }
+    Some(())
+}
+
+pub(crate) fn readable(
+    binding: &Binding,
+    labels: &LabelStore,
+    clearance: &commonfabric_core_kernel::Clearance,
+) -> Option<()> {
+    let class = match &binding.source {
+        Source::Value(value) => value.label,
+        Source::Instance(edge) => edge.label,
+        Source::Verb(edge) => edge.target.label,
+        _ => return None,
+    };
+    clearance
+        .allows(labels.dictionary().resolve(labels.label(class)?).ok()?)
+        .then_some(())
+}
+
 pub(super) fn bind_roles(
     plan: &ExecutablePlan,
     bindings: &BTreeMap<InputId, Binding>,
@@ -492,10 +620,19 @@ pub(super) fn bind_roles(
     store: &LabelStore,
     actor: PrincipalId,
 ) -> Option<()> {
-    let roles = roles(plan, bindings)?;
+    bind_roster(plan, &roles(plan, bindings)?, policy, store, actor)
+}
+
+pub(crate) fn bind_roster(
+    plan: &ExecutablePlan,
+    roles: &BTreeMap<InputId, Vec<String>>,
+    policy: &mut BrowserPolicy,
+    store: &LabelStore,
+    actor: PrincipalId,
+) -> Option<()> {
     let name = did(&actor.0);
     for (&id, def) in &plan.policies {
-        let shape = exec_core::audience(def, &name, &roles).ok()?;
+        let shape = exec_core::audience(def, &name, roles).ok()?;
         let class = store.find_class(&shape.try_into().ok()?)?;
         policy.bindings.insert(id, class);
         let floor = exec_core::integrity_floor(&def.integrity, &name).ok()?;
@@ -506,7 +643,58 @@ pub(super) fn bind_roles(
     Some(())
 }
 
-pub(super) fn attach(
+/// Checks the source and role assignments before lending a collection.
+pub(crate) fn collection_owner(
+    snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+    plan: &ExecutablePlan,
+    relation: RelationId,
+    bindings: &mut BTreeMap<InputId, Binding>,
+    live: impl Fn(Id) -> bool,
+) -> commonfabric_core_store::binding::Result<Option<[u8; 32]>> {
+    let def = &plan.relations[&relation];
+    let mut collection = None;
+    for (&input, slot) in &plan.inputs {
+        if let TypeDef::Reference {
+            kind: RefKind::Collection { row_type },
+        } = plan.types[slot.ty.0 as usize]
+            && row_type == def.row_type
+            && let Some(binding) = bindings.remove(&input)
+        {
+            let Source::Instance(edge) = binding.source else {
+                return Err(commonfabric_core_store::binding::Error::Format(
+                    "Invalid collection",
+                ));
+            };
+            let source = Id::from_bytes(edge.instance);
+            if edge.consumer == edge.provider {
+                let owner = snapshot.bindings(source)?;
+                if snapshot.instance_label(source)?.unwrap_or(0) != 0
+                    || owner.contains_key(&input)
+                    || inputs::roles(plan, &owner)
+                        .is_none_or(|roles| Some(roles) != inputs::roles(plan, bindings))
+                {
+                    return Err(commonfabric_core_store::binding::Error::Format(
+                        "Changed collection authority",
+                    ));
+                }
+            }
+            if edge.interface != row_type.0
+                || edge.label != 0
+                || def.scope != Scope::PerSpace
+                || !live(source)
+            {
+                return Err(commonfabric_core_store::binding::Error::Format(
+                    "Unavailable collection",
+                ));
+            }
+
+            collection = Some(edge.instance);
+        }
+    }
+    Ok(collection)
+}
+
+pub(crate) fn attach(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     world: &mut World,

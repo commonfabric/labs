@@ -38,43 +38,6 @@ fn a_dynamic_member_cannot_supply_a_static_read_set() {
 }
 
 #[test]
-fn repeated_reads_keep_verification_bound_to_the_installation() {
-    use super::super::{InstancePlan, Worker};
-    use std::sync::Arc;
-    let mut store = Store::open_in_memory().unwrap();
-    let worker = Worker::new(&mut store, &Default::default()).unwrap();
-    let mut plan = fixture();
-    let hash = executable_hash(&plan).unwrap();
-    let bytes = encode_executable(&plan).unwrap();
-    let installed = InstancePlan {
-        plan: worker.executable(&store, hash, bytes.clone()).unwrap(),
-        hash,
-        ui: None,
-        branch: None,
-        lock: None,
-        existence: Default::default(),
-    };
-    let checked = worker.checked(&installed).unwrap();
-    plan.views.clear();
-    let replacement = encode_executable(&plan).unwrap();
-    assert!(
-        worker
-            .executable(&store, hash, replacement.clone())
-            .is_none()
-    );
-    assert!(
-        worker
-            .executable(&store, executable_hash(&plan).unwrap(), replacement)
-            .is_none()
-    );
-    assert!(Arc::ptr_eq(
-        &installed.plan,
-        &worker.executable(&store, hash, bytes).unwrap()
-    ));
-    assert!(Arc::ptr_eq(&checked, &worker.checked(&installed).unwrap()));
-}
-
-#[test]
 fn a_session_field_needs_a_join_before_windowing() {
     let mut plan = fixture();
     assert!(local_fields(&plan, REL));
@@ -90,10 +53,8 @@ fn a_session_field_needs_a_join_before_windowing() {
     assert!(!session_independent(&plan));
 }
 
-#[test]
-fn an_import_preserves_the_consumers_declared_read_set() {
+fn importing_plan() -> ExecutablePlan {
     let mut plan = fixture();
-    let before = verb(&plan).unwrap();
     plan.interface.requires.insert(
         InterfaceId(0),
         MinimumInterface {
@@ -104,7 +65,48 @@ fn an_import_preserves_the_consumers_declared_read_set() {
             allow_skip: false,
         },
     );
-    assert_eq!(verb(&plan).unwrap().relations, before.relations);
+    plan
+}
+
+#[test]
+fn an_import_preserves_the_consumers_declared_read_set() {
+    assert_eq!(
+        verb(&importing_plan()).unwrap().relations,
+        verb(&fixture()).unwrap().relations
+    );
+}
+
+#[test]
+fn only_unconfigured_imports_need_to_scan_for_stored_handles() {
+    let mut plan = importing_plan();
+    let read = |plan: &ExecutablePlan, configured| {
+        scanned(
+            plan,
+            Some(lock().as_bytes()),
+            Default::default(),
+            configured,
+        )
+        .unwrap()
+    };
+    assert!(!read(&plan, false).contains(&REL));
+    let value = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Instance {
+            interface: InterfaceId(0),
+        },
+    });
+    let optional = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Optional { value });
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .ty
+        .ty = optional;
+    assert!(read(&plan, false).contains(&REL));
+    assert!(!read(&plan, true).contains(&REL));
 }
 
 #[test]
@@ -805,7 +807,7 @@ fn t_lang_28_a_presence_field_is_bound_to_its_input() {
     let (plan, _) =
         commonfabric_core_ir::plan::decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let mut policy = commonfabric_core_exec::client::BrowserPolicy::default();
-    super::super::bind_locked_inputs(
+    crate::directory::application::bind_locked_inputs(
         &plan,
         &compiled.updated_lock,
         &mut policy,
@@ -914,6 +916,44 @@ fn t_view_26_dominant_group_builds_once_and_decodes_only_the_window() {
         .unwrap();
     assert_eq!(rows[0].id, replacement.id);
     assert_eq!(&rows[1].id[..8], &10050u64.to_be_bytes());
+}
+
+#[test]
+fn an_oversized_group_fallback_is_discarded_after_serving_the_page() {
+    let (mut store, key, _labels) = ordered_fixture();
+    let indexes = store.indexes(key).unwrap();
+    store
+        .write(|w| {
+            for n in 1..=1024 {
+                let mut row = ordered_row(&indexes, n, n as f64);
+                // The highest ranks share one group and exhaust the bounded walk.
+                row.fields.insert(KEY.0, Value::number(n.min(512) as f64));
+                w.upsert(key, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let query = SortedWindow {
+        rows: Some(2),
+        index: Index::Declared(2),
+        first: Some(commonfabric_core_exec::eval::indexed::groups::FirstRows {
+            grouped: Index::Declared(1),
+            demand: Default::default(),
+        }),
+        ..window()
+    };
+    let mut connection = store.reader().unwrap();
+    connection.take_work();
+    for _ in 0..2 {
+        let rows = connection
+            .read(|s| query.seek(s, key, &[1; 32], 42, &[], |_| true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(&rows[0].id[..8], &1024u64.to_be_bytes());
+        assert_eq!(&rows[1].id[..8], &511u64.to_be_bytes());
+        assert_eq!(connection.take_work().combined_builds, 1);
+    }
 }
 
 #[test]

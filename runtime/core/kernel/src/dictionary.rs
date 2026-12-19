@@ -108,8 +108,13 @@ pub struct LabelDictionary {
     exchange_units: ExchangeUnits,
     policies: Vec<crate::ModulePolicy>,
     position: MemoPosition,
+    // Small dictionaries account for most joins inside a row expression.
+    // Cache actual kernel results, including joins that drop integrity.
+    small_joins: [Option<u32>; 64],
     joins: DictionaryMap<(LabelId, LabelId), LabelId>,
     writes: DictionaryMap<(LabelId, LabelId), bool>,
+    // The sink alternates viewer and display checks over the same fields.
+    recent: [Option<(LabelId, Arc<AccessRequirements>, bool)>; 2],
     access_time: Option<u64>,
     access: DictionaryMap<(LabelId, Arc<AccessRequirements>), bool>,
 }
@@ -140,8 +145,10 @@ impl LabelDictionary {
             exchange_units: ExchangeUnits::new(),
             policies: Vec::new(),
             position: MemoPosition::default(),
+            small_joins: [None; 64],
             joins: DictionaryMap::new(),
             writes: DictionaryMap::new(),
+            recent: [None, None],
             access_time: None,
             access: DictionaryMap::new(),
         }
@@ -167,8 +174,10 @@ impl LabelDictionary {
         }
         if proposed != current {
             self.position = proposed;
+            self.small_joins.fill(None);
             self.joins.clear();
             self.writes.clear();
+            self.recent = [None, None];
             self.access.clear();
             self.access_time = None;
         }
@@ -181,6 +190,9 @@ impl LabelDictionary {
         label: impl TryInto<FactoredLabel, Error: Into<KernelFault>>,
     ) -> Result<TimedLabel, KernelFault> {
         let label = label.try_into().map_err(Into::into)?;
+        if label == FactoredLabel::default() {
+            return Ok(self.public());
+        }
         let (shape, resolved) = if label.has_deadlines() {
             (label.class_shape(), Some(Arc::new(label)))
         } else {
@@ -288,6 +300,25 @@ impl LabelDictionary {
             return self.intern(self.resolve(left)?.join(self.resolve(right)?));
         }
         let (a, b) = (left.class_id, right.class_id);
+        if a.index < 8
+            && b.index < 8
+            && a.dictionary_id == self.dictionary_id
+            && b.dictionary_id == self.dictionary_id
+        {
+            let slot = (a.index.min(b.index) * 8 + a.index.max(b.index)) as usize;
+            if let Some(index) = self.small_joins[slot] {
+                return Ok(TimedLabel {
+                    class_id: LabelId {
+                        dictionary_id: self.dictionary_id,
+                        index,
+                    },
+                    resolved: None,
+                });
+            }
+            let joined = self.intern(self.resolve(left)?.join(self.resolve(right)?))?;
+            self.small_joins[slot] = Some(joined.class_id.index);
+            return Ok(joined);
+        }
         let key = (a.min(b), a.max(b));
         if let Some(&joined) = self.joins.get(&key) {
             return Ok(TimedLabel {
@@ -306,6 +337,7 @@ impl LabelDictionary {
         if self.policies != records {
             self.policies = records;
             self.writes.clear();
+            self.recent = [None, None];
             self.access.clear();
         }
     }
@@ -411,6 +443,11 @@ impl LabelDictionary {
         let class = self.get(label.class_id)?;
         self.check_clearance_position(clearance)?;
         let resolved = label.resolved.as_deref().unwrap_or(&class.0);
+        if label.class_id.index == 0 && label.resolved.is_none() {
+            // The empty class has no confidentiality clauses. A destination
+            // can still require integrity, including a value-bound proof.
+            return Ok(clearance.satisfies_integrity(resolved, value_digest));
+        }
         if resolved.has_module_policy() {
             return Ok(resolved
                 .exchange(&self.policies, &clearance.requirements.facts)
@@ -423,16 +460,26 @@ impl LabelDictionary {
                 value_digest,
             ));
         }
-        let key = (label.class_id, Arc::clone(&clearance.requirements));
         if self.access_time != Some(clearance.now) {
+            self.recent = [None, None];
             self.access.clear();
             self.access_time = Some(clearance.now);
         }
-        if let Some(&allowed) = self.access.get(&key) {
-            return Ok(allowed);
+        for (id, requirements, allowed) in self.recent.iter().flatten() {
+            if *id == label.class_id && Arc::ptr_eq(requirements, &clearance.requirements) {
+                return Ok(*allowed);
+            }
         }
-        let allowed = clearance.allows(self.resolve(label)?);
-        self.access.insert(key, allowed);
+        let key = (label.class_id, Arc::clone(&clearance.requirements));
+        let allowed = if let Some(&allowed) = self.access.get(&key) {
+            allowed
+        } else {
+            let allowed = clearance.allows(self.resolve(label)?);
+            self.access.insert(key, allowed);
+            allowed
+        };
+        self.recent[1] = self.recent[0].take();
+        self.recent[0] = Some((label.class_id, Arc::clone(&clearance.requirements), allowed));
         Ok(allowed)
     }
 
@@ -668,12 +715,13 @@ mod tests {
             assert_eq!(dictionary.writes.len(), 2);
             assert_eq!(dictionary.join_ids(&public, &label), Ok(label.clone()));
             assert_eq!(dictionary.join_ids(&label, &public), Ok(label.clone()));
-            assert_eq!(dictionary.joins.len(), 1);
+            assert_eq!(dictionary.small_joins.iter().flatten().count(), 1);
 
             assert_eq!(dictionary.advance_positions(position), Ok(()));
             assert!(dictionary.access.is_empty());
             assert!(dictionary.writes.is_empty());
             assert!(dictionary.joins.is_empty());
+            assert!(dictionary.small_joins.iter().all(Option::is_none));
             assert_eq!(
                 dictionary.can_access_id(&live, &label),
                 Err(KernelFault::ClearancePositionMismatch {

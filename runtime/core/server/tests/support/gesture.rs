@@ -456,8 +456,8 @@ impl Harness {
             let owner = store.configured_instance(provider.header.lineage).unwrap();
             let view = plan.updated_lock.views.active[&format!("{}.[UI]", link.root)];
             providers.insert(name.to_string(), (*owner.as_bytes(), view));
-            // The user partition owns the occurrence. Its interface names
-            // the installed provider, whose membership the directory checks.
+            // The occurrence has its own identity. The handle names the
+            // installed provider, whose live membership the server checks.
             let row = InterfaceRow {
                 instance: *owner.as_bytes(),
                 plan: hash.0,

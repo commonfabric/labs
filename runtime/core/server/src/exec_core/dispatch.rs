@@ -96,16 +96,46 @@ pub(super) fn edit_text(
     Ok(Ok(version))
 }
 
-pub(super) type Routes = BTreeMap<(PlanHash, InterfaceId, Id), Option<PlanHash>>;
+pub(super) type Routes = BTreeMap<([u8; 32], InterfaceId, Id), Option<PlanHash>>;
 
 #[derive(Default)]
 pub(super) struct Edits {
     edited: BTreeSet<commonfabric_core_exec::RowKey>,
+    written: BTreeSet<(commonfabric_core_exec::RowKey, FieldId)>,
+    structural: bool,
     enqueues: Vec<Staged>,
     text: Vec<Staged>,
 }
 
 impl Edits {
+    /// Stages a defaulted singleton on its first edit. The history writer
+    /// needs the same predecessor and labels that the viewer received.
+    pub(super) fn seed_text(
+        tx: &Transaction,
+        plan: &ExecutablePlan,
+        projection: &world::Projection,
+        input: InputId,
+        result: &mut EventOverlay,
+    ) -> HostResult<()> {
+        let (row, _) = projection
+            .world
+            .inputs
+            .get(&input)
+            .ok_or("Missing editor input")?;
+        if tx
+            .overlay
+            .get(key(plan, row.relation), row.id.as_bytes())?
+            .is_none()
+        {
+            Self {
+                edited: [row.clone()].into(),
+                ..Default::default()
+            }
+            .persist(tx, plan, projection, result)?;
+        }
+        Ok(())
+    }
+
     pub fn apply(
         &mut self,
         world: &mut commonfabric_core_exec::World,
@@ -115,6 +145,13 @@ impl Edits {
     ) -> HostResult<()> {
         let mut reordered = BTreeSet::new();
         for entry in &run.changes {
+            if !world.scoped_fields.is_empty() {
+                if let Change::Set(row, field, _) = &entry.change {
+                    self.written.insert((row.clone(), *field));
+                } else {
+                    self.structural = true;
+                }
+            }
             if entry.text.is_some() || matches!(&entry.change, Change::Create(..)) {
                 self.text.push(entry.clone());
             }
@@ -177,6 +214,7 @@ impl Edits {
     ) -> HostResult<()> {
         self.persist_rows(
             &RowContext {
+                instance: projection.instance,
                 host: tx.host,
                 actor: tx.request.session,
                 labels: tx.labels,
@@ -199,6 +237,7 @@ impl Edits {
             return Err("Missing checked outbox".into());
         }
         let RowContext {
+            instance,
             host,
             actor,
             labels,
@@ -220,6 +259,14 @@ impl Edits {
                 _ => {}
             }
         }
+        let session_only = !self.structural
+            && !self.written.is_empty()
+            && self.written.iter().all(|(key, field)| {
+                plan.interface.field_scopes.get(&FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                }) == Some(&Scope::PerSession)
+            });
         for row_key in self.edited {
             let r = row_key.relation;
             let k = key(plan, r);
@@ -229,8 +276,34 @@ impl Edits {
             }
             let id = *row_key.id.as_bytes();
             let before = overlay.get(k, &id)?;
+            let state = &host.installations[&instance];
+            let owner = if let Some(directory) = &state.selection.directory {
+                if directory.borrowed.contains_key(&r) {
+                    return Err("Borrowed collection is read-only".into());
+                }
+                crate::directory::application::owner(instance, actor.principal.0, *scope)
+            } else if *scope == Scope::PerSpace {
+                instance
+            } else {
+                actor.principal.0
+            };
+            if before.as_ref().is_some_and(|row| {
+                !state
+                    .selection
+                    .visible(r, *scope, row.partition, row.owner, actor.principal)
+            }) {
+                return Err("Row belongs to another instance".into());
+            }
             let Some(data) = world.rows.get(&row_key) else {
                 if before.is_some() {
+                    if plan
+                        .interface
+                        .field_scopes
+                        .iter()
+                        .any(|(column, scope)| column.relation == r && *scope == Scope::PerUser)
+                    {
+                        result.remove_owned.push(row_key.id);
+                    }
                     result.deletes.push((k, id));
                 }
                 continue;
@@ -238,7 +311,7 @@ impl Edits {
             let mut row = before.unwrap_or_else(|| {
                 empty(
                     id,
-                    actor.principal.0,
+                    owner,
                     if *scope == Scope::PerSpace {
                         0
                     } else {
@@ -263,6 +336,67 @@ impl Edits {
                 .map(|(n, _)| n.to_be_bytes().to_vec());
             let mut prior = std::mem::take(&mut row.fields);
             for (field, value) in &data.fields {
+                // A borrowed value must not become local state when a
+                // handler updates another field of the same singleton.
+                if state.external(r, *field) {
+                    row.field_labels.remove(&field.0);
+                    continue;
+                }
+                let column = FieldUse {
+                    relation: r,
+                    field: *field,
+                };
+                if let Some(scope) = plan.interface.field_scopes.get(&column) {
+                    let def = &plan.relations[&r].fields[field];
+                    if self.written.contains(&(row_key.clone(), *field))
+                        || *scope == Scope::PerSession && initial.contains_key(&row_key)
+                    {
+                        let value = commonfabric_core_store::instances::Labeled {
+                            label: resolve(&value.label)?,
+                            value: checked(client::encode_field(plan, def.ty.ty, value))?,
+                        };
+                        match scope {
+                            Scope::PerUser => {
+                                result
+                                    .owned
+                                    .push(commonfabric_core_store::sequencer::OwnedWrite {
+                                        lineage: plan.header.lineage,
+                                        site: columns::flag_key(plan, &column),
+                                        owner: row_key.id,
+                                        value,
+                                    })
+                            }
+                            Scope::PerSession if host.directory_links.contains_key(&actor.id) => {
+                                host.columns.stage(
+                                    actor.id,
+                                    overlay.ingress(),
+                                    (
+                                        host.roots.space,
+                                        instance,
+                                        projection.plan.ok_or("Missing occurrence plan")?,
+                                        id,
+                                        column,
+                                    ),
+                                    value,
+                                );
+                            }
+                            _ => return Err("Unbound occurrence field".into()),
+                        }
+                    }
+                    // The shared occurrence stores only the declared default.
+                    let constant = def.default.ok_or("Missing occurrence default")?;
+                    let Constant::Value { value, .. } = &plan.constants[constant.0 as usize] else {
+                        return Err("Invalid occurrence default".into());
+                    };
+                    let default =
+                        commonfabric_core_exec::eval::constant_datum(value, &dictionary.public());
+                    row.fields.insert(
+                        field.0,
+                        checked(client::encode_field(plan, def.ty.ty, &default))?,
+                    );
+                    row.field_labels.insert(field.0, row.labels.existence);
+                    continue;
+                }
                 // Stage ordinary columns first. Each text edit consumes its
                 // predecessor's string, including a row created in this run.
                 let value = if edits.contains(&(&row_key, *field)) {
@@ -288,6 +422,9 @@ impl Edits {
                         ))?,
                     );
                 }
+            }
+            if session_only {
+                continue;
             }
             index_classes(&mut row, &plan.relations[&r], labels)?;
             result.upserts.push((k, row));
@@ -325,12 +462,12 @@ impl Edits {
 // can select a destination for a public send. Occurrence IDs are not handles.
 pub(super) fn prepare(
     store: &Store,
-    seed: &Bootstrap,
+    state: &install::State,
     assets: &PlanAssets,
     reader: &VerifiedPlan,
     target: &EventTarget,
     routes: &mut Routes,
-    pending: &mut Vec<(PlanHash, HandlerId)>,
+    pending: &mut Vec<([u8; 32], PlanHash, HandlerId)>,
 ) -> HostResult<()> {
     let EventTarget::Member { interface, verb } = *target else {
         return Ok(());
@@ -338,7 +475,7 @@ pub(super) fn prepare(
     let plan = reader.executable();
     let mut candidates = BTreeSet::new();
     store.read(|snapshot| {
-        for (&id, binding) in &seed.members {
+        for (&id, binding) in &state.members {
             let Some(input) = plan.inputs.get(&InputId(id)) else {
                 continue;
             };
@@ -361,30 +498,34 @@ pub(super) fn prepare(
                     return Ok(true);
                 }
                 let id = Id::from_bytes(row.instance);
+                if snapshot.instance_label(id)?.is_some_and(|class| class != 0) {
+                    return Ok(true);
+                }
                 let hash = PlanHash(row.plan);
                 let route = routes
-                    .entry((reader.hash(), interface, id))
+                    .entry((state.owner, interface, id))
                     .or_insert(Some(hash));
                 if *route != Some(hash) {
                     *route = None;
                 }
-                candidates.insert(hash);
+                candidates.insert((row.instance, hash));
                 Ok(true)
             })?;
         }
         Ok(())
     })?;
-    for hash in candidates {
+    for (instance, hash) in candidates {
         if let Some(asset) = assets.installed_plan(hash)
             && let Ok(handler) = reader.member_verb(interface, verb, &asset.installed.verified())
         {
-            pending.push((hash, handler));
+            pending.push((instance, hash, handler));
         }
     }
     Ok(())
 }
 
 struct RowContext<'a, 'store> {
+    instance: [u8; 32],
     host: &'a BrowserBindings,
     actor: ActingSession,
     labels: &'a LabelStore,
@@ -404,7 +545,10 @@ pub(super) struct Participant {
     pub edits: Edits,
 }
 
-fn sends(hash: PlanHash, run: Run) -> impl Iterator<Item = (PlanHash, Staged)> {
+fn sends(
+    hash: ([u8; 32], PlanHash),
+    run: Run,
+) -> impl Iterator<Item = (([u8; 32], PlanHash), Staged)> {
     run.changes
         .into_iter()
         .filter(|entry| matches!(entry.change, Change::SendMember(..)))
@@ -423,13 +567,14 @@ impl Transaction<'_, '_> {
     ) -> HostResult<()> {
         let host = self.host;
         let actor = self.request.session;
+        let root = (self.request.target.instance, root);
         let mut participants = BTreeMap::from([(root, parent)]);
         let mut fuel = budget
             .checked_sub(run.fuel_used)
             .ok_or("Member fuel exhausted")?;
         let mut pending = VecDeque::from_iter(sends(root, run));
         while let Some((hash, entry)) = pending.pop_front() {
-            let reader = host.assets.entries[&hash].installed.verified();
+            let reader = host.assets.entries[&hash.1].installed.verified();
             let Change::SendMember(target, interface, _, _) = &entry.change else {
                 continue;
             };
@@ -438,7 +583,7 @@ impl Transaction<'_, '_> {
             };
             let plan = host
                 .routes
-                .get(&(hash, *interface, instance))
+                .get(&(hash.0, *interface, instance))
                 .copied()
                 .flatten()
                 .ok_or("Unknown member")?;
@@ -449,16 +594,24 @@ impl Transaction<'_, '_> {
                 .installed
                 .verified();
             let definition = provider.executable();
+            let destination = (*instance.as_bytes(), plan);
             let policy = host.policy(
+                destination.0,
                 definition,
                 self.labels,
                 actor,
                 self.request.admitted_at_ms(),
             )?;
-            if let std::collections::btree_map::Entry::Vacant(slot) = participants.entry(plan) {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                participants.entry(destination)
+            {
                 let projection = &mut *worlds.project(
                     &provider,
-                    actor.principal,
+                    host.viewer(
+                        actor,
+                        policy.instance,
+                        columns::Source::Overlay(self.overlay),
+                    ),
                     &policy,
                     self.labels,
                     host.root.as_ref().ok_or("Missing image")?,
@@ -478,10 +631,10 @@ impl Transaction<'_, '_> {
             {
                 return Err("Member verb requires an owner".into());
             }
-            let mut target = participants.remove(&plan).unwrap();
+            let mut target = participants.remove(&destination).unwrap();
             let projection = &mut target.projection;
             let dictionary = &mut projection.dictionary;
-            let argument = if plan == hash {
+            let argument = if destination == hash {
                 argument
             } else {
                 checked(transfer(
@@ -492,6 +645,9 @@ impl Transaction<'_, '_> {
             };
             let (mut session, _) =
                 checked(policy.session(&browser(&host.connections, actor), 0, dictionary))?;
+            if let Some(directory) = &host.installations[&policy.instance].selection.directory {
+                session.bind_owner(subject(directory.creator).as_str().into());
+            }
             if let Some(auth) = host.roots.sessions.get(&actor.id) {
                 session.bind_session_key(auth.signer().as_str().into());
             }
@@ -540,10 +696,10 @@ impl Transaction<'_, '_> {
                 return Err("Unbound provider session".into());
             }
             target.edits.apply(world, policy.partition, &next, None)?;
-            participants.insert(plan, target);
-            pending.extend(sends(plan, next));
+            participants.insert(destination, target);
+            pending.extend(sends(destination, next));
         }
-        for (hash, participant) in participants {
+        for ((_, hash), participant) in participants {
             let plan = host.assets.entries[&hash].installed.verified();
             participant
                 .edits
@@ -688,7 +844,15 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                         id: SessionId(event.ingress),
                         principal: PrincipalId(event.principal),
                     };
-                    let policy = host.policy(plan, &labels, actor, 0).unwrap();
+                    let policy = host
+                        .policy(
+                            host.configured_state(plan.header.lineage).unwrap().owner,
+                            plan,
+                            &labels,
+                            actor,
+                            0,
+                        )
+                        .unwrap();
                     let before = commonfabric_core_store::binding::thread_io();
                     let mut guard = worlds
                         .project(
@@ -741,6 +905,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                         edits
                             .persist_rows(
                                 &RowContext {
+                                    instance: policy.instance,
                                     host,
                                     actor,
                                     labels: &labels,
@@ -800,7 +965,15 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
             id: SessionId(8),
             principal: bob,
         };
-        let policy = host.policy(plan, &labels, actor, 0).unwrap();
+        let policy = host
+            .policy(
+                host.configured_state(plan.header.lineage).unwrap().owner,
+                plan,
+                &labels,
+                actor,
+                0,
+            )
+            .unwrap();
         let mut reopened = world::load(&store).unwrap();
         world::promote(
             &Default::default(),

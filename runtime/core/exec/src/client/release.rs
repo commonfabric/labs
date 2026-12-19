@@ -117,9 +117,14 @@ impl Recipient {
         self.events.get(id).copied()
     }
 
+    /// Policy evidence for the last successfully admitted image.
+    pub fn policy(&self, id: u32) -> Option<&BrowserPolicy> {
+        Some(&self.subscriptions.get(&id)?.policy)
+    }
+
     /// The position of the last successfully admitted image.
     pub fn policy_position(&self, id: u32) -> Option<MemoPosition> {
-        Some(self.subscriptions.get(&id)?.policy.position)
+        Some(self.policy(id)?.position)
     }
 
     /// Share identical checked images, including labels, support and order.
@@ -152,6 +157,14 @@ impl Recipient {
             .get(&id)
             .into_iter()
             .flat_map(|s| s.support.iter().map(|key| &s.rows[key]))
+    }
+
+    /// Returns the last checked rows, including projected editor inputs.
+    pub fn confirmed_rows(&self, subscription: u32) -> impl Iterator<Item = &ConfirmedRow> {
+        self.subscriptions
+            .get(&subscription)
+            .into_iter()
+            .flat_map(|s| s.rows.values())
     }
 
     /// Returns a row from the last checked image for this subscription.

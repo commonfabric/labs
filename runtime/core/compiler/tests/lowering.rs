@@ -8028,6 +8028,13 @@ export default pattern((s: PatternState<{pointer: Presence<Point>}>) => ({
         "the projected records already match the guest contract"
     );
     assert!(plan.interface.queries.is_empty());
+    assert!(plan.queries.values().any(|q| q.reads_presence()));
+
+    let source = req.modules.get_mut("main.tsx").unwrap();
+    *source = source.replace("[UI]:", "pointers: present(s.pointer), [UI]:");
+    let diagnostic = refused(&req, "LANG-132");
+    assert_eq!(diagnostic.line, 6);
+    assert!(diagnostic.message.contains("pointers"));
 }
 
 #[test]

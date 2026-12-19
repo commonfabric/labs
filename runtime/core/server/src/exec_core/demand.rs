@@ -11,13 +11,21 @@ pub(super) struct Demand {
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
     pub children: BTreeSet<PlanHash>,
+    pub project_children: bool,
+    pub captures: BTreeSet<RelationId>,
     // Dynamic providers in the last successfully released projection.
     pub applied: BTreeMap<Id, PlanHash>,
     pub member_interfaces: BTreeSet<InterfaceId>,
     pub slots: BTreeSet<views::Slot>,
+    pub projected_editors: BTreeMap<InputId, ProjectedEditor>,
+    pub display_views: BTreeSet<ViewId>,
+    pub session_inputs: BTreeSet<[u8; 32]>,
     pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub projected_only: bool,
+    pub prediction: BTreeSet<RelationId>,
+    // A slow writer can lose the removal while this projection is unavailable.
+    pub withdrawn: Option<Box<FirstMessage>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub position: commonfabric_core_kernel::MemoPosition,
@@ -27,17 +35,173 @@ pub(super) struct Demand {
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
     pub targets_read: BTreeSet<Target>,
+    pub leaves: mounts::Leaves,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
     >,
 }
 
+pub(super) struct ProjectedEditor {
+    field: FieldUse,
+    copies: BTreeSet<(ViewId, FieldId)>,
+}
+
+impl ProjectedEditor {
+    fn shown(&self, image: &views::Image, value: &Stored) -> bool {
+        image.iter().any(|((view, _), output)| {
+            output.rows.iter().any(|row| {
+                row.fields.iter().any(|(&column, copy)| {
+                    self.copies.contains(&(*view, FieldId(column)))
+                        && copy.value.as_ref() == Some(value)
+                })
+            })
+        })
+    }
+}
+
+fn checked_destinations(plan: &ExecutablePlan) -> bool {
+    plan.templates
+        .values()
+        .flat_map(|t| t.holes.values())
+        .any(|h| {
+            matches!(
+                h.sink,
+                SinkClass::InsideLink
+                    | SinkClass::OutsideLink
+                    | SinkClass::Title
+                    | SinkClass::BlobSource
+            )
+        })
+}
+
 impl Demand {
+    pub fn control_values(&self) -> crate::directory::application::Controls {
+        self.controls
+            .iter()
+            .map(|(k, (_, v))| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn commit_controls(&mut self, batch: u64, edits: &crate::directory::application::Controls) {
+        self.cache.park();
+        for (key, value) in edits {
+            self.controls.insert(key.clone(), (batch, value.clone()));
+        }
+    }
+
+    // A private editor needs its stored value for the browser to verify
+    // the binding. Keep only direct copies already in the checked window.
+    fn editor_rows(
+        &self,
+        plan: &ExecutablePlan,
+        root: &image::Root,
+        reader: &Reader,
+        policy: &BrowserPolicy,
+        image: &views::Image,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        if self.projected_editors.is_empty() || policy.inputs.is_empty() {
+            return Ok(vec![]);
+        }
+        let relations = self
+            .projected_editors
+            .values()
+            .map(|editor| editor.field.relation)
+            .collect::<BTreeSet<_>>();
+        let mut rows = world::rows(root, plan, reader.clone(), relations)?;
+        if let Some(directory) = &reader.selection.directory {
+            directory.bind(plan, policy, &mut rows)?;
+        }
+        rows.retain_mut(|entry| {
+            // The checked hole identifies the shared editor. Its content
+            // is released only through the versioned stream.
+            self.mask_editor(plan, &policy.inputs, entry);
+            let row = &mut entry.row;
+            // A sibling write must not change the browser's editor version.
+            row.version = 0;
+            row.fields.retain(|id, value| {
+                self.projected_editors.values().any(|editor| {
+                    editor.field.relation == entry.relation
+                        && editor.field.field.0 == *id
+                        && editor.shown(image, value)
+                })
+            });
+            row.field_labels.retain(|id, _| row.fields.contains_key(id));
+            !row.fields.is_empty()
+        });
+        Ok(rows)
+    }
+
+    /// A checked list can supply its storage keys only when the viewer can
+    /// read the entire occurrence and the list released every stored value.
+    /// Probe by the displayed IDs to bound work by the size of the window.
+    pub fn prediction_rows(
+        &self,
+        release: Release,
+        root: &image::Root,
+        reader: Reader,
+        labels: &LabelStore,
+        image: &views::Image,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        let plan = release.plan.executable();
+        let mut confirmed = self.editor_rows(plan, root, &reader, release.policy, image)?;
+        if self.prediction.is_empty() {
+            return Ok(confirmed);
+        }
+        let (viewer, display) = checked(release.policy.session(
+            release.session,
+            0,
+            labels.dictionary(),
+        ))?;
+        let mut rows = BTreeMap::new();
+        for &relation in &self.prediction {
+            let Some(source) = root.relation(key(plan, relation)) else {
+                continue;
+            };
+            for shown in image.values().flat_map(|output| &output.rows) {
+                let Some(row) = source
+                    .slot(shown.id.as_bytes())
+                    .and_then(|slot| source.unindexed_row(slot))
+                else {
+                    continue;
+                };
+                if row.partition == 0
+                    && reader.visible(plan, relation, &row)
+                    && row.labels.declared == 0
+                    && row.labels.integrity == 0
+                    && row.labels.link == 0
+                    && row.reference_labels.is_empty()
+                    && row_classes(&row).all(|id| {
+                        labels.class_shape(id).is_some_and(|shape| {
+                            viewer.clearance().allows(shape) && display.allows(shape)
+                        })
+                    })
+                    && !row.fields.is_empty()
+                    && row
+                        .fields
+                        .values()
+                        .all(|v| shown.fields.values().any(|f| f.value.as_ref() == Some(v)))
+                {
+                    rows.insert(row.id, confirmed_row(relation, row));
+                }
+            }
+        }
+        confirmed.extend(rows.into_values());
+        Ok(confirmed)
+    }
+
+    pub fn empty_views(&self) -> views::Image {
+        self.slots
+            .iter()
+            .map(|&slot| (slot, views::Output::default()))
+            .collect()
+    }
+
     pub fn new(
         assets: &PlanAssets,
         plan: &ExecutablePlan,
         subscription: BrowserSubscription,
         policy: &BrowserPolicy,
+        directory: bool,
     ) -> HostResult<Self> {
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
@@ -45,6 +209,8 @@ impl Demand {
         let mut slots = BTreeSet::from([(subscription.view, 0)]);
         let mut mounted = BTreeSet::from([subscription.view]);
         let mut member_interfaces = BTreeSet::new();
+        let mut projected_editors = BTreeMap::new();
+        let mut display_views = BTreeSet::new();
         let mut session_editors = BTreeMap::<ViewId, BTreeMap<FieldId, FieldUse>>::new();
         let mut text_properties = BTreeMap::<ViewId, BTreeMap<FieldId, SinkClass>>::new();
         let verified = assets
@@ -53,6 +219,7 @@ impl Demand {
             .installed
             .verified();
         let mut children_plans = BTreeSet::new();
+        let mut captures = BTreeSet::new();
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
         while let Some(id) = templates.pop() {
@@ -64,15 +231,51 @@ impl Demand {
             // An ordinary property can refuse text that the viewer may read.
             // Send a checked projection so a local query cannot refill the hole.
             for (&hole_id, hole) in &template.holes {
+                if matches!(
+                    hole.sink,
+                    SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
+                ) {
+                    display_views.insert(template.view);
+                }
+                if let Some(input) = plan
+                    .interface
+                    .text_editors
+                    .get(&template.view)
+                    .and_then(|map| map.get(&hole_id))
+                    && let Some(field) = policy.inputs.get(input)
+                {
+                    projected_editors
+                        .entry(*input)
+                        .or_insert_with(|| ProjectedEditor {
+                            field: field.clone(),
+                            copies: Default::default(),
+                        })
+                        .copies
+                        .insert((template.view, hole.field));
+                }
                 if let Some(editor) = verified.text_editor(id, hole_id) {
                     if let Some(field) = policy.inputs.get(&editor.input)
-                        && plan.relations[&field.relation].scope == Scope::PerSession
                         && field.field == editor.field
                     {
-                        session_editors
-                            .entry(template.view)
-                            .or_default()
-                            .insert(hole.field, field.clone());
+                        match plan.relations[&field.relation].scope {
+                            Scope::PerUser => {
+                                projected_editors
+                                    .entry(editor.input)
+                                    .or_insert_with(|| ProjectedEditor {
+                                        field: field.clone(),
+                                        copies: BTreeSet::new(),
+                                    })
+                                    .copies
+                                    .insert((template.view, hole.field));
+                            }
+                            Scope::PerSession => {
+                                session_editors
+                                    .entry(template.view)
+                                    .or_default()
+                                    .insert(hole.field, field.clone());
+                            }
+                            Scope::PerSpace => {}
+                        }
                     }
                     continue;
                 }
@@ -126,6 +329,9 @@ impl Demand {
                             });
                         }
                         for binding in sub.bindings.values().chain(bindings.values()) {
+                            if let Binding::Collection { relation } = binding {
+                                captures.insert(*relation);
+                            }
                             if let Binding::Output { view, .. } = binding
                                 && plan.views.contains_key(view)
                             {
@@ -202,24 +408,38 @@ impl Demand {
             })
             .collect();
         remote.extend(text_properties.keys());
-        let projected_only = plan
-            .templates
-            .values()
-            .flat_map(|t| t.holes.values())
-            .any(|h| {
-                matches!(
-                    h.sink,
-                    SinkClass::InsideLink
-                        | SinkClass::OutsideLink
-                        | SinkClass::Title
-                        | SinkClass::BlobSource
-                )
+        // A member's plan is selected by the released occurrence. Check
+        // potential providers here without authorizing them as mounted.
+        let providers = if member_interfaces.is_empty() {
+            BTreeSet::new()
+        } else {
+            assets.delivery_hashes(assets.installed_plans().filter_map(|(&hash, asset)| {
+                let plan = asset.installed.verified();
+                member_interfaces
+                    .iter()
+                    .any(|id| plan.interface.provides.contains_key(id))
+                    .then_some(hash)
+            }))?
+        };
+        let project_children = !member_interfaces.is_empty() && checked_destinations(plan)
+            || children_plans.iter().chain(&providers).any(|hash| {
+                let child = assets.entries[hash].installed.verified();
+                child.reads_membership()
+                    || !child.interface.opened_handlers.is_empty()
+                    || checked_destinations(&child)
             });
+        let projected_only = project_children
+            || directory
+            || columns::private(plan)
+            || checked_destinations(plan)
+            || !plan.interface.text_contracts.is_empty();
         if projected_only {
             // A local singleton can contain the source of a withheld URL.
             // Deliver only the checked outputs for every view of this plan.
             remote.extend(&mounted);
             targets.clear();
+        } else {
+            projected_editors.clear();
         }
         if mounted
             .iter()
@@ -251,15 +471,38 @@ impl Demand {
         Ok(Self {
             wishes,
             children: children_plans,
+            project_children,
+            captures,
             applied: BTreeMap::new(),
             member_interfaces,
             slots,
             mounted,
             targets,
+            projected_editors,
+            display_views,
+            session_inputs: policy
+                .inputs
+                .values()
+                .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)
+                .map(|field| {
+                    *client::session_key(policy.instance, field.relation, policy.partition)
+                        .id
+                        .as_bytes()
+                })
+                .collect(),
             session_editors,
             text_properties,
             remote,
             projected_only,
+            prediction: if projected_only
+                && !directory
+                && plan.relations.values().any(|r| !r.indexes.is_empty())
+            {
+                crate::directory::application::prediction_windows(plan, subscription.view)
+            } else {
+                BTreeSet::new()
+            },
+            withdrawn: None,
             controls: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
@@ -267,6 +510,7 @@ impl Demand {
             links: Default::default(),
             bindings: Default::default(),
             targets_read: Default::default(),
+            leaves: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             caller_digest: None,
             subscription,
@@ -295,10 +539,29 @@ pub(crate) fn include_targets(plan: &ExecutablePlan, relations: &mut BTreeSet<Re
 /// reference, and the relations those rows can reference in turn.
 pub(crate) fn include_type_targets(
     plan: &ExecutablePlan,
-    mut work: Vec<TypeId>,
+    work: Vec<TypeId>,
     relations: &mut BTreeSet<RelationId>,
 ) -> Option<()> {
+    type_targets(plan, work, Some(relations)).map(|_| ())
+}
+
+/// Whether a stored field can supply a provider handle, including a handle
+/// nested inside a compound value. Row references name separate relations.
+pub(super) fn carries_instances(plan: &ExecutablePlan, relation: &RelationDef) -> Option<bool> {
+    type_targets(
+        plan,
+        relation.fields.values().map(|f| f.ty.ty).collect(),
+        None,
+    )
+}
+
+fn type_targets(
+    plan: &ExecutablePlan,
+    mut work: Vec<TypeId>,
+    mut relations: Option<&mut BTreeSet<RelationId>>,
+) -> Option<bool> {
     let fields = |id: &RelationId| plan.relations[id].fields.values().map(|f| f.ty.ty);
+    let mut instances = false;
     let mut seen = BTreeSet::new();
     while let Some(ty) = work.pop() {
         if !seen.insert(ty) {
@@ -319,6 +582,9 @@ pub(crate) fn include_type_targets(
                     | RefKind::Writable { row_type, .. }
                     | RefKind::FieldRef { row_type, .. },
             } => {
+                let Some(relations) = relations.as_deref_mut() else {
+                    continue;
+                };
                 let mut found = false;
                 for (&id, relation) in &plan.relations {
                     if relation.row_type == *row_type {
@@ -340,9 +606,11 @@ pub(crate) fn include_type_targets(
                     | RefKind::Members { .. }
                     | RefKind::PerRowRef { .. }
                     | RefKind::PatternRef { .. }
-                    | RefKind::Verb { .. }
-                    | RefKind::Instance { .. },
+                    | RefKind::Verb { .. },
             } => {}
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. },
+            } => instances = true,
             TypeDef::FunctionLocal { .. } | TypeDef::Signature { .. } => return None,
             TypeDef::Unit
             | TypeDef::Bool
@@ -361,7 +629,7 @@ pub(crate) fn include_type_targets(
             | TypeDef::Blob => {}
         }
     }
-    Some(())
+    Some(instances)
 }
 
 impl Demand {
@@ -371,7 +639,7 @@ impl Demand {
         &self,
         root: &image::Root,
         plan: &ExecutablePlan,
-        actor: PrincipalId,
+        reader: Reader,
         rows: &[ConfirmedRow],
     ) -> HostResult<Vec<ConfirmedRow>> {
         if self.targets.is_empty() {
@@ -398,7 +666,7 @@ impl Demand {
                     .relation(key(plan, relation))
                     .ok_or("Missing support relation")?;
                 if let Some(row) = source.slot(&id).and_then(|slot| source.row(slot))
-                    && visible(plan, relation, &row, actor)
+                    && reader.visible(plan, relation, &row)
                 {
                     for value in row.fields.values() {
                         collect(value, &mut pending)

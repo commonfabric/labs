@@ -223,6 +223,14 @@ impl Frame {
                 datum.label = labels.join_ids(&datum.label, shape)?;
             }
         }
+        if let LabelExpr::Declared { policy } = decl.plan.views[&view].label {
+            let floor = self
+                .world
+                .policies
+                .get(&policy)
+                .ok_or("Missing export policy")?;
+            datum.label = labels.join_ids(&datum.label, floor)?;
+        }
         // A direct singleton copy carries the original field's evidence. Comparing
         // the resulting words alone cannot distinguish a copy from a computation.
         if let Some(input) =

@@ -97,8 +97,14 @@ describe("first screen", () => {
     const request = encodeMessage(subscription);
     const received: number[] = [];
     const forwarded: unknown[] = [];
+    const openings: (string | undefined)[] = [];
+    let reset: () => void;
     const transport = firstTransport(request, Uint8Array.of(1), {
       listen(listener) {
+        reset = () => {
+          listener.connected(false);
+          listener.connected(true, "positionReset");
+        };
         listener.receive(Uint8Array.of(2));
         return () => {};
       },
@@ -109,7 +115,9 @@ describe("first screen", () => {
       close() {},
     });
     transport.listen({
-      connected() {},
+      connected(value, reason) {
+        if (value) openings.push(reason);
+      },
       receive(bytes) {
         received.push(bytes[0]);
       },
@@ -121,6 +129,8 @@ describe("first screen", () => {
     expect(() => transport.send(Uint8Array.of(0))).toThrow();
     transport.send(request);
     expect(received).toEqual([1, 2]);
+    reset!();
+    expect(openings).toEqual([undefined, "positionReset"]);
     const running = {
       ...subscription,
       requestId: 2,

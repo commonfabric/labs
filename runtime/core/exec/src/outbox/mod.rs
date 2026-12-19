@@ -155,11 +155,37 @@ impl OutboxCheck<'_> {
         &self,
         sequencer: &mut Sequencer<'_>,
         events: Vec<QueuedEvent>,
+        options: BatchOptions<'_>,
+        run: impl FnMut(
+            &QueuedEvent,
+            &mut OverlayView<'_>,
+        ) -> Result<(EventOverlay, Vec<OutboxRequest>)>,
+    ) -> Result<BatchReport> {
+        self.submit_using(
+            sequencer,
+            events,
+            options,
+            run,
+            |seq, events, handler, options| seq.submit(events, handler, options),
+        )
+    }
+
+    /// Applies outbox authorization and durable bindings to the host's batch writer.
+    pub fn submit_using(
+        &self,
+        sequencer: &mut Sequencer<'_>,
+        events: Vec<QueuedEvent>,
         mut options: BatchOptions<'_>,
         mut run: impl FnMut(
             &QueuedEvent,
             &mut OverlayView<'_>,
         ) -> Result<(EventOverlay, Vec<OutboxRequest>)>,
+        submit: impl FnOnce(
+            &mut Sequencer<'_>,
+            Vec<QueuedEvent>,
+            &mut dyn commonfabric_core_store::sequencer::BatchHandler,
+            BatchOptions<'_>,
+        ) -> Result<BatchReport>,
     ) -> Result<BatchReport> {
         let store = sequencer.store();
         let identity = store.space_identity()?;
@@ -245,7 +271,8 @@ impl OutboxCheck<'_> {
         };
         let plane = options.write_plane.take();
         let committed = &bindings;
-        sequencer.submit(
+        submit(
+            sequencer,
             events,
             &mut handler,
             BatchOptions {

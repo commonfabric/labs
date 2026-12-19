@@ -552,6 +552,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         .reviewed_actions
         .push(commonfabric_core_server::directory::Surface {
             plan: hex::encode(executable_hash(&plan).unwrap().0),
+            kind: commonfabric_core_server::directory::SurfaceKind::Verb,
             verb: verb.0,
             template: hex::encode([7; 32]),
             action: "confirm".into(),

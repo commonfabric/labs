@@ -71,7 +71,7 @@ export interface HostCoreCodec {
   encodeDelivery(
     bytes: Bytes,
     ordinal: bigint,
-    mode: "live" | "replacement" | "replay" | "windowRefusal",
+    mode: "live" | "mountReuse" | "replacement" | "replay" | "windowRefusal",
   ): Bytes;
 
   /** Verifies the applied ordinal before returning the installed plans. */

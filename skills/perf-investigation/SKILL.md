@@ -86,13 +86,14 @@ requests, the wait for the space's assigned `row-engine` worker falls inside
 sampled by `load.py`.
 
 **2. Load-narrowing soundness check (`CF_CHECK_LOADS`).** Implemented in
-`runtime/core/server/src/directory/application/read.rs` and
+`runtime/core/server/src/exec_core/cursor.rs`,
+`runtime/core/server/src/exec_core/window.rs`,
+`runtime/core/server/src/exec_core/projection.rs`, and
 `runtime/core/server/src/directory/application/event.rs`. Setting
-`CF_CHECK_LOADS` to any value runs the directory application's view reads and
+`CF_CHECK_LOADS` to any value runs narrowed view reads, checked projections, and
 event handlers a second time against all relations of the instance and panics if
-rows, labels, positions, dependencies, or bounds diverge. The separate engine
-projection path is outside this check. Use it in tests after narrowing loads or
-adding indexes. Leave it unset while collecting timings.
+rows, labels, positions, dependencies, or bounds diverge. Use it in tests after
+narrowing loads or adding indexes. Leave it unset while collecting timings.
 
 **3. Native Rust release workloads and floors (`runtime/core/`).** Isolate
 server, store, search, and executor scaling without browser variance
@@ -236,16 +237,14 @@ row stack:
   misses those paths, reads scan the whole relation — the tell in `CF_WORK_LOG`
   is `rows_read` growing linearly with table size while `rows_decoded` or the
   returned window stays fixed.
-- **Browser mount breadth.** In
-  `runtime/core/server/src/directory/application/mod.rs`,
-  `installed.ui.is_some()` bypasses the named load in
-  `runtime/core/server/src/directory/application/reads.rs`. Compare a mounted UI
-  with the same row query before attributing a full scan to the compiler.
+- **Browser mount breadth.** Named indexed window loads live in
+  `runtime/core/server/src/exec_core/cursor.rs` and
+  `runtime/core/server/src/exec_core/window.rs`. Compare a mounted UI with the
+  same row query before attributing a full scan to the compiler.
 - **Subscriber fan-out.** Under the space's `SpaceMutex`, `Live::release` in
-  `runtime/core/server/src/directory/routing.rs` checks each subscriber.
-  `runtime/core/server/src/directory/application/ui.rs` can call `verify_plan`
-  per release when verified assets are absent. Vary viewers at fixed rows. For
-  engine turns check projection reuse in
+  `runtime/core/server/src/directory/routing.rs` checks each subscriber, and
+  `runtime/core/server/src/directory/application/bindings.rs` prepares the bound
+  inputs. Vary viewers at fixed rows, and check projection reuse in
   `runtime/core/server/src/directory/engine.rs` and the invalidation conditions
   in `runtime/core/server/src/exec_core/world.rs`.
 - **Signed gesture amplification.** Trace the signed JSON and signature byte

@@ -16,7 +16,7 @@ struct LocalScan {
     unseen: BTreeSet<Vec<u8>>,
 }
 
-impl super::super::Read {
+impl super::super::Subscription {
     pub(in crate::directory) fn user_issues(
         &self,
         live: &Live,
@@ -37,10 +37,10 @@ impl super::super::Read {
                 ) && installed
                     .plan
                     .views
-                    .get(&self.slot)
+                    .get(&self.window.slot)
                     .is_some_and(|v| installed.plan.queries[&v.query].issues(&installed.plan, id))
             })
-            .then(|| (self.instance(), installed, self.slot))
+            .then(|| (self.instance(), installed, self.window.slot))
     }
 }
 
@@ -543,7 +543,7 @@ impl Live {
                             settings
                                 .reviewed_actions
                                 .iter()
-                                .any(|s| s.matches(installed.hash, verb.0))
+                                .any(|s| s.matches_export(installed.hash, verb))
                         });
                     let prepared = if reviewed {
                         Err(ReasonClass::Evidence)

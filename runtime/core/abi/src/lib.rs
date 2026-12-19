@@ -31,7 +31,7 @@ pub use commonfabric_core_protocol::outcome_query;
 mod plan;
 #[cfg(feature = "tooling")]
 pub mod resolve {
-    pub use crate::browser::released_mounts;
+    pub use crate::browser::{mount_delivery, released_mounts};
     pub use commonfabric_core_protocol::resolve::*;
 }
 #[cfg(feature = "tooling")]

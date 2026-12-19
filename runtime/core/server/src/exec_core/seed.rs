@@ -220,7 +220,7 @@ pub(crate) fn user_singletons(
 
 // The writer can attest that a new user partition has no selected
 // reference. A supplied value or a later write carries its own evidence.
-fn empty_selection(plan: &ExecutablePlan, column: &FieldDef) -> bool {
+pub(super) fn empty_selection(plan: &ExecutablePlan, column: &FieldDef) -> bool {
     let Some(requirement) = column.ty.requires_integrity else {
         return false;
     };

@@ -13,7 +13,7 @@ type Call =
     readonly entry: "submit";
     readonly bytes: Bytes;
     readonly nowMs: number;
-    readonly mode?: "mapping";
+    readonly mode?: "mapping" | "prepare";
   }
   | { readonly entry: "tick"; readonly nowMs: number }
   | { readonly entry: "unsubscribe"; readonly target: UnsubscribeTarget };
@@ -35,6 +35,6 @@ export interface WorkerResult {
 
 /** A transferred reply or a fatal worker failure. */
 export type WorkerReply =
-  | { readonly ready: true }
+  | { readonly ready: true; readonly canPrepare?: true }
   | WorkerResult
   | { readonly failed: true };

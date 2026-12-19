@@ -238,14 +238,36 @@ host applies the changes immediately. The entry counter still records one
 arriving after a tick has started collect for the next frame. Initial views,
 subscription replies, and recovery use the animation frame scheduler.
 
+While the trusted confirmation dialog is open, an idle worker can preview a
+reviewed gesture. A preview consumes no event number and creates no pending
+edit. Only confirmation permits the host to attach evidence and send the event.
+If the subscription, positions, gesture, clock second and core state still
+match, the host can send as soon as the bridge confirms it posted the commit to
+the worker. Without that confirmation it waits for the submission result. A
+failed dispatch or a preview unanswered for five seconds closes the session
+without sending the gesture. Disconnecting invalidates the review.
+
+Each authenticated session has its own mapping from class numbers to exposed
+labels. A fresh baseline can therefore redact a principal whose delegation
+expired. Each subscription retains the classes its confirmed rows need across
+incremental catch-up. A live replacement keeps the session mapping and rebuilds
+the review labels from the complete baseline without completing an outstanding
+request.
+
+When a new authenticated session opens, the host queues a
+[reconnect control](../core/abi/browser-wire.md#requests-and-replies) before
+delivering any views to the retained core. A catch-up resumes only its own
+subscription. A sequence gap or a position reset on the same connection keeps
+the session binding.
+
 After a sequence gap, the host delivers a space's frame deltas and outcomes
 together once all its recovering subscriptions install replacement baselines.
 Each baseline covers earlier deltas for its view. Frames for spaces with
 installed baselines continue to reach the core during recovery. The host checks
 transport sequence numbers before splitting frames, and deferred fragments
-retain their original frame numbers in the queue. The host numbers each delivery
-to the core separately and checks the applied number in its reply. Paint and
-event replay resume after all recovering subscriptions are resolved and deferred
+retain their original frame numbers in the queue. The host numbers each view
+delivery separately and checks the applied number in its reply. Paint and event
+replay resume after all recovering subscriptions are resolved and deferred
 frames are drained. If the connection drops during the drain, replacement
 baselines and replay supersede the remaining deltas and committed outcomes
 together. A plan reload pauses event sends and retries for the affected space

@@ -59,7 +59,7 @@ export interface ControllerReport {
    * The rest of the fleet's VMs once the pass was done, by name, or `null`
    * when it does not say: those whose runners run a job, and those done with
    * one, stopped, or in a state the controller does not know. Each counts
-   * against the fleet's ceiling until a later pass deletes it.
+   * against the fleet's ceiling until the controller deletes it.
    */
   readonly otherVms: readonly string[] | null;
   /**

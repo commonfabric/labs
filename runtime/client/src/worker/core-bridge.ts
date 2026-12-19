@@ -18,8 +18,19 @@ export interface CoreBridge {
   /** Runs both entries in order in a single worker exchange. */
   deliverAndTick?(buffer: Bytes, nowMs: number): Promise<[Bytes, Bytes]>;
 
-  /** Submits a timed gesture or a stateless edit mapping. */
-  submit(buffer: Bytes, nowMs: number, mode?: "mapping"): CoreReply;
+  /** The bridge implements read-only preparation of reviewed gestures. */
+  canPrepare?(): boolean;
+
+  /**
+   * Submits or previews a timed gesture, or maps a stateless edit. A worker
+   * bridge calls `dispatched` synchronously after posting the request.
+   */
+  submit(
+    buffer: Bytes,
+    nowMs: number,
+    mode?: "mapping" | "prepare",
+    dispatched?: () => void,
+  ): CoreReply;
 
   /** Flushes released changes with the host's current time in milliseconds. */
   tick(nowMs: number): CoreReply;
@@ -29,7 +40,10 @@ export interface CoreBridge {
 }
 
 /** A core entry observed at the host call site. */
-export type CoreEntry = Exclude<keyof CoreBridge, "deliverAndTick">;
+export type CoreEntry = Exclude<
+  keyof CoreBridge,
+  "deliverAndTick" | "canPrepare"
+>;
 
 /** Caller-owned instrumentation for counting browser core entries. */
 export interface EntryCounter {
