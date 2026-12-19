@@ -314,8 +314,9 @@ impl Machine<'_, '_, '_> {
             .ok_or_else(Failure::invalid_plan)?;
         // RULING-PENDING(LABEL-95) Moving a stored position can reveal
         // a later edit whose label differs from the original selection.
-        if let Some((source, column)) = self.environment.world.positions.get(&(key.clone(), field))
-        {
+        if let Some((address, version)) = self.position_binding(&(key.clone(), field)) {
+            let address = address.clone();
+            let (source, column) = &address;
             self.observe_existence(source, link)?;
             let source_floor = self
                 .environment
@@ -333,8 +334,7 @@ impl Machine<'_, '_, '_> {
             self.use_read_label(&label)?;
             // A direct copy of an anchored selection into a new row keeps the
             // current source and version. Equal numeric offsets alone confer no binding.
-            let address = (source.clone(), *column);
-            if let Some(state) = self.environment.world.text.get(&address) {
+            if let Some(version) = version {
                 let payload = match &*value.value {
                     Value::Some(inner) => &inner.value,
                     _ => &value.value,
@@ -345,7 +345,7 @@ impl Machine<'_, '_, '_> {
                         address.clone(),
                         crate::runtime::collaborative::TextWrite::Position {
                             source: address,
-                            version: state.version(),
+                            version,
                         },
                     );
                 }
@@ -1523,14 +1523,6 @@ impl Machine<'_, '_, '_> {
             Destination::Field(key.relation, field),
             Change::Set(key.clone(), field, value),
         )?;
-        if matches!(
-            text,
-            Some(crate::runtime::collaborative::TextWrite::Position { .. })
-        ) {
-            self.overlay
-                .staged_positions
-                .insert((key.relation, key.id, field));
-        }
         self.overlay
             .staged
             .last_mut()

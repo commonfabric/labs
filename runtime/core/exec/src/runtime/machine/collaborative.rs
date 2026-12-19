@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::runtime::{
-    Reference, TextBinding,
+    PositionBinding, Reference, TextBinding,
     collaborative::{Address, TextWrite},
     numeric,
 };
@@ -207,6 +207,17 @@ impl Machine<'_, '_, '_> {
         Ok(Some(result))
     }
 
+    pub(super) fn position_binding(&self, holder: &Address) -> Option<(&Address, Option<u64>)> {
+        let key = (holder.0.relation, holder.0.id, holder.1);
+        if let Some(staged) = self.overlay.staged_positions.get(&key) {
+            let binding = staged.as_ref()?;
+            return Some((&binding.source, Some(binding.version)));
+        }
+        let world = self.environment.world;
+        let source = world.positions.get(holder)?;
+        Some((source, world.text.get(source).map(|state| state.version())))
+    }
+
     pub(super) fn text_write(
         &mut self,
         address: Address,
@@ -229,18 +240,27 @@ impl Machine<'_, '_, '_> {
                 TextWrite::Edit(_) if stored && binding.source == address => {
                     return Ok(Some(entry.remove().write));
                 }
-                TextWrite::Position { .. } if !stored => return Ok(Some(binding.write.clone())),
+                TextWrite::Position { source, version } if !stored => {
+                    self.overlay.staged_positions.insert(
+                        (address.0.relation, address.0.id, address.1),
+                        Some(PositionBinding {
+                            source: source.clone(),
+                            version: *version,
+                        }),
+                    );
+                    return Ok(Some(binding.write.clone()));
+                }
                 _ => {}
             }
         }
         if !stored {
-            let bound = self.environment.world.positions.contains_key(&address)
-                || self.overlay.staged_positions.contains(&(
-                    address.0.relation,
-                    address.0.id,
-                    address.1,
-                ));
-            return Ok(bound.then_some(TextWrite::Clear));
+            if self.position_binding(&address).is_none() {
+                return Ok(None);
+            }
+            self.overlay
+                .staged_positions
+                .insert((address.0.relation, address.0.id, address.1), None);
+            return Ok(Some(TextWrite::Clear));
         }
         let Some(Value::Text(old)) = previous.map(|d| &*d.value) else {
             return Err(Failure::invalid_value());

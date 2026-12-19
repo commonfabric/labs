@@ -72,10 +72,16 @@ struct TextBinding {
     write: collaborative::TextWrite,
 }
 
+struct PositionBinding {
+    source: collaborative::Address,
+    version: u64,
+}
+
 #[derive(Default)]
 struct Overlay {
     text_values: std::collections::HashMap<*const Value, TextBinding>,
-    staged_positions: std::collections::HashSet<(RelationId, Id, FieldId)>,
+    // A clear shadows the snapshot until the next assignment to this field.
+    staged_positions: std::collections::HashMap<(RelationId, Id, FieldId), Option<PositionBinding>>,
     fetched_order: RowTable<u64>,
     fetched: RowTable<Row>,
     local_indexes: keyed::Indexes,
