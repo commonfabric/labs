@@ -1407,6 +1407,51 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([pending, pending]);
     });
 
+    it("drops only the deltas superseded by a live `First` during sibling recovery", () => {
+      const f = fixture(undefined, { maxQueuedDeliveryBytes: 1024 });
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      f.submit({ event: event("pending"), changes: [] });
+      f.transport.receive(frame(4n));
+      const [, , recoverA, recoverB] = f.transport.subscriptions();
+      f.transport.receive(first(recoverA!, 5n));
+
+      const receipt = committed("pending");
+      const older = { subId: 1, positions: { space: 11n }, delta: empty };
+      f.transport.receive(frame(6n, [receipt], [older]));
+      // Only one large delta fits in the backlog at a time.
+      const large = new Uint8Array(600);
+      f.transport.receive(frame(7n, [], [{
+        subId: 1,
+        positions: { space: 12n },
+        delta: large,
+      }]));
+      const live = encodeMessage({
+        ...first(recoverA!, 8n),
+        positions: { space: 13n },
+      });
+      baselineMode.set(live, "live");
+      f.transport.listener!.receive(live);
+      expect(f.deliveries.at(-1)?.seq).toBe(8n);
+
+      const newer = frame(9n, [], [{
+        subId: 1,
+        positions: { space: 14n },
+        delta: large,
+      }]);
+      f.transport.receive(newer);
+      const sibling = first(recoverB!, 10n);
+      f.transport.receive(sibling);
+      expect(f.errors).toEqual([]);
+      expect(f.deliveries.slice(6)).toEqual([
+        frame(9n),
+        sibling,
+        frame(6n, [receipt]),
+        newer,
+      ]);
+    });
+
     it("replays events when the final recovering subscription is unmounted", () => {
       const f = fixture();
       f.show();

@@ -3121,6 +3121,81 @@ fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
     assert_eq!(core.next_deadline(1000.), None);
 }
 
+fn incremental_reconnect() -> (BrowserCore, First) {
+    let mut core = BrowserCore::default();
+    let mut first = baseline(&fixture());
+    core.first(first.clone()).unwrap();
+    let mut sibling = first.clone();
+    sibling.subscription.id = 2;
+    sibling.subscription.instance = vec![3];
+    sibling.sequence = 2;
+    core.first(sibling).unwrap();
+
+    for sub in [1, 2] {
+        let mut resume = delta(2 + u64::from(sub), vec![]);
+        resume.deltas[0].subscription = sub;
+        resume.deltas[0].request_id = Some(2);
+        core.frame_with_labels(resume, vec![(1, Label::default())])
+            .unwrap();
+    }
+    first.session.id = vec![2];
+    first.request_id = 2;
+    first.sequence = 5;
+    first.space_position = 5;
+    (core, first)
+}
+
+#[test]
+fn incremental_reconnect_accepts_a_live_first_and_keeps_the_catch_up_dictionary() {
+    let (mut core, mut first) = incremental_reconnect();
+    let conflict = Label {
+        confidentiality: vec![vec![Atom::Expires(2)]],
+        ..Default::default()
+    };
+    assert_eq!(
+        core.first_with_labels(first.clone(), vec![(1, conflict)]),
+        Err(Refusal::InvalidInput)
+    );
+    core.first(first.clone()).unwrap();
+    core.unsubscribe(1);
+
+    first.sequence += 1;
+    first.subscription.id = 2;
+    first.subscription.instance = vec![3];
+    first.session.id = vec![1];
+    assert!(core.first(first.clone()).is_err());
+    first.session.id = vec![2];
+    core.first(first).unwrap();
+}
+
+#[test]
+fn incremental_reconnect_accepts_a_new_sibling_on_the_resumed_session() {
+    let (mut core, mut first) = incremental_reconnect();
+    first.subscription.id = 3;
+    first.subscription.instance = vec![4];
+    first.request_id = 1;
+    let mut other = first.clone();
+    other.session.principal = "other".into();
+    assert_eq!(core.first(other), Err(Refusal::Refused));
+    core.first(first).unwrap();
+    assert!(core.unsubscribe_session(&[1]).is_err());
+    core.unsubscribe_session(&[2]).unwrap();
+}
+
+#[test]
+fn a_new_subscription_request_can_replace_the_incremental_reconnect_dictionary() {
+    let (mut core, mut first) = incremental_reconnect();
+    first.request_id += 1;
+    first.session.id = vec![3];
+    let replacement = Label {
+        confidentiality: vec![vec![Atom::Expires(2)]],
+        ..Default::default()
+    };
+    core.first_with_labels(first, vec![(1, replacement)])
+        .unwrap();
+    assert!(core.install_label(1, Label::default()).is_err());
+}
+
 #[test]
 fn reconnect_keeps_the_resumed_siblings_class_and_deadline_in_either_order() {
     for first_before_frame in [true, false] {

@@ -387,17 +387,41 @@ impl BrowserCore {
         changes: views::Changes,
     ) -> Result<(), Refusal> {
         self.require_sequence(first.sequence)?;
-        // A delegation can change which atoms the same viewer may see.
-        // Stage the new session's dictionary alongside its first baseline.
-        let reconnect = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.id != first.session.id);
+        let reconnect = self.starts_new_dictionary(&first)?;
         self.with_labels(reconnect, |core| {
             for (id, label) in classes {
                 core.install_label(id, label)?;
             }
             core.baseline(first, support, changes)
+        })
+    }
+
+    /// Checks the session binding and returns whether a replacement can
+    /// expose a different set of label atoms to the same viewer.
+    fn starts_new_dictionary(&self, first: &First) -> Result<bool, Refusal> {
+        let Some(current) = &self.session else {
+            return Ok(false);
+        };
+        if current.principal != first.session.principal {
+            return Err(Refusal::Refused);
+        }
+        if current.id == first.session.id {
+            return Ok(false);
+        }
+        let old = self.snapshots.get(&first.subscription.id);
+        if self.snapshots.is_empty() || old.is_some_and(|s| first.request_id > s.latest_request_id)
+        {
+            return Ok(true);
+        }
+        // After every held request resumes by frame, a live First or a new
+        // sibling names the session whose dictionary the frames extended.
+        if self.snapshots.values().all(|s| s.request_session.is_none()) {
+            return Ok(false);
+        }
+        Err(if old.is_some() {
+            Refusal::InvalidInput
+        } else {
+            Refusal::Refused
         })
     }
 
@@ -465,17 +489,8 @@ impl BrowserCore {
         mut support: Vec<ConfirmedRow>,
         changes: views::Changes,
     ) -> Result<(), Refusal> {
-        self.require_sequence(first.sequence)?;
         self.presence
             .retain(|(sub, _), _| *sub != first.subscription.id);
-        if self.session.as_ref().is_some_and(|current| {
-            current.principal != first.session.principal
-                || (current.id != first.session.id
-                    && !self.snapshots.is_empty()
-                    && !self.snapshots.contains_key(&first.subscription.id))
-        }) {
-            return Err(Refusal::Refused);
-        }
         if self
             .snapshots
             .get(&first.subscription.id)
@@ -537,7 +552,6 @@ impl BrowserCore {
                     .request_session
                     .as_ref()
                     .is_some_and(|s| s != &first.session)
-                || self.session.as_ref() != Some(&first.session)
             {
                 return Err(Refusal::InvalidInput);
             }
@@ -574,6 +588,11 @@ impl BrowserCore {
         if replaced.is_some() {
             self.trees.remove(id);
             self.subscriptions.unsubscribe(id, &mut self.staged);
+        }
+        for snapshot in self.snapshots.values_mut() {
+            snapshot
+                .request_session
+                .get_or_insert_with(|| first.session.clone());
         }
         self.session = Some(first.session);
         self.plans = plans;

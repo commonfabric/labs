@@ -1591,6 +1591,21 @@ export class RowClientHost {
     this.#deferredDeliveryBytes -= frame.deliveryBytes;
   }
 
+  /** Discards older deltas covered by a live baseline during sibling recovery. */
+  #discardDeferredDeltas(subId: number): void {
+    for (const frame of this.#deferredFrames) {
+      const { message } = frame;
+      const deltas = message.deltas.filter((delta) => delta.subId !== subId);
+      if (deltas.length === message.deltas.length) continue;
+      // Any surviving fragment still retains the original delivery buffer.
+      if (deltas.length || message.outcomes.length) {
+        frame.message = { ...message, deltas };
+      } else {
+        this.#removeDeferredFrame(frame);
+      }
+    }
+  }
+
   /** Closes the session if queued and deferred frames exceed the backlog limit. */
   #checkDeliveryCapacity(deliveryBytes: number): boolean {
     if (
@@ -1706,6 +1721,9 @@ export class RowClientHost {
     };
     switch (message.kind) {
       case "first": {
+        if (live && epoch === this.#recoveryEpoch) {
+          this.#discardDeferredDeltas(message.subId);
+        }
         if (message.identifiers.length) {
           this.#sessionId = new FrameReader(message.identifiers, "payload")
             .identifier();
