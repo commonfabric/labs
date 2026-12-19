@@ -690,6 +690,8 @@ fn an_unchanged_stored_field_keeps_its_author() {
 
 #[derive(Clone, Copy)]
 enum Source {
+    PlainScalar,
+    GuardedPositions(u32),
     Record,
     SelectedRecord,
     LoopResult,
@@ -794,6 +796,16 @@ fn receiver_plan() -> ExecutablePlan {
     plan
 }
 
+const CONCAT: LibraryOpId =
+    LibraryOpId(commonfabric_core_verify::BootstrapLibraryOp::StringConcat as u32);
+
+fn plain_text_destination(plan: &mut ExecutablePlan) {
+    let fields = &mut plan.relations.get_mut(&RECORDS).unwrap().fields;
+    let text = fields.get_mut(&KEY).unwrap();
+    text.floor = None;
+    text.write_ceiling = None;
+}
+
 const TMP: FieldId = FieldId(2);
 const FLAG: FieldId = FieldId(0);
 const A: FieldId = FieldId(1);
@@ -805,7 +817,12 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
     let edit = plan.handlers[&EDIT].function.0 as usize;
     let string = plan_type(&mut plan, TypeDef::String);
     let boolean = plan_type(&mut plan, TypeDef::Bool);
-    let nested = record_type(&mut plan, &[string]);
+    let nested = if matches!(source, Source::GuardedPositions(_)) {
+        let number = plan_type(&mut plan, TypeDef::Number);
+        record_type(&mut plan, &[number])
+    } else {
+        record_type(&mut plan, &[string])
+    };
     let event = plan_type(
         &mut plan,
         TypeDef::Row {
@@ -984,6 +1001,40 @@ fn intermediate_plan(source: Source) -> ExecutablePlan {
         )
     };
     let mut instructions = match source {
+        Source::PlainScalar => {
+            plain_text_destination(&mut plan);
+            vec![
+                get(nested, 0, B),
+                text(3),
+                set(1, KEY, 4),
+                get(string, 1, KEY),
+                set(1, KEY, 5),
+                instruction(
+                    Some(string),
+                    Operation::Library {
+                        op: CONCAT,
+                        arguments: vec![ValueId(5), ValueId(5)],
+                        regex: None,
+                    },
+                ),
+                set(1, KEY, 6),
+            ]
+        }
+        Source::GuardedPositions(count) => {
+            // Every selection rebuilds the same original while earlier copies remain live.
+            let mut body = vec![
+                get(boolean, 0, FLAG),
+                get(nested, 2, TMP),
+                get(nested, 0, A),
+                branch(vec![], Exit::Return { value: None }),
+            ];
+            for i in 0..count {
+                body.push(select(nested, 4, 5));
+                body.push(set(1, TMP, 6 + i));
+            }
+            body.push(set(1, TMP, 5));
+            body
+        }
         Source::SelectedDestination => vec![
             get(boolean, 0, FLAG),
             get(nested, 0, A),
@@ -1461,7 +1512,7 @@ fn check_intermediate(source: Source) {
             world: &oracle,
             clearance: viewer.clearance(),
             reader: None,
-            library: &BTreeMap::new(),
+            library: &[(CONCAT, oracle::LibraryOp::String("concat"))].into(),
             identity: &identity,
             ingress: 1,
         },
@@ -1488,6 +1539,21 @@ fn check_intermediate(source: Source) {
         };
         assert_eq!(field, other_field);
         assert_eq!(&oracle_value(value), other);
+    }
+    if matches!(source, Source::PlainScalar) {
+        assert_eq!(edits.len(), 3);
+        for (edit, (text, authors)) in edits.iter().zip([
+            ("second", vec![author("second")]),
+            ("second", vec![author("second")]),
+            ("secondsecond", vec![]),
+        ]) {
+            let Change::Set(_, KEY, value) = &edit.change else {
+                panic!("expected plain text")
+            };
+            assert_eq!(*value.value, Value::Text(text.into()));
+            assert_eq!(labels.resolve(&value.label).unwrap().integrity(), authors);
+        }
+        return;
     }
     if let Source::Forward(projection) = source {
         let selected = projection != Projection::Direct;
@@ -1558,6 +1624,174 @@ fn check_intermediate(source: Source) {
         assert_eq!(
             labels.resolve(&fields[&KEY.0].label).unwrap().integrity(),
             expected
+        );
+    }
+}
+
+#[test]
+fn guarded_copies_keep_the_original_position_with_linear_fuel() {
+    use commonfabric_core_exec::runtime::collaborative::{TextState, TextWrite};
+
+    let run = |count| {
+        let plan = intermediate_plan(Source::GuardedPositions(count));
+        let verified = verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let mut world = materialize(
+            &BrowserPolicy {
+                bindings: [(POLICY, 0)].into(),
+                ..Default::default()
+            },
+            &plan,
+            [],
+            &mut labels,
+            &Default::default(),
+        )
+        .unwrap();
+        let identity = SpaceIdentity::new(&[1; 32]);
+        let datum = |value| Datum::new(value, labels.public());
+        let position = || Value::Record([(0, datum(Value::Number(Number::new(1.))))].into());
+        let mut row = |id| {
+            insert_ordered(
+                &mut world,
+                RECORDS,
+                &identity,
+                &labels,
+                id,
+                [(KEY, Value::Text("abc".into())), (TMP, position())],
+            )
+        };
+        let target = row(1);
+        let holder = row(2);
+        let source = (holder.clone(), KEY);
+        world.text.insert(
+            source.clone(),
+            TextState {
+                floor: 7,
+                ..Default::default()
+            },
+        );
+        world
+            .restore_position((holder.clone(), TMP), &source, 7)
+            .unwrap();
+        let event = datum(Value::Record(
+            [
+                (FLAG.0, datum(Value::Bool(true))),
+                (A.0, datum(position())),
+                (B.0, datum(position())),
+                (INDEX.0, datum(Value::Int(0))),
+            ]
+            .into(),
+        ));
+        let args = vec![
+            event,
+            datum(Value::Reference(Reference::Row(target))),
+            datum(Value::Reference(Reference::Row(holder))),
+        ];
+        let viewer = session(&labels, "reader", 0);
+        let (bindings, writers) = (Default::default(), Default::default());
+        let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+        let run = evaluator
+            .run_handler(EDIT, args, 1, &mut labels, 65536)
+            .unwrap();
+        let (last, copies) = run.changes.split_last().unwrap();
+        assert_eq!(copies.len(), count as usize);
+        let expected = Some(TextWrite::Position { source, version: 7 });
+        for copy in copies {
+            assert_eq!(copy.text, expected);
+        }
+        // Equal offsets from the event have no binding and clear the staged position.
+        assert_eq!(last.text, Some(TextWrite::Clear));
+        run.fuel_used
+    };
+    let small = run(16);
+    let large = run(256);
+    assert!(large > small && large <= 16 * small);
+}
+
+#[test]
+fn a_firing_preserves_only_unchanged_text_through_a_plain_field() {
+    check_intermediate(Source::PlainScalar);
+}
+
+#[test]
+fn a_guarded_return_strips_nested_authorship_while_fallthrough_preserves_it() {
+    for guarded in [false, true] {
+        let mut plan = fixture();
+        let boolean = plan_type(&mut plan, TypeDef::Bool);
+        let string = plan_type(&mut plan, TypeDef::String);
+        let inner = record_type(&mut plan, &[string]);
+        let outer = record_type(&mut plan, &[inner]);
+        let mut body = PureBody::new(vec![boolean, inner]);
+        let record = body.record(outer, &[ValueId(1)]);
+        let arm = |exit| {
+            Box::new(Arm {
+                arguments: vec![record],
+                body: Block {
+                    parameters: vec![outer],
+                    result: None,
+                    instructions: vec![],
+                    exit,
+                },
+            })
+        };
+        let fallthrough = Exit::Yield { value: None };
+        body.instructions.push(instruction(
+            None,
+            Operation::If {
+                condition: ValueId(0),
+                yes: arm(fallthrough.clone()),
+                no: arm(if guarded {
+                    Exit::Return {
+                        value: Some(ValueId(0)),
+                    }
+                } else {
+                    fallthrough
+                }),
+            },
+        ));
+        let function = body.finish(&mut plan, outer, record);
+        let verified = verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let viewer = session(&labels, "reader", 0);
+        let identity = SpaceIdentity::new(&[1; 32]);
+        let world = world(&labels);
+        let (bindings, writers) = (Default::default(), Default::default());
+        let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+        let label = labels
+            .intern(Label {
+                integrity: vec![author("alice")],
+                ..Default::default()
+            })
+            .unwrap();
+        let text = Datum::new(Value::Text("hi".into()), label);
+        let args = vec![
+            Datum::new(Value::Bool(true), labels.public()),
+            Datum::new(Value::Record([(KEY.0, text)].into()), labels.public()),
+        ];
+        let expected = oracle_run(&evaluator, function, &args, &mut labels)
+            .result
+            .unwrap();
+        let result = evaluator
+            .function(function, args, &mut labels, 65536)
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(oracle_value(&result), expected);
+        let Value::Record(fields) = &*result.value else {
+            panic!("expected outer record")
+        };
+        let Value::Record(fields) = &*fields[&KEY.0].value else {
+            panic!("expected inner record")
+        };
+        let leaf = &fields[&KEY.0];
+        assert_eq!(*leaf.value, Value::Text("hi".into()));
+        assert_eq!(
+            labels.resolve(&leaf.label).unwrap().integrity(),
+            if guarded {
+                vec![]
+            } else {
+                vec![author("alice")]
+            }
         );
     }
 }
@@ -1887,10 +2121,17 @@ fn reference_and_runtime_agree_on_session_and_engine_authorship() {
     };
     let mut literal = plan.clone();
     edit_with_equal_literal(&mut literal);
-    for plan in [&plan, &literal] {
+    let mut plain = plan.clone();
+    plain_text_destination(&mut plain);
+    for plan in [&plan, &literal, &plain] {
         for origin in [EventOrigin::Engine, EventOrigin::Session] {
             for integrity in [vec![], vec![author("other")]] {
                 let expected = create_and_edit(plan, origin, &integrity).unwrap();
+                if origin == EventOrigin::Engine
+                    && plan.relations[&RECORDS].fields[&KEY].floor.is_none()
+                {
+                    assert_eq!(expected, [integrity.clone(), integrity.clone()]);
+                }
                 let label = labels
                     .intern(Label {
                         integrity,

@@ -65,13 +65,17 @@ pub struct Observations {
     pub allocations: PlanTable<Id, (SiteId, u64)>,
 }
 
+struct TextBinding {
+    // Keep the allocation live while its address identifies this binding.
+    _value: std::rc::Rc<Value>,
+    source: collaborative::Address,
+    write: collaborative::TextWrite,
+}
+
 #[derive(Default)]
 struct Overlay {
-    text_values: Vec<(
-        std::rc::Rc<Value>,
-        collaborative::Address,
-        collaborative::TextWrite,
-    )>,
+    text_values: std::collections::HashMap<*const Value, TextBinding>,
+    staged_positions: std::collections::HashSet<(RelationId, Id, FieldId)>,
     fetched_order: RowTable<u64>,
     fetched: RowTable<Row>,
     local_indexes: keyed::Indexes,

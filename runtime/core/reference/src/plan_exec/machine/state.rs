@@ -442,23 +442,20 @@ impl Machine<'_, '_, '_> {
             .get(&key.relation)
             .and_then(|r| r.fields.get(&field))
             .ok_or(RunFault::InvalidPlan)?;
-        let Some(policy) = column
+        let policy = column
             .floor
             .map(|id| self.plan.policies.get(&id).ok_or(RunFault::InvalidPlan))
-            .transpose()?
-        else {
-            return Ok(label);
-        };
+            .transpose()?;
         let mut evidence = Vec::new();
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/50
         for (atom, kind) in policy
-            .authorship
-            .iter()
+            .and_then(|p| p.authorship.as_ref())
+            .into_iter()
             .map(|a| (a, atom_kind::AUTHORED_BY))
             .chain(
                 policy
-                    .represented_principal
-                    .iter()
+                    .and_then(|p| p.represented_principal.as_ref())
+                    .into_iter()
                     .map(|a| (a, atom_kind::REPRESENTS_PRINCIPAL)),
             )
         {
@@ -517,20 +514,20 @@ impl Machine<'_, '_, '_> {
             {
                 return Err(RunFault::PolicyUnavailable.into());
             }
-            if kind == atom_kind::AUTHORED_BY && self.environment.origin == EventOrigin::Engine {
-                if copied {
-                    evidence.extend(
-                        self.labels
-                            .resolve(&value.label)?
-                            .integrity()
-                            .iter()
-                            .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
-                            .cloned(),
-                    );
-                }
-            } else {
+            if kind != atom_kind::AUTHORED_BY || self.environment.origin == EventOrigin::Session {
                 evidence.push(claim);
             }
+        }
+        // LABEL-108 binds existing authorship to the copied value, independent of its destination.
+        if copied && self.environment.origin == EventOrigin::Engine {
+            evidence.extend(
+                self.labels
+                    .resolve(&value.label)?
+                    .integrity()
+                    .iter()
+                    .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                    .cloned(),
+            );
         }
         if evidence.is_empty() {
             return Ok(label);

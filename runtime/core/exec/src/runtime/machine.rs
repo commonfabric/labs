@@ -801,19 +801,8 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocate_value(&data)?;
         let mut snapshot = Datum::new(data, value.label);
         snapshot.query_cursor = value.query_cursor;
-        // Rebuilding a range to strip evidence changes its identity. Keep
-        // the text binding only for a copy of the exact position record.
-        if matches!(*value.value, Value::Record(_))
-            && let Some((_, source, write @ super::collaborative::TextWrite::Position { .. })) =
-                self.overlay
-                    .text_values
-                    .iter()
-                    .rev()
-                    .find(|(original, ..)| Rc::ptr_eq(original, &value.value))
-        {
-            self.overlay
-                .text_values
-                .push((snapshot.value.clone(), source.clone(), write.clone()));
+        if matches!(*value.value, Value::Record(_)) {
+            self.copy_position(&value.value, &snapshot.value);
         }
         Ok(snapshot)
     }

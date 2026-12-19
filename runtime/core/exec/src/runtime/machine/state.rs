@@ -340,14 +340,14 @@ impl Machine<'_, '_, '_> {
                     _ => &value.value,
                 };
                 if matches!(**payload, Value::Record(_)) {
-                    self.overlay.text_values.push((
-                        payload.clone(),
+                    self.bind_text(
+                        payload,
                         address.clone(),
                         crate::runtime::collaborative::TextWrite::Position {
                             source: address,
                             version: state.version(),
                         },
-                    ));
+                    );
                 }
             }
         }
@@ -778,19 +778,19 @@ impl Machine<'_, '_, '_> {
                 crate::cfc::Cause::Policy.refused();
                 return Err(Failure::policy_unavailable());
             }
-            if kind == atom_kind::AUTHORED_BY && self.environment.origin == EventOrigin::Engine {
-                if let Some(label) = self.passed_on.get(&(staged, field)) {
-                    evidence.extend(
-                        Self::resolve(self.labels, label)?
-                            .integrity()
-                            .iter()
-                            .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
-                            .cloned(),
-                    );
-                }
-            } else {
+            if kind != atom_kind::AUTHORED_BY || self.environment.origin == EventOrigin::Session {
                 evidence.push(claim);
             }
+        }
+        // LABEL-108 binds existing authorship to the copied value, independent of its destination.
+        if let Some(label) = self.passed_on.get(&(staged, field)) {
+            evidence.extend(
+                Self::resolve(self.labels, label)?
+                    .integrity()
+                    .iter()
+                    .filter(|atom| matches!(atom, IntegrityAtom::AuthoredBy { .. }))
+                    .cloned(),
+            );
         }
         // Only an intact reference carries the upload witness. Derived
         // strings and numbers pass through the ordinary integrity join.
@@ -854,12 +854,7 @@ impl Machine<'_, '_, '_> {
         self.provenance.write(key.relation, key.id, field, copied);
         if relevant && !copied {
             *value = self.without_authorship(value.clone())?;
-        } else if copied
-            && self.environment.origin == EventOrigin::Engine
-            && self.plan.relations[&key.relation].fields[&field]
-                .floor
-                .is_some_and(|id| self.plan.policies[&id].authorship.is_some())
-        {
+        } else if copied && self.environment.origin == EventOrigin::Engine {
             self.passed_on
                 .insert((self.overlay.staged.len(), field), value.label.clone());
         }
@@ -1528,6 +1523,14 @@ impl Machine<'_, '_, '_> {
             Destination::Field(key.relation, field),
             Change::Set(key.clone(), field, value),
         )?;
+        if matches!(
+            text,
+            Some(crate::runtime::collaborative::TextWrite::Position { .. })
+        ) {
+            self.overlay
+                .staged_positions
+                .insert((key.relation, key.id, field));
+        }
         self.overlay
             .staged
             .last_mut()
