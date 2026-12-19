@@ -33,8 +33,8 @@ condition that fails is a finding against the requirement it cites or
 against its implementation. The spellings `PatternRef<Input, Output>`,
 `kind.bind(inputs)`, `RequiresIntegrity<T, R>`, `Text`, `Anchor`, and
 `TextRange` are the placeholders of
-[the pattern language](02-pattern-language.md). A field that may hold no
-value holds `undefined`, and no type in this module includes `null`
+[the pattern language](02-pattern-language.md). An absent optional field
+reads as `undefined`. No type in this module includes `null`
 (LANG-96).
 
 [The mixed list](01-targets-and-measurement.md#workloads) measures the

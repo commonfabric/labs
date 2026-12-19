@@ -13,6 +13,10 @@ Fixture sources under `dev/` reproduce bugs or drive the runtime. Their opening
 marker distinguishes them from examples to copy. Run
 `deno task check-pattern-tiers` to verify the markers.
 
+Merging a pattern to `main` does not publish it to the pattern index.
+[Automatic publication](../docs/plans/compiled-row-index-publishing.md) is
+planned after cutover.
+
 Run `deno task check-row-patterns` from the repository root. It uses the
 workspace's TypeScript dependencies, the authoring package's JSX declarations
 and the Rust toolchain pinned in `runtime/core/`. The workspace type check also

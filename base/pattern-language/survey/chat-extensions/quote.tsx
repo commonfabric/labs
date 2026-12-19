@@ -14,12 +14,12 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import type { Private, ReactionInput } from "./interfaces.ts";
+import type { ReactionInput } from "./interfaces.ts";
 
 /** State of one quotation. */
 interface Input extends ReactionInput {
   /** Words to locate in the opening session. */
-  words?: PerSession<Private<string>>;
+  words?: PerSession<string>;
 
   /** Persistent range in the referenced body. */
   range?: TextRange;
@@ -33,15 +33,16 @@ const edit = handler<{ detail: { value: string } }, Input>(
 );
 
 const quote = handler<void, Input>((_, state) => {
-  const { message, words, range } = state;
+  const { message, range } = state;
+  const words = (state.words ?? "").trim();
   const text = message.text;
   if (
-    text === undefined || isUnavailable(text) || words === undefined ||
+    text === undefined || isUnavailable(text) ||
     words === "" ||
     range !== undefined
   ) return;
   const from = text.indexOf(words);
-  if (from < 0) return;
+  if (from < 0) throw new Error("Words not found in the message.");
   // RULING-PENDING(LABEL-95) The range keeps the label of its source.
   state.range = text.range(from, from + words.length, text.version);
   state.publish();

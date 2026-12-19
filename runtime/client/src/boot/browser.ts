@@ -25,19 +25,52 @@ const events = new PendingEventsStore(
   config.viewers[config.viewer],
   tab,
 );
-const readable = await events.load().then(() => true, (error) => {
+const pending = events.load().then(() => true, (error) => {
   console.error("Cannot read unconfirmed actions", error);
   return false;
 });
 const first = await adoptFirst(root, config);
-root.replaceChildren();
-registerComponents();
-selectViewer(root, config.viewers, config.viewer);
-const codec = editorCodec(
-  browserCoreCodec,
-  first.sub.instance,
-  config.localEditors,
+// Start the core after validating the screen. IndexedDB and component
+// setup can finish while the worker compiles the module.
+const started = performance.now();
+const workerUrl = config.workerUrl ?? URL.createObjectURL(
+  new Blob([document.getElementById("worker")!.textContent!], {
+    type: "text/javascript",
+  }),
 );
+const worker = openWorkerCore(
+  config.wasmUrl
+    ? new URL(config.wasmUrl, location.href)
+    : Uint8Array.fromBase64(document.getElementById("core")!.textContent!),
+  new URL(workerUrl, location.href),
+  () => {
+    performance.measure("row-worker", { start: started });
+  },
+);
+const readable = await pending;
+function closeWorker() {
+  worker.close();
+  for (const url of [workerUrl, config.wasmUrl]) {
+    if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
+  }
+}
+
+/** Until the host owns the worker, a setup failure must release it here. */
+function startWithWorker<T>(setup: () => T): T {
+  try {
+    return setup();
+  } catch (error) {
+    closeWorker();
+    throw error;
+  }
+}
+
+const codec = startWithWorker(() => {
+  root.replaceChildren();
+  registerComponents();
+  selectViewer(root, config.viewers, config.viewer);
+  return editorCodec(browserCoreCodec, first.sub.instance, config.localEditors);
+});
 let submission: PromiseWithResolvers<void> | undefined;
 const actions: string[] = [];
 let toolbar: ReturnType<typeof mountHistory> | undefined;
@@ -119,21 +152,6 @@ function replay() {
   }
 }
 
-const started = performance.now();
-const workerUrl = config.workerUrl ?? URL.createObjectURL(
-  new Blob([document.getElementById("worker")!.textContent!], {
-    type: "text/javascript",
-  }),
-);
-const worker = openWorkerCore(
-  config.wasmUrl
-    ? new URL(config.wasmUrl, location.href)
-    : Uint8Array.fromBase64(document.getElementById("core")!.textContent!),
-  new URL(workerUrl, location.href),
-  () => {
-    performance.measure("row-worker", { start: started });
-  },
-);
 let listener: RowTransportListener;
 let socket: WebSocket | undefined;
 let ready = false;
@@ -149,8 +167,12 @@ const closeSession = async () => {
   await Promise.all([host.close(), saving]);
 };
 
+function createHost(options: ConstructorParameters<typeof BrowserHost>[0]) {
+  return startWithWorker(() => new BrowserHost(options));
+}
+
 /** The host that owns the adopted subscription and its live transport. */
-export const host = new BrowserHost({
+export const host = createHost({
   root,
   document: first.document,
   sessionId: config.session,
@@ -329,10 +351,7 @@ export const host = new BrowserHost({
     clearTimeout(retry);
     mounted.disconnect();
     removeEventListener("pagehide", closeSession);
-    worker.close();
-    for (const url of [workerUrl, config.wasmUrl]) {
-      if (url?.startsWith("blob:")) URL.revokeObjectURL(url);
-    }
+    closeWorker();
   },
   transport: firstTransport(first.request, first.first, {
     listen(target) {

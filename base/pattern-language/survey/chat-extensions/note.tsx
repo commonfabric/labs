@@ -17,8 +17,6 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import type { Private } from "./interfaces.ts";
-
 /** Readers of this note, including its presence and anchors. */
 type Readers = readonly [
   {
@@ -51,10 +49,10 @@ interface Input {
   comments: Confidential<Default<Comment[], []>, Readers>;
 
   /** Current nonempty selection, anchored when reported. */
-  selection?: PerSession<Private<TextRange>>;
+  selection?: PerSession<Confidential<TextRange, Readers>>;
 
   /** Words for the next comment. */
-  draft: PerSession<Private<Default<string, "">>>;
+  draft: PerSession<Confidential<Default<string, "">, Readers>>;
 }
 
 /** Selection against the editor’s confirmed version. */

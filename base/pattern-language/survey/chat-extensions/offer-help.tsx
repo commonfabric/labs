@@ -15,7 +15,7 @@ import {
   type Wish,
 } from "@commonfabric/pattern-language";
 
-import type { Private, ReactionInput, Team } from "./interfaces.ts";
+import type { ReactionInput, Team } from "./interfaces.ts";
 
 /** State of one offer, shared only after publication. */
 interface Input extends ReactionInput {
@@ -26,7 +26,7 @@ interface Input extends ReactionInput {
   people?: Wish<{ principal: Principal; name: string }[], "space", "people">;
 
   /** Unpublished words in the opening session. */
-  draft?: PerSession<Private<string>>;
+  draft?: PerSession<string>;
 
   /** Committed words and their author. */
   offer?: { issuer: Principal; text: string };

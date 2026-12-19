@@ -89,13 +89,16 @@ export const Task = pattern((
     <section>
       {state.participants.includes(viewer) && (
         <div>
-          {state.title} {state.due}
-          {state.assignee === viewer && <p>{state.note}</p>}
+          {state.title} {state.due === undefined ||
+              !(state.due >= -62135596800 && state.due < 253402300800)
+            ? ""
+            : new Date(state.due * 1000).toISOString().slice(0, 10)}
           {state.done
             ? <span>Done</span>
             : <button type="button" onClick={finish(state)}>Mark done</button>}
         </div>
       )}
+      {state.assignee === viewer && <p>{state.note}</p>}
     </section>
   ),
 }));

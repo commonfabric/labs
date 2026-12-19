@@ -22,6 +22,7 @@ if (
     hookSpecificOutput: {
       hookEventName: "PostToolUse",
       additionalContext:
+        "Edited pattern source " + JSON.stringify(filePath) + ". " +
         'Check the pattern entry with `deno task cf check "$space" "$entry" --first` for a new lineage. For an update, use `--revision N --lock FILE` in place of `--first`.',
     },
   }));

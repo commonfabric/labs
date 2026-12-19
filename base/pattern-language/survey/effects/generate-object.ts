@@ -34,8 +34,14 @@ function digest(payload: string) {
 
 /** Shares a repeatable model request across readers of the same response key. */
 export function generateObject(send: Send) {
-  const responses = new Map<string, Result>();
-  const current = new Map<string, string>();
+  type Generation = { result: Result };
+  const responses = new Map<string, Generation>();
+  const current = new Map<string, Generation>();
+  let bucket: number | undefined;
+
+  function read(viewer: string) {
+    return current.get(viewer)?.result;
+  }
 
   return {
     /** Tracks one subscription through edits and one-second freshness buckets. */
@@ -51,25 +57,34 @@ export function generateObject(send: Send) {
       ).join("\n");
       const payload = JSON.stringify({ ...titleRequest, prompt });
       const id = digest(payload);
-      const key = JSON.stringify([id, label, Math.floor(ms / 1000)]);
-      current.set(viewer, key);
-      if (!responses.has(key)) {
-        if (label === "private") {
-          responses.set(key, { state: "error", reason: "ceiling" });
-        } else {
-          responses.set(key, { state: "pending" });
-          send(payload, (data) => {
-            if (responses.get(key)?.state !== "pending") return;
-            responses.set(
-              key,
-              isPlainObject(data) && !Object.hasOwn(data, "error") &&
-                Object.hasOwn(data, "title") &&
-                typeof data.title === "string"
-                ? { state: "ready", title: data.title, integrity: "model" }
-                : { state: "error", reason: "decode" },
-            );
-          });
-        }
+      const now = Math.floor(ms / 1000);
+      if (bucket !== now) {
+        // Readers still subscribed to older generations retain their own results.
+        responses.clear();
+        bucket = now;
+      }
+      const key = JSON.stringify([id, label]);
+      const existing = responses.get(key);
+      if (existing) {
+        current.set(viewer, existing);
+        return id;
+      }
+      const generation: Generation = { result: { state: "pending" } };
+      responses.set(key, generation);
+      current.set(viewer, generation);
+      if (label === "private") {
+        generation.result = { state: "error", reason: "ceiling" };
+      } else {
+        send(payload, (data) => {
+          if (generation.result.state !== "pending") return;
+          const title = isPlainObject(data) && !Object.hasOwn(data, "error") &&
+              Object.hasOwn(data, "title") && typeof data.title === "string"
+            ? data.title.trim()
+            : "";
+          generation.result = title && title.split(/\s+/).length <= 3
+            ? { state: "ready", title, integrity: "model" }
+            : { state: "error", reason: "decode" };
+        });
       }
       return id;
     },
@@ -80,14 +95,11 @@ export function generateObject(send: Send) {
     },
 
     /** Reads only the current key, even when a superseded request settles late. */
-    read(viewer: string) {
-      const key = current.get(viewer);
-      return key === undefined ? undefined : responses.get(key);
-    },
+    read,
 
     /** Returns the placeholder while pending and on failure. */
     title(viewer: string) {
-      const result = this.read(viewer);
+      const result = read(viewer);
       return result?.state === "ready" && result.title
         ? result.title
         : "Untitled Chat";

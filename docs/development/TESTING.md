@@ -453,7 +453,9 @@ the package's `test` task runs in turn. What matters is that both are the same
 glob, so neither can fall behind the other. The test topology reads the second
 one to find the files the browser half runs. The package-level task remains the
 one command authors and the root workspace runner invoke, and it owns every
-step.
+step. Dashboard also sets `test.exclude` in `dashboard/deno.jsonc` so that
+direct `deno test dashboard/` runs omit the same browser files. Keep that
+pattern in sync with the task lines.
 
 The glob hands its files to `deno-web-test` in the order the shell expands
 them, which is alphabetical rather than the order anyone chose. Tests in one

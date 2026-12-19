@@ -128,7 +128,7 @@ export interface ReactionRow extends Statement {
   published: boolean;
 
   /** Draft visible in the session that opened it. */
-  openHere: PerSession<Private<Default<boolean, false>>>;
+  openHere: PerSession<Default<boolean, false>>;
 
   /** Filled in the same event that reserves the row. */
   reaction?: InstanceRef<Reaction>;

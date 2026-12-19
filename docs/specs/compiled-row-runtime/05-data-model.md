@@ -16,6 +16,58 @@ How an author declares these things is in
 
 ## Design
 
+### Values and absence
+
+A value can be stored, returned or passed to another pattern. A missing
+lookup result describes absence. A record or array cannot store absence.
+The following cases use an optional, nullable string field called `note`.
+
+| Stored record | Read of `note` | `note ?? "fallback"` | Key present |
+| --- | --- | --- | --- |
+| `{}` | `undefined` | `"fallback"` | No |
+| `{"note":null}` | `null` | `null` | Yes |
+| `{"note":""}` | `""` | `""` | Yes |
+
+- **DATA-7.** The only stored empty value is `null`. A field's presence
+  is independent of its value. The absence of the row itself is distinct
+  from an existing row with no fields present. An update can omit a
+  field, remove it or write a value. The plan, wire and store preserve
+  these distinctions. A grouping or distinct key used in a cause
+  (DATA-17) encodes presence separately so that absence, `null` and
+  an empty string never share an identity. See LANG-96 for authoring,
+  CORE-105 for execution and STORE-81 for the layout.
+
+### Value equality and keys
+
+A stored number retains the sign of zero (CORE-83). Comparison uses
+the rule for the operation. For example, setting the key `-0` and
+then the key `0` replaces one entry in place. Storing `-0` as the
+entry's value preserves its sign. Inspecting a key must leave the
+original operand intact.
+
+| Operation on two numbers | `0` and `-0` | Two NaNs |
+| --- | --- | --- |
+| Strict equality or `indexOf` | Equal | Unequal |
+| `includes`, Map and Set keys, grouping and distinct values | Equal | Equal |
+| Numeric index order (CORE-91) | Tie | Tie |
+| Canonical binary64 payload (CORE-83) | Different | Same canonical NaN |
+
+The key comparison in the second row is SameValueZero. Apply it at
+every depth of an admitted key. A record compares its field identifiers
+and values, an array its elements in order, and a tagged union its tag
+and payload. Values of different kinds stay distinct. A row reference
+compares by identity. Labels affect who can observe the comparison
+and its result under [Labels and policy](08-labels-and-policy.md).
+They do not make equal key contents distinct. A change of label still
+requires reevaluating access.
+
+The same comparison governs an indexed lookup and a scan over the
+same keys. A grouping value used in a cause (DATA-17) must have one
+encoding for equal keys. This normalization applies only to the key.
+A decoder must preserve every distinction carried by the declared
+value type, including signed zero and unpaired UTF-16 surrogates. A
+lossy display representation cannot serve as the input for replay.
+
 ### Entities and rows
 
 An _entity_ is an identity and nothing else. Its content is rows that name
@@ -64,14 +116,6 @@ row it belongs to ([State owned by a row](#state-owned-by-a-row)).
   says, where it declares a policy of its own or a view selects or orders
   on it, and its path, such as `address.street`, names it in the lock. A
   nested record none of whose fields does either is one field.
-- **DATA-7.** A field's type distinguishes three things: a field that holds
-  no value, a field that holds a value, and, in an update, a field the update
-  does not mention. A read of a row that does not exist is a fourth thing,
-  and it is not a row of empty fields. A field has one way of holding no
-  value (LANG-96). `null` is not it and is never stored in a field. A
-  grouping value or a distinct value that is part of a cause (DATA-17) may
-  be "no value", which has its own canonical encoding there, and is never
-  `null`.
 - **DATA-56.** Creating a row always creates a new row. No operation creates
   a row at an identifier a caller chooses, so a create cannot replace a row
   that exists. Creating and updating are separate operations, and an update
@@ -748,18 +792,17 @@ they typed.
 - **T-DATA-13. Scopes.** Two tabs of one user and a second user: a draft
   stays in its session, a preference follows its user across a reopen, and a
   shared change reaches both users.
-- **T-DATA-14. Three kinds of nothing.** A field holding no value, a field
-  holding zero or the empty string, a field an update omits, and a row that
-  does not exist are told apart through an outer join and through a handler.
-  A row created with a field left out and one created with it as
-  `undefined` are the same, and an update that gives `undefined` empties a
-  field that an update leaving it out does not touch. Rows with no value
-  in the order key come last ascending and descending, through an index
-  and through the recomputing evaluator. Two rows with no value in a field
-  join on it and fall in one group. A response with a JSON null and one
-  with the key missing decode to `null` and `undefined`, and a declared
-  type that allows neither refuses both. A row type that includes `null`
-  does not compile.
+- **T-DATA-14. Presence and nullability.** Round-trip the three records
+  in [Values and absence](#values-and-absence) through a plan, the
+  wire, SQLite and replay. Check their keys, lookup results and lazy
+  defaults. Check zero and false separately. Preserve the distinction
+  through joins, grouping and identity derivation. An omitted update
+  preserves a present null. Clearing the field removes it. A missing row
+  stays distinct from a row missing the field. Reject missing required
+  fields and nulls in nonnullable fields. Check that absent expressions
+  add no record field or array element and that nulls survive both.
+  Absent order keys sort last in both directions in indexed and
+  recomputed results.
 - **T-DATA-15. Sites are independent.** Adding an allocation at another site
   of a handler leaves the identifiers minted at the first site unchanged.
   Reordering a list keeps each element's identifier and state.

@@ -160,14 +160,14 @@ struct Packed<'a> {
   types and offsets. A row names its layout, so a decoder finds a field by
   its identifier through the layout and walks no schema. A change that adds
   a field adds a layout and rewrites no row.
-- **STORE-81.** A field that holds no value is SQL `NULL` in a column of
-  its own and a cleared presence bit in the packed column, at every depth
-  of a nested record. Nothing else is stored as `NULL` in a field's
-  column, so `NULL` there always means no value. A key-encoded column of a
-  field a view orders on is never `NULL`: a row with no value has the
-  key's leading mark (CORE-91), so the index holds it and a window reads
-  it last. An opaque value is stored as its bytes, whatever `null` it
-  holds inside.
+- **STORE-81.** SQL `NULL` in a field column and a cleared presence bit
+  in a packed record mean absence. A present `null` uses a non-NULL
+  encoding with a distinct value tag and a set presence bit in a packed
+  record. Apply this rule at every nesting depth. Key columns preserve
+  the distinction even for a missing field (CORE-91). A reader uses
+  the row's layout version when interpreting presence. An upgrade
+  preserves missing fields as absent and never reinterprets their
+  encodings as present nulls. An opaque value retains its bytes.
 - **STORE-78.** A row is not limited to scalar fields. A nested record
   that is one field (DATA-68) is stored as one value in the packed column,
   and so is a tagged union and an array of values. A nested field with an
@@ -185,7 +185,10 @@ struct Packed<'a> {
   row's large value. An operator that reads the field reads the bytes from
   `blobs`, and the space keeps the values read most recently in a cache
   that is counted against its memory budget (STORE-84). No pattern, query,
-  or client can ask whether a hash is present.
+  or client can ask whether a hash is present. The address identifies the
+  exact stored bytes. A store upgrade keeps those bytes readable under the
+  original address for as long as a row, index or retained log entry refers
+  to them. This includes the prior value of a deleted row.
 - **STORE-82.** A bundle is stored as its canonical encoding and its
   modules, each a value in `blobs` under its hash, whatever its length. A
   module that two bundles list is stored once, and it is counted as held
@@ -429,6 +432,10 @@ keeps.
 - **STORE-71.** Each event's entry names the hash of the plan it ran under,
   so a replay runs each event under the plan it had, across a plan upgrade
   ([Lifecycle and migration](13-lifecycle-and-migration.md), LIFE-13).
+  For the retained replay window, an upgrade must preserve the ability to
+  decode and execute each referenced plan under its recorded hash. If it
+  cannot, it must refuse the upgrade before committing any changes. A
+  recompile from the same source cannot substitute a different plan hash.
 - **STORE-72.** A batch admitted behind a fence records its remote basis,
   in the batch's own transaction. Nothing of a batch is released before the
   batch is durable (XSPACE-12).
@@ -952,7 +959,9 @@ after the database is closed and reopened.
   other row's large value, and after the row is removed and the history is
   trimmed the file returns to a stated size. In paired worlds that differ
   only in whether a withheld row holds the same bytes, every observation
-  of a viewer is the same.
+  of a viewer is the same. After a store format upgrade, resolve the plan
+  by the hash in the deletion event and rewind to the preceding batch.
+  Check the original plan bytes, large value and logged blob address.
 - **T-STORE-25. Edits of a text field.** After a crash at each step of a
   commit that holds edits, the text, the version, the kept edits, and the
   anchors agree with each other and with the batch log. Fifty edits to one

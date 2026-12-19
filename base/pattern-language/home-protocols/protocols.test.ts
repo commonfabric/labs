@@ -606,6 +606,7 @@ impl<'a> Pattern<'a> {
             .find(|v| v.name.current == Text::from(verb))
             .unwrap()
             .handler;
+        assert_eq!(self.plan.interface.sender_handlers.contains(&handler), verb == "deliverOffer");
         let target = EventTarget { instance: [5; 32], handler: handler.0, owning_row: None };
         let event = match events.admit(actor, target, Some(id.to_vec()), 42, 42).unwrap() {
             Admission::New(event) => event,
@@ -643,6 +644,19 @@ impl<'a> Pattern<'a> {
 
     fn read(&mut self, home: &SpaceInstance, view: &str) -> String {
         let frame = self.first(home, [5; 32], view);
+        if view == "activeOffers" {
+            let relation = RelationId(self.lock.relations.active["entry#Home.offers"]);
+            return frame.iter().map(|delta| {
+                let Delta::Insert { row, record, .. } = delta else { panic!() };
+                let key = RowKey { relation, id: *row };
+                let Value::Record(fields) = &*record.value else { panic!() };
+                assert_eq!(fields.len(), self.lock.fields[&relation.0].active.len());
+                for (&id, value) in fields {
+                    assert_eq!(value.value, self.world.rows[&key].fields[&FieldId(id)].value);
+                }
+                self.describe_row(home, &key)
+            }).collect::<Vec<_>>().join(",");
+        }
         let [Delta::Insert { record, .. }] = frame.as_slice() else { panic!() };
         let Value::Record(fields) = &*record.value else { panic!() };
         match &*fields.values().next().unwrap().value {
@@ -655,36 +669,40 @@ impl<'a> Pattern<'a> {
                         other => other,
                     };
                     let Value::Reference(Reference::Row(key)) = value else { panic!() };
-                    let row = &self.world.rows[key];
-                    let mut values = vec![];
-                    for (name, &id) in &self.lock.fields[&key.relation.0].active {
-                        let datum = &row.fields[&FieldId(id)];
-                        let label = self.labels.resolve(&datum.label).unwrap();
-                        assert!(self.viewer("owner").clearance().allows(label));
-                        let issuer = self.viewer("issuer");
-                        assert!(
-                            home.check_row_read(
-                                ISSUER,
-                                RowViewer { user: "issuer", clearance: issuer.clearance() },
-                                Some(label)
-                            )
-                            .is_err()
-                        );
-                        let value = match &*datum.value {
-                            Value::Principal(s) | Value::Text(s) => {
-                                String::from_utf16(&s.to_utf16()).unwrap()
-                            }
-                            Value::Number(n) => f64::from_bits(n.bits()).to_string(),
-                            _ => panic!(),
-                        };
-                        values.push(format!("{name}={value}"));
-                    }
-                    values.join(" ")
+                    self.describe_row(home, key)
                 })
                 .collect::<Vec<_>>()
                 .join(","),
-            _ => panic!(),
+            _ => panic!("Unexpected projection for {view}"),
         }
+    }
+
+    fn describe_row(&self, home: &SpaceInstance, key: &RowKey) -> String {
+        let row = &self.world.rows[key];
+        let mut values = vec![];
+        for (name, &id) in &self.lock.fields[&key.relation.0].active {
+            let datum = &row.fields[&FieldId(id)];
+            let label = self.labels.resolve(&datum.label).unwrap();
+            assert!(self.viewer("owner").clearance().allows(label));
+            let issuer = self.viewer("issuer");
+            assert!(
+                home.check_row_read(
+                    ISSUER,
+                    RowViewer { user: "issuer", clearance: issuer.clearance() },
+                    Some(label)
+                )
+                .is_err()
+            );
+            let value = match &*datum.value {
+                Value::Principal(s) | Value::Text(s) => {
+                    String::from_utf16(&s.to_utf16()).unwrap()
+                }
+                Value::Number(n) => f64::from_bits(n.bits()).to_string(),
+                _ => panic!(),
+            };
+            values.push(format!("{name}={value}"));
+        }
+        values.join(" ")
     }
 
     fn first(&mut self, space: &SpaceInstance, instance: [u8; 32], view: &str) -> Vec<Delta> {
@@ -894,12 +912,9 @@ fn main() {
             ["read", view] => directory.read(&home, view),
             [verb @ ("acceptOffer" | "dismissOffer"), event] => {
                 let rel = RelationId(lock.relations.active["entry#Home.offers"]);
-                let Value::Array(pending) = directory.project("activeOffers", "owner") else {
-                    panic!()
-                };
-                let [offer] = pending.as_slice() else { panic!() };
-                let Value::Reference(Reference::Row(row)) = &*offer.value else { panic!() };
-                assert_eq!(row.relation, rel);
+                let pending = directory.first(&home, [5; 32], "activeOffers");
+                let [Delta::Insert { row: id, .. }] = pending.as_slice() else { panic!() };
+                let row = &RowKey { relation: rel, id: *id };
                 directory.send(
                     &mut events,
                     &home,

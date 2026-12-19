@@ -209,6 +209,12 @@ describe("parity-browser", { ignore: unitOnly }, () => {
             await alice.commit(() =>
               input.press("Enter")
             );
+            // A draft update can have its own receipt. Wait for the option
+            // on the other connection before entering another title or reloading.
+            await bob.page.getByRole("heading", {
+              name: choice,
+              exact: true,
+            }).waitFor();
           }
           for (const viewer of viewers) {
             await viewer.reload();

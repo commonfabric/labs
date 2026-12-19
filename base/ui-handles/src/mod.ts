@@ -43,8 +43,14 @@ export function componentHost(
 ): ComponentHostServices {
   return {
     follow(source, apply) {
-      apply(source.read());
-      return source.subscribe(apply);
+      const stop = source.subscribe(apply);
+      try {
+        apply(source.read());
+        return stop;
+      } catch (error) {
+        stop();
+        throw error;
+      }
     },
     listen(type, target, decode) {
       const listener = (event: Event) => target.send(decode(event));

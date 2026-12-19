@@ -478,6 +478,11 @@ operators("array", [array, "times two"], {
   map: () => array.map((n) => n * 2),
   "Array.from": () => Array.from(array, (n) => n * 2),
 });
+const emptyNumbers: number[] = [];
+operators("array", [emptyNumbers, "sum", 0], {
+  reduce: () => emptyNumbers.reduce((a, n) => a + n, 0),
+  reduceRight: () => emptyNumbers.reduceRight((a, n) => a + n, 0),
+});
 operators("array", [array, "sum", 0], {
   reduce: () => array.reduce((a, n) => a + n, 0),
   reduceRight: () => array.reduceRight((a, n) => a + n, 0),
@@ -708,6 +713,18 @@ operators("set", [values, 1], {
   },
 });
 add("set", "add", [values, 3], () => [...new Set(values).add(3)]);
+
+// A duplicate key replaces its value in place. Iteration exposes positive
+// zero even when the first key was negative zero.
+const numericKeys = [-0, NaN, 0, NaN];
+const keyed = numericKeys.map((key, index) => [key, index] as const);
+add("map", "iteration", [keyed], () => [...new Map(keyed)]);
+add("set", "iteration", [numericKeys], () => [...new Set(numericKeys)]);
+for (const key of [0, NaN]) {
+  add("map", "get", [keyed, key], () => new Map(keyed).get(key));
+  add("set", "has", [numericKeys, key], () => new Set(numericKeys).has(key));
+}
+
 add(
   "json",
   "parse number array",

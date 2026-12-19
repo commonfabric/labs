@@ -8,5 +8,5 @@
     "required": ["title"],
     "type": "object"
   },
-  "system": "Generate at most a 3-word title based on the following content, respond with NOTHING but the literal title text."
+  "system": "Return a JSON object with a title field containing one to three words about the following content."
 }

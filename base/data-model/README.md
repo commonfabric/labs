@@ -1,8 +1,8 @@
 # `@commonfabric/data-model`
 
 The fabric value model: the `FabricValue` types, and the codecs, hashing,
-comparison, cloning, and debug rendering that operate on them. The normative
-description is the formal spec, starting at
+comparison, cloning, and debug rendering that operate on them. For the design of
+this package, see the archived specification starting at
 [`1-fabric-values.md`](../../docs/history/specs/space-model-formal-spec/1-fabric-values.md).
 
 ## Every exported class is frozen
@@ -46,17 +46,16 @@ Two things follow for a class written here:
 
 ## Size guarantees
 
-The format has an implementation state how large a value it guarantees to
-handle, by eight measures, each guarantee at least a floor the format sets
-([`3-json-encoding.md`](../../docs/history/specs/space-model-formal-spec/3-json-encoding.md)
-Section 12). This package encodes, decodes, hashes and compares any value within
-the figures below. Past one, it may refuse a value or may handle it. The figures
-for a registered symbol's key and for a record key are also the format's limits,
-which this package's JSON codec enforces: it neither writes nor reads a longer
-key. A value holding one is still a value, which hashes, compares and crosses a
-realm; it has no `fvj1:` text. Most of the other figures are set by the host
-rather than by a check in this package's code, and each says where its bound
-comes from.
+The
+[archived JSON specification](../../docs/history/specs/space-model-formal-spec/3-json-encoding.md)
+defines eight size measures in Section 12. This package encodes, decodes, hashes
+and compares any value within the figures below. Past one, it may refuse a value
+or may handle it. The figures for a registered symbol's key and for a record key
+are also the format's limits, which this package's JSON codec enforces: it
+neither writes nor reads a longer key. A value holding one is still a value,
+which hashes, compares and crosses a realm; it has no `fvj1:` text. Most of the
+other figures are set by the host rather than by a check in this package's code,
+and each says where its bound comes from.
 
 - **Arrays:** 2^26 (67,108,864) elements. An array of that length is within it
   even when every element is a hole: `fvj1:[{"/hole":67108864}]` decodes, and

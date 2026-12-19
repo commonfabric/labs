@@ -1,0 +1,177 @@
+# Compiled-row cutover
+
+**Hold the merge and the Topics transfer.** Estuary is writable and remains
+the source of truth for discussions. The compiled-row CLI defaults to
+Watershed. Do not use that default for live discussion until the transfer
+is verified.
+
+[Implementation PR #10529](https://github.com/commonfabric/labs/pull/10529)
+lands the runtime and the [specification](../specs/compiled-row-runtime/README.md)
+together on `main`. The owner makes the final merge. Update this checklist
+when a gate changes and record the revision for each new measurement.
+
+## Launch status
+
+Checkpoint on December 19, 2026 at `c65696e5df` on `compiled-row/v2`.
+Checks on this revision do not cover follow-up patches.
+
+- [x] Integrate the shared space engine, unified profiles, links, `once()`,
+      `agent()`, the Rust harness and the browser client. Keep the Deno
+      FUSE mount. Keep `patterns-legacy/` outside live pattern checks.
+      The [iframe bundle gate](../../tasks/test-topology/gates.ts) covers
+      two examples and six showcases.
+- [x] Meet the warm FabriChat send target on Watershed. The 100-message
+      Chrome room measured 42.65 ms against 50 ms at `586c5bac2b`.
+      Keep both durability barriers in the harness. The 100-session
+      [AGENT-46](../specs/compiled-row-runtime/29-harness-targets-and-conformance.md)
+      target is 12 ms median and 20 ms p95.
+- [x] Deploy Watershed, verify discovery and exercise a private counter
+      through the CLI and Chrome with the same key. Watershed allows 1,000
+      owned spaces by default under [infra #5266](https://github.com/commonfabric/infra/pull/5266).
+      Other deployments keep their own limits.
+- [x] Allocate the [permanent Topics board](../../tasks/topics/board.ts)
+      and verify public write permission. The destination was empty at
+      verification. Preserve its address, signer and deployment identity.
+- [ ] Complete review on #10529. The checkpoint has 115 unresolved threads
+      (113 Cubic, two Codex), including 52 on outdated lines. Verify each
+      against the final tree and record the disposition on GitHub. Require
+      zero unresolved threads.
+- [ ] Verify [chat extension publication](../../base/pattern-language/survey/chat-extensions/NEEDS.md#session-drafts-and-publication)
+      through the signed server. Refuse any private-to-shared write
+      without an approved release. The text entered for publication in
+      OfferHelp and Quote uses the space policy and session scope (DATA-67).
+      Note drafts and selections use the Note's reader policy. Keep personal
+      search and hide state private. Check Note editor delivery, the
+      unavailable message for a nonreader and atomic reaction publication
+      with a captured verb (CORE-102).
+- [ ] Check cold startup separately from warm sends. Record first WASM
+      delivery and first interactive screen for Lunch Poll and Topics.
+      A single sample cannot establish CLIENT-61's proposed 150 ms p95.
+      Report the 250,000-byte compressed WASM and 470,000-byte combined
+      budgets even when the size checks only warn. Track CORE-17 until the
+      bundle fits or the specification records an exception.
+- [ ] Refresh against `main`, verify the scope of any `base/ci/` changes,
+      run the repository and Rust gates, and check all workflows on the
+      candidate commit. Verify the published revision on Watershed, repeat
+      the smoke test and check CFS against that Labs revision, including
+      `runtime/client` imports, profile lookup, delegated devices and Loom
+      panels. Keep the pattern evaluation curriculum running against it.
+
+## Topics transfer (paused)
+
+Only Topics is in scope before the merge. Wait for explicit authorization
+to freeze or copy. A rehearsal dump is unsuitable for the final transfer.
+
+1. Check destination identity, contents and permissions again. Stop on any
+   unexpected rows. Take a restorable backup, save the complete Estuary
+   access list and verify the operator can restore it. Prevent concurrent
+   destination writes during import.
+2. Once authorized, freeze Estuary writes, verify the freeze and take a
+   fresh export. Record a manifest including removed entries, authors,
+   timestamps, topic numbers, replies, links and mentions. Keep dumps,
+   signing material and access lists outside the repository.
+3. Import in source order. Split long text at safe boundaries within the
+   95,000 UTF-16 unit limit and batch at most eight mentions. On resume,
+   reconcile committed source IDs before retrying any batch.
+4. Compare the complete manifest and reconstructed text. Check for gaps
+   and duplicates and read representative threads through the Topics CLI.
+   Rehearsal counts for comparison only were 4,732 topics, 15,272 comments
+   (five removed), 4,269 links (25 removed) and 2,323 mentions.
+5. On failure, stop importing, isolate the partial destination, restore and
+   verify the original Estuary access list and reconcile before retrying.
+   On success, verify the public writer grant on Watershed and read-only
+   access on Estuary. Keep a single writable source of truth.
+6. Report the revision, checks, reviews, deployment, transfer reconciliation
+   and rollback readiness to the owner. Wait for the owner to merge.
+   Announce the move only after verification.
+
+## First work after the merge
+
+- [ ] Close [#10481](https://github.com/commonfabric/labs/pull/10481)
+      once its changes are on `main`. Retarget the open children
+      [#10531](https://github.com/commonfabric/labs/pull/10531) and
+      [#10570](https://github.com/commonfabric/labs/pull/10570) to `main`
+      and review their resulting diffs.
+- [ ] Before growing the store, settle the first three format questions
+      below. Rehearse an upgrade of a populated Home space through the
+      `chatProfiles` to `personas` change (PLAN-11). Watershed starts
+      from fresh state. Its successful startup gives no evidence that
+      existing spaces upgrade safely.
+- [ ] For each remaining space, inventory owners, grants, links and
+      schemas. Restore a backup in isolation, rehearse the migration,
+      compare data and permissions and test rollback before scheduling
+      its switch. Keep the source available until acceptance.
+- [ ] Retire automatic pattern-index sync at cutover. Manual sharing in
+      [#10639](https://github.com/commonfabric/labs/pull/10639) covers
+      individual shares. Follow the [compiled publisher plan](compiled-row-index-publishing.md)
+      before enabling automatic publication again.
+
+### Value model and stored data
+
+Track all nine review topics from [the spec review](https://github.com/commonfabric/labs/pull/10481).
+The first three affect stored data and identifiers. Require migration
+fixtures and agreement across Rust, the browser and the authoring tools.
+
+1. [ ] Distinguish instants, calendar days and both duration units
+       (LANG-100). Check decoding and define how to migrate unitless numbers.
+2. [ ] Implement [DATA-7](../specs/compiled-row-runtime/05-data-model.md#values-and-absence)
+       and LANG-96. Store `null` as a present value. Preserve absent fields
+       on upgrade. Check optional and nullable declarations independently
+       through compilation, the wire, SQLite, identity keys and replay.
+       Include the lazy fallback in the plain evaluator and compiled tests.
+3. [ ] Specify extensible value encoding and content identity, including
+       policy digests (PLAN-56, STORE-76). Share vectors. Preserve the exact
+       bytes and addresses used by retained plans and blobs, including
+       deleted values required for rewind. Test replay across upgrades and
+       refusal before commit when a required decoder is unavailable.
+4. [ ] Apply the [key comparison](../specs/compiled-row-runtime/05-data-model.md#value-equality-and-keys)
+       in plain evaluation (LANG-2). Reconcile compound keys with the
+       operation library's scalar input restriction. Replay the Map and
+       Set vectors in native and WebAssembly builds.
+5. [ ] Match engine immutability in the JavaScript reference evaluator (LANG-5).
+6. [ ] Round-trip nonfinite numbers, signed zero, large integers, text,
+       bytes and references through the native client (CONN-2).
+7. [ ] Complete the value inventory in module 05 with per-type encodings,
+       limits and handling of unknown types.
+8. [ ] Cover every admitted order key with comparisons across scans,
+       indexes and windows, including ties and missing fields (CORE-91).
+9. [ ] Specify mixed sends, verb failure details and result checking for
+       `once<Result>` across patterns (CORE-102, LANG-136).
+
+### Security, parity and performance
+
+- [ ] Specify explicit declassification through a trusted action with
+      self-certification initially. Bind the reviewed value, source version,
+      issuer, session and destination audience to one gesture. Refuse replay
+      or a changed value or audience. Require the CFC specification and
+      proof before implementation. Gesture endorsement alone grants no
+      release of personal data. LABEL-94 covers pattern references.
+
+- [ ] Finish [#10614](https://github.com/commonfabric/labs/pull/10614)
+      and topic 4583. Audit component events outside the reviewed list,
+      test initial toggle state for leaks and derive argument labels on the
+      server independently of browser claims.
+- [ ] Reconcile CFC coverage against the [conformance statement](../specs/compiled-row-runtime/conformance-statement.md).
+      Check exchange rules and witnesses, confidentiality atoms, disclosure
+      and prompt influence, mailbox and record labels, sub-agent dialog
+      ceilings, protected writes and the eleven browser suites. Record an
+      equivalent test or an explicit gap for each.
+- [ ] Resolve pending rulings in batches. Run `deno task check-ruling-markers`
+      and review the decisions alongside the tests. The checkpoint has 235
+      sites across 70 requirements. Include successor trust and follow
+      policy before enabling new defaults.
+- [ ] Verify Rust harness parity for browsing release rules, signed-in
+      reads and job-started runs (#10528, #10554, #10569). Check the Home
+      activity key and defaults (#10507) and the Message@1 tag reservation
+      (#10572). Evaluate sign-in and recovery beyond key files and device
+      linking.
+- [ ] Rerun the [mail workload](../../runtime/core/workloads/mail/README.md)
+      on Watershed at 215,000 and one million messages. At one million,
+      improve bulk writes from 120 toward 400 rows/s and restart reads
+      from 42.7 and 45.1 ms toward 15 ms. Compare indexed reads, search
+      and writes with same-run SQLite measurements. Measure server handoff
+      p95 directly against 10 ms. The 29.54 ms client receipt includes
+      transport.
+- [ ] Measure Rust cache reuse, test scheduling and binary builds across
+      browser tests. Compare cold and warm CI wall time on the same test
+      selection and verify that each browser still gets isolated state.

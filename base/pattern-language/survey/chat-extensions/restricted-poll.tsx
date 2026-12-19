@@ -79,6 +79,8 @@ export const RestrictedPoll = pattern(
     const next = ranked.at(1)?.count ?? 0;
     const summary: Confidential<string, Readers> = first === undefined
       ? "No choices"
+      : ranked.length === 1
+      ? `${first.choice.name}: ${first.count}`
       : first.count === next
       ? `Tied at ${next}`
       : `${first.choice.name} leads, ${first.count} to ${next}`;

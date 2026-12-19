@@ -53,14 +53,24 @@ async function observe(page: Page, selector: string, absent = false) {
   );
 }
 
+/** Checks literal canaries in binary and UTF-16 payloads at either byte alignment. */
+export function contains(frame: Uint8Array, canary: string) {
+  return ["utf-8", "utf-16le", "utf-16be"].some((encoding) =>
+    [0, 1].some((offset) =>
+      new TextDecoder(encoding).decode(frame.subarray(offset)).includes(canary)
+    )
+  );
+}
+
 /** Uses the native browser entry with the prebuilt Wasm core. */
-async function editor(
+export async function mountSurvey(
   page: Page,
   person: Person,
   identity: string,
   space: string,
   source: string,
   wasm: string,
+  onFrame?: (bytes: Uint8Array) => void,
 ) {
   const errors: string[] = [];
   const edits: number[] = [];
@@ -81,6 +91,11 @@ async function editor(
   });
   page.on("websocket", (socket) => {
     sockets.push(socket);
+    if (onFrame) {
+      socket.on("framereceived", ({ payload }) => {
+        if (typeof payload !== "string") onFrame(new Uint8Array(payload));
+      });
+    }
     socket.on("framesent", ({ payload }) => {
       if (typeof payload === "string") {
         throw new Error("Expected binary editor traffic");
@@ -110,6 +125,25 @@ async function editor(
   await page.setContent(
     '<!doctype html><link rel="icon" href="data:,"><main id="app"></main><script type=module src="/main.js"></script>',
   );
+  return { page, errors, edits, sockets, navigations: () => navigations };
+}
+
+async function editor(
+  page: Page,
+  person: Person,
+  identity: string,
+  space: string,
+  source: string,
+  wasm: string,
+) {
+  const mounted = await mountSurvey(
+    page,
+    person,
+    identity,
+    space,
+    source,
+    wasm,
+  );
   const content = page.locator("cf-code-editor textarea");
   const confirmed = async (version: number) => {
     await observe(
@@ -131,14 +165,10 @@ async function editor(
       input.setSelectionRange(from, to);
     }, { from, to });
   return {
-    page,
+    ...mounted,
     content,
-    edits,
-    sockets,
-    errors,
     confirmed,
     select,
-    navigations: () => navigations,
   };
 }
 

@@ -134,7 +134,7 @@ pub async fn run(root: &Path, connector: &mut ModelConnector, approved: &mut Vec
     let digest = request_digest(SINK, b"small", &payload);
     assert_eq!(
         hex(&digest),
-        "2489972130c68eba8933a3375aa4873ed08f93785eea74ff3b65bf98ddea2b5a"
+        "83a1fa5d0dd3fda05ccaa346bd11b786cc7bf146a691e4369bd1becb0d631bd3"
     );
     title
         .rule

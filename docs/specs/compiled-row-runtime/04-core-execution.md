@@ -598,7 +598,7 @@ a defect.
 
 ### The operation library
 
-The language keeps the meaning its source has as JavaScript (D3). The
+The language follows JavaScript with the exceptions in LANG-2. The
 `oplib` crate implements each operation of the language's standard library
 table in [Pattern language](02-pattern-language.md) with that meaning, for
 both builds. An operation the library does not implement with its own
@@ -672,24 +672,27 @@ then evaluated as something else.
 
 **Ordering.**
 
-- **CORE-91.** Each type has one total order, used by sorting, by windows,
-  and by index keys: numbers by value with not-a-number last and the two
+- **CORE-91.** Each orderable type has one total order for index keys
+  and windows. Ties follow [value equality and keys](05-data-model.md#value-equality-and-keys).
+  Compare numbers by value with not-a-number last and the two
   zeros equal, strings by code point, integers and decimals by value, and
   false before true. Rows that are equal in every order key are ordered by
   their identifier's bytes, which is deterministic and carries no meaning.
-  Sorting is stable. A field that holds no value comes after every value
+  An explicit comparator instead preserves input order on ties. An
+  optimization that uses an index must reproduce that order, including
+  ties due to a comparator returning NaN. An optional field that is
+  absent comes after every value
   of its type, in an ascending sort and in a descending one, as
   `toSorted` places `undefined` whatever its comparator. An index key
   therefore holds a leading mark that puts the rows with no value in a
   range of their own, which a window reads last in either direction.
-  `null` has no place in an order: an order key, a grouping value, an
-  index key, and a distinct value are stored types and never hold it
-  (LANG-96), and ordering by an expression whose type includes `null` is a
-  compile error.
-- **CORE-105.** A value in the function representation has one of two
-  empty tags, `undefined` or `null`, and they are different values with
-  different canonical encodings. A field of a row has no tag for `null`:
-  its layout holds a value or a mark that it has none.
+  A nullable expression needs an explicit order key. Narrow it first
+  or map `null` to an orderable value. Grouping and distinct keys can
+  carry `null` directly and distinguish it from absence (DATA-7).
+- **CORE-105.** The function representation distinguishes absence, a
+  present `null` and a call that returns no payload (`Unit`). Only
+  `null` can occupy a field as an empty value. A decoder preserves
+  presence separately from the value tag, including in nested records.
 
 **Data that changes.** Calendar and time zone operations, where the
 language has them, read a snapshot of the time zone database whose hash is
@@ -877,7 +880,10 @@ which CORE-20, CORE-21, and CORE-61 remove.
   per installation. A regular expression is compiled once per installation,
   counted.
 - **T-CORE-11. Operation library.** Every operation passes its vectors in
-  both builds. A plan that uses an operation or a property escape the
+  both builds. Insert both signs of zero and repeated NaNs into a Map
+  and a Set. Verify lookup, iteration order, the retained key and the
+  last value. Repeat the comparison on nested keys in the interpreters.
+  A plan that uses an operation or a property escape the
   library does not implement is rejected.
 - **T-CORE-12. Bytes at the boundary.** Strings that begin with a byte-order
   mark, hold an unpaired surrogate, or hold a character outside the basic

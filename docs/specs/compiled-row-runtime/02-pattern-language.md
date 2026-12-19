@@ -39,13 +39,17 @@ one of the four rules below requires it.
   is an ordinary expression over collections. Its value is what that
   expression gives when it is run as plain JavaScript over arrays of the
   rows the viewer may read. The engine may evaluate it another way, and
-  every such way is an optimization that gives the same value. Two things
-  differ from what an unmodified JavaScript engine gives, and the
-  plain-evaluation harness models both. A strict row-set read (LANG-29)
+  every such way is an optimization that gives the same value. The
+  plain-evaluation harness models the following differences from
+  JavaScript. A strict row-set read (LANG-29)
   from which a contributor is withheld is a refusal, and not the value over
   the rows that remain, so the harness is given the withheld contributors
   as well. A comparison of two strings with `<` follows LANG-75 and not the
   order of UTF-16 code units, so the harness supplies that comparison.
+  Literal construction and `??` distinguish absence from `null` (LANG-96).
+  Where a compound key is admitted, compare its
+  [contents](05-data-model.md#value-equality-and-keys) independently
+  of the JavaScript object that represents it.
 - **LANG-3. The system mints identity** (D5). An author declares no key
   field and builds no key. A value that a person or a client can type is
   never an identity.
@@ -309,46 +313,40 @@ State is declared by TypeScript types, and by nothing else.
   with `get()`, writes it with `set(value)`, and passes or returns the
   reference, which is how a pattern exports a field that a reader may
   write (LANG-85).
-- **LANG-17.** The types keep four things apart. A row that does not exist
-  is `undefined` where a row was looked for. A field that holds no value is
-  a field whose type includes `undefined`, and it reads as `undefined`. A
-  field left out of an update is not changed by the update. A field that
-  holds zero, `false`, or the empty string holds a value.
-- **LANG-96.** There is one empty value, `undefined`. A field that may
-  hold no value is written `note?: string` or `note: string | undefined`,
-  and the two mean the same. `null` is not a value of stored state: a row
-  type, a nested record in a row, an input, an output, an event's type,
-  and a query's parameters do not include `null`, and one that does is a
-  compile error that names the field and offers `| undefined`. An element
-  of a stored array is always a value, so its type includes neither
-  `undefined` nor `null`.
-- **LANG-97.** `null` is a value only in data from outside. The declared
-  type of a decoded value, of a connector's response, and of a request's
-  payload may include `null`, because JSON has it, and an opaque value
-  keeps whatever it held. In a handler and in a derived value such a
-  `null` is an ordinary JavaScript value, distinct from `undefined`:
-  `=== null`, `??`, and `?.` do what they do in JavaScript. To store it,
-  the code maps it to a value or to `undefined`, as `price ?? undefined`
-  does. A decoder gives `undefined` for a missing key where the declared
-  type allows it, gives `null` for a JSON null where the declared type
-  allows it, and refuses the input in every other case. It never turns
-  one into the other.
-- **LANG-98.** Two fields that both hold no value are equal under `===`,
-  as two `undefined` values are in JavaScript, in a filter, in a join's
-  condition, and in a grouping. The engine does not use SQL's comparison
-  with NULL, under which they would not be.
+- **LANG-17.** A lookup of a missing row, a missing key, an index past
+  the end or a search with no match produces absence. TypeScript reads
+  this result as `undefined`. A field with the value `null` is present,
+  just as a field holding zero, `false` or the empty string is present.
+- **LANG-96.** [DATA-7](05-data-model.md#values-and-absence) defines
+  `null` as the only storable empty value. Optionality and nullability
+  are independent. A field declared `note?: string` may be absent. A
+  field declared `note: string | null` must be present. A field declared
+  `note?: string | null` permits both. In a field declaration,
+  `T | undefined` means the field is optional. No stored type admits an
+  `undefined` element. In a record or array literal an expression that
+  produces absence contributes no entry. A search result of absence
+  followed by `??` evaluates its fallback. A result of `null` keeps
+  `null` and does not evaluate the fallback, even for decoded data.
+- **LANG-97.** A decoder preserves a present JSON null where the declared
+  type permits `null` and a missing key where the field is optional.
+  It rejects either case where the declaration forbids it. An opaque
+  value keeps its contents. Encoding a record omits absent fields.
+- **LANG-98.** Two absent reads compare equal under `===`, as do two
+  nulls. Absence and `null` compare unequal. Filters, joins, grouping
+  and distinct keys preserve these distinctions independently of SQL
+  comparison rules.
 - **LANG-18.** The result of a lookup is narrowed before a field that may
   itself hold no value is read through it. `mine?.note`, where `mine` may be
   absent and `note` may hold no value, is a compile error, because its
   result does not say which of the two was the case.
-- **LANG-19.** Creating a row is checked as a complete record: every field
-  with no default and no empty value is present. A field may be left out
-  when its type includes `undefined` or it has a `Default`, and leaving it
-  out is the same as passing `undefined`. In an update the two differ: a
-  field left out is not changed, and a field given as `undefined` is
-  emptied. Changing a row is one
-  assignment per field, or `Object.assign(row, patch)` with a patch whose
-  type is `Partial` of the row type.
+- **LANG-19.** Creation requires every field without a default unless
+  the field is optional. A missing field with a default takes the
+  default. An explicit `null` never selects the default. An update
+  leaves every omitted field unchanged. Direct assignment of
+  `undefined` to an optional field clears it. This is a removal
+  operation. In `Object.assign(row, patch)` the patch is a record,
+  so an absent entry in its literal makes no change. Assigning `null`
+  writes a present value wherever the type allows it.
 - **LANG-20.** A natural key, such as an order number a person types,
   becomes a row by a lookup in a collection the code may read:
   `orders.find((o) => o.number === typed)`. The number is a field like any
@@ -1325,6 +1323,7 @@ a checker of its own, by the rules of this section.
   | A tuple of fixed length | `Record`, with its positions as fields |
   | `T[]`, `readonly T[]`, and `Array<T>` over a value type | `Array` |
   | `T \| undefined`, and an optional property | `Optional` |
+  | `null` and `T \| null` | `Null` and `Nullable` |
   | A union of records that share one property, the _tag_, typed in each record as a string literal or a union of string literals, with no literal in two records | `Union`, tagged by that property, with one member for each literal |
   | An interface (LANG-8), as the type of a value | `Row` |
   | An array of a row type, in declared state or as an input | `Collection` |
@@ -1347,7 +1346,7 @@ a checker of its own, by the rules of this section.
   (LANG-23, LANG-27). The exclusions that follow do not apply to them. A
   function type is also the written type of a `const` that holds a
   function or a handler, where it has no type in a plan (LANG-102).
-  `null` is in a type only where LANG-97 allows it. Every other form of
+  Nullability follows LANG-96. Every other form of
   type is outside the language: an intersection that LANG-101 does not
   compute, a conditional type, a mapped type that LANG-101 does not name,
   a template literal type, an index signature, `keyof`, a union that is
