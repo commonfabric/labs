@@ -129,7 +129,7 @@ impl<'a> Lower<'a, '_> {
             self.graph
                 .budget
                 .charge(&base.file, 64 * (1 + base.types.len() + base.env.len()))?;
-            let mut f = base.clone();
+            let mut f = base.clone_with_budget(self.graph.budget)?;
             let item = f.item_parameter(row_type)?;
             let guard = self.expr(&mut f, &branch.test)?;
             let mut skip = self.branch_frame(&f, 0)?;

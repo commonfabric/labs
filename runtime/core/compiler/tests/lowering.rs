@@ -7251,6 +7251,40 @@ export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
 }
 
 #[test]
+fn constant_pushes_charge_each_reverse_parent_scan() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { out: number };
+function fill(): number {
+  const child = [0];
+  ROWS
+  return 1;
+}
+const run = handler<void, State>((_, s) => {
+  const items = [0];
+  const start = FIRST;
+  PUSHES
+  s.out = start + LAST;
+});
+export default pattern((s: PatternState<State>) => ({ run: run(s) }));"#;
+    let rows = (0..80)
+        .map(|i| format!("const row{i} = {{ child, n: 1 }};\n"))
+        .collect::<String>();
+    let source = source
+        .replace("ROWS", &rows)
+        .replace("PUSHES", &"items.push(1);\n".repeat(100));
+    // Moving the same helper call changes only the heap width during the
+    // pushes. The rows are unrelated to the receiver and its empty trace.
+    let mut req = request(&source.replace("FIRST", "1").replace("LAST", "fill()"));
+    req.limits.work_budget = 75_000;
+    accepted(&req);
+    let before = source.replace("FIRST", "fill()").replace("LAST", "1");
+    req.modules.insert(req.entry.clone(), before);
+    assert_eq!(refused(&req, "D16").message, "work budget exhausted");
+    req.limits.work_budget = 150_000;
+    accepted(&req);
+}
+
+#[test]
 fn sibling_loops_charge_heap_entries_independently_of_live_bindings() {
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
 type State = { out: number };

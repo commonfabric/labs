@@ -391,13 +391,24 @@ impl Frame {
         (self.next_allocation.get(), self.write_count)
     }
 
-    pub(super) fn wrote_capture(&self, (first_local, before): (usize, usize)) -> bool {
-        self.write_count > before
-            && (self.last_unknown_write > before
-                || self
-                    .heap
-                    .range(..first_local)
-                    .any(|(_, site)| site.last_write > before))
+    pub(super) fn wrote_capture(
+        &self,
+        (first_local, before): (usize, usize),
+        budget: &mut Budget,
+    ) -> Result<bool> {
+        if self.write_count <= before {
+            return Ok(false);
+        }
+        if self.last_unknown_write > before {
+            return Ok(true);
+        }
+        for (_, site) in self.heap.range(..first_local) {
+            budget.charge(&self.file, 1)?;
+            if site.last_write > before {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     // Only the receiver and its transitive containers observe the write.
@@ -412,6 +423,7 @@ impl Frame {
             self.last_unknown_write = self.write_count;
         }
         collection.trace.extend(self.branch.iter().cloned());
+        self.charge_heap(budget)?;
         let mut parents = Map::<usize, Vec<usize>>::new();
         for (&id, site) in &self.heap {
             for &child in site.contents.values().flat_map(|v| &v.ids) {
@@ -489,9 +501,15 @@ impl Frame {
             .sum()
     }
 
+    /// Charges the heap copy before cloning the frame. Write traces stay shared.
+    pub(super) fn clone_with_budget(&self, budget: &mut Budget) -> Result<Self> {
+        self.charge_heap(budget)?;
+        Ok(self.clone())
+    }
+
     // Charge one visit per heap key and projection, even for empty sets.
     // Allocation IDs are copied. Shared write traces pay on mutation.
-    pub(super) fn charge_heap(&self, budget: &mut Budget) -> Result<()> {
+    fn charge_heap(&self, budget: &mut Budget) -> Result<()> {
         budget.charge(&self.file, self.heap.len())?;
         for site in self.heap.values() {
             budget.charge(&self.file, site.contents.len())?;

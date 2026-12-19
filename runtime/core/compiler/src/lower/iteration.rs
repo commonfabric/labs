@@ -206,8 +206,7 @@ impl<'a> Lower<'a, '_> {
                 &f.file,
                 flow::TRACE_ENTRY_WORK * (inner.branch.len() + inner.return_allocations.ids.len()),
             )?;
-            inner.charge_heap(self.graph.budget)?;
-            let mut body = inner.clone();
+            let mut body = inner.clone_with_budget(self.graph.budget)?;
             let mut item = item.clone();
             // Appended scalars carry their influences on the array itself.
             if live_length {
@@ -745,7 +744,7 @@ impl<'a> Lower<'a, '_> {
         };
         // A comparison can accept a wider operand type than the index
         // column. Leave those comparisons with the ordinary predicate.
-        let mut candidate = f.clone();
+        let mut candidate = f.clone_with_budget(self.graph.budget)?;
         for (field, value, ty) in pairs {
             let start = candidate.block.instructions.len();
             let bound = self.expr(&mut candidate, value)?;

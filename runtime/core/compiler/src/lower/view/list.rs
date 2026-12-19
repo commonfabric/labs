@@ -237,7 +237,8 @@ impl<'a> Lower<'a, '_> {
             return Ok(Some(argument));
         }
         let base = &self.projection.as_ref().unwrap().base;
-        match self.computed_bound(base.clone(), bound, None)? {
+        let candidate = base.clone_with_budget(self.graph.budget)?;
+        match self.computed_bound(candidate, bound, None)? {
             ComputedBound::Snapshot(reason) => {
                 pipe.unsafe_replay = Some((bound.span(), reason));
                 Ok(None)
@@ -703,7 +704,7 @@ impl<'a> Lower<'a, '_> {
             &base.file,
             64 * (base.types.len() + base.env.len() + base.block.instructions.len()),
         )?;
-        let mut f = base.clone();
+        let mut f = base.clone_with_budget(self.graph.budget)?;
         let params = params.clone();
         self.fork_projection(&mut f);
         let start = f.callback_start();
@@ -713,7 +714,7 @@ impl<'a> Lower<'a, '_> {
         let mut no = self.branch_frame(&f, 1)?;
         let value = self.expr(&mut yes, source)?;
         // The bound runs separately and cannot observe writes by the guard or source.
-        if yes.wrote_capture(start) {
+        if yes.wrote_capture(start, self.graph.budget)? {
             pipe.unsafe_replay = Some((source.span(), COLLECTION_MUTATION));
         }
         let TypeDef::Array { element } = self.plan.types[value.ty.0 as usize] else {
@@ -2078,7 +2079,7 @@ impl<'a> Lower<'a, '_> {
         self.graph
             .budget
             .charge(&base.file, 64 * (base.types.len() + base.env.len()))?;
-        let mut f = base.clone();
+        let mut f = base.clone_with_budget(self.graph.budget)?;
         let params = params.clone();
         self.fork_projection(&mut f);
         let row = f.item_parameter(from.row_type)?;
@@ -2152,7 +2153,7 @@ impl<'a> Lower<'a, '_> {
         } else {
             self.callback_value(&mut f, arg, row.clone())?
         };
-        if f.wrote_capture(start) {
+        if f.wrote_capture(start, self.graph.budget)? {
             pipe.unsafe_replay = Some((arg.span(), COLLECTION_MUTATION));
         }
         pipe.trace.extend(value.trace);
@@ -2301,7 +2302,7 @@ impl<'a> Lower<'a, '_> {
         }
         // A separate query starts at the projection snapshot, before the
         // enclosing JSX expressions and guards have run.
-        if f.wrote_capture(self.projection.as_ref().unwrap().start) {
+        if f.wrote_capture(self.projection.as_ref().unwrap().start, self.graph.budget)? {
             return Err(self.plan_error(&f.file, c.span, COLLECTION_MUTATION));
         }
         let mut pipe = Pipeline {

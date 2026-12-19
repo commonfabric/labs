@@ -174,7 +174,7 @@ impl<'a> Lower<'a, '_> {
         if !f.path.is_empty() || !f.pure || !f.calls.is_empty() {
             return Err(f.fail("declare demand at the top level of the pattern"));
         }
-        let mut body = f.clone();
+        let mut body = f.clone_with_budget(self.graph.budget)?;
         self.fork_projection(&mut body);
         body.block.exit = Exit::Return {
             value: Some(payload.id),
@@ -382,8 +382,8 @@ impl<'a> Lower<'a, '_> {
         // inactive arm has no payload and evaluates none of its options.
         let guarded;
         let (frame, payload) = if let Some((parent, condition, index)) = guard {
-            let mut outer = parent.clone();
-            let mut active = f.clone();
+            let mut outer = parent.clone_with_budget(self.graph.budget)?;
+            let mut active = f.clone_with_budget(self.graph.budget)?;
             let mut inactive = self.branch_frame(parent, 1 - index)?;
             let ty = self.optional(payload.ty);
             let some = self.cast_value(&mut active, payload, ty, c.span)?;
