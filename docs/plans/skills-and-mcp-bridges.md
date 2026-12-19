@@ -1,7 +1,7 @@
 # Skills and MCP servers in the fabric
 
 This builds on
-[What patterns and agents are made of, in the spec's terms](spec-surface-alignment.md),
+[What patterns and agents are made of, in the spec's terms](../history/plans/spec-surface-alignment.md),
 called _primitives_ below. Every term here is defined in one of three places:
 primitives, the CFC specification, or cfs#11124, merged as
 [`docs/development/proposals/mcp-bridge.md`](https://github.com/commonfabric/cfs/blob/main/docs/development/proposals/mcp-bridge.md)
@@ -167,10 +167,8 @@ No credential enters a sandbox, a pattern, or a model context.
 
 - **Remote MCP calls.** The token goes in a declared authority-only field of the
   handler's fetch (§5.3.1, for example `options.headers.Authorization`). It is
-  released at the sink with an `AuthorizedRequest` (§5.2). None of that is
-  enforced yet. A policy template can declare `dependencies.authorityOnly`
-  (`runtime/runner/src/cfc/policy.ts`), but the declaration is only validated:
-  nothing protects a request field or mints an `AuthorizedRequest`. Until that
+  released at the sink with an `AuthorizedRequest` (§5.2). The bridge needs a protected request field
+  and a trusted mint for this authorization. Until that
   enforcement exists, the bridge stores no tokens, and a server that needs one
   waits.
 - **Stdio servers that read a key from their environment.** These wait. Swapping
@@ -227,7 +225,7 @@ Each step is the long-term mechanism in a smaller form.
 2. **`cf import mcp <url>`.** It generates the wrapper pattern and the candidate
    descriptors, and each handler fetches the server's endpoint. Two things come
    first:
-   - [handler-callable egress](handler-callable-egress.md), because today a
+   - [handler-callable egress](../history/plans/handler-callable-egress.md), because today a
      handler cannot issue a request and await its result. Its "through the
      commit boundary" route is the runtime outbox of question 1. The release
      decision and intent check run before the handler commits, the outbox send
@@ -296,7 +294,7 @@ has an interim limit that lifts when the gap closes.
 Alex answered the open questions on 2026-11-25, and a check against the spec
 revised several answers on 2026-11-26. The answers are provisional, and this
 plan builds on them without waiting. They are in the
-[primitives appendix](spec-surface-alignment.md#appendix-provisional-answers-for-berni-to-confirm),
+[primitives appendix](../history/plans/spec-surface-alignment.md#appendix-provisional-answers-for-berni-to-confirm),
 and the question numbers in this document refer to it.
 
 ## For Berni

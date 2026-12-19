@@ -60,7 +60,8 @@ the build, and the situations themselves.
 - **Research happens in three places.** The agent that prepares the spec
   researches the domain and hands on what it found. The agent that builds the
   pattern researches remaining implementation details mid-build. The pattern then
-  offers its people more, through [`agent()`](../../common/capabilities/agent.md).
+  can request further research through an
+  [agent effect](../../specs/compiled-row-runtime/10-effects-and-agents.md).
   Use all three freely: keeping private data from leaking is the runtime's task,
   through Contextual Flow Control, and no reason to leave research out.
 - **Unscreened web content upgrades labels rather than blocking builds.** When a
@@ -84,6 +85,9 @@ the build, and the situations themselves.
   instance serves one group and nobody has to set up or manage groups.
 
 ## Curriculum (for the pattern language pipeline)
+
+The [curriculum](curriculum/README.md) defines the builder inputs and the
+holdout evaluation for each tier.
 
 The builder pipeline does not jump straight to elaborate occasions. Its specs
 stack into three tiers so failures isolate cleanly:

@@ -60,14 +60,9 @@ including when to use this route rather than the browser integration lane.
 
 ## Shape of a unit test file
 
-First check which kind of file you are in. A `*.test.tsx` under
-`patterns` is a **pattern test** — itself a pattern,
-driving another with `action()` and asserting with `assert()` from
-`commonfabric`, run by `deno task cf test`. Nothing in this section applies
-to one.
-`docs/common/workflows/pattern-testing.md` governs those; its "Write
-assertions with `assert()`" and "Use `assert()` only for assertions"
-sections carry the two rules easiest to get wrong.
+Pattern tests under `patterns/` compile to actor scenarios. See
+`docs/development/pattern-tests.md` for step assertions and refusals.
+Run them with `bin/cf test patterns/`.
 
 For everything else, `docs/development/unit-test-coding-style.md` is the
 authority, and a new test file is a reason to open it rather than to copy a
@@ -129,26 +124,12 @@ directories in packages are in scope; a unit test's poll has no gate, and
 the rule below is what holds it. Reach for the primitive that
 resolves on the thing actually happening:
 
-- In a browser test: `awaitViewSettled(page)` for "the view is interactive",
-  then `waitForText`, `clickCfButton`, `clickCfButtonAndWaitForText` and the
-  rest of `patterns-legacy/integration/cfc-browser-helpers.ts`.
-- With no page: resolve a `defer()` from a callback the test already registers
-  — a cell sink, a subscription's `next`, the scheduler's `onError`.
+- In a shell test, wait for the requested view or an accessible control.
+- With no page, resolve a promise from the subscription or result callback.
 
-The full toolkit is in `docs/development/waiting-in-tests.md`. Read it before
-adding a bounded poll; the section that decides the question is "Where the
-polling `waitFor` stays". Its companion
-`docs/development/waiting-in-tests-rationale.md` carries the argument and the
-case studies, which writing a test does not need and changing the wait
-machinery does.
-
-If an event-driven wait genuinely cannot express the condition — a condition
-spanning two browser pages, a headless cell read with no callback to hang on —
-the exemption takes two edits, not one: add the file to `ALLOWLIST` in
-`tasks/check-no-waitfor.ts` with a one-line reason, and record the same reason
-under "Where the polling `waitFor` stays" in
-`docs/development/waiting-in-tests.md`. A file in the allowlist with no entry in
-the document is an exemption nobody can review.
+See `docs/development/waiting-in-tests.md`. If a condition across pages
+requires an exemption, record the reason in that document and next to the
+file in `ALLOWLIST` in `tasks/check-no-waitfor.ts`.
 
 The repository-wide ban on timeouts, retry loops, and sleeps applies here with
 no exceptions, including in setup and teardown.

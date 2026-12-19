@@ -232,7 +232,7 @@ One library of generators serves every test, in `runtime/core/testgen/`:
 
 Each module lists its own tests. This table says how many there are and in
 which milestone of
-[the implementation plan](../../plans/compiled-row-runtime/README.md) they
+[the implementation plan](../../history/plans/compiled-row-runtime/README.md) they
 are written. A test is written at the start of its milestone, before the
 code it tests.
 
@@ -279,7 +279,7 @@ workload from the milestone in which the workload first exists.
   observe, which the paired-worlds test checks.
 - [Targets and measurement](01-targets-and-measurement.md) states how a
   figure is taken once these tests pass.
-- [The implementation plan](../../plans/compiled-row-runtime/README.md)
+- [The implementation plan](../../history/plans/compiled-row-runtime/README.md)
   says in which milestone each test is written.
 
 ## Open questions

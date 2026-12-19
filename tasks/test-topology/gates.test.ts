@@ -3,6 +3,7 @@ import { parse as parseJsonc } from "@std/jsonc";
 import { dirname, fromFileUrl, relative } from "@std/path";
 import { namedBenchmarkFiles } from "../check-bench-workflow.ts";
 import { GOVERNED_SOURCE } from "../check-cfc-correspondence.ts";
+import { checkShape } from "../check-docs-history-index.ts";
 import { collectBundles } from "../check-iframe-bundles.ts";
 import { normalizePatternPath } from "../pattern-files.ts";
 import { repositoryFiles } from "../repository-files.ts";
@@ -124,6 +125,10 @@ describe("the repository's gate suites", () => {
     expect(reached("docs/history/INDEX.md")).toEqual([
       "check-docs-history-index",
     ]);
+    expect(reached("docs/history/plans/bakery/README.md")).toEqual([
+      "check-docs-history-index",
+    ]);
+    expect(reached("docs/history/plans/bakery/trace.json")).toEqual([]);
     // The pins reach the gate rebuilding the guest bundles, since the
     // bundler is Deno's and the bundles inline locked modules.
     expect(reached("mise.toml")).toEqual([
@@ -215,6 +220,22 @@ describe("the repository's gate suites", () => {
       );
     }
     expect(over).toEqual([]);
+  });
+
+  it("checks every file the history index links directly", async () => {
+    const text = await Deno.readTextFile(root + "/docs/history/INDEX.md");
+    const { entries } = checkShape(text);
+    const gate = gates.find((gate) =>
+      gate.name === "check-docs-history-index"
+    )!;
+    for (const { targets } of entries) {
+      for (const target of targets) {
+        if (target.endsWith("/")) continue;
+        const path = "docs/history/" + target;
+        expect(gate.reachedBy.some((entry) => entryNames(entry, path)), path)
+          .toBe(true);
+      }
+    }
   });
 
   it("is reached by every pattern holding a guest bundle", async () => {

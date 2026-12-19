@@ -177,4 +177,4 @@ checks the full mapping before reproducing its four-section ledger with the
 measured equations.
 
 The target-to-floor equations are in
-[M0.7](../../docs/plans/compiled-row-runtime/m0-controls-and-floors.md#m07-floors).
+[M0.7](../../docs/history/plans/compiled-row-runtime/m0-controls-and-floors.md#m07-floors).

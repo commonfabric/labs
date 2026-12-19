@@ -79,7 +79,7 @@ LARGE_STORE_MAPPINGS = {
     "What one event of a bulk write carries, one text value, and a bound that a request reaches",
 }
 
-PLAN = ROOT / "docs/plans/compiled-row-runtime/m0-controls-and-floors.md"
+PLAN = ROOT / "docs/history/plans/compiled-row-runtime/m0-controls-and-floors.md"
 STORE = {"pagesRead", "storeBytesRead", "syncs"}
 CONTROL_COUNTS = {"rowsRead", "rowsWritten", "pagesRead", "syncs", "roundTrips", "coreEntries", "wireBytes"}
 DURABLE_COUNTS = {"logRowsWritten", "eventRowsWritten", "indexEntriesWritten", "changeIndexEntriesWritten"}

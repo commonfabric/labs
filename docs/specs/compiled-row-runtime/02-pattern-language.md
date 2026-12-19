@@ -19,7 +19,7 @@ is in [Client and rendering](09-client-and-rendering.md), and how an effect
 is carried out is in [Effects and agents](10-effects-and-agents.md).
 
 Existing patterns are rewritten in this language (D2). The language is
-therefore free to differ from today's pattern API, and it differs only where
+therefore free to differ from the Cell pattern API, and it differs only where
 one of the four rules below requires it.
 
 ## Design
@@ -1606,7 +1606,7 @@ Each exclusion has a replacement in the language or outside it.
 
 The language is settled by writing the hardest existing patterns in it
 before a compiler exists, as
-[the language lane](../../plans/compiled-row-runtime/language-lane.md) of the
+[the language lane](../../history/plans/compiled-row-runtime/language-lane.md) of the
 implementation plan sets out.
 
 - **LANG-76.** Lunch Poll, a FabriChat room with its message rows, Home, and

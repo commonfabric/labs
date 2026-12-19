@@ -88,7 +88,7 @@ The workspace also holds members that are never part of a shipped build:
   is not linked into the server binary or the shipped WebAssembly build.
 - **CORE-7.** The core's tests, lint, formatting check, and coverage run
   under the repository's gates, as
-  [the implementation plan](../../plans/compiled-row-runtime/m0-controls-and-floors.md)
+  [the implementation plan](../../history/plans/compiled-row-runtime/m0-controls-and-floors.md)
   sets up before any engine code exists.
 
 ### The trusted base

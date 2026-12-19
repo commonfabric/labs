@@ -257,8 +257,7 @@ when it first saw the binding. Then:
 After cut-over, a 5,325-byte signature is valid only against a binding that the
 verifier itself, or a verifier it defers to, recorded before cut-over. A
 verifier that keeps no record of bindings therefore has two choices after
-cut-over: pass the decision to a verifier that keeps one, as the memory router
-passes every statement on to the toolshed, which checks it again; or refuse
+cut-over: pass the decision to a verifier that keeps one. Otherwise refuse
 every bound signature. It never accepts a binding on first sight after cut-over.
 
 To keep short the time in which someone able to forge Ed25519 could bind an L

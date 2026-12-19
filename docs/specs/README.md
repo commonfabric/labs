@@ -21,8 +21,8 @@ decision is reversed or superseded).
 [The runtime specification](compiled-row-runtime/README.md) defines how the
 compiler turns patterns into plans, how the engine executes them, and how
 clients and servers exchange labeled rows. The
-[implementation plan](../plans/compiled-row-runtime/README.md) tracks the
-work for each module.
+[archived implementation plan](../history/plans/compiled-row-runtime/README.md)
+records the work packages for each module.
 
 - [Scoped instances](scoped-cell-instances.md) explains the space, user and
   session partitions that module 05 uses.
@@ -32,8 +32,6 @@ work for each module.
 - [Post-quantum identities](hybrid-identity.md) (active): ML-DSA-65 keys, their
   `did:peer:3` identifiers, principal signatures, and the binding that moves an
   Ed25519 principal onto an ML-DSA-65 key
-- [Private pattern data files](pattern-index-private-data-files.md) describes
-  local storage for private versions in the pattern index.
 
 The [historical index](../history/INDEX.md#runtime-specifications-superseded-at-cutover)
 lists the cell runtime, Memory v2, server execution, transformer, schema
@@ -48,11 +46,8 @@ where the engine checks them. Follow the
 [correspondence procedure](../development/cfc-spec-correspondence.md)
 when changing an implementation or filing a gap.
 
-- [Conformance statement](cfc-conformance-statement.md) records the
-  reactive-runtime profile against the pinned specification, including
-  agent browsing and web fetches.
-- [Enforcement matrix](cfc-enforcement-matrix.md) defines the combinations
-  of CFC settings. The [harness correspondence](agent-harness/04-cfc-spec-correspondence.md)
+- [Conformance statement](compiled-row-runtime/conformance-statement.md)
+  records the engine's profile coverage. The [harness correspondence](agent-harness/04-cfc-spec-correspondence.md)
   connects the harness clauses to the CFC specification.
 - [Render-boundary composition](cfc-render-boundary-composition.md) defines
   the display rules referenced by module 09.
@@ -65,15 +60,11 @@ when changing an implementation or filing a gap.
   tools and policy enforcement.
 - [Agent browsing](agent-browsing-sessions.md) covers separate WebKit
   sessions, checked actions and the release of data to a site.
-- [Sandboxing](sandboxing/README.md) covers execution boundaries, clocks
-  and browser isolation.
 
 ## Products and filesystem
 
 [Surfaces](compiled-row-runtime/24-surfaces.md) describes client access to
-rows. The [launch plan](../plans/compiled-row-runtime/launch-path.md) covers
-the mount's client. The [historical index](../history/INDEX.md#runtime-specifications-superseded-at-cutover)
-includes the Cell contracts for FabriChat, FabriFile and FUSE.
+rows. The [mount](../../runtime/fuse/) uses the row client.
 
 ## Test infrastructure
 

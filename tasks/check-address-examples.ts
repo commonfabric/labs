@@ -127,12 +127,6 @@ export const EXEMPTIONS: readonly Exemption[] = [
       "shortened illustrative ML-DSA-65 space identifier noted as abbreviated for the page",
   },
   {
-    file: "docs/common/verbs/over-the-cli.md",
-    example: "//space/piece@scope",
-    reason: "a grammar line, whose three parts are holes rather than " +
-      "one address",
-  },
-  {
     file: "runtime/navigation/test/view.test.ts",
     example: "/@<space>/<collection>/<member>",
     reason: "a page URL, which keeps the mark the cell reference grammar " +

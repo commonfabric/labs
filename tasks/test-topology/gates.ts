@@ -221,7 +221,13 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     name: "check-docs-history-index",
     kind: "gate",
     run: denoTask("check-docs-history-index"),
-    reachedBy: ["docs/history/", "tasks/check-docs-history-index.ts"],
+    // The index covers every Markdown document and names individual
+    // measurement files in the performance directory.
+    reachedBy: [
+      "docs/history/**/*.md",
+      "docs/history/development/performance/*",
+      "tasks/check-docs-history-index.ts",
+    ],
   },
   {
     name: "check-no-waitfor",

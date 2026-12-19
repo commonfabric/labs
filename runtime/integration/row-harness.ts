@@ -487,7 +487,7 @@ export async function openRowScalar(
 }
 
 /** Navigates to an installed instance and links a device through the shell dialog. */
-export async function gotoRow(page: Page, view: AppView, identity?: Identity) {
+export async function gotoRow(page: Page, view: AppView, identity: Identity) {
   if (!ROW_ENGINE || !identity) {
     throw new Error("Row navigation requires a test identity");
   }

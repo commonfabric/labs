@@ -27,7 +27,7 @@ on:
       - "deno.lock"
       - "docs/specs/compiled-row-runtime/**"
       - "docs/specs/agent-harness/**"
-      - "docs/plans/compiled-row-runtime/**"
+      - "docs/history/plans/compiled-row-runtime/**"
       - ".github/workflows/compiled-row-core.yml"
 
 concurrency:
@@ -86,7 +86,7 @@ jobs:
             base/api/cfc-authoring.ts 'runtime/ui/src/v2/row-components*.ts' \
             base/pattern-language base/pattern-compiler docs/specs/compiled-row-runtime \
             docs/specs/agent-harness \
-            docs/plans/compiled-row-runtime .github/workflows/compiled-row-core.yml; then
+            docs/history/plans/compiled-row-runtime .github/workflows/compiled-row-core.yml; then
             echo "unchanged=true" >> "$GITHUB_OUTPUT"
             if git diff --quiet HEAD^1 HEAD -- runtime/shell runtime/lib-shell runtime/ui \
               deno.jsonc deno.lock; then

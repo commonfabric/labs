@@ -22,24 +22,8 @@ passing in silence. Adding an exemption means adding an entry that says why.
 The compiled patterns in `patterns/` have their own type-check group with
 the JSX declarations from `@commonfabric/pattern-language`. Their tests
 run with `bin/cf test patterns/`. The root manifest excludes the read-only
-porting reference in `patterns-legacy/`. Connector sources have a separate
-Cell compiler check through `deno task cfcheck`.
-
-The reasons that do not name another gate say what a tree _is_ rather than
-asserting a property of each file in it. That is why the four above are
-described as corpora and as an ambient environment: none is a set of modules the
-repository builds, which is what earns the exemption. Individual files in them
-may well compile alone, so a reason claiming that none of them does would be
-false the moment one did — a universal quantifier over a corpus is the shape to
-avoid when writing one of these.
-
-Patterns are the exception `deno task check` does not own. It lists some pattern
-directories and checks them through the automatic-JSX environment the rest of
-the tree uses, but patterns compile under a different (classic-`h`) JSX runtime,
-and the two disagree on some advanced pattern types. `deno task cfcheck` (the
-`cfcheck` suite of the test topology) type-checks every pattern in the JSX and
-runtime-type environment they actually compile under, and is the authoritative
-pattern type-check.
+porting reference in `patterns-legacy/`. Run `deno task check-row-patterns` to compile
+the entries and verify their plans and lineage locks.
 
 Each of these gates fails CI on its own, and none of them run as part of
 `deno task check`:
@@ -89,13 +73,8 @@ Each of these gates fails CI on its own, and none of them run as part of
   Contextual Flow Control specification it implements, held to the snapshot
   committed at `tasks/spec-snapshot.json`: a kernel
   function whose `@spec` header hash the snapshot no longer carries or that
-  imports past the kernel, a manifest row in
-  `runtime/runner/src/cfc/kernel/manifest.ts` naming a function the snapshot
-  lacks or a kernel symbol that does not exist, a `missing` row whose
-  `decidedToday` names a symbol its file does not declare at top level, or a
-  file that does not exist, a `§` citation in
-  the CFC sources (`CITATION_SOURCE`, the runner's and the memory package's)
-  naming a section the specification has not, or more
+  imports past the kernel, a section citation in the Rust decisions or
+  harness that the snapshot lacks, more
   than forty `SPEC-PENDING` markers in the files it governs (`GOVERNED_SOURCE`
   in `tasks/check-cfc-correspondence.ts`), or one naming no specs pull request. The specification is private and the snapshot is what crosses:
   `deno task cfc-spec-snapshot` regenerates it from a specs checkout, and labs
@@ -159,8 +138,8 @@ base. A run that names none, such as a run on the default branch or a local
 run, uses `upstream/main` where the checkout has it, which is where a fork's
 pull request is based, and `origin/main` otherwise. CI's checkouts have no
 `upstream`, so there it is `origin/main`. `defaultBase` in
-`tasks/repository-files.ts` makes that choice for this gate, for
-`deno task test-gap`, and for `deno task refresh-fabrichat-rehearsal`.
+`tasks/repository-files.ts` makes that choice for this gate, and for
+`deno task test-gap`.
 
 The detail behind each of these lives in `.claude/rules/`, one file per kind of
 file it governs. Claude Code loads the matching rule on its own when it reads a

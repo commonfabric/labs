@@ -34,7 +34,7 @@ A _sink_ is a named destination outside the engine. A _connector_ is the
 code that reaches it: it holds a credential or waits on a network. Connectors
 are outside the core. The language-model service
 ([provider boundary](../../features/llm-provider-boundary.md)), the fetch
-service ([request deadlines](../../features/fetch-request-deadlines.md)), and
+service ([connector timeouts](../../development/cf.md#bind-a-space-to-a-connector)), and
 the blob service are connectors.
 
 A sink's declaration holds:

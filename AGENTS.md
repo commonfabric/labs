@@ -22,10 +22,13 @@ earlier one. `deno task check-dependency-direction` fails on a production import
 that runs against either order, and `deno task check-package-cycles` fails when
 two packages import each other.
 
-Inside `runtime/`, the shell uses `lib-shell`, the row client and UI controls.
-FUSE uses the row client. Keep the browser and mount independent of the Cell
-stack. View construction belongs to the pattern language. The client renders
-templates through UI handles and services.
+Inside `runtime/`, `core/` holds the Rust engine, server and CLI. Use `bin/cf`
+to start a deployment or test entries in `patterns/`. The browser shell in
+`runtime/shell/` uses `runtime/lib-shell/`, `runtime/navigation/` and
+`runtime/ui/`. Both the shell and `runtime/fuse/` use `runtime/client/` for row
+sessions. Patterns construct views. The client renders their templates through
+handles and services. Use `runtime/state-inspector/` for state inspection and
+`runtime/harness-console/` for agent runs.
 
 ## Documentation Lifecycle
 
@@ -89,7 +92,7 @@ The Rust CLI in `runtime/core/cf/` runs through `bin/cf`, which
 `deno task install-cf` puts on PATH once per machine, and `skills/cf/SKILL.md`
 covers invoking it. `deno task cf …` runs the same CLI from any directory inside
 the checkout and needs nothing on PATH, so use it in a shell where `cf` is not
-found. Only `bin/cf` answers `cf which`, which reports the checkout a `cf` would
+found. Only `bin/cf` handles `cf which`, which reports the checkout a `cf` would
 run.
 
 ### Test-reporting key
@@ -155,7 +158,7 @@ are easy to miss:
   update it in the same change.
 - `docs/development/space-clone-rehearsal.md` is the procedure for rehearsing a
   pattern update against a writable copy of a real space. Read it before any
-  `setsrc` against a space that holds real data.
+  pattern update against a space that holds real data.
 - A new workspace package is three edits: its path in the root `deno.jsonc`
   `"workspace"` array, a `"tasks"` object with a `"test"` entry in its own
   `deno.jsonc` (without it the root test runner refuses to start), and a checked

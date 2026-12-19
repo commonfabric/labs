@@ -61,7 +61,6 @@ export const FROZEN_CELL_PACKAGES: ReadonlySet<string> = new Set([
   "base/data-model-schema",
   "base/iframe-sandbox",
   "base/static",
-  "runtime/navigation",
 ]);
 
 /** Reads the workspace members eligible for lane tests and coverage. */

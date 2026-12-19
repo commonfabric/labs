@@ -399,7 +399,7 @@ export class ShellIntegration {
   async goto({ frontendUrl, view, identity }: {
     frontendUrl: string;
     view: AppView;
-    identity?: Identity;
+    identity: Identity;
   }): Promise<void> {
     this.#checkIsOk();
     if (frontendUrl !== env.FRONTEND_URL) {

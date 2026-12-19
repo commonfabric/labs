@@ -17,7 +17,7 @@ class CatalogTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             spec = root / "docs/specs/compiled-row-runtime"
-            plan = root / "docs/plans/compiled-row-runtime"
+            plan = root / "docs/history/plans/compiled-row-runtime"
             spec.mkdir(parents=True)
             plan.mkdir(parents=True)
             (spec / "14-verification.md").write_text(
@@ -37,6 +37,12 @@ class CatalogTest(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()) as diagnostics:
                 self.assertEqual(checker.main(root), 1)
             self.assertIn("Test has no work package: T-EXAMPLE-1", diagnostics.getvalue())
+            supplement = root / "runtime/core/floors/catalog-assignments.txt"
+            supplement.parent.mkdir(parents=True)
+            supplement.write_text("T-EXAMPLE-1 M0.1\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(checker.main(root), 0)
+            supplement.unlink()
             package.write_text("### M0.1 A package\n\n- **Tests.** T-EXAMPLE-1.\n")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(checker.main(root), 0)

@@ -107,8 +107,9 @@ def catalog_tests(spec_dir, errors):
     return catalog_ids
 
 
-def assigned_tests(plan_dir, errors):
+def assigned_tests(root, errors):
     """Gather explicit ownership and validate assignments for tests described in prose."""
+    plan_dir = root / "docs/history/plans/compiled-row-runtime"
     assignments = set()
     packages = set()
     sources = [*plan_dir.glob("m[0-9]*.md"), plan_dir / "language-lane.md"]
@@ -163,7 +164,7 @@ def assigned_tests(plan_dir, errors):
             continue
         assignments.update(ids)
 
-    supplement = plan_dir.parents[2] / "runtime/core/floors/catalog-assignments.txt"
+    supplement = root / "runtime/core/floors/catalog-assignments.txt"
     if supplement.exists():
         for number, line in enumerate(supplement.read_text(encoding="utf-8").splitlines(), 1):
             if not line.strip() or line.startswith("#"):
@@ -190,7 +191,7 @@ def main(root=Path(__file__).resolve().parents[2]):
     errors = []
     try:
         catalog = catalog_tests(root / "docs/specs/compiled-row-runtime", errors)
-        assignments = assigned_tests(root / "docs/plans/compiled-row-runtime", errors)
+        assignments = assigned_tests(root, errors)
     except (OSError, ValueError) as error:
         errors.append(str(error))
     else:

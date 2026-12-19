@@ -55,7 +55,7 @@ Conditions:
 
 Some computations run entirely on servers, where no client round trip hides
 the server's cost. For these the aim is an improvement of at least a
-hundredfold over today's runtime wherever it has a counterpart, and the gate
+hundredfold over the Cell runtime wherever it has a counterpart, and the gate
 is the figures below, as median and 95th percentile.
 
 A view is _maintained_ when it has a consumer and is kept current at each
@@ -505,25 +505,25 @@ five large-store sizes:
 
 ## Controls
 
-A control is the same scenario on today's runtime, under the conditions in
+A control is the same scenario on the Cell runtime, under the conditions in
 this module, recorded at one commit before any engine figure is reported.
 
 - **TGT-15.** Every end-to-end target has a control for each scenario
-  today's runtime has a counterpart for (listing any row with no
+  the Cell runtime has a counterpart for (listing any row with no
   counterpart, such as unsealed burst deadline revert, with the reason, as
   TGT-16 does), taken through
-  [the multi-runtime harness](../../../patterns/integration/multi-runtime-harness.ts)
+  [the multi-runtime harness](https://github.com/commonfabric/labs/blob/5e8bce9c85831e663bc99cd9f3344c19f926c198/patterns/integration/multi-runtime-harness.ts)
   from the row's declared start event to its declared end event (TGT-2)
   with an injected 50 ms round trip (or 0 ms for a row explicitly labeled
   `on loopback`), enforced access control, a file-backed store, and a parked
   start.
-- **TGT-16.** Every server target has a control for each operation today's
+- **TGT-16.** Every server target has a control for each operation the Cell
   runtime has a counterpart for. The record lists the operations it has no
   counterpart for.
 - **TGT-17.** A control and the figure it is compared with share an endpoint
-  under TGT-2. Where today's benchmark ends somewhere else, the benchmark is
+  under TGT-2. Where the control benchmark ends somewhere else, the benchmark is
   changed first.
-- **TGT-40.** A control runs today's runtime. A model of today's runtime
+- **TGT-40.** A control runs the Cell runtime. A model of the Cell runtime
   written for a benchmark is not a control, and a hand-written floor is
   named a floor. A control is recorded at the current `main` under the
   conditions in this module. A figure quoted from an older record, taken
@@ -639,7 +639,7 @@ stable media is reported as not durable.
 ## The gate
 
 Work past Gate A of
-[the implementation plan](../../plans/compiled-row-runtime/README.md), which
+[the implementation plan](../../history/plans/compiled-row-runtime/README.md), which
 follows the milestone for many spaces, starts only if all of these hold. The
 plan says which milestone each condition closes.
 
@@ -655,10 +655,10 @@ plan says which milestone each condition closes.
   gate of the milestone that builds it, and nothing that depends on a
   second server is built before that gate holds. The large-store targets
   are decided at the gate of
-  [the large-store lane](../../plans/compiled-row-runtime/large-store-lane.md),
+  [the large-store lane](../../history/plans/compiled-row-runtime/large-store-lane.md),
   and the signed-interaction and speculative-burst targets and wire bounds
   (D52) are decided at the gate of
-  [M8](../../plans/compiled-row-runtime/m8-client.md), which builds the
+  [M8](../../history/plans/compiled-row-runtime/m8-client.md), which builds the
   client and session-signing slice. Every other target (including the
   single-server multi-hop wave, revocation, and zero-parked-wake targets of
   D50 and D51) is decided at the plan's Gate A.
@@ -699,7 +699,7 @@ separately.
 | "Servers" and "viewers" are objects in the benchmark's process, and "parallel" requests run one after another | TGT-31 | T-TGT-8 | C-144, C-145, C-177, C-183 |
 | A count of round trips, rows, or bytes is incremented or set by the code being measured, or is an estimate | TGT-5, TGT-30, TGT-35 | T-TGT-3, T-TGT-9 | C-171, C-172, C-190, B-123 |
 | A count of rows read stays at the window size while the store scans the whole relation, or while a saved state of the whole relation is decoded | TGT-5, TGT-35 | T-TGT-3, T-TGT-9 | C-172, A-009, B-092 |
-| A ratio against today's runtime compares different workloads that end at different points | TGT-2, TGT-17, TGT-26 | T-TGT-1 | B-116, C-173, C-176 |
+| A ratio against the Cell runtime compares different workloads that end at different points | TGT-2, TGT-17, TGT-26 | T-TGT-1 | B-116, C-173, C-176 |
 | The two sides of a comparison perform different operations, or one side is computed and the other captured | TGT-13, TGT-26 | T-TGT-10 | B-119, B-120 |
 | A control is a model written for the benchmark, or a figure quoted from an older record taken under other conditions | TGT-15, TGT-16, TGT-40 | T-TGT-1 | C-173, C-174, A-068 |
 | A storage comparison uses a sync that reaches stable media on one side and one that does not on the other | TGT-10, TGT-26 | T-TGT-5 | A-014, A-067, C-108 |
@@ -812,7 +812,7 @@ separately.
 ## Open questions
 
 - The reference hardware is the machine that
-  [M0.6](../../plans/compiled-row-runtime/m0-controls-and-floors.md)
+  [M0.6](../../history/plans/compiled-row-runtime/m0-controls-and-floors.md)
   records, with its measured sync. What it is on shared cloud storage is
   the next question below.
 - Whether the 95th percentile of the durable event (4.0 ms) can hold on

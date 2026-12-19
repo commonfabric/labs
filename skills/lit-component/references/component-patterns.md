@@ -375,7 +375,7 @@ constructor() {
 
 ### Non-Attribute Properties
 
-Use `attribute: false` for objects, arrays, and Cells:
+Use `attribute: false` for objects, arrays and handles:
 
 ```typescript
 static override properties = {

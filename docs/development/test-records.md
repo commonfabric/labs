@@ -36,8 +36,8 @@ Renaming a test renames its identity and splits its history. When the
 continuity matters, append a line mapping the old identity to the new one
 with the date. The line goes in `tasks/test-identity-aliases/`, in the file
 named after the test file that holds the test: a rename in
-`runtime/runner/test/link-utils.test.ts` is a line in
-`link-utils.test.ts.jsonl`, and a test file with no alias file yet gets a
+`runtime/navigation/test/view.test.ts` is a line in
+`view.test.ts.jsonl`, and a test file with no alias file yet gets a
 new one. Only the last path segment names the file,
 so test files of one name share one, and a test file that moves keeps the
 one it has. An identity no test file holds, such as a gate, takes the name of
@@ -46,13 +46,13 @@ after the module that builds the gates' identities. A line mapping a whole
 scope, for a package rename, goes in
 `whole-scope.jsonl`. A line mapping a moved directory or file to its new path
 goes in `moved-paths.jsonl`. It renames every identity whose name holds that
-path, such as a pattern test's file or an item that `deno task cfcheck` reports.
+path, such as a test file.
 It also moves the file a record names, so a unit test whose name holds no path
 is still found in the file it moved to. Date a path line later than the day the
 move lands, so that it applies to every record made before the move:
 
 ```json
-{"date": "2026-12-01", "from": {"p": "packages/runner"}, "to": {"p": "runtime/runner"}}
+{"date": "2026-12-01", "from": {"p": "packages/navigation"}, "to": {"p": "runtime/navigation"}}
 ```
 
 Every reader takes the directory as a single set of
@@ -617,7 +617,7 @@ spool that holds results.
 
 A harness with per-result callbacks
 appends records through `FragmentWriter` (see the hooks in
-`runtime/cli/lib/test-runner.ts` and `runtime/deno-web-test/runner.ts`).
+`runtime/deno-web-test/runner.ts`).
 A command that is itself the check, such as a formatter, a linter, a
 repository gate or a binary's build, is recorded from its exit status, and that
 is the one way a lane records a command's exit: the suite that runs it names the
@@ -673,7 +673,7 @@ inherited. And the record parser every reader shares drops a record whose
 The parser cannot tell every fixture's record from a real one: a run given
 the fixture's own directory as its root names its files inside that root.
 Neither check reaches a fixture kept inside
-the repository, such as those under `runtime/cli/test/fixtures`. For those,
+the repository, such as those under `runtime/core/cf/tests/fixtures`. For those,
 the caller's decision not to record is the only thing that keeps them out of
 the store.
 
@@ -698,25 +698,6 @@ A suite names the setup it needs in `needs`, from the capabilities of its
 repository. This repository's are `CAPABILITIES` in `tasks/ci-capabilities.ts`,
 which joins the common capabilities `@commonfabric/ci/capabilities` exports,
 such as `deno` and `browser`, to this repository's own. A lane opens the union of what its batches need,
-each capability once, and every capability is idempotent. Several ways of
-providing one thing are separate capabilities, and a suite names the one it
-needs. `toolshed` runs a server from source, which serves the API and no shell,
-so it suits a suite that only talks to the server. A suite that drives the
-browser shell against a lane's server needs `toolshed-baked`, or
-`toolshed-baked-opposite` for the other server-execution posture, which run a
-compiled binary the lane restores from the Actions cache or builds. A suite
-whose own task brings up the whole local development stack names
-`local-dev-servers` instead. A capability that needs a GitHub Action is a fixed
-step of the lane job in `.github/workflows/deno.yml` that runs in every lane
-whatever the lane holds, as the cache restores are, because the steps of the
-lane job do not vary with what a lane runs.
-
-Test selection charges a lane from the times its units record, so a unit's
-recorded time has to be close to what it takes in whichever lane holds it. The
-pattern test runner in `tasks/integration.ts` therefore runs its files one at a
-time. A pattern test with several participants runs each of them in a worker of
-its own, so it keeps several processors busy, and files run beside it slow it
-down. Over the week to 2026-11-10,
-`patterns/system/fabrichat/add-member-offers.test.tsx` took 30 seconds in the
-lanes where it ran alone, and 280 seconds at the median beside four other files
-on a four-processor runner.
+each capability once, and every capability is idempotent. See
+[test selection](test-selection.md) for lane packing and the treatment
+of measured sets.

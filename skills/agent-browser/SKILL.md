@@ -6,7 +6,7 @@ allowed-tools: Bash(agent-browser:*)
 
 Start with the shared manual testing guidance in:
 
-- `docs/common/ai/manual-testing-guide.md`
+- `docs/development/UI_TESTING.md`
 
 Read that guide first. It is the canonical reference.
 

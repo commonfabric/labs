@@ -2,32 +2,22 @@
 
 ### Running Tests
 
-**From workspace root** (recommended):
+Choose the suite by what the change exercises. Run from the checkout root.
 
-```bash
-# Run all tests (includes unit and integration)
-deno task test
+| Surface | Command |
+| --- | --- |
+| Workspace types, including pattern JSX | `deno task check` |
+| Workspace package tests | `deno task test` |
+| One Deno package | `(cd runtime/navigation && deno task test)` |
+| Rust engine, server, CLI and harness | `(cd runtime/core && cargo test --locked --workspace)` |
+| Pattern authoring types, verified plans and locks | `deno task check-row-patterns` |
+| Authored scenarios | `bin/cf test patterns/` |
+| Browser and deployment integration | `deno task integration` |
 
-# Run tests for specific package
-cd runtime/runner
-deno task test
-```
-
-**Important:** Always use `deno task test` from the root, NOT `deno test`, as the task includes necessary flags.
-
-A package's `test` task is no substitute for a type check: every `deno test`
-runs under `--no-check`, and the type check is a suite of its own.
-`deno task check` at the root checks the whole workspace at once, so run both:
-
-```bash
-deno task check
-deno task test
-```
-
-A package with a `check` task of its own runs the same check over its own
-files, which is useful while working inside one package and is not a
-substitute: the root check is the one continuous integration runs, and it
-covers trees no package's own check reaches.
+Run the workspace type check separately. Package tasks can pass
+`--no-check` to Deno. For a focused pattern run, pass its directory to
+`bin/cf test`. [Pattern tests](pattern-tests.md) explains actor steps,
+refusals and reproducing a failure.
 
 ### What a run ends with
 
@@ -54,7 +44,7 @@ runs `tasks/workspace-tests.ts`, which takes no arguments and refuses a run
 given any.
 
 ```bash
-cd runtime/runner
+cd runtime/navigation
 deno task test --filter "test name"
 ```
 
@@ -67,9 +57,7 @@ that matches only an `it()` description matches nothing, and the package's
 
 The flag is passed to the `deno test` that the package's own task invokes, so
 the preloads, the permissions, and the file globs that package's tests need are
-all still applied. The same holds for the packages that run their tests through
-a script, `runtime/cli` and `runtime/piece` among them. Each of those scripts
-passes on the arguments it receives.
+all still applied.
 
 `deno task` appends the extra arguments to the end of the task's command line.
 A package's `test` task runs `tasks/run-member-tests.ts`, which is handed the
@@ -132,122 +120,17 @@ ignored. A `describe()` some of whose tests run still runs its `beforeAll` and
 `afterAll` hooks, once, and a `describe()` none of whose tests run runs none of
 them. `beforeEach` and `afterEach` run around each test that runs. So what a
 test needs comes from a hook or from the test itself, and never from a test
-above it. A page another
-test navigated to a view, a cell another test set to a value, and a piece
-another test created are all things a test has to arrange for itself.
-[Test selection](test-selection.md) describes the machinery that picks them.
+above it. Arrange the starting state and navigation inside the
+test. A shared `beforeAll` can start a browser, but
+`ShellIntegration.bindLifecycle()` clears exceptions in `beforeEach`.
+Open the page inside the test so its bootstrap failures reach `afterEach`.
 
-So setup that only some of a file's tests need belongs to those tests, not to a
-`beforeAll`. Each test that reads such a scenario calls one function that sets
-it up on its first call and hands every later call the same result. The
-pattern integration tests take that function, `once`, from
-`patterns/integration/multi-runtime-harness.ts`, and the
-`patterns/integration/fabrichat-room-list-*.test.ts` files arrange their
-scenarios this way. A lane running one test then sets up only that test's
-scenario and the scenarios it builds on, and a run of the whole file still sets
-up each scenario once. Setup that every test in a file needs stays in the
-file's `beforeAll`, where it is charged to every test as it should be.
-
-Teardown stays in an `afterAll`. That runs whenever any test in its `describe()`
-runs, which need not be one that set the scenario up, so it disposes of only
-what a scenario actually set up, and never calls the scenario's function, which
-would set the scenario up in that lane. A `describe()` none of whose tests a
-lane runs runs no hooks at all, so a scenario that a later `describe()` built on
-is disposed of by the teardown of the block around both. In the room-list files,
-`RoomListServer` keeps track of each client it starts, and the file's own
-teardown disposes of every one still running. A scenario's function keeps
-handing back its result after a teardown has disposed of the clients in it. So a
-scenario that builds on one torn down in an earlier `describe()` uses that one's
-clients only to dispose of them.
-
-A scenario's time is counted in whichever test runs it first. A run of the
-whole file measures the tests after that one as costing next to nothing, so
-the packer undercharges a lane holding one of them without the first, which
-then sets the scenario up, and any scenario it builds on. A lane is
-undercharged by at most the setup of those scenarios, where a `beforeAll` makes
-every lane pay for the whole file's setup.
-
-Such a test fails by waiting. The waits an integration test uses resolve on an
-event, and the event never comes, so the wait runs to its stuck-condition safety
-net and the test fails when the net runs out, which for `waitForCondition` is
-after five minutes. A pull request's lane is packed to finish inside
-`LANE_BOUND_SECONDS`, which is 300, so the lane holding the test runs past its
-bound as well as failing. Selection measures what a test costs only from runs
-that passed, so the failure leaves the test's charge where it was. [Test
-selection](test-selection.md) has the packing rules;
-`LABS_DIALS` in `tasks/ci-repository.ts` has the numbers.
-
-A page and a value are not equally easy to find missing. A page a test never
-navigated announces itself: the wait's diagnostics say `document URL:
-about:blank` and `globalThis.app: absent`, in the cause of whatever message the
-helper wrapping the wait reports. A value a test never wrote does not.
-The page is there, every diagnostic reads healthy, and the test waits out the
-same five minutes against the initial value. So give each test the value it
-asserts as well as the page it drives, or, where one test's expectation is
-another test's effect, make the two one test.
-
-Writing that value is what leaves the test waiting on a condition its own
-starting state satisfies, where the value is the one a neighbor wrote first.
-["A wait the initial state already satisfies establishes
-nothing"](waiting-in-tests.md#a-wait-the-initial-state-already-satisfies-establishes-nothing)
-covers that, including how to tell it from a test whose subject is the initial
-state. The part of it to carry away here: give such a test a value no other
-test in the file writes.
-
-Making a test stand alone has a third consequence in a browser test. What the
-page shows is now the effect of a write the page did not make, and an
-integration test holds no subscription that drives the page between a wait's
-checks, so a passive wait can sit on an unchanged DOM while the effect is
-ready to apply. Reach for a wait that settles
-the view on each check — `waitForSettledText` rather than `waitForText`, and a
-`waitForCondition` predicate that settles before it reads.
-[Waiting in tests](waiting-in-tests.md) covers the primitives.
-
-Of the two places a test's page can come from, give it to the test rather than
-to `beforeAll`. `ShellIntegration.bindLifecycle()` collects the browser's
-console errors and uncaught page exceptions, clears them in `beforeEach` and
-fails the test on them in `afterEach`, and `beforeAll` runs before the first
-`beforeEach`. So a navigation in `beforeAll` has everything the shell's
-bootstrap, login and first render reported thrown away before anything looks at
-it, while a navigation inside the test is covered. A helper each test calls
-keeps that check. It is one line per test to read and a whole `goto` to run —
-page load, state wait, and a login that rebuilds the worker runtime — so a
-suite of four tests pays for four of them, which is a cost a section about
-what selection charges should not leave out.
-
-Reproducing one of these locally takes the skip list rather than `--filter`.
-`--filter` matches the name of a top-level registration, which for a file using
-`describe()` and `it()` is a top-level `describe()`, so the least it can select
-is a whole suite. `CF_TEST_SKIP_LIST` names a JSON file mapping a test file,
-relative to the root `CF_TEST_ROOT` names, to the test names inside it to
-ignore, each written as its full describe chain:
-
-```json
-{
-  "patterns/integration/cf-render.test.ts": [
-    "cf-render integration test > should load the nested counter piece and verify initial state"
-  ]
-}
-```
-
-The test module, `@commonfabric/test-support/test`, reads that file as each test
-file loads, so it applies to every `deno test` run. The name after the package
-selects test files rather than tests:
-
-```bash
-HEADLESS=1 CF_TEST_SKIP_LIST=/tmp/skip.json \
-  deno task integration shell row-shell-browser
-```
-
-A name in the list that names a `describe()` ignores every test inside it.
-
-Check the output says `ignored (0ms)` beside each test the list names. Where
-nothing reads the list every test runs, and a file that still depends on a
-sibling passes.
-
-[Focused browser regressions](#focused-browser-regressions) states the same
-requirement one level up, for a file sharing a browser with the files beside
-it.
+To reproduce a lane that skips siblings, set `CF_TEST_ROOT` to the checkout
+root and `CF_TEST_SKIP_LIST` to a JSON file mapping repository-relative
+test paths to arrays of full test names. Join a describe chain with
+` > `. A name matching a suite skips every test inside it. Check the
+ignored count. [Waiting in tests](waiting-in-tests.md) explains why a
+wait the starting state already satisfies proves nothing.
 
 ### Every test run shuffles its order
 
@@ -395,10 +278,8 @@ choose:
 
 - `deno-web-test` shuffles both the files of a run and the tests inside each
   file, since it drives the browser harness one test at a time and picks which.
-- `cf test` shuffles the `.test.tsx` files of a run and leaves the steps inside
-  one alone. A pattern test states its expectations as a sequence, each one
-  about the state the step before it left, so their order is the test rather
-  than an accident of it.
+- `bin/cf test` runs actor steps in the order the scenario declares.
+  Use `--seed` to reproduce a run. The standalone default is zero.
 - `deno task integration pattern-tests` passes the run seed to `bin/cf test`.
 
 #### Writing a task that runs tests
@@ -560,7 +441,7 @@ before it starts a browser.
 ### Focused browser regressions
 
 A package can reserve a `*.browser.test.ts` file for DOM behavior that needs a
-real browser but not a running shell, toolshed, or piece. The name is the whole
+real browser but not a running shell or server. The name is the whole
 of the wiring. Every package that splits its tests this way matches
 `*.browser.test.ts` twice: once as an `--ignore` pattern that keeps the file out
 of plain `deno test` discovery, and once as the argument list handed to
@@ -616,8 +497,9 @@ Deno's V8 coverage profile.
 Use `deno task integration [package] [file filter]`. The shell and client
 suites build the native binaries and browser assets, then manage their own
 test servers. For example, `deno task integration shell row-shell-browser`
-runs the Chrome reload test. Use `generated-patterns` for generated modules and
-`pattern-tests` for the compiled patterns under `patterns/`.
+runs the Chrome reload test. When invoking the harness directly, set
+`CF_INTEGRATION_ENGINE=row` and supply the visiting identity to
+`ShellIntegration.goto`. See [UI testing](UI_TESTING.md).
 
 For a signed harness deployment, run these commands in `runtime/core/`.
 
@@ -745,133 +627,11 @@ proving nothing, and what rewording a description costs in recorded history.
 For a browser test that installs a pattern and opens it as two users, see
 `runtime/integration/test/row-harness.test.ts`.
 
-### Diagnostics a test must not fail on
-
-Some of the runtime's warnings report wall time rather than behavior: the
-slow-traversal report in `runtime/runner/src/traverse.ts`, above 100ms, and
-the slow-`Cell.get` report in `runtime/runner/src/cell.ts`, above 50ms. A busy
-machine crosses those thresholds and an idle one does not, so a test that
-counted such a warning would pass or fail on how loaded the machine was.
-
-`runtime/cli/lib/perf-diagnostic-logs.ts` holds the one list of them, by
-logger name and key prefix, and both places that hold a run's warnings to
-account read it: the pattern test runner, which fails a test on a logger
-warning the pattern did not allow, and the stderr budget the CLI tests assert
-in `runtime/cli/test/utils.ts`. A new timing-triggered warning belongs on that
-list. A warning about behavior does not, and must keep failing tests.
-
-The budget drops records rather than lines. A logger hands the console the
-values it is reporting, and a console inspects one too wide for a line across
-several, so a dropped warning whose line ends by opening a bracket takes the
-indented lines beneath it and the bracket closing them. One a console fitted on
-a single line takes nothing, and whatever follows it is held to the budget as
-usual.
-
-Writing such a diagnostic so that its own coverage does not move with the clock
-is a separate obligation, and
-[`COVERAGE.md`](COVERAGE.md#diagnostics-that-fire-on-wall-clock-time) carries
-it.
-
-### A test double over `editWithRetry` must not read as it observes
-
-`Runtime.editWithRetry` is the seam a test replaces when it wants to watch or
-delay one particular commit. It is also how much of what the runtime commits
-on a transaction of its own reaches storage: the compile cache's write-back,
-which the pattern manager keeps independent of whatever asked for the compile,
-and a `#now` wish's interval tick, among others. A double installed to watch
-one commit runs for those too.
-
-What that costs depends on what the double does. Reading a document inside a
-transaction joins that document's confidentiality label onto the transaction's
-flow join, and the join lands on every document that transaction writes. With
-`cfcFlowLabels: "persist"` the label is stamped on all of them durably, and
-section 8.12.2's ratchet does not take it back. Add
-`cfcEnforcementMode: "enforce-strict"` and the writer-fit check refuses the
-commit wherever the written document declares no ceiling covering the label,
-which the documents a compile-cache write-back writes do not. See
-[the enforcement matrix](../specs/cfc-enforcement-matrix.md) section 4 for the
-check.
-
-Forcing that row on refuses the write-back of the debug-view deployment's own
-compile. `PatternManager.#writeBackCompileCache` rethrows the refusal, so the deployment
-promise rejects. A case waiting for a commit further along the deployment then
-waits forever, and the reason string names documents the case never mentions.
-
-So a double observes the transaction rather than reading through it. To ask
-whether the wrapped action wrote a particular document, walk the transaction's
-own write set with `getWriteDetails`, which adds nothing to the read set.
-`debug-view-deployment-lifecycle.test.ts` asks that way.
-
-## Patterns that read data files
-
-A pattern calling `dataFile()` reads a file attached to the program under test.
-The call names the file, and that is the declaration every test path reads:
-`resolveLocalProgram` attaches what the source asks for, so a pattern under
-test behaves the way it does deployed without the test restating anything. The
-path resolves against the module that reads it, so `./data/cities.json` is the
-file beside the pattern under whichever root the test's own runner assembles
-the program with — a test lane rooted at `patterns` and a gate rooted
-at the repository reach the same file. A file the source cannot name — one read
-by a computed path — is added where the test builds the program: `cf test`
-takes repeatable `--datafile` paths, a `generated-patterns` scenario names them
-in `dataFiles` grounded by `dataRoot`, and a browser integration test passes
-`dataFilePaths` to `resolveLocalProgram`.
-
-A browser integration test needs nothing further: the data travels to the
-browser inside the compiled pattern the space holds, so there is no file to
-serve and no browser-side plumbing to arrange.
-
-The attachment is easy to leave out and reports nothing when it is: the pattern
-compiles and type-checks without it, and fails only when it reads, with
-`No attached data file "<path>"` — naming the path the read resolved to, and
-what is attached instead. That is why
-`resolveLocalProgram` is the one operation for building a program from local
-files, and why `deno task check-local-program` refuses a
-`FileSystemProgramResolver` built anywhere else.
-
 ## Related documentation
 
-- [test-records.md](test-records.md) — the record of every test execution:
-  every suite here reports one record per test to a public store, and that
-  document covers what gets recorded, opting a workstation in, reading the
-  data, and the alias line that keeps a renamed test's history joined to its
-  new name.
-- [unit-test-coding-style.md](unit-test-coding-style.md) — how a unit test file
-  is shaped: where it lives and what it is called, the single top-level
-  `describe()` and the blocks nested under it, how an `it()` description is
-  worded, `expect()` over `assert*()`, and the matcher traps that yield a green
-  test which proves nothing. Read it before writing a new test file.
-- [waiting-in-tests.md](waiting-in-tests.md) — waiting in tests: prefer
-  primitives that resolve on a real event over polling with a timeout. Covers
-  the event-driven primitives, the `check-no-waitfor` CI guard that keeps new
-  polling `waitFor` out of the integration suites, and the deliberate exceptions
-  where a bounded poll is the honest observation — read it before adding a poll.
-- [waiting-in-tests-rationale.md](waiting-in-tests-rationale.md) — the analysis
-  and case studies behind that guidance: the full argument against bounded
-  timeouts, the sizing of the deno-web-test backstop, retired real-clock
-  exemptions, the FUSE exec suite's design, and the production waits that apply
-  the same principle. Not needed to write a test; read it before changing the
-  wait machinery itself.
-- [COVERAGE.md](COVERAGE.md) — how CI measures coverage. It explains the two
-  mechanisms (Deno's V8 coverage for runtime code, and transformer-based
-  coverage for authored patterns), how both feed the repository-wide trend, and
-  the measured-set gate that holds a pull request to its baseline.
-- [CI_PERFORMANCE.md](CI_PERFORMANCE.md) — the CI wall-time policy: the required
-  check, the dials that govern the lanes, and the step and job bounds.
-- [BENCHMARKS.md](BENCHMARKS.md) — how `*.bench.ts` files run in CI, how the
-  team ops dashboard charts their trends, and the naming and stdout
-  constraints a bench file must satisfy.
-- [llm-testing.md](../history/features/llm-testing.md) — testing patterns and server
-  routes that call the LLM, including the test-environment guard and
-  conversation fixtures.
-- [UI_TESTING.md](UI_TESTING.md) — testing shadow DOM components in browser
-  integration tests.
-- [../history/specs/pattern-update-testing.md](../history/specs/pattern-update-testing.md) —
-  the two CI gates standing between an incompatible pattern and every piece
-  running it: contract compatibility (`deno task pattern-compat`) and state
-  continuity (`deno task pattern-vintage`), what each proves, and what an
-  author does to add a pattern to the fixture set.
-- [../common/workflows/pattern-testing.md](../common/workflows/pattern-testing.md)
-  — writing and running pattern tests with `cf test`. The agent-oriented version
-  is [../common/ai/pattern-testing-guide.md](../common/ai/pattern-testing-guide.md),
-  and the design reference is [../history/specs/PATTERN_TESTING_SPEC.md](../history/specs/PATTERN_TESTING_SPEC.md).
+- [Test records](test-records.md) and [test selection](test-selection.md)
+  explain how lane runs are recorded and chosen.
+- [Waiting in tests](waiting-in-tests.md) covers observable completion.
+- [Coverage](COVERAGE.md) describes measured sets and their baselines.
+- [CI performance](CI_PERFORMANCE.md) and [benchmarks](BENCHMARKS.md)
+  cover measurement and timing.

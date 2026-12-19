@@ -127,7 +127,7 @@ server, store, search, and executor scaling without browser variance
   --work DIR --sizes ... --floor`, plus
   `mail-floors`), comparing server timings against a hand-written SQLite floor
   and tracking memory and disk amplification
-  (`docs/plans/compiled-row-runtime/large-store-lane.md`).
+  (`docs/history/plans/compiled-row-runtime/large-store-lane.md`).
 - **Multi-user capacity**: the pinned Watershed `c4-highcpu-32` baseline in
   `docs/history/development/performance/2026-12-15-watershed-load-test/README.md`
   budgeted about 120 edits/s across ten-person Shared Note spaces. One hot room

@@ -383,7 +383,7 @@ selection, a drag in flight, a player's position. Nothing in it is stored. Each
 member holds one record, a display name and up to eight named facets, and the
 record is gone the moment the member leaves. The memory server relays the
 records and never reads a facet
-([`collaborative-fields.md`](../../docs/features/collaborative-fields.md),
+([`collaborative-fields.md`](../../docs/history/features/collaborative-fields.md),
 "Ephemeral co-presence").
 
 A host grants a room as a `presence` resource. `presenceResource()` builds one

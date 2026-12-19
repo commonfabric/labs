@@ -10,7 +10,7 @@ The behavior a caller may rely on is stated by
 [the agent harness specifications](../agent-harness/README.md), whose clauses
 are cited here as `AH-TOOL-4`. This module does not restate them. It says how
 one implementation is built so that each clause holds, and it adds
-requirements where today's harness has a gap that those clauses do not
+requirements where the TypeScript harness has a gap that those clauses do not
 name.
 
 ## Scope
@@ -37,9 +37,10 @@ Out of scope, with the module that holds each:
 ## What is replaced and what is kept
 
 [Ledger G](../../history/development/2026-12-14-agent-harness-inventory/ledger-g-agent-harness.md)
-records what today's harness does. The table says where each part goes.
+records the TypeScript harness used as the control. The table maps its
+components to the Rust crates and providers.
 
-| Part of today's tree | In this design |
+| TypeScript harness component | Rust implementation |
 | --- | --- |
 | `src/prompt-loop.ts`, `src/engine.ts`, `src/run-state.ts` | Replaced by the loop crate, which names no tool (AGENT-2) |
 | `src/model/`, `src/gateway/`, `src/auth/` | Replaced by the model crate (AGENT-20 to AGENT-25) |
@@ -532,7 +533,7 @@ The design relies on nine things that modules 00 to 25 do not provide. Each
 is proposed here and belongs to the module named. The harness lane lists
 them as changes to make, and a package that depends on one is built as
 proposed and marked, as
-[the plan](../../plans/compiled-row-runtime/README.md) says of a row with
+[the plan](../../history/plans/compiled-row-runtime/README.md) says of a row with
 no ruling.
 
 | What is needed | Where it belongs | Proposed |
@@ -747,11 +748,11 @@ for itself (IDENT-17). It adds these:
 | What confidentiality do the arguments of an event carry when the session acts for a person and an agent's model composed them? | At least the bound on reads the session stated, applied by the server, as the first row of [What this asks of the engine](#what-this-asks-of-the-engine) says. | It is a rule about what CFC decides. |
 | May a deployment name a harness's key as a mediator, so that the server takes the conversation's label the harness holds in place of that bound? | No, until the first question is ruled. An event would also need a part to carry it. | The same. |
 | Which surfaces may issue a `PromptSlotBound` record for a prompt that arrives over the control protocol or on a command line? | A surface the session's configuration names, checked by the kernel (AGENT-50, RUN-26). | AH-CFC-3 requires the record. What makes a surface trusted is CFC's. |
-| What label does a destination outside the deployment have: the open internet, a model service, a search a model service runs, a tool endpoint, a site? May a list release a fact to a site? | The configuration gives each destination a label, the open internet has no confidentiality, and the kernel tests the flow (AGENT-56). Sites and their lists are as today's browsing policy has them (G-057, TOOL-37, TOOL-38). | The same. |
+| What label does a destination outside the deployment have: the open internet, a model service, a search a model service runs, a tool endpoint, a site? May a list release a fact to a site? | The configuration gives each destination a label, the open internet has no confidentiality, and the kernel tests the flow (AGENT-56). The browsing policy defines sites and their lists (G-057, TOOL-37, TOOL-38). | The same. |
 | May a request from a pattern carry a direct command, and may a child act on its parent's? | A part of a request that carries the person's integrity is a direct command of that person, bound by the worker as a surface (RUN-15). A child acts under its parent turn's evidence within what its profile grants (AGENT-55). | AH-CFC-12 calls delegation a policy transition. What the transition grants is CFC's. |
 
 Each is built as proposed and marked, as
-[the plan](../../plans/compiled-row-runtime/README.md) says of a row with no
+[the plan](../../history/plans/compiled-row-runtime/README.md) says of a row with no
 ruling.
 
 ## Open questions

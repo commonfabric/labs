@@ -918,7 +918,7 @@ this file is the single tracking place:
 
 Companion design: [`cfc-exchange-rules-authoring.md`](../history/specs/cfc-exchange-rules-authoring.md).
 Critical review and dependency-ordered implementation work:
-[`cfc-exchange-rule-authoring.md`](../plans/cfc-exchange-rule-authoring.md).
+[`cfc-exchange-rule-authoring.md`](../history/plans/cfc-exchange-rule-authoring.md).
 All `open`; Stage 0 of that plan records corrections required before these
 items become implementation contracts.
 
@@ -964,10 +964,8 @@ raising to an unconfigured concept resolves the substrate-shipped kernel
 owner-only until granted. This discharges the open questions recorded in
 `notes/WORKING_GOVERNANCE_EXAMPLES.md` (how "Alice's medical policy at the
 time" is represented; what changes automatically for future vs existing data).
-Runtime prerequisites already shipped: grant records with `policyState`
-guards, reserved-path storage and single-use commit-precondition receipts
-(`runtime/runner/src/cfc/grants.ts`, #4627/#4649), and label-carried
-`referenced` record selection with home-clause locality (CT-1874, #4652) —
+The proposal assumes reserved grant paths, single-use commit receipts
+and selection of referenced records within the home clause (CT-1874).
 SC-30 is the spec-side profile plus the reserved grant kind.
 
 **SC-31 [registry] `ConsumerIntent` integrity atom — §15.** Runtime-minted
@@ -1410,10 +1408,7 @@ reaches.
 Proposed edit: add the plaintext module-policy subject to §4.9.3's
 candidate-discovery sentence, with the commitment-form carve-out; and add
 subject-space ACL documents and unverified manifest documents to §18.4.5's
-reactive re-render paragraph. Implemented in
-`runtime/runner/src/cfc/render-ceiling.ts`
-(`membershipSpacesInConfidentiality`) and
-`runtime/html/src/worker/reconciler.ts` (`#watchCellMembership`).
+reactive re-render paragraph.
 
 ## From the stored write-requirement enforcement (#8024, 2026-09-24)
 
@@ -1542,10 +1537,7 @@ workspace, whose reader authority the session's admission already
 established. In `Cfc/Membership.lean`, drop the `p = space` disjunct from
 `readerRoleB` and its description. The soundness, completeness, and
 conjunctive cross-space theorems reason about `readerOf` generically and should
-not depend on the disjunct; building the model confirms it. Implemented in
-`runtime/memory/v2/server.ts` (`#resolveCapability`),
-`runtime/runner/src/cfc/space-membership.ts` (`spaceReaderRole`), and
-`runtime/runner/src/cfc/custody-seal.ts` (`roomReaders`).
+not depend on the disjunct; building the model confirms it.
 
 ## From authored-by without a gesture (2026-10-01)
 
@@ -1580,9 +1572,7 @@ pattern supplies, so no principal's runtime mints a claim naming another.
 Proposed edit: state the authority reading, the declared-writer
 precondition, and the actor-less refusal where the chain is written, and name
 a separate intent atom (the registered and unminted `UserSurfaceInput`) as
-what a reader would consult for a gesture. Implemented in
-`runtime/runner/src/cfc/prepare.ts` (`currentPrincipalIntegrityReason`);
-described in [`current-principal.md`](../features/current-principal.md).
+what a reader would consult for a gesture.
 
 ## From the display ceiling's prompt-caveat family (2026-10-01)
 
@@ -1600,24 +1590,15 @@ do with a display, and that the ceiling should admit the whole family rather
 than a list of kinds. Proposed edit: §8.10.6 admits every prompt-caveat kind
 §10.1 lists (the screening-gradient tiers and `prompt-influence`) by family,
 keeps an enumerated, deployment-declared allow-list for other caveat kinds,
-and says admission is not discharge: the caveat stays on the value. That
-alone makes no other sink refuse it: labs' llm sinks are ungated today
-([llm-sink admission](../plans/cfc-llm-sink-admission.md)), so until this
-change the display ceiling was where the unscreened caveat changed an
-outcome. This entry is the new release judgment §8.10.6's tighten-only bullet
+and says admission is not discharge: the caveat stays on the value. Other sinks
+evaluate their own release conditions. This entry is the release judgment
+§8.10.6's tighten-only bullet
 requires for admitting a caveat kind.
 §10.1 gains a line saying a display boundary admits the family, which leaves
 its `InjectionSafe` requirement for discharge untouched. A channel that reads
 rendered output back into a model (a screenshot, an accessibility tree, the
 page's text) is a model sink and a new boundary context (§8.10.5.2), not a
-display. Implemented in `runtime/runner/src/cfc/prompt-caveat-kinds.ts`
-(`PROMPT_CAVEAT_FAMILY_KINDS`), which `defaultRenderConfidentialityCeiling` in
-`runtime/lib-shell/src/runtime.ts` admits: the family expands into the
-ceiling's enumerated `caveatKinds` from that one constant, so the wire carries
-kinds, not a family token. Labs admits the screening-gradient tiers and
-`prompt-influence` in both spellings, and not the unsuffixed
-`prompt-injection-risk` form §10.1 still lists as legacy, which labs retired
-(#5661); the spec edit should say whether §10.1 retires it too.
+display.
 
 What the change exposes, for the spec edit and as follow-up work:
 
@@ -1725,13 +1706,6 @@ A refused prop is not set, or is removed, and is reported as the
 when it holds a `url`, an image function, `src(`, `@import`, a backslash, or
 a custom property definition. An object is decided entry by entry.
 
-Implemented in `runtime/html/src/worker/reconciler.ts` (`REMOTE_LOAD_PROPS`,
-`#remoteLoadPolicyOf`). Tested in
-`runtime/html/test/worker-reconciler-remote-loads.test.ts`.
-`runtime/html/test/remote-load-props.test.ts` holds every ui component that
-shows a way to load to the table, or to a reason it loads nothing a value
-chooses.
-
 Proposed edit: §8.10.6 says the display ceiling governs what a display shows,
 not what a render loads. §8.10.5.2 names a render-time remote load as a
 network sink class whose default is the display ceiling without the
@@ -1755,22 +1729,15 @@ What this costs, and what is not covered:
 - **A custom property value clean CSS reads as a URL.** A definition is
   refused under the block. A value set some other way and read through
   `image-set(var(--u))` is not decided here; no such CSS exists today.
-- **Fixed endpoints.** `/api/ai/img` sends a prompt to a fixed provider. A
-  caveated prompt reaching it through `src` is refused like any `src`, and the
-  toolshed refuses a request without a request proof, which an image request
-  cannot carry.
+- **Fixed endpoints.** A fixed provider can still receive sensitive
+  input. Include the data sent to that provider in the sink decision.
 - **A click.** `<a href>`, forms and popups need a user action.
 - **A label change on a document a link only passes through.** A cell child
   that follows a link subscribes to its target. A relabel of the linking
   document is not observed until the target changes. This holds for the
   display gate too, and predates SC-54.
-- **Same-origin addresses.** An image a guest loads from the host's origin can
-  carry data in its address. The toolshed's relay, `/api/link-preview/<url>`,
-  refuses a request without a request proof. An image request cannot carry
-  one, and a guest's script cannot send one, since the guest's origin is
-  opaque and the relay allows no cross-origin requests. The gate keys on
-  labels, not URLs, so a labelled value does not get through; an unlabelled
-  one is outside this entry.
+- **Same-origin addresses.** A request to the host can carry data in
+  its address. Evaluate the flow even when the destination is same-origin.
 
 ## From appending to another principal's private list (2026-10-01)
 
@@ -1800,8 +1767,4 @@ readers in a transaction's taint and nothing else, so data labeled for any
 other reader, the appender's own included, still misfits. Proposed edit: state
 the parent rule where the spec describes binding a reader-private declaration
 to its creator, define "beneath" as the link placement above, and say that the
-parent is read as stored before the transaction. Implemented in
-`runtime/runner/src/cfc/prepare.ts` (`creatorBinding`, through
-`bindCurrentPrincipalToStoredConfidentiality` in
-`runtime/runner/src/cfc/current-principal-confidentiality.ts`); described in
-[`current-principal.md`](../features/current-principal.md).
+parent is read as stored before the transaction.

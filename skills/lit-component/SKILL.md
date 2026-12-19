@@ -1,6 +1,6 @@
 ---
 name: lit-component
-description: Guide for developing Lit web components in the Common UI v2 system (@commonfabric/ui). Use when creating or modifying cf- prefixed components, implementing theme integration, working with Cell abstractions, or building reactive UI components that integrate with the Common Fabric runtime.
+description: Guide for developing Lit web components in the Common UI v2 system (@commonfabric/ui). Use when creating or modifying cf- prefixed components, implementing theme integration, working with UI handles, or building reactive UI components that integrate with the Common Fabric runtime.
 ---
 
 # Lit Component Development for Common UI
@@ -15,7 +15,7 @@ Use this skill when:
 - Creating new `cf-` prefixed components in the UI package
 - Modifying existing Common UI v2 components
 - Implementing theme-aware components
-- Integrating components with Cell abstractions from the runtime
+- Integrating components with UI handles from the runtime
 - Building reactive components for pattern UIs
 - Debugging component lifecycle or reactivity issues
 
@@ -33,12 +33,8 @@ Common UI is inspired by SwiftUI and emphasizes:
    granular styling
 3. **Adaptive to User Preferences**: Respect system preferences and theme
    settings (theme is ambient context, not explicit props)
-4. **Reactive Binding Model**: Integration with FRP-style Cell abstractions from
-   the runtime
-5. **Progressive Enhancement**: Components work with plain values but enhance
-   with Cells for reactivity
-6. **Separation of Concerns**: Presentation components, theme-aware inputs,
-   Cell-aware state, runtime-integrated operations
+4. **Binding**. Let the renderer supply values through handles and services.
+   Emit the declared events for changes initiated by a user.
 
 ## Quick Start Pattern
 
@@ -49,12 +45,7 @@ Identify which category the component falls into:
 - **Layout**: Arranges other components (vstack, hstack, screen)
 - **Visual**: Displays styled content (separator, skeleton, label)
 - **Input**: Captures user interaction (button, input, checkbox)
-- **Complex/Integrated**: Deep runtime integration with Cells (render,
-  code-editor, outliner)
-
-**Complexity spectrum:** Components range from pure presentation (no runtime) to
-deeply integrated (Cell operations, pattern execution, backlink resolution).
-Choose the simplest pattern that meets requirements.
+- **Integrated**: Uses handles and services to communicate with the host.
 
 See `references/component-patterns.md` for detailed patterns for each category
 and `references/advanced-patterns.md` for complex integration patterns.
@@ -293,20 +284,19 @@ Load these references as needed for detailed guidance:
   CFTheme interface, CSS variables, and theming patterns
 - **`references/advanced-patterns.md`** - Advanced architectural patterns
   revealed by complex components: context provision, third-party integration,
-  reactive controllers, path-based operations, diff-based rendering, and
-  progressive enhancement
+  reactive controllers and rendered interactions
 
 ## Key Conventions
 
 1. **Always extend `BaseElement`** - Provides `emit()` helper and base CSS
    variables
 2. **Include box-sizing reset** - Ensures consistent layout behavior
-3. **Use `attribute: false`** for objects/arrays/Cells - Prevents serialization
-   errors
+3. **Use `attribute: false`** for objects, arrays and handles - Prevents
+   serialization errors
 4. **Prefix custom events with `cf-`** - Namespace convention
 5. **Export types separately** - Use `export type { ... }`
 6. **Clean up subscriptions** - Always unsubscribe in `disconnectedCallback()`
-7. **Use transactions for Cell mutations** - Never mutate cells directly
+7. **Emit events** for changes a pattern handler owns
 8. **Provide CSS variable fallbacks** - Components should work without theme
    context
 9. **Document with JSDoc** - Include `@element`, `@attr`, `@fires`, `@example`
@@ -314,35 +304,9 @@ Load these references as needed for detailed guidance:
 
 ## Common Pitfalls to Avoid
 
-- ❌ Forgetting to clean up Cell subscriptions (causes memory leaks)
-- ❌ Mutating Cells without transactions (breaks reactivity)
+- ❌ Forgetting to clean up subscriptions (causes memory leaks)
 - ❌ Using array index as key in `repeat()` (breaks reactivity)
 - ❌ Missing box-sizing reset (causes layout issues)
 - ❌ Not providing CSS variable fallbacks (breaks without theme)
 - ❌ Using `attribute: true` for objects/arrays (serialization errors)
 - ❌ Skipping `super` calls in lifecycle methods (breaks base functionality)
-
-## Architecture Patterns to Study
-
-Study these components to understand architectural patterns:
-
-**Basic patterns:**
-
-- **Simple visual:** `cf-separator` - Minimal component, CSS parts, ARIA
-- **Layout:** `cf-vstack` - Flexbox abstraction, utility classes with `classMap`
-- **Themed input:** `cf-button` - Theme consumption, event emission, variants
-
-**Advanced patterns:**
-
-- **Context provider:** `cf-theme` - Ambient configuration with `@provide`,
-  `display: contents`, reactive Cell subscriptions
-- **Runtime rendering:** `cf-render` - Pattern loading, UI extraction, lifecycle
-  management
-- **Third-party integration:** `cf-code-editor` - CodeMirror lifecycle,
-  Compartments, bidirectional sync, CellController
-- **Legacy tree editor patterns:** historical outliner implementation -
-  Path-based operations, diff-based rendering, keyboard commands,
-  MentionController
-
-Each component reveals deeper patterns - study them not just for API but for
-architectural principles.

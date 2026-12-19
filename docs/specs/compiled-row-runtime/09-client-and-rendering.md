@@ -261,7 +261,7 @@ A template holds:
 - numbered _holes_, each with the view column it reads, the value's type, and
   a sink class that follows from the element and attribute it fills, as
   [the render boundary rules](../cfc-render-boundary-composition.md) define
-  for today's renderer;
+  for the Cell renderer;
 - _regions_, each of which switches between sub-templates on a value;
 - _lists_, each over a view with a window, keyed by the identity of the row
   or of the derived element;
@@ -1390,7 +1390,7 @@ presence.
 | A trusted surface is described as covering a compromised operating system | The stated boundary in "Trusted actions" | Review | A-051 |
 | A later edit is applied to another row, because the server allocated rows the client did not predict and the outcome lists identifiers by position | CLIENT-46 | T-CLIENT-5 | D-003 |
 | Evidence of a gesture on one item of a list authorizes the same action on another item that shows the same values | CLIENT-65, CLIENT-80 | T-CLIENT-20 | D-023 |
-| The kept components import today's runtime, so bundling one brings it all to the client, and a text field submits during composition or keeps stale text after a reset | CLIENT-11, CLIENT-12 | T-CLIENT-15, T-CLIENT-20 | D-024 |
+| The kept components import the Cell runtime, so bundling one brings it all to the client, and a text field submits during composition or keeps stale text after a reset | CLIENT-11, CLIENT-12 | T-CLIENT-15, T-CLIENT-20 | D-024 |
 | A first screen over HTTP races a frame on the socket and moves the client back, and every move between spaces carries a filled change list the running client does not need | CLIENT-59, CLIENT-79 | T-CLIENT-20 | D-029 |
 
 ## Tests
@@ -1484,7 +1484,7 @@ process, with the registered `cf-*` components.
   build's compressed size or its time to first entry exceeds its budget, or
   when the JavaScript loaded before the first screen exceeds either ceiling.
   It also fails when their combined gzip size exceeds the CLIENT-12 total.
-  A component bundled for the client pulls in no package of today's
+  A component bundled for the client pulls in no package of the Cell
   runtime.
   T-CORE-16 holds the size.
 - **T-CLIENT-16. Guest frames.** In each supported browser, a guest that tries
@@ -1805,7 +1805,7 @@ Three items remain open in that table.
 
 - **The budget for the WebAssembly build.** The core holds the verifier, the
   executor, the kernel, and the operation library, so it is larger than an
-  interpreter alone. [M8](../../plans/compiled-row-runtime/m8-client.md)
+  interpreter alone. [M8](../../history/plans/compiled-row-runtime/m8-client.md)
   checks the build against both its own limit and the combined first-screen
   limit (CORE-17). A core that does not fit is a result for the owner.
   M1 measures the time to first entry to set its budget.
